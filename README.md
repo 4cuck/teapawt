@@ -306,7 +306,7 @@ All images include `og:image:width` and `og:image:height` meta tags for proper l
 
 ## Embedding posts on other sites
 
-`/js/widgets.js` stands in for X's `platform.twitter.com/widgets.js`. A page that already carries X's embed markup only has to load the script from an instance instead, and every `<blockquote class="twitter-tweet">` on it becomes a frame of that instance. The visitor's browser never contacts X.
+`/js/widgets.js` stands in for X's `platform.twitter.com/widgets.js`. A page that already carries X's embed markup only has to load the script from an instance instead, and every `<blockquote class="twitter-tweet">` on it becomes a frame of that instance. X's script is not loaded and nothing is requested from x.com. Images and video inside the frame still come from X's media CDN (`twimg.com`): media proxying is a per-visitor preference, off by default, and a frame on another site does not carry the visitor's preferences.
 
 ```html
 <blockquote class="twitter-tweet" data-theme="dark">

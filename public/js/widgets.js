@@ -6,7 +6,9 @@
  *
  * Load it from this instance in place of X's script and every
  * <blockquote class="twitter-tweet"> on the page becomes a frame of this
- * instance's embed page, so the visitor's browser never contacts X.
+ * instance's embed page. X's script is not loaded and nothing is asked of
+ * x.com. Media inside the frame still comes from X's CDN unless the
+ * instance proxies it.
  *
  *   <script async src="https://INSTANCE/js/widgets.js" charset="utf-8"></script>
  *
