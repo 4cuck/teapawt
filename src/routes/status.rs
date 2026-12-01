@@ -284,8 +284,10 @@ async fn render_status(
          helpers::enrich_conversation(&state, &mut conversation).await;
 
          let focused_photo = photo.filter(|&idx| conversation.tweet.keep_only_photo(idx));
-         let activity =
-            is_discord.then(|| embed::ActivityId::new(conversation.tweet.id, focused_photo));
+         let unfurl = embed::Unfurl {
+            photo:   focused_photo,
+            discord: is_discord,
+         };
 
          // Auto-translate for link-preview unfurlers (OG tags show translated text).
          // Human visitors use the interactive "Translate post" button instead of
@@ -351,7 +353,7 @@ async fn render_status(
                &prefs,
                &state.config,
                sort_key,
-               activity,
+               unfurl,
             ));
          }
 
@@ -380,7 +382,7 @@ async fn render_status(
             &prefs,
             &state.config,
             sort_key,
-            activity,
+            unfurl,
          ))
       },
       Err(Error::TweetNotFound(msg)) => {
@@ -404,7 +406,7 @@ fn render_conversation(
    prefs: &Prefs,
    config: &Config,
    sort_key: &str,
-   activity: Option<embed::ActivityId>,
+   unfurl: embed::Unfurl,
 ) -> Response {
    let tweet = &conversation.tweet;
 
@@ -545,7 +547,7 @@ fn render_conversation(
        }
    };
 
-   let markup = embed::render_status_page(tweet, &content, prefs, config, username, id, activity);
+   let markup = embed::render_status_page(tweet, &content, prefs, config, username, id, unfurl);
    Html(markup.into_string()).into_response()
 }
 
@@ -612,8 +614,10 @@ async fn status_by_id(
          }
 
          let username = conversation.tweet.user.username.clone();
-         let activity =
-            discord_activity.then(|| embed::ActivityId::new(conversation.tweet.id, None));
+         let unfurl = embed::Unfurl {
+            photo:   None,
+            discord: discord_activity,
+         };
          Ok(render_conversation(
             &conversation,
             query.cursor.is_some(),
@@ -622,7 +626,7 @@ async fn status_by_id(
             &prefs,
             &state.config,
             sort_key,
-            activity,
+            unfurl,
          ))
       },
       Err(Error::TweetNotFound(msg)) => {

@@ -356,6 +356,19 @@ fn render_media_meta_tags(tweet: &Tweet, config: &Config, url_prefix: &str, prox
        } @else if !images.is_empty() {
            meta name="twitter:card" content="summary_large_image";
        } @else {
+           // A post with nothing of its own to show is pictured by its author,
+           // as it is on X's own page. The `summary` card keeps that picture a
+           // thumbnail beside the text.
+           @if !tweet.user.user_pic.is_empty() {
+               @let avatar_path = formatters::get_pic_url(
+                   &tweet.user.user_pic,
+                   config.config.base64_media,
+                   proxy,
+               );
+               @let avatar_url = formatters::join_base(url_prefix, &avatar_path);
+               meta property="og:image" content=(avatar_url);
+               meta property="twitter:image" content=(avatar_url);
+           }
            meta name="twitter:card" content="summary";
        }
    }
@@ -673,6 +686,17 @@ pub fn render_video_embed(tweet: &Tweet, config: &Config, prefs: &Prefs) -> Mark
 
 #[path = "embed_activity.rs"] mod activity;
 pub use activity::*;
+
+/// What a status page was asked for besides the post.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unfurl {
+   /// The one photo a `/photo/N` link narrowed the post to, counted from zero.
+   pub photo:   Option<usize>,
+   /// Discord is asking. It reads a post's media from `/api/v1/statuses/{id}`,
+   /// and its page leaves the media to that answer.
+   pub discord: bool,
+}
+
 /// Render a full status page with OG meta tags, video embeds, and
 /// `ActivityPub` discovery. Uses [`super::layout::PageLayout`] with custom
 /// head content for media-specific OG tags, oEmbed, and `ActivityPub` links.
@@ -683,11 +707,14 @@ pub fn render_status_page(
    config: &Config,
    username: &str,
    id: &str,
-   activity: Option<ActivityId>,
+   unfurl: Unfurl,
 ) -> Markup {
    let url_prefix_owned = crate::utils::host::current_origin(config.url_prefix());
    let url_prefix = url_prefix_owned.as_str();
-   let discord_activity = activity.is_some();
+   let discord_activity = unfurl.discord;
+   // Named after the post this page shows. A page of further replies is
+   // asked for without that post, which is only put back before rendering.
+   let activity = ActivityId::new(tweet.id, unfurl.photo);
    let oembed_url = build_oembed_url(tweet, config);
 
    let title = format!(
@@ -732,14 +759,18 @@ pub fn render_status_page(
        meta property="og:title" content=(og_title);
        meta property="og:description" content=(description);
        meta property="og:site_name" content=(embed_provider_name(tweet, config));
-       @if let Some(activity) = activity {
-           // Discord recognizes this as a Mastodon status, then requests
-           // `/api/v1/statuses/{id}` from the same host. A photo unfurl
-           // encodes the photo number into that id.
-            link rel="alternate"
-                href=(format!("{url_prefix}/users/{username}/statuses/{activity}"))
-                type="application/activity+json";
-       }
+       // The link a Mastodon post's page carries. Messages lays a page out as
+       // a post only where it finds one (Apple's TN3156). Discord takes the
+       // page for a Mastodon status, then requests `/api/v1/statuses/{id}`
+       // from the same host. A photo unfurl encodes the photo number into
+       // that id.
+       //
+       // Every reader gets it. A CDN in front keeps one copy of the page for
+       // all of them, so what is written for one reader is what the next
+       // one is sent.
+       link rel="alternate"
+           href=(format!("{url_prefix}/users/{username}/statuses/{activity}"))
+           type="application/activity+json";
 
        // oEmbed link for engagement metrics
        link rel="alternate"

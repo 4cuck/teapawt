@@ -93,6 +93,12 @@ fn tweet(id: i64, username: &str, text: &str) -> Tweet {
    }
 }
 
+/// A status page as Discord is sent it.
+const DISCORD: Unfurl = Unfurl {
+   photo:   None,
+   discord: true,
+};
+
 fn video() -> Video {
    Video {
       thumb: "https://pbs.twimg.com/ext_tw_video_thumb/thumb.jpg".to_owned(),
@@ -323,7 +329,7 @@ fn activity_payload_renders_live_broadcast_preview() {
       &test_config(),
       "tbpn",
       "406",
-      Some(ActivityId::new(406, None)),
+      DISCORD,
    )
    .into_string();
    let image_url = "https://video.pscp.tv/latest.jpg";
@@ -686,7 +692,7 @@ fn status_page_uses_author_first_embed_metadata() {
       &test_config(),
       "G2CSGO",
       "400",
-      None,
+      Unfurl::default(),
    )
    .into_string();
 
@@ -728,7 +734,7 @@ fn discord_activity_page_defers_photo_media_to_mastodon_api() {
       &test_config(),
       "photos",
       "401",
-      Some(ActivityId::new(401, None)),
+      DISCORD,
    )
    .into_string();
 
@@ -752,7 +758,7 @@ fn discord_activity_page_uses_avatar_for_text_only_status() {
       &test_config(),
       "plain",
       "402",
-      Some(ActivityId::new(402, None)),
+      DISCORD,
    )
    .into_string();
 
@@ -780,7 +786,7 @@ fn generic_photo_metadata_includes_real_dimensions() {
       &test_config(),
       "photos",
       "403",
-      None,
+      Unfurl::default(),
    )
    .into_string();
 
@@ -790,7 +796,135 @@ fn generic_photo_metadata_includes_real_dimensions() {
       html.contains(r#"property="twitter:image" content="https://pbs.twimg.com/media/photo.jpg""#)
    );
    assert!(!html.contains("twitter:image:src"));
-   assert!(!html.contains("application/activity+json"));
+   // The photo is the post's picture. Its author's is not put beside it.
+   assert_eq!(html.matches(r#"property="og:image" content="#).count(), 1);
+   assert!(!html.contains(
+      r#"property="og:image" content="https://pbs.twimg.com/profile_images/avatar.jpg""#
+   ));
+}
+
+/// The status page of `tweet` as it is sent for `unfurl`.
+fn status_page(tweet: &Tweet, unfurl: Unfurl) -> String {
+   render_status_page(
+      tweet,
+      &html! {},
+      &Prefs::default(),
+      &test_config(),
+      &tweet.user.username,
+      &tweet.id.to_string(),
+      unfurl,
+   )
+   .into_string()
+}
+
+#[test]
+fn a_status_page_carries_the_activity_link_whoever_asks() {
+   let post = tweet(410, "plain", "plain text");
+   let link = r#"<link rel="alternate" href="https://teapot.test/users/plain/statuses/410" type="application/activity+json">"#;
+
+   // A CDN keeps one copy of the page for every reader. The link Messages and
+   // Discord look for has to be on the copy that was made for someone else.
+   for unfurl in [Unfurl::default(), DISCORD] {
+      let html = status_page(&post, unfurl);
+      assert!(html.contains(link), "{unfurl:?}: {html}");
+      assert_eq!(
+         html.matches("application/activity+json").count(),
+         1,
+         "{unfurl:?}"
+      );
+   }
+}
+
+#[test]
+fn a_photo_link_names_its_photo_in_the_activity_link_whoever_asks() {
+   // The post as the `/photo/2` route hands it over: its second photo alone.
+   let mut post = tweet(2_101_716_895_007_203_333, "photos", "two photos");
+   post.photos.push(Photo {
+      url: "https://pbs.twimg.com/media/second.jpg".to_owned(),
+      ..Photo::default()
+   });
+
+   // Discord asks `/api/v1/statuses/{id}` for the id it reads here, and that
+   // id is the only place the photo's number can reach it from.
+   for discord in [false, true] {
+      let html = status_page(&post, Unfurl {
+         photo: Some(1),
+         discord,
+      });
+      assert!(
+         html.contains(
+            r#"href="https://teapot.test/users/photos/statuses/22101716895007203333" type="application/activity+json""#
+         ),
+         "discord={discord}: {html}"
+      );
+   }
+}
+
+#[test]
+fn a_status_page_has_what_messages_asks_of_a_post() {
+   let html = status_page(&tweet(411, "plain", "plain text"), Unfurl::default());
+
+   // Apple's TN3156: the post's text as the description, a `twitter:card` of
+   // `summary` or `summary_large_image`, and a link of this type.
+   assert!(html.contains(r#"property="og:description" content="plain text""#));
+   assert!(html.contains(r#"name="twitter:card" content="summary""#));
+   assert!(html.contains(r#"type="application/activity+json""#));
+   // Not in the technote. Mastodon's and X's own pages both call a post an
+   // article, and Messages reads the type.
+   assert!(html.contains(r#"property="og:type" content="article""#));
+}
+
+#[test]
+fn a_post_without_media_is_pictured_by_its_author() {
+   let post = tweet(412, "plain", "plain text");
+   let avatar = "https://pbs.twimg.com/profile_images/avatar.jpg";
+
+   let html = status_page(&post, Unfurl::default());
+   assert!(html.contains(&format!(r#"property="og:image" content="{avatar}""#)));
+   assert!(html.contains(&format!(r#"property="twitter:image" content="{avatar}""#)));
+   // One picture, shown as a thumbnail beside the text.
+   assert_eq!(html.matches(r#"property="og:image" content="#).count(), 1);
+   assert!(html.contains(r#"name="twitter:card" content="summary""#));
+
+   // The embed page describes the same post with the same tags.
+   let embed = render_tweet_embed(&post, &test_config(), false, &Prefs::default()).into_string();
+   assert!(embed.contains(&format!(r#"property="og:image" content="{avatar}""#)));
+
+   // A reader who asked for media through this instance gets the picture
+   // through it too.
+   let proxying = Prefs {
+      proxy_media: true,
+      ..Prefs::default()
+   };
+   let proxied = render_status_page(
+      &post,
+      &html! {},
+      &proxying,
+      &test_config(),
+      "plain",
+      "412",
+      Unfurl::default(),
+   )
+   .into_string();
+   let through_instance = formatters::join_base(
+      "https://teapot.test",
+      &formatters::get_pic_url(avatar, true, true),
+   );
+   assert!(through_instance.starts_with("https://teapot.test/pic/"));
+   assert!(proxied.contains(&format!(
+      r#"property="og:image" content="{through_instance}""#
+   )));
+}
+
+#[test]
+fn an_author_without_a_picture_leaves_a_post_without_one() {
+   let mut post = tweet(413, "plain", "plain text");
+   post.user.user_pic.clear();
+
+   let html = status_page(&post, Unfurl::default());
+   assert!(!html.contains(r#"property="og:image""#), "{html}");
+   assert!(!html.contains(r#"property="twitter:image""#), "{html}");
+   assert!(html.contains(r#"name="twitter:card" content="summary""#));
 }
 
 #[test]
