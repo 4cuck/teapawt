@@ -9,7 +9,11 @@ Live status for those instances: [status.d420.net](https://status.d420.net). Scr
 ## Features
 
 - **Privacy-focused**: No third-party JavaScript (unless optional Cloudflare Turnstile gates are configured), tracking, ads, or remote fonts
-- **RSS feeds**: Subscribe to user timelines, threads, lists, and search results
+- **RSS feeds**: Subscribe to user timelines, articles (`/{username}/articles/rss`), threads, lists, and search results
+- **Followers and following**: `/{username}/followers` and `/{username}/following`, linked from the counts on every profile
+- **Communities**: Top, Latest, Media and About, plus members (`/i/communities/{id}/members`), moderators (`/moderators`) and the posts under a hashtag (`/hashtag/{tag}`)
+- **Spaces**: `/i/spaces/{id}` shows a Space's host, speakers and state, and plays a live room or its recording
+- **Embeds for other sites**: a drop-in replacement for X's `widgets.js`, see [Embedding posts on other sites](#embedding-posts-on-other-sites)
 - **Browser-impersonating HTTP/3 & HTTP/2 client (`koon-core`)**: Each account deterministically presents a real desktop browser's TLS, HTTP/2, and HTTP/3 (QUIC) fingerprint (Chrome, Edge, Firefox, Safari, or Opera), including HTTP/3 over SOCKS5 `UDP ASSOCIATE` with automatic TCP/HTTP/2 fallback
 - **Separate `search` and `view` account pools**: Search accounts stay isolated from profile and tweet reads, with per-account cookie jars, background NSFW/search-safety filter sync, search auditing, and live imports without restarts
 - **SOCKS5 exit pool**: Stable session-to-port pinning, per-port edge-block circuit breaking, and optional fallback exits for HTML 429s
@@ -143,6 +147,7 @@ The running `teapot` process automatically reconciles newly imported accounts fr
 - **Search refusals, suspensions, and denylist**:
   - An empty search 404 briefly rests the account instead of permanently banning it; confirmed search refusals demote the account to the `view` pool, and a periodic background probe can reinstate demoted accounts if X allows them to search again.
   - Dead credentials are HTTP `401` or `403` with code `326`. Confirmed suspensions (`403` code `64`) leave search and retire if view reads also fail. Stale `ct0` tokens are refreshed from CSRF rejections or can be replaced from `/admin/stats`.
+  - X refuses a suspended account every community call and still shows it profiles. A suspended account is never handed a community call. A community call X refuses marks the account suspended without retiring it, and the request goes to another account.
   - Queries rejected by X's Search Content Control denylist (`QueryDenylistedFailure`) are recorded in `search-denylist.json` (`TEAPOT_SEARCH_DENYLIST`) and automatically retried with `include:nativeretweets`.
 - **Live GraphQL query IDs**: `teapot` fetches current GraphQL query IDs and feature flags from X's web client bundles and persists them to `graphql-ops.json` (`TEAPOT_GRAPHQL_OPS_FILE`).
 
@@ -298,6 +303,30 @@ Twitter MP4 "GIFs" can also be transcoded to real GIFs for inline Discord playba
 ### Image Dimensions
 
 All images include `og:image:width` and `og:image:height` meta tags for proper layout.
+
+## Embedding posts on other sites
+
+`/js/widgets.js` stands in for X's `platform.twitter.com/widgets.js`. A page that already carries X's embed markup only has to load the script from an instance instead, and every `<blockquote class="twitter-tweet">` on it becomes a frame of that instance. The visitor's browser never contacts X.
+
+```html
+<blockquote class="twitter-tweet" data-theme="dark">
+  <a href="https://twitter.com/jack/status/20"></a>
+</blockquote>
+<script async src="https://your.instance/js/widgets.js" charset="utf-8"></script>
+```
+
+- `/oembed?url=https://your.instance/jack/status/20` returns this markup, already pointed at the instance.
+- `class="twitter-video"` frames only the post's video. `data-width` and `data-align` are honoured. `data-theme` takes `light`, `dark`, or the name of any theme from Preferences.
+- `twttr.widgets.load()`, `twttr.widgets.createTweet(id, element, options)`, `twttr.widgets.createVideo(…)`, `twttr.ready(…)` and `twttr.events.bind("rendered", …)` work as they do with X's script.
+- Without the script, frame `/{username}/status/{id}/embed` or `/i/videos/tweet/{id}` in an `<iframe>` directly. Add `?theme=` to choose the theme. The frame reports its height to the parent page with `postMessage(["resizeIframe", { h }], "*")`.
+
+Those two embed pages are the only ones sent with `frame-ancestors *`. Every other page still refuses to be framed.
+
+## Spaces and stream relaying
+
+X's stream CDN refuses any request that carries another site's `Origin`, so a browser on an instance cannot load a Space's audio from it. The Space page therefore plays through the instance: `/video/hls/{sig}/{url}` fetches the playlist and rewrites every address in it to a signed `/video/…` link, and the segments are relayed through that route. Links are signed with `config.hmacKey`, so only playlists and segments the instance itself named can be requested.
+
+Two things follow for operators. Space audio counts against the instance's bandwidth: about 50 MB for each hour a visitor listens. And a live playlist is answered with `Cache-Control: no-store`, which a CDN in front of the instance has to respect, or listeners stop receiving new segments. A finished recording's playlist is cacheable for an hour.
 
 ## Donate
 

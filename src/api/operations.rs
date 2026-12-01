@@ -54,6 +54,7 @@ const WEB_OPERATIONS: &[&str] = &[
    "TweetEditHistory",
    "Retweeters",
    "Following",
+   "Followers",
    "SearchTimeline",
    "ExplorePage",
    "GenericTimelineById",
@@ -70,6 +71,7 @@ const WEB_OPERATIONS: &[&str] = &[
    "CommunityQuery",
    "CommunityTweetsTimeline",
    "CommunityMediaTimeline",
+   "CommunityHashtagsTimeline",
 ];
 
 const CLIENT_WEB: &str = "https://abs.twimg.com/responsive-web/client-web";

@@ -177,8 +177,87 @@ pub fn render_profile_page(
    }
 }
 
-/// Render a single profile stat.
-fn render_stat(num: i64, class: &str, text: &str) -> Markup {
+/// Which side of an account's follow graph a page lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowList {
+   Followers,
+   Following,
+}
+
+impl FollowList {
+   /// The path segment under `/{username}/`, which is also X's.
+   #[must_use]
+   pub const fn path(self) -> &'static str {
+      match self {
+         Self::Followers => "followers",
+         Self::Following => "following",
+      }
+   }
+
+   #[must_use]
+   pub fn title(self, username: &str) -> String {
+      match self {
+         Self::Followers => format!("People following @{username}"),
+         Self::Following => format!("People followed by @{username}"),
+      }
+   }
+}
+
+/// The profile header beside a list of accounts: who follows this one, or who
+/// it follows. `list` is the page of accounts, or the notice shown in place
+/// of one.
+pub fn render_follow_page(
+   user: &User,
+   config: &Config,
+   prefs: &Prefs,
+   open: FollowList,
+   list: &Markup,
+) -> Markup {
+   let profile_tab_class = if prefs.sticky_profile {
+      "profile-tab sticky"
+   } else {
+      "profile-tab"
+   };
+   let tab_class = |tab: FollowList| {
+      if tab == open {
+         "tab-item active"
+      } else {
+         "tab-item"
+      }
+   };
+
+   html! {
+       div class="profile-tabs" {
+           div class=(profile_tab_class) {
+               div class="profile-header" {
+                   @if !prefs.hide_banner {
+                       div class="profile-banner" {
+                           (render_banner(user, config, prefs.proxy_media))
+                       }
+                   }
+                   (render_user_card(user, config, Some(prefs)))
+               }
+           }
+
+           div class="timeline-container" {
+               ul class="tab" {
+                   @for tab in [FollowList::Followers, FollowList::Following] {
+                       li class=(tab_class(tab)) {
+                           a rel="nofollow" href=(format!("/{}/{}", user.username, tab.path())) {
+                               @if tab == FollowList::Followers { "Followers" } @else { "Following" }
+                           }
+                       }
+                   }
+               }
+               (list)
+           }
+       }
+   }
+}
+
+/// Render a single profile stat. With `href` the stat opens the page behind
+/// the number, as Following and Followers do.
+fn render_stat(num: i64, class: &str, text: &str, href: Option<&str>) -> Markup {
    let display_text = if text.is_empty() {
       // Capitalize class name
       let mut chars = class.chars();
@@ -188,12 +267,21 @@ fn render_stat(num: i64, class: &str, text: &str) -> Markup {
    } else {
       text.to_owned()
    };
+   let stat = html! {
+       span class="profile-stat-header" { (display_text) }
+       span class="profile-stat-num" title=(formatters::format_with_commas(num)) {
+           (compact_profile_stat(num))
+       }
+   };
 
    html! {
        li class=(class) {
-           span class="profile-stat-header" { (display_text) }
-           span class="profile-stat-num" title=(formatters::format_with_commas(num)) {
-               (compact_profile_stat(num))
+           @if let Some(href) = href {
+               // Every profile carries these two links, so a crawler is
+               // asked not to walk them.
+               a class="profile-stat-link" rel="nofollow" href=(href) { (stat) }
+           } @else {
+               (stat)
            }
        }
    }
@@ -379,10 +467,10 @@ fn render_user_card(user: &User, config: &Config, prefs: Option<&Prefs>) -> Mark
 
                div class="profile-card-extra-links" {
                    ul class="profile-statlist" {
-                       (render_stat(user.tweets, "posts", "Tweets"))
-                       (render_stat(user.following, "following", ""))
-                       (render_stat(user.followers, "followers", ""))
-                       (render_stat(user.likes, "likes", ""))
+                       (render_stat(user.tweets, "posts", "Tweets", None))
+                       (render_stat(user.following, "following", "", Some(&format!("/{}/following", user.username))))
+                       (render_stat(user.followers, "followers", "", Some(&format!("/{}/followers", user.username))))
+                       (render_stat(user.likes, "likes", "", None))
                    }
                }
            }
@@ -450,5 +538,91 @@ fn render_photo_rail(photos: &[GalleryPhoto], user: &User, config: &Config, prox
                }
            }
        }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn sample_user() -> User {
+      User {
+         id: "11348282".to_owned(),
+         username: "nasa".to_owned(),
+         fullname: "NASA".to_owned(),
+         followers: 90_000_000,
+         following: 160,
+         ..User::default()
+      }
+   }
+
+   #[test]
+   fn the_follow_counts_open_their_lists() {
+      let config = Config::for_tests();
+      let card = render_user_card(&sample_user(), &config, None).into_string();
+      assert!(
+         card.contains(
+            r#"<li class="following"><a class="profile-stat-link" rel="nofollow" href="/nasa/following">"#
+         ),
+         "{card}"
+      );
+      assert!(card.contains(
+         r#"<li class="followers"><a class="profile-stat-link" rel="nofollow" href="/nasa/followers">"#
+      ));
+      // Posts and likes have no page behind them.
+      assert!(
+         card.contains(r#"<li class="posts"><span class="profile-stat-header">Tweets</span>"#)
+      );
+      assert!(card.contains(r#"<li class="likes"><span class="profile-stat-header">Likes</span>"#));
+   }
+
+   #[test]
+   fn a_follow_page_marks_the_list_it_shows() {
+      let config = Config::for_tests();
+      let prefs = Prefs::with_defaults(&config);
+      let list = html! { div class="timeline" { "accounts" } };
+
+      let followers = render_follow_page(
+         &sample_user(),
+         &config,
+         &prefs,
+         FollowList::Followers,
+         &list,
+      )
+      .into_string();
+      assert!(followers.contains(
+         r#"<li class="tab-item active"><a rel="nofollow" href="/nasa/followers">Followers</a></li>"#
+      ));
+      assert!(followers.contains(
+         r#"<li class="tab-item"><a rel="nofollow" href="/nasa/following">Following</a></li>"#
+      ));
+      assert!(followers.contains(r#"<div class="timeline">accounts</div>"#));
+      assert!(followers.contains("profile-card"));
+
+      let following = render_follow_page(
+         &sample_user(),
+         &config,
+         &prefs,
+         FollowList::Following,
+         &list,
+      )
+      .into_string();
+      assert!(following.contains(
+         r#"<li class="tab-item active"><a rel="nofollow" href="/nasa/following">Following</a></li>"#
+      ));
+   }
+
+   #[test]
+   fn a_follow_list_is_named_for_its_account() {
+      assert_eq!(FollowList::Followers.path(), "followers");
+      assert_eq!(FollowList::Following.path(), "following");
+      assert_eq!(
+         FollowList::Followers.title("nasa"),
+         "People following @nasa"
+      );
+      assert_eq!(
+         FollowList::Following.title("nasa"),
+         "People followed by @nasa"
+      );
    }
 }

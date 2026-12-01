@@ -752,7 +752,10 @@ fn card_href(url: &str) -> String {
       .or_else(|| url.strip_prefix("https://mobile.twitter.com"));
    if let Some(path) = path {
       let path = path.split(['?', '#']).next().unwrap_or(path);
-      if path.starts_with("/i/communities/") || path.starts_with("/i/broadcasts/") {
+      if path.starts_with("/i/communities/")
+         || path.starts_with("/i/broadcasts/")
+         || path.starts_with("/i/spaces/")
+      {
          return path.to_owned();
       }
    }

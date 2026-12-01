@@ -459,7 +459,39 @@ fn build_oembed_url(tweet: &Tweet, config: &Config) -> String {
    url
 }
 
-/// Render a tweet embed with proper OG meta tags for Discord.
+/// The script that tells the page framing an embed how tall it is.
+const RESIZE_SCRIPT: &str = "/js/embedResize.js?teapawt=1";
+
+/// Stylesheets for a page shown in another site's frame: the site's own, then
+/// the theme the embedding page asked for or the reader has chosen.
+fn embed_head(prefs: &Prefs) -> Markup {
+   html! {
+       link rel="stylesheet" type="text/css" href=(super::layout::STYLE_CSS);
+       link rel="stylesheet" type="text/css" href=(super::layout::CLEAN_CSS);
+       link rel="stylesheet" type="text/css" href=(super::layout::FONTELLO_CSS);
+       @if let Some(href) = super::layout::theme_stylesheet(&prefs.theme) {
+           link rel="stylesheet" type="text/css" href=(href);
+       }
+       @if prefs.use_twemoji {
+           link rel="stylesheet" type="text/css" href="/css/twemoji.css";
+       }
+       // A link followed inside the frame would load this site in a box a few
+       // hundred pixels tall, so every link opens a tab of its own.
+       base target="_blank";
+       // The Translate button asks for its text with htmx.
+       script src="/js/htmx.min.js" defer="" {}
+       script src=(RESIZE_SCRIPT) defer="" {}
+   }
+}
+
+/// The instance's name as readers know it: its host, without the scheme.
+fn instance_host(config: &Config) -> String {
+   let origin = crate::utils::host::current_origin(config.url_prefix());
+   crate::utils::host::host_label(&origin).to_owned()
+}
+
+/// Render a tweet embed: the post as a card for another site's frame, with
+/// the OG meta tags link previews read.
 #[expect(
    clippy::module_name_repetitions,
    reason = "public API name is clear and conventional"
@@ -468,11 +500,13 @@ pub fn render_tweet_embed(
    tweet: &Tweet,
    config: &Config,
    discord_activity: bool,
-   proxy: bool,
+   prefs: &Prefs,
 ) -> Markup {
+   let proxy = prefs.proxy_media;
    let url_prefix_owned = crate::utils::host::current_origin(config.url_prefix());
    let url_prefix = url_prefix_owned.as_str();
    let oembed_url = build_oembed_url(tweet, config);
+   let status_path = super::renderutils::tweet_link(tweet);
    let description = if discord_activity {
       build_discord_embed_description(tweet)
    } else {
@@ -509,12 +543,48 @@ pub fn render_tweet_embed(
                    type="application/json+oembed";
 
                title { "@" (tweet.user.username) " on teapawt" }
-               link rel="stylesheet" type="text/css" href=(super::layout::STYLE_CSS);
-               link rel="stylesheet" type="text/css" href=(super::layout::FONTELLO_CSS);
+               link rel="canonical" href=(format!("{url_prefix}{status_path}"));
+               (embed_head(prefs))
            }
            body {
-               div class="tweet-embed" {
-                   (TweetRenderer::new(tweet, config, true).render())
+               div class="embed-wrapper" {
+                   div class="tweet-embed" {
+                       (TweetRenderer::new(tweet, config, true).prefs(prefs).render())
+                   }
+                   a class="embed-footer" href=(status_path) {
+                       "Read more on " (instance_host(config))
+                   }
+               }
+           }
+       }
+   }
+}
+
+/// What an embed shows when its post cannot be: the reason, in the same frame
+/// and at the same size as a post would have had, with a way to this site.
+#[expect(
+   clippy::module_name_repetitions,
+   reason = "public API name is clear and conventional"
+)]
+pub fn render_error_embed(config: &Config, prefs: &Prefs, message: &str, link: &str) -> Markup {
+   html! {
+       (DOCTYPE)
+       html lang="en" {
+           head {
+               meta charset="utf-8";
+               meta name="viewport" content="width=device-width, initial-scale=1.0";
+               meta name="robots" content="noindex";
+               title { "Post unavailable" }
+               (embed_head(prefs))
+           }
+           body {
+               div class="embed-wrapper" {
+                   div class="tweet-embed error-embed" {
+                       div class="error-panel" { span { (message) } }
+                   }
+                   a class="embed-footer" href=(link) {
+                       "Read more on " (instance_host(config))
+                   }
                }
            }
        }
@@ -526,9 +596,11 @@ pub fn render_tweet_embed(
    clippy::module_name_repetitions,
    reason = "public API name is clear and conventional"
 )]
-pub fn render_video_embed(tweet: &Tweet, config: &Config, proxy: bool) -> Markup {
+pub fn render_video_embed(tweet: &Tweet, config: &Config, prefs: &Prefs) -> Markup {
+   let proxy = prefs.proxy_media;
    let url_prefix_owned = crate::utils::host::current_origin(config.url_prefix());
    let url_prefix = url_prefix_owned.as_str();
+   let status_path = super::renderutils::tweet_link(tweet);
 
    let media = video_embed_media(tweet);
    let thumbnail_path = media
@@ -579,14 +651,18 @@ pub fn render_video_embed(tweet: &Tweet, config: &Config, proxy: bool) -> Markup
                }
 
                title { "Video" }
-               link rel="stylesheet" type="text/css" href=(super::layout::STYLE_CSS);
-               link rel="stylesheet" type="text/css" href=(super::layout::FONTELLO_CSS);
+               (embed_head(prefs))
            }
            body {
                div class="embed-video" {
                    video controls="" preload="metadata" poster=(thumbnail_path) autoplay[is_gif] muted[is_gif] loop[is_gif] playsinline[is_gif] {
                        @if let Some(path) = stream_path.as_deref() {
                            source src=(path) type="video/mp4";
+                       }
+                   }
+                   @if !status_path.is_empty() {
+                       a class="video-overlay-link" href=(status_path) {
+                           "Watch on " (instance_host(config))
                        }
                    }
                }

@@ -69,11 +69,22 @@ pub const GRAPH_RETWEETERS: &str = "tj-dlOvzRKjw69iy4z3LzQ/Retweeters";
 /// Accounts a user follows. The web client refreshes this id; the compiled
 /// one covers the gap before that read.
 pub const GRAPH_FOLLOWING: &str = "eDqlbOS46zda8jDT8dEQ_Q/Following";
+/// Accounts that follow a user: the same timeline as `Following`, read the
+/// other way. The id is the one the web client shipped on 2026-12-01.
+pub const GRAPH_FOLLOWERS: &str = "Xe3y9_ndZ9-RtWz8zd_wpg/Followers";
 pub const GRAPH_ABOUT_ACCOUNT: &str = "XRqGa7EeokUU5kppkh13EA/AboutAccountQuery";
 pub const GRAPH_AUDIO_SPACE: &str = "xpwpkJD3FetGBaSq7zH4Lw/AudioSpaceById";
 pub const GRAPH_COMMUNITY: &str = "-ElI1vg3dYbttVMhBhGdLw/CommunityQuery";
 pub const GRAPH_COMMUNITY_TWEETS: &str = "EwftYyqQemkckQ0wzGM6uw/CommunityTweetsTimeline";
 pub const GRAPH_COMMUNITY_MEDIA: &str = "ESJtwnI_apuGesbJncpc0Q/CommunityMediaTimeline";
+/// Posts in a community under one of its hashtags. The id is the one the web
+/// client shipped on 2026-12-01.
+pub const GRAPH_COMMUNITY_HASHTAGS: &str = "IMZEHGa1lyeldnXAJSIdCg/CommunityHashtagsTimeline";
+/// A community's members, and its moderators, a page at a time. Both are
+/// Relay queries, which the web client declares in a form `Operations` does
+/// not read, so these ids stay as compiled.
+pub const GRAPH_COMMUNITY_MEMBERS: &str = "woAp_YdzAdqnWDrqLTNpAw/membersSliceTimeline_Query";
+pub const GRAPH_COMMUNITY_MODERATORS: &str = "0oYT9GRiWUhrz5xoqFE9uw/moderatorsSliceTimeline_Query";
 pub const FRIENDS_IDS_PATH: &str = "/i/api/1.1/friends/ids.json";
 pub const FRIENDS_LIST_PATH: &str = "/i/api/1.1/friends/list.json";
 pub const FOLLOWERS_LIST_PATH: &str = "/i/api/1.1/followers/list.json";
@@ -392,6 +403,23 @@ pub fn community_media_vars(community_id: &str, cursor: Option<&str>) -> String 
       "count": 20,
       "withCommunity": true,
    }))
+}
+
+/// Posts under one hashtag of a community. `hashtag` is sent without its `#`.
+pub fn community_hashtag_vars(community_id: &str, hashtag: &str, cursor: Option<&str>) -> String {
+   vars(json!({
+      "communityId": community_id,
+      "cursor": cursor,
+      "count": 20,
+      "hashtags": [hashtag],
+      "withCommunity": true,
+   }))
+}
+
+/// One page of a community's members or moderators. The query declares
+/// `cursor`, so the first page sends it as `null` instead of leaving it out.
+pub fn community_slice_vars(community_id: &str, cursor: Option<&str>) -> String {
+   json!({ "communityId": community_id, "cursor": cursor }).to_string()
 }
 
 /// Prefix of every Explore tab id in the Chrome capture:

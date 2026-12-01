@@ -152,6 +152,12 @@ pub enum Error {
    #[error("X search backend failed this query")]
    SearchTimelineFailed,
 
+   /// X refused the account that asked, not the thing asked for: a suspended
+   /// account asking for a community. That account is off such calls from
+   /// here on, and another account can still be given the answer.
+   #[error("X refused this account the call")]
+   AccountRefused,
+
    #[error("X account settings returned 404 (code 34)")]
    AccountSettingsNotFound,
 
@@ -300,7 +306,8 @@ impl Error {
             )
          },
          // Out of sessions is an operator problem, not an upstream quota one.
-         Self::NoSessions | Self::SessionRejected(_) => {
+         // So is every account that was tried being one X refuses the call.
+         Self::NoSessions | Self::SessionRejected(_) | Self::AccountRefused => {
             (
                StatusCode::SERVICE_UNAVAILABLE,
                "Unavailable",

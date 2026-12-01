@@ -22,6 +22,7 @@ pub use community::{
    CommunityQueryData,
    parse_community,
    parse_community_timeline,
+   parse_community_users,
 };
 pub use conversation::{
    parse_conversation,

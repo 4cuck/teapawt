@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt12";
-pub const CLEAN_CSS: &str = "/css/clean.css?teapawt49";
+pub const CLEAN_CSS: &str = "/css/clean.css?teapawt50";
 pub const FONTELLO_CSS: &str = "/css/fontello.css";
 
 pub(crate) fn theme_stylesheet(theme: &str) -> Option<String> {
@@ -280,7 +280,7 @@ impl<'a> PageLayout<'a> {
                   }
                   @if hls_playback {
                       script src="/js/hls.min.js" defer="" {}
-                      script src="/js/hlsPlayback.js" defer="" {}
+                      script src="/js/hlsPlayback.js?teapawt=2" defer="" {}
                   }
 
                   // Font preload

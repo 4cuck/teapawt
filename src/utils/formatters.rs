@@ -196,6 +196,18 @@ fn encode_media_url(prefix: &str, url: &str, base64: bool) -> String {
    }
 }
 
+/// [`encode_media_url`] for a route that checks a signature.
+///
+/// The signature sits where the router reads it: `{route}/{sig}/{url}`, and
+/// `{route}/enc/{sig}/{url}` in base64.
+fn encode_signed_media_url(route: &str, sig: &str, url: &str, base64: bool) -> String {
+   if base64 {
+      format!("{route}/enc/{sig}/{}", base64_encode_url(url))
+   } else {
+      format!("{route}/{sig}/{}", url_encode(url))
+   }
+}
+
 /// Public CDN address for a stored media URL. The browser fetches this
 /// itself; this instance does not relay the bytes.
 pub fn direct_media_url(url: &str) -> String {
@@ -259,10 +271,29 @@ pub fn get_orig_pic_url(url: &str, base64_media: bool, proxy: bool) -> String {
 pub fn get_vid_url(url: &str, hmac_key: &str, base64_media: bool, proxy: bool) -> String {
    if proxy {
       let sig = super::sign(url, hmac_key);
-      encode_media_url(&format!("/video/{sig}"), url, base64_media)
+      encode_signed_media_url("/video", &sig, url, base64_media)
    } else {
       direct_media_url(url)
    }
+}
+
+/// What the signature on a playlist link covers. The prefix keeps a signature
+/// issued for `/video` from being presented as a playlist's, and a playlist's
+/// from being presented to `/video`.
+pub fn hls_signing_input(url: &str) -> String {
+   format!("hls:{url}")
+}
+
+/// An HLS playlist on this instance's `/video/hls` route, which hands it back
+/// with every address in it pointed at this instance.
+///
+/// There is no direct form. X's stream CDN turns away a request that carries
+/// another site's `Origin`, and a browser playing HLS from a page here sends
+/// this site's, so a playlist and its segments are relayed whatever the media
+/// proxy preference says.
+pub fn get_hls_url(url: &str, hmac_key: &str, base64_media: bool) -> String {
+   let sig = super::sign(&hls_signing_input(url), hmac_key);
+   encode_signed_media_url("/video/hls", &sig, url, base64_media)
 }
 
 /// Generate video embed URL.
@@ -277,7 +308,7 @@ pub fn get_gif_url(mp4_url: &str, hmac_key: &str, base64_media: bool) -> String 
    let sig = super::sign(mp4_url, hmac_key);
    format!(
       "{}.gif",
-      encode_media_url(&format!("/gif/{sig}"), mp4_url, base64_media)
+      encode_signed_media_url("/gif", &sig, mp4_url, base64_media)
    )
 }
 
@@ -506,6 +537,7 @@ pub fn sanitize_xml(text: &str) -> String {
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::utils::sign;
 
    #[test]
    fn parses_twitter_time_with_zero_padded_day() {
@@ -553,5 +585,53 @@ mod tests {
    fn narrow_video_dimensions_match_fxtwitter_scaling() {
       assert_eq!(scale_dimensions_for_embed(320, 480), (640, 960));
       assert_eq!(scale_dimensions_for_embed(3840, 2160), (1920, 1080));
+   }
+
+   /// The media routes are `/video/{sig}/{url}`, `/video/enc/{sig}/{url}`,
+   /// `/gif/…` the same way, and `/video/hls/…` for playlists.
+   #[test]
+   fn signed_links_put_the_signature_where_the_routes_read_it() {
+      let key = "0123456789abcdef0123456789abcdef";
+      let video = "https://video.twimg.com/ext_tw_video/1/pu/vid/720x720/a.mp4";
+      let sig = sign(video, key);
+      assert_eq!(
+         get_vid_url(video, key, false, true),
+         format!("/video/{sig}/{}", url_encode(video))
+      );
+      assert_eq!(
+         get_vid_url(video, key, true, true),
+         format!("/video/enc/{sig}/{}", base64_encode_url(video))
+      );
+      assert_eq!(
+         get_gif_url(video, key, false),
+         format!("/gif/{sig}/{}.gif", url_encode(video))
+      );
+      assert_eq!(
+         get_gif_url(video, key, true),
+         format!("/gif/enc/{sig}/{}.gif", base64_encode_url(video))
+      );
+
+      let playlist = "https://prod-fastly-a.video.pscp.tv/Transcoding/v1/hls/k/pl.m3u8?type=replay";
+      let playlist_sig = sign(&hls_signing_input(playlist), key);
+      assert_ne!(playlist_sig, sign(playlist, key));
+      assert_eq!(
+         get_hls_url(playlist, key, false),
+         format!("/video/hls/{playlist_sig}/{}", url_encode(playlist))
+      );
+      assert_eq!(
+         get_hls_url(playlist, key, true),
+         format!(
+            "/video/hls/enc/{playlist_sig}/{}",
+            base64_encode_url(playlist)
+         )
+      );
+
+      // Image links carry no signature and keep their shape.
+      let image = "https://pbs.twimg.com/media/a.jpg";
+      assert_eq!(
+         get_pic_url(image, true, true),
+         format!("/pic/enc/{}", base64_encode_url(image))
+      );
+      assert_eq!(get_vid_url(video, key, true, false), video);
    }
 }

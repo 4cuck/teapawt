@@ -36,7 +36,26 @@ pub struct AudioSpaceData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct AudioSpace {
-   pub metadata: Option<AudioSpaceMetadata>,
+   pub metadata:     Option<AudioSpaceMetadata>,
+   pub participants: Option<AudioSpaceParticipants>,
+}
+
+/// Who holds the microphone. Listeners are not named.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct AudioSpaceParticipants {
+   /// The host first, then any co-hosts.
+   pub admins:   Vec<AudioSpaceParticipant>,
+   pub speakers: Vec<AudioSpaceParticipant>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct AudioSpaceParticipant {
+   pub twitter_screen_name: Option<String>,
+   pub display_name:        Option<String>,
+   pub avatar_url:          Option<String>,
+   pub is_verified:         Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -45,6 +64,14 @@ pub struct AudioSpaceMetadata {
    pub rest_id:                       Option<String>,
    pub state:                         Option<String>,
    pub title:                         Option<String>,
+   /// Names the audio stream, for `live_video_stream/status`.
+   pub media_key:                     Option<String>,
+   /// Unix milliseconds. X sends `started_at` as a number and `ended_at` as
+   /// a string.
+   #[serde(default, deserialize_with = "deser_optional_i64")]
+   pub started_at:                    Option<i64>,
+   #[serde(default, deserialize_with = "deser_optional_i64")]
+   pub ended_at:                      Option<i64>,
    #[serde(default, deserialize_with = "deser_optional_i64")]
    pub scheduled_start:               Option<i64>,
    pub is_space_available_for_replay: Option<bool>,

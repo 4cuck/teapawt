@@ -69,7 +69,10 @@ pub(crate) fn parse_timeline_instructions(raw_instructions: &[Instruction]) -> R
                if entry_id.contains("promoted") {
                   continue;
                }
-               if entry_id.starts_with("profile-grid-") {
+               // A media tab is one grid module holding its posts: a profile's
+               // is `profile-grid-0`, a community's `communities-grid-0`.
+               if entry_id.starts_with("profile-grid-") || entry_id.starts_with("communities-grid-")
+               {
                   for item in entry.items() {
                      if let Some(tweet_result) = item.tweet_result()
                         && let Ok(tweet) = parse_tweet_object(tweet_result)

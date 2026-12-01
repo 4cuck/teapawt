@@ -1,5 +1,6 @@
-function playMedia(overlay, tagName) {
-    const media = overlay.parentElement.querySelector(tagName);
+function playMedia(overlay) {
+    // A broadcast is a <video>, a Space an <audio>; either sits beside its overlay.
+    const media = overlay.parentElement.querySelector("video, audio");
     if (!media) return;
     const url = media.getAttribute("data-url");
     if (!url) return;
@@ -25,11 +26,11 @@ function playMedia(overlay, tagName) {
     }
 }
 
-function playVideo(overlay) { playMedia(overlay, "video"); }
+function playVideo(overlay) { playMedia(overlay); }
 
 document.addEventListener("click", function (event) {
     const overlay = event.target.closest(".hls-overlay");
     if (!overlay) return;
     event.preventDefault();
-    playVideo(overlay);
+    playMedia(overlay);
 });

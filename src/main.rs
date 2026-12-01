@@ -324,11 +324,6 @@ async fn main() -> eyre::Result<()> {
 
    // Build the router with specific routes before static files
    let static_dir = config.server.static_dir.clone();
-   let form_destinations = crate::utils::host::APEX_HOSTS
-      .iter()
-      .map(|host| format!("https://{host} https://www.{host}"))
-      .collect::<Vec<_>>()
-      .join(" ");
    let app = Router::new()
         .merge(routes::router(&config.config.indexnow_key))
         // Serve static files at various paths
@@ -362,22 +357,11 @@ async fn main() -> eyre::Result<()> {
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
+        // The embed pages answer with their own copy of this policy, one
+        // that lets other sites frame them; every other page gets this one.
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&format!(
-                "default-src 'none'; \
-                 script-src 'self' https://challenges.cloudflare.com; \
-                 style-src 'self' 'unsafe-inline'; \
-                 img-src 'self' data: https://*.twimg.com https://video.pscp.tv https://*.video.pscp.tv; \
-                 media-src 'self' blob: https://*.twimg.com; \
-                 font-src 'self'; \
-                 connect-src 'self' https://challenges.cloudflare.com https://*.twimg.com https://video.pscp.tv https://*.video.pscp.tv; \
-                 frame-src https://challenges.cloudflare.com; \
-                 manifest-src 'self'; \
-                 form-action 'self' {form_destinations}; \
-                 base-uri 'self'; \
-                 frame-ancestors 'none'"
-            ))?,
+            HeaderValue::from_str(&routes::helpers::content_security_policy("'none'"))?,
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,

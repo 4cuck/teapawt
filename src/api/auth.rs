@@ -65,6 +65,7 @@ use crate::{
       SessionKind,
       SessionLimits,
       Spend,
+      is_community_op,
       is_profile_op,
       is_self_service,
       operation_name,
@@ -400,6 +401,10 @@ pub(crate) enum SuspensionProbe {
    Settings,
    /// A real call the pool handed out, search or profile read.
    Data,
+   /// A community call. X refuses these to a suspended account that it still
+   /// shows profiles to, so the refusal says the account is suspended and
+   /// nothing about whether it can still read.
+   Communities,
 }
 
 /// Pool of authentication sessions for Twitter API.
@@ -661,6 +666,8 @@ struct ApiSpec<'a> {
    is_search:    bool,
    self_service: bool,
    profile_op:   bool,
+   /// A community call, which a suspended account is never handed.
+   community_op: bool,
 }
 
 impl<'a> ApiSpec<'a> {
@@ -672,6 +679,7 @@ impl<'a> ApiSpec<'a> {
          is_search: op_name == "SearchTimeline",
          self_service: is_self_service(op_name),
          profile_op: is_profile_op(op_name),
+         community_op: is_community_op(op_name),
       }
    }
 }
@@ -1238,6 +1246,7 @@ impl SessionPool {
             spec.is_search,
             spec.self_service,
             spec.profile_op,
+            spec.community_op,
             now,
          )
          && right_pool
@@ -1384,6 +1393,7 @@ impl SessionPool {
                         spec.is_search,
                         spec.self_service,
                         spec.profile_op,
+                        spec.community_op,
                         now,
                      )
                   })
@@ -1607,6 +1617,7 @@ impl SessionPool {
             spec.is_search,
             spec.self_service,
             spec.profile_op,
+            spec.community_op,
             now,
          )
          || (spec.is_search && (!lim.search_only || !lim.verified_op(spec.op_name)))
@@ -1621,6 +1632,7 @@ impl SessionPool {
          spec.is_search,
          spec.self_service,
          spec.profile_op,
+         spec.community_op,
          now,
       ) == Headroom::Blocked
       {
@@ -2182,6 +2194,7 @@ impl SessionPool {
                spec.is_search,
                spec.self_service,
                spec.profile_op,
+               spec.community_op,
                now,
             );
             if headroom == Headroom::Blocked {
@@ -2665,6 +2678,13 @@ impl SessionPool {
    ///   accounts flagged this way answered a real `SearchTimeline` call with
    ///   200 and posts. So this probe proves only that the *settings write* is
    ///   refused. It is paced and the account keeps its pool.
+   /// * **`SuspensionProbe::Communities`** — a community call. X refuses those
+   ///   to every suspended account and goes on showing the same account
+   ///   profiles. The account is marked suspended like any other, which also
+   ///   keeps it off community calls from then on, but this refusal is never
+   ///   the view attempt that retires it: an account refused a community still
+   ///   reads profiles, and two community calls in flight on one account would
+   ///   otherwise retire it.
    ///
    /// `restriction` is recorded in the census, or `None` when the caller
    /// already recorded it from the response it read.
@@ -2694,8 +2714,10 @@ impl SessionPool {
          let in_search = lim.search_only;
          let was_search_pass = lim.search_pass_only;
          // A view account refused on a real call has nothing left: it cannot
-         // search, and the pool kept for it does not work either.
-         let retire = already_suspended && !in_search;
+         // search, and the pool kept for it does not work either. A community
+         // call is not that test. A suspended account is refused it and still
+         // reads profiles.
+         let retire = probe == SuspensionProbe::Data && already_suspended && !in_search;
          if retire {
             lim.retired = true;
          }
@@ -4973,6 +4995,99 @@ mod tests {
       assert!(lim.search_banned);
       assert!(!lim.retired);
       drop(lim);
+
+      fs::remove_file(path).await.unwrap();
+   }
+
+   /// X refuses a suspended account every community call and still shows it
+   /// profiles. That refusal marks the account and costs it nothing else.
+   #[tokio::test]
+   async fn a_refused_community_call_keeps_the_account_for_everything_else() {
+      let path = env::temp_dir().join(format!("teapot-community-probe-{}.jsonl", process::id()));
+      fs::write(
+         &path,
+         concat!(
+            r#"{"id":1,"username":"suspended","kind":"cookie","auth_token":"a","ct0":"c"}"#,
+            "\n",
+            r#"{"id":2,"username":"healthy","kind":"cookie","auth_token":"b","ct0":"d"}"#,
+            "\n"
+         ),
+      )
+      .await
+      .unwrap();
+      let pool = SessionPool::load(path.to_str().unwrap(), 4).await.unwrap();
+      let community = "id/CommunityQuery";
+      let members = "id/membersSliceTimeline_Query";
+      let profile = "id/UserTweets";
+
+      // A community page asks two things at once, and both can land on the
+      // same account: two refusals, one after the other.
+      for _ in 0..2 {
+         pool
+            .note_suspended(
+               1,
+               SuspensionProbe::Communities,
+               None,
+               "Community call refused (code 64)",
+            )
+            .await;
+      }
+      let slot = pool.slot(1).unwrap();
+      let lim = slot.read_limits();
+      assert!(lim.suspended);
+      assert!(!lim.retired);
+      drop(lim);
+
+      // It is not handed another community call...
+      assert!(matches!(
+         pool.acquire_id(1, community).await,
+         Err(Error::NoSessions)
+      ));
+      assert!(matches!(
+         pool.acquire_id(1, members).await,
+         Err(Error::NoSessions)
+      ));
+      // ...the account X has not refused takes them...
+      for api in [community, members, community] {
+         let lease = pool.acquire(api, None).await.expect("a healthy account");
+         assert_eq!(lease.id, 2, "{api}");
+      }
+      // ...and the suspended one goes on reading profiles.
+      drop(
+         pool
+            .acquire_id(1, profile)
+            .await
+            .expect("still reads profiles"),
+      );
+
+      // A read X refuses is still what retires a suspended account.
+      pool
+         .note_suspended(1, SuspensionProbe::Data, None, "Account suspended")
+         .await;
+      assert!(pool.slot(1).unwrap().read_limits().retired);
+      assert!(matches!(
+         pool.acquire_id(1, profile).await,
+         Err(Error::NoSessions)
+      ));
+      // With no account left that X shows communities, the pool says what it
+      // says of any call nobody has room for, and profiles go on being read.
+      pool
+         .note_suspended(
+            2,
+            SuspensionProbe::Communities,
+            None,
+            "Community call refused (code 64)",
+         )
+         .await;
+      assert!(matches!(
+         pool.acquire(community, None).await,
+         Err(Error::RateLimited)
+      ));
+      let lease = pool
+         .acquire(profile, None)
+         .await
+         .expect("a reading account");
+      assert_eq!(lease.id, 2);
 
       fs::remove_file(path).await.unwrap();
    }

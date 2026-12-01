@@ -61,6 +61,7 @@ pub fn router() -> Router<AppState> {
       .route("/{username}/rss", get(user_rss))
       .route("/{username}/with_replies/rss", get(user_replies_rss))
       .route("/{username}/reposts/rss", get(user_reposts_rss))
+      .route("/{username}/articles/rss", get(user_articles_rss))
       .route("/{username}/media/rss", get(user_media_rss))
       .route("/{username}/search/rss", get(user_search_rss))
       .route("/{username}/status/{id}/rss", get(thread_rss))
@@ -121,10 +122,12 @@ enum UserRssKind {
    Tweets,
    Replies,
    Reposts,
+   Articles,
    Media,
 }
 
-/// Unified user RSS handler -- handles tweets, replies, and media variants.
+/// Unified user RSS handler -- handles tweets, replies, reposts, articles, and
+/// media variants.
 async fn user_rss_handler(
    state: &AppState,
    username: &str,
@@ -136,6 +139,7 @@ async fn user_rss_handler(
       UserRssKind::Tweets => ("tweets", cache_keys::rss_user),
       UserRssKind::Replies => ("replies", cache_keys::rss_replies),
       UserRssKind::Reposts => ("reposts", cache_keys::rss_reposts),
+      UserRssKind::Articles => ("articles", cache_keys::rss_articles),
       UserRssKind::Media => ("media", cache_keys::rss_media),
    };
 
@@ -179,6 +183,7 @@ async fn user_rss_handler(
                   .await
             },
             UserRssKind::Reposts => state.api.get_user_reposts(&user_id, cursor).await,
+            UserRssKind::Articles => state.api.get_user_articles(&user_id, cursor).await,
             UserRssKind::Media => state.api.get_user_media(&user_id, cursor).await,
          }
       }
@@ -244,6 +249,26 @@ async fn user_reposts_rss(
       &username,
       query.cursor.as_deref(),
       UserRssKind::Reposts,
+      proxy,
+   )
+   .await
+}
+
+/// The profile Articles tab as a feed. The tab's page has always named this
+/// path as its feed.
+async fn user_articles_rss(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Path(username): Path<String>,
+   Query(query): Query<RssQuery>,
+) -> Result<Response> {
+   check_rss_enabled(&state)?;
+   let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
+   user_rss_handler(
+      &state,
+      &username,
+      query.cursor.as_deref(),
+      UserRssKind::Articles,
       proxy,
    )
    .await

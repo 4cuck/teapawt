@@ -166,7 +166,8 @@ pub struct SessionLimits {
    /// X refused the account itself with a 403 the settings write also gets
    /// ("not permitted to access this feature"). The account is out of search,
    /// and the view pool gets exactly one attempt to show it can still read
-   /// profiles.
+   /// profiles. It is never handed a community call: X refuses a suspended
+   /// account those while it goes on showing it profiles.
    #[serde(default)]
    pub suspended:           bool,
    /// That one view attempt also came back suspended, so this account is done:
@@ -283,6 +284,23 @@ pub(crate) fn is_profile_op(name: &str) -> bool {
    )
 }
 
+/// A call into a community: its header, its timelines, its member lists.
+///
+/// X answers every one of them with 403 code 64 for a suspended account,
+/// while it still shows that account profiles and posts. A suspended account
+/// is kept off these calls and stays in rotation for the rest.
+pub(crate) fn is_community_op(name: &str) -> bool {
+   matches!(
+      name,
+      "CommunityQuery"
+         | "CommunityTweetsTimeline"
+         | "CommunityMediaTimeline"
+         | "CommunityHashtagsTimeline"
+         | "membersSliceTimeline_Query"
+         | "moderatorsSliceTimeline_Query"
+   )
+}
+
 /// What a 429 did to the account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Damage {
@@ -323,12 +341,17 @@ impl SessionLimits {
          op_name == "SearchTimeline",
          is_self_service(op_name),
          is_profile_op(op_name),
+         is_community_op(op_name),
          now,
       )
    }
 
    /// Same as [`Self::headroom_at`], reusing pre-classified flags for `op_name`
    /// across a full pool scan.
+   #[expect(
+      clippy::too_many_arguments,
+      reason = "the flags are worked out once for a scan of the pool and passed as they are"
+   )]
    pub(crate) fn headroom_at_classified(
       &self,
       api: &str,
@@ -336,11 +359,19 @@ impl SessionLimits {
       is_search: bool,
       self_service: bool,
       profile_op: bool,
+      community_op: bool,
       now: i64,
    ) -> Headroom {
       if self.rejected
          || self.is_globally_limited_at(now)
-         || self.refuses_at_classified(op_name, is_search, self_service, profile_op, now)
+         || self.refuses_at_classified(
+            op_name,
+            is_search,
+            self_service,
+            profile_op,
+            community_op,
+            now,
+         )
          || self.resting_at(api, now)
       {
          return Headroom::Blocked;
@@ -438,6 +469,7 @@ impl SessionLimits {
          name == "SearchTimeline",
          is_self_service(name),
          is_profile_op(name),
+         is_community_op(name),
          now,
       )
    }
@@ -472,6 +504,7 @@ impl SessionLimits {
       is_search: bool,
       self_service: bool,
       profile_op: bool,
+      community_op: bool,
       now: i64,
    ) -> bool {
       // A rotated `ct0` closes every call the pool makes, not one of them.
@@ -488,6 +521,12 @@ impl SessionLimits {
       // learn the same thing. Its one view attempt is still allowed — that is
       // how a suspended account shows whether it can read profiles.
       if self.suspended && self_service {
+         return true;
+      }
+      // X refuses a suspended account every community call and still shows it
+      // profiles. Asking would spend the call, and the reader's wait, on a
+      // refusal that is already on record.
+      if self.suspended && community_op {
          return true;
       }
       if self.search_only && !is_search && !self_service {
@@ -900,6 +939,41 @@ mod tests {
       assert!(limits.refuses("x/UserTweets"));
       assert!(limits.refuses("x/UserByScreenName"));
       assert!(!limits.unchecked("ph2f/SearchTimeline"));
+   }
+
+   #[test]
+   fn a_suspended_account_is_kept_off_communities_and_still_reads() {
+      let communities = [
+         "x/CommunityQuery",
+         "x/CommunityTweetsTimeline",
+         "x/CommunityMediaTimeline",
+         "x/CommunityHashtagsTimeline",
+         "x/membersSliceTimeline_Query",
+         "x/moderatorsSliceTimeline_Query",
+      ];
+      let reads = [
+         "x/UserTweets",
+         "x/UserByScreenName",
+         "x/TweetDetail",
+         "x/Followers",
+         "x/Following",
+         "x/AudioSpaceById",
+         "x/ListLatestTweetsTimeline",
+      ];
+      let mut limits = SessionLimits::default();
+      for api in communities.iter().chain(&reads) {
+         assert!(!limits.refuses(api), "{api}");
+      }
+
+      // X refuses a suspended account every community call, and goes on
+      // showing it profiles, posts and lists.
+      limits.suspended = true;
+      for api in communities {
+         assert!(limits.refuses(api), "{api}");
+      }
+      for api in reads {
+         assert!(!limits.refuses(api), "{api}");
+      }
    }
 
    #[test]

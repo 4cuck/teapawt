@@ -779,6 +779,44 @@ pub fn cache_rss(state: &AppState, key: &str, rss: &str, min_id: Option<i64>) {
       .set(key, &cached, state.config.cache.rss_minutes * 60);
 }
 
+/// The Content-Security-Policy pages are sent with.
+///
+/// `frame_ancestors` says who may put the page in a frame: `'none'` for the
+/// site itself, and `*` for the embed pages, which exist to be framed by
+/// other sites. Nothing else differs between the two.
+#[must_use]
+pub fn content_security_policy(frame_ancestors: &str) -> String {
+   let form_destinations = crate::utils::host::APEX_HOSTS
+      .iter()
+      .map(|host| format!("https://{host} https://www.{host}"))
+      .collect::<Vec<_>>()
+      .join(" ");
+   format!(
+      "default-src 'none'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' \
+       'unsafe-inline'; img-src 'self' data: https://*.twimg.com https://video.pscp.tv \
+       https://*.video.pscp.tv; media-src 'self' blob: https://*.twimg.com; font-src 'self'; \
+       connect-src 'self' https://challenges.cloudflare.com https://*.twimg.com \
+       https://video.pscp.tv https://*.video.pscp.tv; frame-src https://challenges.cloudflare.com; \
+       manifest-src 'self'; form-action 'self' {form_destinations}; base-uri 'self'; \
+       frame-ancestors {frame_ancestors}"
+   )
+}
+
+/// One page of an account list (followers, following, community members),
+/// charged to the caller's list-page budget. A page X did not answer is not
+/// charged, so a failure upstream does not also cost the reader a page.
+pub async fn list_page<T, Fut>(state: &AppState, fetch: Fut) -> Result<T>
+where
+   Fut: Future<Output = Result<T>>,
+{
+   state.api.charge_list_page().await?;
+   let page = fetch.await;
+   if page.is_err() {
+      state.api.refund_list_page().await;
+   }
+   page
+}
+
 /// Extract tweet groups and cursor from a Timeline.
 /// Preserves conversation grouping. Each inner [`Vec<Tweet>`] is a conversation
 /// thread (parent → reply chain) from a single `profile-conversation-*` entry.
@@ -840,13 +878,55 @@ fn classify_error<'a>(err: &'a Error, generic: &'a str) -> (StatusCode, &'a str,
 mod tests {
    use std::time::Duration;
 
+   use axum::http::HeaderValue;
    use tokio::time::sleep;
 
-   use super::beside_rail;
+   use super::{
+      beside_rail,
+      content_security_policy,
+   };
    use crate::types::{
       GalleryPhoto,
       PhotoRail,
    };
+
+   /// The site's policy, written out in full. A change to what every page is
+   /// sent with has to be made here as well, on purpose.
+   #[test]
+   fn the_site_policy_is_the_one_written_here() {
+      let form_destinations = crate::utils::host::APEX_HOSTS
+         .iter()
+         .map(|host| format!("https://{host} https://www.{host}"))
+         .collect::<Vec<_>>()
+         .join(" ");
+      let written = format!(
+         "default-src 'none'; \
+          script-src 'self' https://challenges.cloudflare.com; \
+          style-src 'self' 'unsafe-inline'; \
+          img-src 'self' data: https://*.twimg.com https://video.pscp.tv https://*.video.pscp.tv; \
+          media-src 'self' blob: https://*.twimg.com; \
+          font-src 'self'; \
+          connect-src 'self' https://challenges.cloudflare.com https://*.twimg.com https://video.pscp.tv https://*.video.pscp.tv; \
+          frame-src https://challenges.cloudflare.com; \
+          manifest-src 'self'; \
+          form-action 'self' {form_destinations}; \
+          base-uri 'self'; \
+          frame-ancestors 'none'"
+      );
+      assert_eq!(content_security_policy("'none'"), written);
+   }
+
+   #[test]
+   fn an_embed_policy_differs_only_in_who_may_frame_the_page() {
+      let site = content_security_policy("'none'");
+      let embed = content_security_policy("*");
+      assert_eq!(
+         embed.strip_suffix("frame-ancestors *"),
+         site.strip_suffix("frame-ancestors 'none'")
+      );
+      assert!(embed.ends_with("; frame-ancestors *"));
+      HeaderValue::from_str(&embed).expect("the policy is a valid header value");
+   }
 
    async fn rail_after(millis: u64) -> PhotoRail {
       sleep(Duration::from_millis(millis)).await;

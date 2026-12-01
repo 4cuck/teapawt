@@ -66,8 +66,10 @@ use crate::{
       schema::{
          AboutAccountData,
          ApiError,
+         AudioSpace,
          AudioSpaceData,
          AudioSpaceMetadata,
+         AudioSpaceParticipant,
          BroadcastMetadata,
          BroadcastsData,
          ConversationData,
@@ -108,6 +110,8 @@ use crate::{
       Translation,
       Tweet,
       User,
+      is_community_op,
+      operation_name,
    },
    utils::formatters,
 };
@@ -978,6 +982,55 @@ fn is_settings_probe_endpoint(endpoint: &str) -> bool {
       || endpoint.starts_with("strato/")
 }
 
+/// What a 403 code 64 on `endpoint` says about the account that was refused.
+fn refusal_probe(endpoint: &str) -> SuspensionProbe {
+   if is_settings_probe_endpoint(endpoint) {
+      SuspensionProbe::Settings
+   } else if is_community_op(operation_name(endpoint)) {
+      SuspensionProbe::Communities
+   } else {
+      SuspensionProbe::Data
+   }
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_community_call_is_told_from_a_refused_read() {
+   for community in [
+      endpoints::GRAPH_COMMUNITY,
+      endpoints::GRAPH_COMMUNITY_TWEETS,
+      endpoints::GRAPH_COMMUNITY_MEDIA,
+      endpoints::GRAPH_COMMUNITY_HASHTAGS,
+      endpoints::GRAPH_COMMUNITY_MEMBERS,
+      endpoints::GRAPH_COMMUNITY_MODERATORS,
+   ] {
+      assert_eq!(
+         refusal_probe(community),
+         SuspensionProbe::Communities,
+         "{community}"
+      );
+   }
+   // A query id X has moved on from is the same operation.
+   assert_eq!(
+      refusal_probe("someOtherId/CommunityQuery"),
+      SuspensionProbe::Communities
+   );
+   for read in [
+      endpoints::GRAPH_USER_TWEETS,
+      endpoints::GRAPH_USER,
+      endpoints::GRAPH_TWEET_DETAIL,
+      endpoints::GRAPH_SEARCH_TIMELINE,
+      endpoints::GRAPH_FOLLOWERS,
+      endpoints::GRAPH_AUDIO_SPACE,
+   ] {
+      assert_eq!(refusal_probe(read), SuspensionProbe::Data, "{read}");
+   }
+   assert_eq!(
+      refusal_probe(endpoints::ACCOUNT_SETTINGS),
+      SuspensionProbe::Settings
+   );
+}
+
 #[cfg(test)]
 #[test]
 fn code_34_is_special_only_for_account_settings() {
@@ -1838,6 +1891,10 @@ impl ApiClient {
             // The exit IP was blocked. Keep moving to other accounts, which are
             // pinned to other exits, instead of handing the 429 to the visitor.
             Err(Error::IpThrottled) => true,
+            // X refused that account the call and is not refusing the thing
+            // asked for. The account is off such calls now, so each try
+            // lands on one that has not been refused yet.
+            Err(Error::AccountRefused) => true,
             Err(Error::RateLimited) => {
                self
                   .sessions
@@ -2185,6 +2242,34 @@ impl ApiClient {
          for budget in self.budgets_for(endpoint) {
             budget.refund(&client, cost).await;
          }
+      }
+   }
+
+   /// Charge the caller for one page of an account list: followers, following,
+   /// or a community's members.
+   ///
+   /// These pages hang off every profile and community the way retweeter
+   /// lists hang off every post, and a crawler walks them the same way, so
+   /// they spend from the budget `Retweeters` already uses. It is charged
+   /// here, by the page, and not by endpoint: `Following` is also what the
+   /// JSON API calls for pass holders, who are not held to it.
+   pub async fn charge_list_page(&self) -> Result<()> {
+      let Some(client) = budget::current_client() else {
+         return Ok(());
+      };
+      if self.list_budget.try_spend(&client, 1.0).await {
+         Ok(())
+      } else {
+         tracing::debug!(?client, "list page budget exhausted");
+         Err(Error::ClientBudgetExhausted)
+      }
+   }
+
+   /// Give back what [`charge_list_page`](Self::charge_list_page) took for a
+   /// page X did not answer.
+   pub async fn refund_list_page(&self) {
+      if let Some(client) = budget::current_client() {
+         self.list_budget.refund(&client, 1.0).await;
       }
    }
 
@@ -2883,8 +2968,15 @@ impl ApiClient {
             // with 200 and posts. Route them through the Settings probe so
             // they only pace filter sync, never benching or demoting the
             // account.
-            let is_settings = is_settings_probe_endpoint(endpoint);
-            if !is_settings {
+            //
+            // Community calls are gated a third way: X refuses them to every
+            // suspended account and still shows that account profiles. The
+            // refusal marks the account, which keeps it off community calls,
+            // and never retires it. The reader is not told an account is
+            // suspended either, since it is not the one they asked about:
+            // the call goes to another account.
+            let probe = refusal_probe(endpoint);
+            if probe != SuspensionProbe::Settings {
                self.sessions.record_event(
                   crate::stats::AccountEvent::new(
                      session.id,
@@ -2902,19 +2994,19 @@ impl ApiClient {
                "X refuses this account: {shown}"
             );
             self.sessions.disarm_meter(session);
-            let (probe, evidence) = if is_settings {
-               (
-                  SuspensionProbe::Settings,
-                  "Settings write refused (code 64)",
-               )
-            } else {
+            let evidence = match probe {
+               SuspensionProbe::Settings => "Settings write refused (code 64)",
+               SuspensionProbe::Communities => "Community call refused (code 64)",
                // `None` restriction: the event above already recorded it.
-               (SuspensionProbe::Data, "Account suspended")
+               SuspensionProbe::Data => "Account suspended",
             };
             self
                .sessions
                .note_suspended(session.id, probe, None, evidence)
                .await;
+            if probe == SuspensionProbe::Communities {
+               return Err(Error::AccountRefused);
+            }
             return Err(Error::UserSuspended(format!("Status {status}: {shown}")));
          }
 
@@ -3157,6 +3249,8 @@ impl ApiClient {
 #[path = "client_endpoints.rs"] mod endpoint_methods;
 pub use endpoint_methods::{
    OpenProfile,
+   SpaceSpeaker,
+   WatchedSpace,
    recheck_empty,
 };
 #[cfg(test)]

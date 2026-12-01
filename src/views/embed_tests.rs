@@ -117,7 +117,13 @@ fn quoted_video_tweet() -> Tweet {
 
 #[test]
 fn quoted_video_player_uses_quote_tweet_id() {
-   let html = render_tweet_embed(&quoted_video_tweet(), &test_config(), false, false).into_string();
+   let html = render_tweet_embed(
+      &quoted_video_tweet(),
+      &test_config(),
+      false,
+      &Prefs::default(),
+   )
+   .into_string();
 
    assert!(
       html.contains(r#"name="twitter:player" content="https://teapot.test/i/videos/tweet/200""#)
@@ -134,7 +140,7 @@ fn quoted_video_player_uses_quote_tweet_id() {
 #[test]
 fn video_embed_uses_signed_proxy_for_quoted_video() {
    let tweet = quoted_video_tweet();
-   let html = render_video_embed(&tweet, &test_config(), false).into_string();
+   let html = render_video_embed(&tweet, &test_config(), &Prefs::default()).into_string();
 
    assert!(has_playable_video(&tweet));
    assert!(html.contains(r#"poster="https://pbs.twimg.com/ext_tw_video_thumb/thumb.jpg""#));
@@ -380,7 +386,7 @@ fn oembed_footer_renders_content_disclosures() {
    status.ai_generated = true;
 
    let oembed_url = build_oembed_url(&status, &test_config());
-   let html = render_tweet_embed(&status, &test_config(), true, false).into_string();
+   let html = render_tweet_embed(&status, &test_config(), true, &Prefs::default()).into_string();
    let activity = build_activity_pub(&status, &test_config());
 
    assert!(oembed_url.contains(&format!(
@@ -589,7 +595,7 @@ fn activity_payload_preserves_every_gif_in_all_transcoding_modes() {
 fn player_oembed_duplicates_engagement_in_provider() {
    let mut tweet = quoted_video_tweet();
    tweet.stats.views = 1_200;
-   let html = render_tweet_embed(&tweet, &test_config(), true, false).into_string();
+   let html = render_tweet_embed(&tweet, &test_config(), true, &Prefs::default()).into_string();
 
    assert!(html.contains("&amp;provider="));
    assert!(html.contains(r#"property="twitter:card" content="player""#));
@@ -887,4 +893,87 @@ fn a_thread_feed_is_asked_for_by_likes_only_where_the_pages_are() {
    // By date the continuation of a busy thread is not on the first page.
    config.preferences.reply_sort = "recency".to_owned();
    assert_eq!(Prefs::thread_ranking_mode(&config), "Relevance");
+}
+
+#[test]
+fn a_post_embed_is_a_card_whose_links_leave_the_frame() {
+   let config = test_config();
+   let html = render_tweet_embed(
+      &tweet(100, "author", "a post"),
+      &config,
+      false,
+      &Prefs::default(),
+   )
+   .into_string();
+
+   // The card, and under it the way to the post on this instance.
+   assert!(html.contains(r#"<div class="embed-wrapper"><div class="tweet-embed">"#));
+   assert!(
+      html.contains(
+         r#"<a class="embed-footer" href="/author/status/100">Read more on teapot.test</a>"#
+      ),
+      "{html}"
+   );
+   assert!(html.contains(r#"<link rel="canonical" href="https://teapot.test/author/status/100">"#));
+   // Followed inside the frame, a link would load the site in the frame.
+   assert!(html.contains(r#"<base target="_blank">"#));
+   // The script that reports the card's height to the page framing it.
+   assert!(html.contains(r#"<script src="/js/embedResize.js?teapawt=1" defer=""></script>"#));
+   assert!(html.contains(super::super::layout::CLEAN_CSS));
+   // Nothing here is inline: the site's policy only runs its own scripts.
+   assert!(!html.contains("<script>"));
+}
+
+#[test]
+fn an_embed_is_drawn_in_the_theme_it_was_asked_for() {
+   let config = test_config();
+   let plain = render_tweet_embed(
+      &tweet(100, "author", "a post"),
+      &config,
+      false,
+      &Prefs::default(),
+   )
+   .into_string();
+   assert!(!plain.contains("/css/themes/"));
+
+   let themed = Prefs {
+      theme: "Twitter Dark".to_owned(),
+      ..Prefs::default()
+   };
+   let dark =
+      render_tweet_embed(&tweet(100, "author", "a post"), &config, false, &themed).into_string();
+   assert!(
+      dark.contains(r#"href="/css/themes/twitter_dark.css?"#),
+      "{dark}"
+   );
+}
+
+#[test]
+fn a_video_embed_links_back_to_its_post() {
+   let post = quoted_video_tweet();
+   let html = render_video_embed(&post, &test_config(), &Prefs::default()).into_string();
+   assert!(html.contains(r#"<div class="embed-video"><video "#));
+   assert!(html.contains(
+      r#"<a class="video-overlay-link" href="/outer/status/100">Watch on teapot.test</a>"#
+   ));
+   assert!(html.contains(r#"<base target="_blank">"#));
+   assert!(html.contains("/js/embedResize.js"));
+}
+
+#[test]
+fn an_embed_that_cannot_show_its_post_says_so_in_the_frame() {
+   let html = render_error_embed(
+      &test_config(),
+      &Prefs::default(),
+      "That post has been <deleted>.",
+      "/author/status/100",
+   )
+   .into_string();
+   assert!(html.contains(r#"<div class="tweet-embed error-embed">"#));
+   assert!(html.contains("That post has been &lt;deleted&gt;."));
+   assert!(html.contains(
+      r#"<a class="embed-footer" href="/author/status/100">Read more on teapot.test</a>"#
+   ));
+   assert!(html.contains(r#"<meta name="robots" content="noindex">"#));
+   assert!(html.contains("/js/embedResize.js"));
 }

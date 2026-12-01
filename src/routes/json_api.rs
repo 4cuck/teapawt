@@ -220,7 +220,8 @@ impl From<Error> for Refusal {
          | Error::SearchRefused
          | Error::SearchTimelineFailed
          | Error::NoSessions
-         | Error::SessionRejected(_) => "unavailable",
+         | Error::SessionRejected(_)
+         | Error::AccountRefused => "unavailable",
          _ => "error",
       };
       // The same lines the HTML error page writes, so a failing API call is
@@ -2528,6 +2529,7 @@ mod tests {
          (Error::ClientBudgetExhausted, 429, "rate_limited"),
          (Error::TransientUpstream, 503, "unavailable"),
          (Error::NoSessions, 503, "unavailable"),
+         (Error::AccountRefused, 503, "unavailable"),
          (Error::Internal("x".into()), 500, "error"),
       ] {
          let refusal = Refusal::from(err);

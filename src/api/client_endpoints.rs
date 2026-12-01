@@ -18,7 +18,10 @@ use super::{
    AccountContext,
    ApiClient,
    Article,
+   AudioSpace,
    AudioSpaceData,
+   AudioSpaceMetadata,
+   AudioSpaceParticipant,
    BroadcastsData,
    CardKind,
    Conversation,
@@ -57,6 +60,7 @@ use super::{
    endpoints,
    header,
    hosted_by,
+   millis_to_time,
    parser,
    search_answer_is_empty,
    settles_the_call,
@@ -2164,35 +2168,7 @@ impl ApiClient {
       let Some(metadata) = data.broadcasts.get(id) else {
          return Err(Error::NotFound("Broadcast not found".into()));
       };
-      let m3u8 = if metadata.media_key.is_empty() {
-         String::new()
-      } else {
-         let stream_url = endpoints::live_stream_url(&metadata.media_key);
-         let path = format!(
-            "{}{}",
-            endpoints::LIVE_VIDEO_STREAM_PATH,
-            metadata.media_key
-         );
-         // Budgeted per endpoint, as X limits it. Keyed by the full path,
-         // every stream got its own fresh, unknown budget and its own entry
-         // in the saved limits.
-         self
-            .cookie_json_request::<LiveStreamStatus>(
-               endpoints::LIVE_VIDEO_STREAM_PATH,
-               &path,
-               &stream_url,
-            )
-            .await
-            .ok()
-            .and_then(|status| status.source)
-            .and_then(|source| {
-               source
-                  .no_redirect_playback_url
-                  .filter(|url| !url.is_empty())
-                  .or(source.location)
-            })
-            .unwrap_or_default()
-      };
+      let m3u8 = self.stream_playlist(&metadata.media_key).await;
       Ok(WatchedBroadcast {
          id: id.to_owned(),
          title: if metadata.status.is_empty() {
@@ -2212,16 +2188,105 @@ impl ApiClient {
       })
    }
 
+   /// The HLS playlist behind a media key, for a broadcast or a Space. Empty
+   /// when there is no key or X has no stream for it.
+   async fn stream_playlist(&self, media_key: &str) -> String {
+      // The key goes into the path of the call, so it has to look like one.
+      if media_key.is_empty()
+         || !media_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+      {
+         return String::new();
+      }
+      let stream_url = endpoints::live_stream_url(media_key);
+      let path = format!("{}{media_key}", endpoints::LIVE_VIDEO_STREAM_PATH);
+      // Budgeted per endpoint, as X limits it. Keyed by the full path,
+      // every stream got its own fresh, unknown budget and its own entry
+      // in the saved limits.
+      self
+         .cookie_json_request::<LiveStreamStatus>(
+            endpoints::LIVE_VIDEO_STREAM_PATH,
+            &path,
+            &stream_url,
+         )
+         .await
+         .ok()
+         .and_then(|status| status.source)
+         .and_then(|source| {
+            source
+               .no_redirect_playback_url
+               .filter(|url| !url.is_empty())
+               .or(source.location)
+         })
+         .unwrap_or_default()
+   }
+
+   /// A Space: its title, state and speakers, and its audio playlist when X
+   /// has one. That is the live stream while the room is open, and the
+   /// recording once it has ended with a replay.
+   pub async fn get_space(&self, id: &str) -> Result<WatchedSpace> {
+      if id.is_empty() || id.len() > 32 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+         return Err(Error::InvalidUrl("Invalid Space id".into()));
+      }
+      let data = self
+         .graphql_request::<AudioSpaceData>(
+            endpoints::GRAPH_AUDIO_SPACE,
+            &endpoints::audio_space_vars(id),
+            endpoints::GQL_FEATURES,
+            None,
+         )
+         .await?;
+      // X answers an id it does not know with an empty object.
+      let Some(space) = data.audio_space.filter(|space| space.metadata.is_some()) else {
+         return Err(Error::NotFound("Space not found".into()));
+      };
+      let mut watched = watched_space(id, &space);
+      if watched.has_audio() {
+         let media_key = space
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.media_key.as_deref())
+            .unwrap_or_default();
+         watched.m3u8 = self.stream_playlist(media_key).await;
+      }
+      Ok(watched)
+   }
+
    /// Accounts this user follows, from the web `Following` query.
    pub async fn get_following(
       &self,
       user_id: &str,
       cursor: Option<&str>,
    ) -> Result<PaginatedResult<User>> {
+      self
+         .follow_timeline(endpoints::GRAPH_FOLLOWING, user_id, cursor)
+         .await
+   }
+
+   /// Accounts that follow this user, from the web `Followers` query.
+   pub async fn get_followers(
+      &self,
+      user_id: &str,
+      cursor: Option<&str>,
+   ) -> Result<PaginatedResult<User>> {
+      self
+         .follow_timeline(endpoints::GRAPH_FOLLOWERS, user_id, cursor)
+         .await
+   }
+
+   /// `Following` and `Followers` take the same variables and answer with the
+   /// same timeline of accounts.
+   async fn follow_timeline(
+      &self,
+      endpoint: &str,
+      user_id: &str,
+      cursor: Option<&str>,
+   ) -> Result<PaginatedResult<User>> {
       snowflake(user_id)?;
       let data = self
          .graphql_request::<UserTimelineData>(
-            endpoints::GRAPH_FOLLOWING,
+            endpoint,
             &endpoints::following_vars(user_id, cursor),
             endpoints::GQL_FEATURES,
             None,
@@ -2361,6 +2426,66 @@ impl ApiClient {
          .await?;
       parser::parse_community_timeline(&data)
    }
+
+   /// Posts in a community under one of its hashtags. `hashtag` has no `#`.
+   pub async fn get_community_hashtag(
+      &self,
+      id: &str,
+      hashtag: &str,
+      cursor: Option<&str>,
+   ) -> Result<Timeline> {
+      snowflake(id)?;
+      let data = self
+         .graphql_request::<parser::CommunityQueryData>(
+            endpoints::GRAPH_COMMUNITY_HASHTAGS,
+            &endpoints::community_hashtag_vars(id, hashtag, cursor),
+            endpoints::GQL_FEATURES,
+            None,
+         )
+         .await?;
+      parser::parse_community_timeline(&data)
+   }
+
+   /// A page of a community's members.
+   pub async fn get_community_members(
+      &self,
+      id: &str,
+      cursor: Option<&str>,
+   ) -> Result<PaginatedResult<User>> {
+      self
+         .community_users(endpoints::GRAPH_COMMUNITY_MEMBERS, id, cursor)
+         .await
+   }
+
+   /// A page of a community's moderators.
+   pub async fn get_community_moderators(
+      &self,
+      id: &str,
+      cursor: Option<&str>,
+   ) -> Result<PaginatedResult<User>> {
+      self
+         .community_users(endpoints::GRAPH_COMMUNITY_MODERATORS, id, cursor)
+         .await
+   }
+
+   /// The two slice queries carry no feature switches, so none are sent.
+   async fn community_users(
+      &self,
+      endpoint: &str,
+      id: &str,
+      cursor: Option<&str>,
+   ) -> Result<PaginatedResult<User>> {
+      snowflake(id)?;
+      let data = self
+         .graphql_request::<parser::CommunityQueryData>(
+            endpoint,
+            &endpoints::community_slice_vars(id, cursor),
+            "{}",
+            None,
+         )
+         .await?;
+      Ok(parser::parse_community_users(&data))
+   }
 }
 
 #[derive(Deserialize, Default)]
@@ -2446,6 +2571,156 @@ pub struct WatchedBroadcast {
    pub replay:       bool,
    pub status_line:  String,
    pub m3u8:         String,
+}
+
+/// Someone holding the microphone in a Space.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceSpeaker {
+   pub username: String,
+   pub name:     String,
+   pub avatar:   String,
+   pub verified: bool,
+   /// `Host`, `Co-host`, or empty for a speaker.
+   pub role:     &'static str,
+}
+
+/// A Space as its page shows it.
+#[derive(Debug, Clone, Default)]
+pub struct WatchedSpace {
+   pub id:          String,
+   pub title:       String,
+   /// X's word for where the room is: `NotStarted`, `Running`, `Ended`,
+   /// `TimedOut` or `Canceled`.
+   pub state:       String,
+   /// "Live now · 1.2K listening", "Replay available · 16.9K plays", …
+   pub status_line: String,
+   /// "Hosted by Name (@handle)".
+   pub host:        String,
+   pub listeners:   i64,
+   pub replays:     i64,
+   /// The host kept a recording.
+   pub replay:      bool,
+   pub started:     Option<time::OffsetDateTime>,
+   pub ended:       Option<time::OffsetDateTime>,
+   /// The host and co-hosts, then the speakers.
+   pub speakers:    Vec<SpaceSpeaker>,
+   /// HLS playlist of the audio. Empty when there is nothing to play.
+   pub m3u8:        String,
+}
+
+impl WatchedSpace {
+   #[must_use]
+   pub fn is_live(&self) -> bool {
+      self.state == "Running"
+   }
+
+   #[must_use]
+   pub fn has_ended(&self) -> bool {
+      matches!(self.state.as_str(), "Ended" | "TimedOut")
+   }
+
+   /// Whether X can have audio for this Space: it is on air, or it ended and
+   /// was recorded.
+   #[must_use]
+   pub fn has_audio(&self) -> bool {
+      self.is_live() || (self.has_ended() && self.replay)
+   }
+
+   /// How long a finished Space ran.
+   #[must_use]
+   pub fn length(&self) -> Option<time::Duration> {
+      let length = self.ended? - self.started?;
+      length.is_positive().then_some(length)
+   }
+}
+
+/// A Space's page data from `AudioSpaceById`, without its playlist.
+fn watched_space(id: &str, space: &AudioSpace) -> WatchedSpace {
+   let default_metadata = AudioSpaceMetadata::default();
+   let metadata = space.metadata.as_ref().unwrap_or(&default_metadata);
+   let host_handle = metadata
+      .creator_results
+      .as_ref()
+      .and_then(|results| results.result.as_deref())
+      .and_then(|user| {
+         user
+            .core
+            .as_ref()
+            .and_then(|core| core.screen_name.as_deref())
+            .or_else(|| user.legacy.as_ref()?.screen_name.as_deref())
+      })
+      .unwrap_or_default();
+   let host = audio_space_host(metadata);
+
+   let participants = space.participants.as_ref();
+   let admins = participants.map_or(&[][..], |people| people.admins.as_slice());
+   let speakers = participants.map_or(&[][..], |people| people.speakers.as_slice());
+   let speaker = |person: &AudioSpaceParticipant, role: &'static str| {
+      let username = person.twitter_screen_name.clone().unwrap_or_default();
+      (!username.is_empty()).then(|| {
+         SpaceSpeaker {
+            name: person
+               .display_name
+               .clone()
+               .filter(|name| !name.is_empty())
+               .unwrap_or_else(|| username.clone()),
+            avatar: person
+               .avatar_url
+               .as_deref()
+               .unwrap_or_default()
+               .replace("_normal", "_bigger"),
+            verified: person.is_verified.unwrap_or(false),
+            role,
+            username,
+         }
+      })
+   };
+   let on_stage = admins
+      .iter()
+      .filter_map(|admin| {
+         let hosting = admin
+            .twitter_screen_name
+            .as_deref()
+            .is_some_and(|name| !host_handle.is_empty() && name.eq_ignore_ascii_case(host_handle));
+         speaker(admin, if hosting { "Host" } else { "Co-host" })
+      })
+      .chain(speakers.iter().filter_map(|person| speaker(person, "")))
+      .collect();
+
+   let title = metadata
+      .title
+      .clone()
+      .filter(|title| !title.trim().is_empty())
+      .unwrap_or_else(|| {
+         if host_handle.is_empty() {
+            "Space".to_owned()
+         } else {
+            format!("@{host_handle}'s Space")
+         }
+      });
+
+   WatchedSpace {
+      id: metadata
+         .rest_id
+         .clone()
+         .filter(|rest_id| !rest_id.is_empty())
+         .unwrap_or_else(|| id.to_owned()),
+      title,
+      state: metadata.state.clone().unwrap_or_default(),
+      status_line: audio_space_status(metadata),
+      host: if host == "X Space" {
+         String::new()
+      } else {
+         host
+      },
+      listeners: metadata.total_live_listeners.unwrap_or(0),
+      replays: metadata.total_replay_watched.unwrap_or(0),
+      replay: metadata.is_space_available_for_replay.unwrap_or(false),
+      started: metadata.started_at.and_then(millis_to_time),
+      ended: metadata.ended_at.and_then(millis_to_time),
+      speakers: on_stage,
+      m3u8: String::new(),
+   }
 }
 
 #[cfg(test)]
@@ -2848,5 +3123,133 @@ mod hinted_profile_tests {
             unreachable!("expected matched outcome");
          },
       }
+   }
+}
+
+#[cfg(test)]
+mod space_tests {
+   use time::macros::datetime;
+
+   use super::{
+      AudioSpaceData,
+      SpaceSpeaker,
+      WatchedSpace,
+      watched_space,
+   };
+
+   /// `AudioSpaceById` for a recorded Space, cut down to the fields read.
+   const RECORDED: &str = r#"{"audioSpace":{
+      "metadata":{
+         "rest_id":"1zqKVYAQOrmxB",
+         "state":"Ended",
+         "title":"A long conversation",
+         "media_key":"28_1849970271714934785",
+         "created_at":1729902258207,
+         "started_at":1729902261166,
+         "ended_at":"1729912093104",
+         "is_space_available_for_replay":true,
+         "total_live_listeners":65092,
+         "total_replay_watched":16892,
+         "creator_results":{"result":{"__typename":"User","rest_id":"1",
+            "core":{"screen_name":"TheHost","name":"The Host"}}}},
+      "participants":{"total":0,
+         "admins":[
+            {"avatar_url":"https://pbs.twimg.com/profile_images/1/a_normal.jpg",
+             "display_name":"The Host","is_verified":true,"periscope_user_id":"x",
+             "twitter_screen_name":"thehost","user_results":{"rest_id":"1"}},
+            {"avatar_url":"https://pbs.twimg.com/profile_images/2/b_normal.jpg",
+             "display_name":"","is_verified":false,"twitter_screen_name":"cohost"}],
+         "speakers":[
+            {"avatar_url":"https://pbs.twimg.com/profile_images/3/c_normal.jpg",
+             "display_name":"A Speaker","is_verified":true,"start":1729902512815,
+             "twitter_screen_name":"speaker"},
+            {"display_name":"No handle"}],
+         "listeners":[]}}}"#;
+
+   fn space(body: &str) -> WatchedSpace {
+      let data: AudioSpaceData = serde_json::from_str(body).expect("an AudioSpaceById answer");
+      watched_space("fallback", &data.audio_space.expect("a space"))
+   }
+
+   #[test]
+   fn a_recorded_space_keeps_its_times_counts_and_stage() {
+      let space = space(RECORDED);
+      assert_eq!(space.id, "1zqKVYAQOrmxB");
+      assert_eq!(space.title, "A long conversation");
+      assert_eq!(space.state, "Ended");
+      assert!(space.has_ended() && space.replay && space.has_audio() && !space.is_live());
+      assert_eq!(space.listeners, 65_092);
+      assert_eq!(space.replays, 16_892);
+      assert_eq!(space.status_line, "Replay available · 16.9K plays");
+      assert_eq!(space.host, "Hosted by The Host (@TheHost)");
+      // `started_at` is a number and `ended_at` a string; both are read.
+      assert_eq!(space.started, Some(datetime!(2024-10-26 0:24:21 UTC)));
+      assert_eq!(space.ended, Some(datetime!(2024-10-26 3:08:13 UTC)));
+      assert_eq!(
+         space.length().map(time::Duration::whole_seconds),
+         Some(9832)
+      );
+      // The playlist is a second call, made only by `get_space`.
+      assert_eq!(space.m3u8, "");
+
+      assert_eq!(space.speakers, [
+         SpaceSpeaker {
+            username: "thehost".to_owned(),
+            name:     "The Host".to_owned(),
+            avatar:   "https://pbs.twimg.com/profile_images/1/a_bigger.jpg".to_owned(),
+            verified: true,
+            role:     "Host",
+         },
+         // A name left empty falls back to the handle.
+         SpaceSpeaker {
+            username: "cohost".to_owned(),
+            name:     "cohost".to_owned(),
+            avatar:   "https://pbs.twimg.com/profile_images/2/b_bigger.jpg".to_owned(),
+            verified: false,
+            role:     "Co-host",
+         },
+         SpaceSpeaker {
+            username: "speaker".to_owned(),
+            name:     "A Speaker".to_owned(),
+            avatar:   "https://pbs.twimg.com/profile_images/3/c_bigger.jpg".to_owned(),
+            verified: true,
+            role:     "",
+         },
+      ]);
+   }
+
+   #[test]
+   fn only_a_space_on_air_or_recorded_has_audio() {
+      let with = |state: &str, replay: bool| {
+         space(&format!(
+            r#"{{"audioSpace":{{"metadata":{{"rest_id":"1A","state":"{state}",
+               "is_space_available_for_replay":{replay}}}}}}}"#
+         ))
+      };
+      assert!(with("Running", false).has_audio());
+      assert!(with("Ended", true).has_audio());
+      assert!(with("TimedOut", true).has_audio());
+      assert!(!with("Ended", false).has_audio());
+      assert!(!with("NotStarted", true).has_audio());
+      assert!(!with("Canceled", false).has_audio());
+   }
+
+   #[test]
+   fn an_untitled_space_is_named_for_its_host() {
+      let untitled = space(
+         r#"{"audioSpace":{"metadata":{"state":"Running","title":" ",
+            "creator_results":{"result":{"__typename":"User","rest_id":"1",
+               "core":{"screen_name":"host","name":"Host"}}}}}}"#,
+      );
+      assert_eq!(untitled.title, "@host's Space");
+      // Without an id of its own the one asked for is kept.
+      assert_eq!(untitled.id, "fallback");
+      assert_eq!(untitled.status_line, "Live now");
+      assert_eq!(untitled.speakers, []);
+
+      let anonymous = space(r#"{"audioSpace":{"metadata":{"state":"Ended"}}}"#);
+      assert_eq!(anonymous.title, "Space");
+      assert_eq!(anonymous.host, "");
+      assert!(anonymous.length().is_none());
    }
 }

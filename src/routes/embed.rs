@@ -1,4 +1,7 @@
-use std::str::FromStr;
+use std::{
+   str::FromStr,
+   sync::LazyLock,
+};
 
 use axum::{
    Router,
@@ -9,6 +12,9 @@ use axum::{
    },
    http::{
       HeaderMap,
+      HeaderValue,
+      StatusCode,
+      Uri,
       header,
    },
    response::{
@@ -21,10 +27,14 @@ use axum::{
    routing::get,
 };
 use axum_extra::extract::CookieJar;
-use maud::html;
+use maud::{
+   Markup,
+   html,
+};
 use serde::Deserialize;
 
 use super::helpers::{
+   self,
    get_cached_translation,
    get_cached_tweet,
 };
@@ -34,6 +44,7 @@ use crate::{
       keys as cache_keys,
       ttl,
    },
+   config::Config,
    error::{
       Error,
       Result,
@@ -41,12 +52,16 @@ use crate::{
    types::{
       Conversation,
       Prefs,
+      Tweet,
    },
    utils::formatters::format_relative_time,
    views::{
       embed as embed_view,
       embed::ActivityId,
-      layout::strip_html,
+      layout::{
+         strip_html,
+         theme_stylesheet,
+      },
    },
 };
 
@@ -68,6 +83,12 @@ pub struct StandardOEmbedQuery {
 #[derive(Debug, Deserialize)]
 pub struct LegacyEmbedQuery {
    pub id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EmbedQuery {
+   /// The theme to draw the embed in, by the name it has in Preferences.
+   pub theme: Option<String>,
 }
 
 pub fn router() -> Router<AppState> {
@@ -94,41 +115,157 @@ async fn legacy_embed_redirect(Query(query): Query<LegacyEmbedQuery>) -> Respons
    )
 }
 
-/// Tweet embed endpoint - returns HTML with proper OG meta tags for
-/// Discord/etc.
+/// The policy an embed page is sent with: the site's, except that any site
+/// may frame it. Without it the browser refuses to show the page in the
+/// frame `widgets.js` or an `<iframe>` puts it in.
+static FRAMEABLE: LazyLock<Option<HeaderValue>> =
+   LazyLock::new(|| HeaderValue::from_str(&helpers::content_security_policy("*")).ok());
+
+/// A page made to be shown inside another site's frame.
+fn framed(status: StatusCode, markup: Markup) -> Response {
+   let mut response = (status, Html(markup.into_string())).into_response();
+   if let Some(policy) = FRAMEABLE.as_ref() {
+      response
+         .headers_mut()
+         .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+   }
+   response
+}
+
+/// The reader's preferences, with the theme the framing page asked for.
+///
+/// A frame on another site is sent without this site's cookies, so there the
+/// address is the only place a theme can come from.
+fn embed_prefs(jar: &CookieJar, config: &Config, theme: Option<&str>) -> Prefs {
+   let mut prefs = Prefs::from_cookies(jar, config);
+   if let Some(theme) = theme.map(str::trim).filter(|theme| known_theme(theme)) {
+      theme.clone_into(&mut prefs.theme);
+   }
+   prefs
+}
+
+/// Whether `theme` can be a theme's name: the built-in one, or one a
+/// stylesheet could exist for.
+fn known_theme(theme: &str) -> bool {
+   theme.eq_ignore_ascii_case("teapot") || theme_stylesheet(theme).is_some()
+}
+
+/// The frame's answer when the post cannot be shown. The site's own error
+/// page forbids framing, so in a frame it would be an empty box.
+fn embed_error(state: &AppState, prefs: &Prefs, err: &Error, link: &str) -> Response {
+   let (status, _, message) = err.presentation();
+   if status.is_server_error() {
+      tracing::error!(error = ?err, "embed failed");
+   }
+   let mut response = framed(
+      status,
+      embed_view::render_error_embed(&state.config, prefs, message, link),
+   );
+   // As on the site: a refusal or a failure is about this moment, and is not
+   // left for a shared cache to hand to the next reader.
+   if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+      response.headers_mut().insert(
+         header::CACHE_CONTROL,
+         HeaderValue::from_static("private, no-store"),
+      );
+   }
+   if let Some(seconds) = err.retry_after() {
+      response
+         .headers_mut()
+         .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+   }
+   response
+}
+
+/// What a frame says while the anti-DDoS check is up for its visitor.
+const CHECK_NOTICE: &str = "This site is asking its visitors to pass a quick check right now, and \
+                            that cannot be done from inside another page. Open the post to pass \
+                            the check and read it.";
+
+/// The page on this site of the post an embed page shows. `None` when `path`
+/// is not an embed page.
+pub(super) fn embedded_post(path: &str) -> Option<String> {
+   let is_post_id =
+      |id: &str| (1..=19).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit());
+   if let Some(id) = path.strip_prefix("/i/videos/tweet/") {
+      return is_post_id(id).then(|| format!("/i/status/{id}"));
+   }
+   let post = path.strip_suffix("/embed")?;
+   let (username, id) = post.strip_prefix('/')?.split_once("/status/")?;
+   (!username.is_empty() && !username.contains('/') && is_post_id(id)).then(|| post.to_owned())
+}
+
+/// What an embed answers while the anti-DDoS check is up for its visitor.
+///
+/// The check's own page refuses to be framed, and could not be passed from
+/// inside another site's frame if it were shown: the pass is a cookie, which
+/// a browser does not send from a frame there. So the frame says where the
+/// post can be read, and the check is met on that page.
+pub(super) fn held_for_check(config: &Config, jar: &CookieJar, uri: &Uri, post: &str) -> Response {
+   let theme = Query::<EmbedQuery>::try_from_uri(uri)
+      .ok()
+      .and_then(|query| query.0.theme);
+   let prefs = embed_prefs(jar, config, theme.as_deref());
+   framed(
+      StatusCode::TOO_MANY_REQUESTS,
+      embed_view::render_error_embed(config, &prefs, CHECK_NOTICE, post),
+   )
+}
+
+/// Tweet embed endpoint: the post as a card for another site's frame, with
+/// the OG meta tags Discord and other link previews read.
 async fn tweet_embed(
    State(state): State<AppState>,
    jar: CookieJar,
-   Path((_username, id)): Path<(String, String)>,
+   Path((username, id)): Path<(String, String)>,
+   Query(query): Query<EmbedQuery>,
    headers: HeaderMap,
-) -> Result<Response> {
-   let tweet = get_cached_tweet(&state, &id).await?;
-   let prefs = Prefs::from_cookies(&jar, &state.config);
+) -> Response {
+   let prefs = embed_prefs(&jar, &state.config, query.theme.as_deref());
+   let tweet = match get_cached_tweet(&state, &id).await {
+      Ok(tweet) => tweet,
+      Err(err) => {
+         return embed_error(&state, &prefs, &err, &format!("/{username}/status/{id}"));
+      },
+   };
 
    let discord_activity = headers
       .get(header::USER_AGENT)
       .and_then(|value| value.to_str().ok())
       .is_some_and(|user_agent| user_agent.contains("Discordbot"));
-   let markup =
-      embed_view::render_tweet_embed(&tweet, &state.config, discord_activity, prefs.proxy_media);
-   Ok(Html(markup.into_string()).into_response())
+   framed(
+      StatusCode::OK,
+      embed_view::render_tweet_embed(&tweet, &state.config, discord_activity, &prefs),
+   )
 }
 
-/// Video embed endpoint - returns HTML with video player.
+/// Video embed endpoint: the post's video alone, for a frame.
 async fn video_embed(
    State(state): State<AppState>,
    jar: CookieJar,
    Path(id): Path<String>,
-) -> Result<Response> {
-   let tweet = get_cached_tweet(&state, &id).await?;
-   let prefs = Prefs::from_cookies(&jar, &state.config);
+   Query(query): Query<EmbedQuery>,
+) -> Response {
+   let prefs = embed_prefs(&jar, &state.config, query.theme.as_deref());
+   let link = format!("/i/status/{id}");
+   let tweet = match get_cached_tweet(&state, &id).await {
+      Ok(tweet) => tweet,
+      Err(err) => return embed_error(&state, &prefs, &err, &link),
+   };
 
    if !embed_view::has_playable_video(&tweet) {
-      return Err(Error::NotFound("No video found".into()));
+      return embed_error(
+         &state,
+         &prefs,
+         &Error::NotFound("This post has no video.".into()),
+         &link,
+      );
    }
 
-   let markup = embed_view::render_video_embed(&tweet, &state.config, prefs.proxy_media);
-   Ok(Html(markup.into_string()).into_response())
+   framed(
+      StatusCode::OK,
+      embed_view::render_video_embed(&tweet, &state.config, &prefs),
+   )
 }
 
 /// `ActivityPub` JSON endpoint for Discord multi-image support.
@@ -322,19 +459,7 @@ async fn oembed_standard(
 
    let author_name = format!("{} (@{})", tweet.user.fullname, tweet.user.username);
    let author_url = format!("{url_prefix}/{}", tweet.user.username);
-   let tweet_text = strip_html(&tweet.text);
-
-   // Maud escapes all tweet-controlled text and attribute values.
-   let html = html! {
-      blockquote {
-         p { (tweet_text) }
-         "— " (author_name) " "
-         a href=(format!("{url_prefix}/{}/status/{}", tweet.user.username, tweet.id)) {
-            (tweet.time.map(format_relative_time).unwrap_or_default())
-         }
-      }
-   }
-   .into_string();
+   let html = oembed_html(&tweet, &url_prefix);
 
    let data = StandardOEmbed {
       version: "1.0",
@@ -354,6 +479,28 @@ async fn oembed_standard(
       Json(data),
    )
       .into_response())
+}
+
+/// The markup a site pastes in to show a post: the same pair X's own oEmbed
+/// hands out, a quote of the post and the script that turns it into a card.
+///
+/// `widgets.js` swaps the quote for a frame of this instance's embed page.
+/// Where scripts are stripped, the quote stands as it is.
+fn oembed_html(tweet: &Tweet, url_prefix: &str) -> String {
+   let author_name = format!("{} (@{})", tweet.user.fullname, tweet.user.username);
+   let tweet_text = strip_html(&tweet.text);
+   // Maud escapes all tweet-controlled text and attribute values.
+   html! {
+      blockquote class="twitter-tweet" {
+         p { (tweet_text) }
+         "— " (author_name) " "
+         a href=(format!("{url_prefix}/{}/status/{}", tweet.user.username, tweet.id)) {
+            (tweet.time.map(format_relative_time).unwrap_or_default())
+         }
+      }
+      script async="" src=(format!("{url_prefix}/js/widgets.js")) charset="utf-8" {}
+   }
+   .into_string()
 }
 
 /// Extract tweet ID from a URL path like `/user/status/123` or full URL.
@@ -377,4 +524,137 @@ fn extract_tweet_id(url: &str) -> Option<&str> {
       }
    }
    None
+}
+
+#[cfg(test)]
+mod tests {
+   use axum::{
+      body::to_bytes,
+      http::header::COOKIE,
+   };
+   use time::macros::datetime;
+
+   use super::*;
+   use crate::types::User;
+
+   #[test]
+   fn an_embed_page_may_be_framed_and_other_pages_may_not() {
+      let response = framed(StatusCode::OK, html! { p { "post" } });
+      let policy = response
+         .headers()
+         .get(header::CONTENT_SECURITY_POLICY)
+         .and_then(|value| value.to_str().ok())
+         .expect("an embed carries its own policy");
+      assert!(policy.ends_with("frame-ancestors *"), "{policy}");
+      // Everything else in it is the site's policy.
+      assert_eq!(
+         policy.strip_suffix("frame-ancestors *"),
+         helpers::content_security_policy("'none'").strip_suffix("frame-ancestors 'none'")
+      );
+      assert_eq!(response.status(), StatusCode::OK);
+   }
+
+   #[test]
+   fn an_embed_page_is_told_from_the_post_it_shows() {
+      assert_eq!(
+         embedded_post("/jack/status/20/embed").as_deref(),
+         Some("/jack/status/20")
+      );
+      assert_eq!(
+         embedded_post("/i/status/20/embed").as_deref(),
+         Some("/i/status/20")
+      );
+      assert_eq!(
+         embedded_post("/i/videos/tweet/20").as_deref(),
+         Some("/i/status/20")
+      );
+      for other in [
+         "/jack/status/20",
+         "/jack/status/20/embed/",
+         "/jack/status/nope/embed",
+         "/jack/status/20/photo/1/embed",
+         "/a/b/status/20/embed",
+         "/status/20/embed",
+         "/jack/embed",
+         "/i/videos/tweet/",
+         "/i/videos/tweet/20/x",
+         "/embed",
+      ] {
+         assert_eq!(embedded_post(other), None, "{other}");
+      }
+   }
+
+   #[tokio::test]
+   async fn a_visitor_held_for_the_check_is_told_so_inside_the_frame() {
+      let config = Config::for_tests();
+      let uri: Uri = "/jack/status/20/embed?theme=twitter".parse().unwrap();
+      let response = held_for_check(&config, &CookieJar::new(), &uri, "/jack/status/20");
+
+      // The same status the check itself answers with, so no cache keeps it.
+      assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+      let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+         .to_str()
+         .unwrap()
+         .to_owned();
+      assert!(policy.ends_with("frame-ancestors *"), "{policy}");
+      let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+      let page = String::from_utf8(body.to_vec()).unwrap();
+      assert!(page.contains("pass a quick check"), "{page}");
+      // The way out opens the post, where the check can be passed.
+      assert!(page.contains(r#"<a class="embed-footer" href="/jack/status/20">"#));
+      // Drawn in the theme the framing page asked for.
+      assert!(page.contains("/css/themes/twitter.css"), "{page}");
+      // Nothing in it loads the check, which could not work in a frame.
+      assert!(!page.contains("challenges.cloudflare.com"));
+   }
+
+   #[test]
+   fn the_theme_in_the_address_wins_over_the_cookie_when_it_names_one() {
+      let config = Config::for_tests();
+      let mut headers = HeaderMap::new();
+      headers.insert(COOKIE, HeaderValue::from_static("theme=Nord Dark"));
+      let jar = CookieJar::from_headers(&headers);
+
+      assert_eq!(embed_prefs(&jar, &config, None).theme, "Nord Dark");
+      assert_eq!(
+         embed_prefs(&jar, &config, Some("twitter_dark")).theme,
+         "twitter_dark"
+      );
+      assert_eq!(embed_prefs(&jar, &config, Some(" teapot ")).theme, "teapot");
+      // Not a theme's name: the reader's own choice stands.
+      assert_eq!(
+         embed_prefs(&jar, &config, Some("../../etc/passwd")).theme,
+         "Nord Dark"
+      );
+      assert_eq!(embed_prefs(&jar, &config, Some("")).theme, "Nord Dark");
+
+      assert!(known_theme("Twitter Dark"));
+      assert!(known_theme("auto_(twitter)"));
+      assert!(!known_theme("x\"><script>"));
+   }
+
+   #[test]
+   fn oembed_hands_out_a_quote_and_the_script_that_frames_it() {
+      let tweet = Tweet {
+         id: 20,
+         text: "just setting up my <b>twttr</b>".to_owned(),
+         time: Some(datetime!(2006-03-21 20:50:14 UTC)),
+         user: User {
+            username: "jack".to_owned(),
+            fullname: "jack <3".to_owned(),
+            ..User::default()
+         },
+         ..Tweet::default()
+      };
+      let markup = oembed_html(&tweet, "https://teapot.test");
+      assert!(
+         markup.starts_with(r#"<blockquote class="twitter-tweet"><p>just setting up my twttr</p>"#)
+      );
+      assert!(markup.contains("jack &lt;3 (@jack)"));
+      // The last link is the post, which is the one widgets.js reads.
+      assert!(markup.contains(r#"<a href="https://teapot.test/jack/status/20">"#));
+      assert!(markup.ends_with(
+         r#"</blockquote><script async="" src="https://teapot.test/js/widgets.js" charset="utf-8"></script>"#
+      ));
+   }
 }

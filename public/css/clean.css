@@ -2087,6 +2087,144 @@ nav.explore-tabbar {
 .community-about { padding: 12px; background: var(--surface); }
 .community-rule { margin: 8px 0; }
 .community-page > .tab { margin-top: 0; }
+a.community-members { display: inline-block; }
+a.community-members:hover { color: var(--accent); }
+.community-created { margin: 6px 0; color: var(--muted); }
+.community-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.community-tag { padding: 2px 10px; border: 1px solid var(--line); border-radius: 12px; font-size: 13px; }
+.community-tag:hover { border-color: var(--accent); text-decoration: none; }
+.community-tag.active { border-color: var(--accent); background: var(--accent); color: var(--bg_panel); }
+
+/* Following and Followers open their lists. */
+.profile-stat-link { display: block; color: inherit; }
+.profile-stat-link:hover { text-decoration: none; }
+.profile-stat-link:hover .profile-stat-num { color: var(--accent); }
+
+/* Embeds: a post, or its video, in another site's frame --------------------- */
+html:has(body > .embed-wrapper),
+html:has(body > .embed-video),
+html:has(body > .embed-wrapper) body,
+html:has(body > .embed-video) body {
+  overflow: hidden;
+  background: transparent;
+}
+.embed-wrapper {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+/* The frame grows to the post, so the post is not fitted to the frame. */
+.embed-wrapper .tweet-embed { display: block; height: auto; }
+.embed-wrapper .tweet-embed .tweet-body { max-height: none; }
+.embed-wrapper .tweet-embed .timeline-item { background-color: transparent; }
+.embed-wrapper .still-image img,
+.embed-wrapper .quote-media-container img,
+.embed-wrapper .quote-media-container video { max-height: 600px; }
+.embed-footer {
+  display: block;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+}
+.embed-footer:hover { background: var(--bg_hover); text-decoration: none; }
+.embed-wrapper .tweet-embed.error-embed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  padding: 20px;
+}
+.tweet-embed.error-embed .error-panel { margin: 0; }
+.embed-video { position: relative; background: #000; }
+.embed-video video { display: block; width: 100%; height: auto; max-height: 560px; object-fit: contain; }
+.embed-video .video-overlay-link {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 10;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  background: rgba(30, 30, 30, .75);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+}
+.embed-video .video-overlay-link:hover { background: rgba(60, 60, 60, .9); text-decoration: none; }
+.embed-video.video-playing .video-overlay-link { opacity: 0; pointer-events: none; }
+.embed-video.video-playing:hover .video-overlay-link { opacity: 1; pointer-events: auto; }
+
+/* Spaces ----------------------------------------------------------------- */
+.space-page .space-panel { border: 1px solid var(--line); background: var(--surface); }
+.space-player {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  background: linear-gradient(135deg, #5b2a8c 0%, #8b3ab1 100%);
+  color: #fff;
+}
+.space-player audio { width: 100%; padding: 14px; }
+.space-player audio:not([controls]) { display: none; }
+.space-player .video-overlay { background-color: transparent; }
+.space-player .video-overlay p { color: #fff; font-size: 16px; }
+.space-live {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 6px;
+  background: #e0245e;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+.space-info { padding: 12px; }
+.space-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 14px; }
+.space-title { flex: 1 1 260px; margin: 0; font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
+.space-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; color: var(--muted); font-size: 13px; }
+/* Too narrow for the title and these side by side: they sit under it instead. */
+@media (max-width: 520px) {
+  .space-meta { align-items: flex-start; }
+}
+.space-on-air { color: #e0245e; font-weight: 700; }
+.space-host { margin: 8px 0 0; color: var(--muted); }
+.space-participants {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 2px 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.space-participant a { display: flex; align-items: center; gap: 10px; padding: 5px 0; color: var(--text); }
+.space-participant a:hover { text-decoration: none; }
+.space-participant img { flex-shrink: 0; width: 36px; height: 36px; border-radius: 50%; }
+.participant-info { min-width: 0; }
+.participant-name { display: flex; align-items: center; gap: 4px; }
+.participant-name strong { overflow: hidden; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.participant-name .verified-icon { flex-shrink: 0; }
+.participant-username { color: var(--muted); font-size: 13px; }
+.host-badge {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--accent);
+  color: var(--bg_panel);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
 
 
 @media (max-width: 760px) {

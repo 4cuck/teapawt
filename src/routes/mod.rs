@@ -40,6 +40,7 @@ mod rss;
 mod search;
 mod search_gate;
 mod seo;
+mod space;
 mod status;
 mod timeline;
 mod trending;

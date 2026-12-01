@@ -6,6 +6,8 @@ use std::{
 use crate::{
    config::Config,
    types::{
+      Card,
+      CardKind,
       List,
       Tweet,
       Tweets,
@@ -94,6 +96,7 @@ pub fn render_user_rss_with_pinned(
    let feed_path = match feed_kind {
       "replies" => format!("/{}/with_replies/rss", user.username),
       "reposts" => format!("/{}/reposts/rss", user.username),
+      "articles" => format!("/{}/articles/rss", user.username),
       "media" => format!("/{}/media/rss", user.username),
       _ => format!("/{}/rss", user.username),
    };
@@ -263,6 +266,13 @@ fn get_title(tweet: &Tweet, retweet_username: &str) -> String {
       let _ = write!(prefix, "R to @{}: ", tweet.reply[0]);
    }
 
+   // An article post's own text is the link to the article, and that link is
+   // taken out once the card stands in for it. The article's title is the
+   // headline.
+   if let Some(article) = article_card(tweet) {
+      return format!("{prefix}{}", escape_xml(&article.title));
+   }
+
    let text = strip_html(&tweet.text);
    if !text.is_empty() {
       const MAX_CHARS: usize = 140;
@@ -288,8 +298,23 @@ fn get_title(tweet: &Tweet, retweet_username: &str) -> String {
    if !tweet.gifs.is_empty() {
       return format!("{prefix}Gif");
    }
+   // A post that is nothing but a link has its card's title to go by.
+   if let Some(card) = tweet.card.as_ref()
+      && !matches!(card.kind, CardKind::Hidden | CardKind::Unknown)
+      && !card.title.is_empty()
+   {
+      return format!("{prefix}{}", escape_xml(&card.title));
+   }
 
    prefix
+}
+
+/// The article a post carries, when it has a title to show.
+fn article_card(tweet: &Tweet) -> Option<&Card> {
+   tweet
+      .card
+      .as_ref()
+      .filter(|card| card.kind == CardKind::Article && !card.title.is_empty())
 }
 
 /// Render the body of a single tweet for RSS.
@@ -362,7 +387,24 @@ fn render_rss_tweet(tweet: &Tweet, config: &Config, proxy: bool) -> String {
   <source src="{url}" type="video/mp4"></video>"#
       );
    }
-   if let Some(ref card) = tweet.card {
+   if let Some(article) = article_card(tweet) {
+      // The article is the post: link its cover and title to the article
+      // page, and give the opening lines under them.
+      let link = with_proxy_media(&formatters::join_base(url_prefix, &article.url), proxy);
+      let title = html_escape(&article.title);
+      let _ = write!(body, r#"<hr/><b>Article</b><br><a href="{link}">"#);
+      if !article.image.is_empty() {
+         let cover = formatters::join_base(url_prefix, &get_pic_url(&article.image, config, proxy));
+         let _ = write!(
+            body,
+            r#"<img src="{cover}" alt="{title}" style="max-width:250px;" /><br>"#
+         );
+      }
+      let _ = write!(body, "<b>{title}</b></a>");
+      if !article.text.is_empty() {
+         let _ = write!(body, "<p>{}</p>", html_escape(&article.text));
+      }
+   } else if let Some(ref card) = tweet.card {
       // Card image
       if !card.image.is_empty() {
          let card_url = formatters::join_base(url_prefix, &get_pic_url(&card.image, config, proxy));
@@ -485,4 +527,110 @@ fn get_video_url(url: &str, config: &Config, proxy: bool) -> String {
 /// Escape XML special characters (delegates to shared `html_escape`).
 fn escape_xml(input: &str) -> String {
    html_escape(input).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn article_post() -> Tweet {
+      Tweet {
+         id: 2_100_000_000_000_000_404,
+         available: true,
+         user: User {
+            id: "7".to_owned(),
+            username: "writer".to_owned(),
+            fullname: "A Writer".to_owned(),
+            ..User::default()
+         },
+         card: Some(Card {
+            kind: CardKind::Article,
+            url: "/writer/article/2100000000000000404".to_owned(),
+            title: "Defining <Taste>".to_owned(),
+            image: "https://pbs.twimg.com/media/cover.jpg".to_owned(),
+            text: "Taste is the ability to make \"qualitative\" judgments.".to_owned(),
+            dest: "Article · @writer".to_owned(),
+            ..Card::default()
+         }),
+         ..Tweet::default()
+      }
+   }
+
+   #[test]
+   fn an_article_post_is_titled_by_its_article() {
+      let post = article_post();
+      assert_eq!(get_title(&post, ""), "Defining &lt;Taste&gt;");
+
+      // What the author wrote beside the link does not replace the headline.
+      let mut commented = article_post();
+      "My new essay".clone_into(&mut commented.text);
+      assert_eq!(get_title(&commented, ""), "Defining &lt;Taste&gt;");
+
+      let mut pinned = article_post();
+      pinned.pinned = true;
+      assert_eq!(get_title(&pinned, ""), "Pinned: Defining &lt;Taste&gt;");
+   }
+
+   #[test]
+   fn a_post_that_is_only_a_link_is_titled_by_its_card() {
+      let mut link = article_post();
+      if let Some(card) = link.card.as_mut() {
+         card.kind = CardKind::SummaryLarge;
+         "A headline".clone_into(&mut card.title);
+      }
+      assert_eq!(get_title(&link, ""), "A headline");
+
+      // Text still comes first for anything that is not an article.
+      "Read this".clone_into(&mut link.text);
+      assert_eq!(get_title(&link, ""), "Read this");
+
+      // A card that is not shown gives no title.
+      let mut hidden = article_post();
+      if let Some(card) = hidden.card.as_mut() {
+         card.kind = CardKind::Hidden;
+      }
+      assert_eq!(get_title(&hidden, ""), "");
+   }
+
+   #[test]
+   fn an_article_item_links_the_article_and_quotes_its_opening() {
+      let config = Config::for_tests();
+      let body = render_rss_tweet(&article_post(), &config, false);
+      assert!(
+         body.contains(
+            r#"<hr/><b>Article</b><br><a href="https://teapot.test/writer/article/2100000000000000404">"#
+         ),
+         "{body}"
+      );
+      assert!(body.contains(
+         r#"<img src="https://pbs.twimg.com/media/cover.jpg" alt="Defining &lt;Taste&gt;""#
+      ));
+      assert!(body.contains("<b>Defining &lt;Taste&gt;</b></a>"));
+      assert!(
+         body.contains("<p>Taste is the ability to make &quot;qualitative&quot; judgments.</p>")
+      );
+
+      // A feed read with proxying on keeps that choice on the article link.
+      let proxied = render_rss_tweet(&article_post(), &config, true);
+      assert!(
+         proxied.contains(
+            r#"<a href="https://teapot.test/writer/article/2100000000000000404?proxyMedia=on">"#
+         ),
+         "{proxied}"
+      );
+   }
+
+   #[test]
+   fn the_articles_feed_names_its_own_address() {
+      let config = Config::for_tests();
+      let post = article_post();
+      let tweets = vec![post.clone()];
+      let feed = render_user_rss(&post.user, &tweets, &config, "articles", false);
+      assert!(
+         feed.contains(r#"<atom:link href="https://teapot.test/writer/articles/rss" rel="self""#),
+         "{feed}"
+      );
+      assert!(feed.contains("<title>Defining &lt;Taste&gt;</title>"));
+      assert!(feed.contains("<link>https://teapot.test/writer/status/2100000000000000404</link>"));
+   }
 }

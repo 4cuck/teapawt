@@ -367,6 +367,16 @@ pub async fn gate(
    let Some(reason) = reason(config, &visitor, flood_share(&state, now), now) else {
       return next.run(request).await;
    };
+   // An embed is shown inside another site's page, where the check can be
+   // neither shown nor passed. It is refused in a form a frame can show.
+   if let Some(post) = super::embed::embedded_post(request.uri().path()) {
+      return held(super::embed::held_for_check(
+         &state.config,
+         &jar,
+         request.uri(),
+         &post,
+      ));
+   }
    let resume = request
       .uri()
       .path_and_query()
@@ -491,7 +501,12 @@ fn challenge(
       .render();
    // 429 is the status nginx and Cloudflare keep out of the page cache.
    // A cached copy would show this page to every reader of the URL.
-   let mut response = (StatusCode::TOO_MANY_REQUESTS, Html(markup.into_string())).into_response();
+   held((StatusCode::TOO_MANY_REQUESTS, Html(markup.into_string())).into_response())
+}
+
+/// Mark `response` as the gate's own refusal, to be tried again in a minute
+/// and kept by no cache.
+fn held(mut response: Response) -> Response {
    // The gate doing its job, not a rate limit we hit. Tagged so the traffic
    // panels do not report a healthy site as 90% failed.
    response

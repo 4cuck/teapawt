@@ -761,4 +761,23 @@ impl Config {
    pub fn url_prefix(&self) -> &str {
       &self.url_prefix
    }
+
+   /// An HTTPS instance at `teapot.test` with every optional setting at its
+   /// default, for view and route tests.
+   #[cfg(test)]
+   pub(crate) fn for_tests() -> Self {
+      let mut config: Self = toml::from_str(concat!(
+         "[server]\n",
+         "hostname = \"teapot.test\"\n",
+         "title = \"teapot\"\n",
+         "https = true\n",
+         "port = 443\n",
+         "[cache]\n",
+         "[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+      ))
+      .expect("the test config parses");
+      "https://teapot.test".clone_into(&mut config.url_prefix);
+      config
+   }
 }

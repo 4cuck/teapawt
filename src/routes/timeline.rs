@@ -17,6 +17,7 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use maud::{
+   Markup,
    PreEscaped,
    html,
 };
@@ -48,6 +49,7 @@ use crate::{
       Result,
    },
    types::{
+      PaginatedResult,
       Prefs,
       Profile,
       Timeline,
@@ -57,9 +59,13 @@ use crate::{
    utils::formatters,
    views::{
       layout,
-      profile,
+      profile::{
+         self,
+         FollowList,
+      },
       search::render_search_panel_with_action,
       timeline,
+      user_list,
    },
 };
 
@@ -317,6 +323,8 @@ pub fn router() -> Router<AppState> {
       .route("/{username}/reposts", get(user_reposts))
       .route("/{username}/articles", get(user_articles))
       .route("/{username}/media", get(user_media))
+      .route("/{username}/followers", get(user_followers))
+      .route("/{username}/following", get(user_following))
       .route(
          "/{username}/search",
          get(user_search).post(user_search_submit),
@@ -972,6 +980,135 @@ async fn user_media(
    .await
 }
 
+async fn user_followers(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Path(username): Path<String>,
+   Query(query): Query<TimelineQuery>,
+) -> Result<Response> {
+   follow_list(&state, &jar, &username, &query, FollowList::Followers).await
+}
+
+async fn user_following(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Path(username): Path<String>,
+   Query(query): Query<TimelineQuery>,
+) -> Result<Response> {
+   follow_list(&state, &jar, &username, &query, FollowList::Following).await
+}
+
+/// A page of the accounts that follow a user, or that the user follows.
+///
+/// A whole page reads the profile before it asks for the list, so a protected
+/// or suspended account is answered by name and X is not asked for a list it
+/// would refuse. A scrolled-in page has passed that check and needs only the
+/// id.
+async fn follow_list(
+   state: &AppState,
+   jar: &CookieJar,
+   username: &str,
+   query: &TimelineQuery,
+   kind: FollowList,
+) -> Result<Response> {
+   if username.contains(',') || !is_valid_username(username) || is_reserved_path(username) {
+      return Err(Error::InvalidUrl("Invalid username format".into()));
+   }
+   let prefs = Prefs::from_cookies(jar, &state.config);
+   let cursor = query.cursor.as_deref().filter(|cursor| !cursor.is_empty());
+   let base_url = format!("/{username}/{}", kind.path());
+
+   if query.scroll.as_deref() == Some("true") && cursor.is_some() {
+      let user_id = helpers::user_id(state, username).await?;
+      return Ok(match follow_page(state, &user_id, cursor, kind).await {
+         Ok(page) => {
+            Html(follow_markup(state, &prefs, page, &base_url).into_string()).into_response()
+         },
+         Err(err) => helpers::api_error(&state.config, &err),
+      });
+   }
+
+   let mut user = match helpers::get_cached_user(state, username).await {
+      Ok(user) => user,
+      Err(err) => return Ok(helpers::api_error(&state.config, &err)),
+   };
+   helpers::apply_cached_account_context(state, &mut user);
+   let list = if user.suspended {
+      html! {
+          div class="timeline-header" {
+              h2 { "@" (user.username) " is suspended" }
+              p { "X has suspended this account, so who follows it and who it follows are not available here." }
+          }
+      }
+   } else if user.protected {
+      html! {
+          div class="timeline-header timeline-protected" {
+              h2 { "@" (user.username) " is protected" }
+              p { "Only followers this account has approved can see who follows it and who it follows." }
+          }
+      }
+   } else {
+      match follow_page(state, &user.id, cursor, kind).await {
+         Ok(page) => follow_markup(state, &prefs, page, &base_url),
+         Err(err) => return Ok(helpers::api_error(&state.config, &err)),
+      }
+   };
+
+   let content = profile::render_follow_page(&user, &state.config, &prefs, kind, &list);
+   let title = kind.title(&user.username);
+   let canonical = format!("https://x.com/{}/{}", user.username, kind.path());
+   let markup = layout::PageLayout::new(&state.config, &title, content)
+      .prefs(&prefs)
+      .canonical(&canonical)
+      .referer(&base_url)
+      .render();
+   Ok(Html(markup.into_string()).into_response())
+}
+
+/// One page of the list, charged to the caller's list-page budget.
+async fn follow_page(
+   state: &AppState,
+   user_id: &str,
+   cursor: Option<&str>,
+   kind: FollowList,
+) -> Result<PaginatedResult<User>> {
+   helpers::list_page(state, async {
+      match kind {
+         FollowList::Followers => state.api.get_followers(user_id, cursor).await,
+         FollowList::Following => state.api.get_following(user_id, cursor).await,
+      }
+   })
+   .await
+}
+
+fn follow_markup(
+   state: &AppState,
+   prefs: &Prefs,
+   page: PaginatedResult<User>,
+   base_url: &str,
+) -> Markup {
+   for user in &page.content {
+      helpers::remember_user_id(state, user);
+   }
+   let more = follow_cursor(page.bottom, page.content.len());
+   user_list::render_user_list(
+      &page.content,
+      &state.config,
+      more.as_deref(),
+      Some(base_url),
+      Some(prefs),
+   )
+}
+
+/// The cursor after a page of `count` accounts, when it leads anywhere.
+///
+/// X ends these lists with a page of no accounts, or with a `0|…` cursor on
+/// the last page that has some. Either one only leads to an empty page, so
+/// "Load more" is left off.
+fn follow_cursor(next: Option<String>, count: usize) -> Option<String> {
+   next.filter(|next| count > 0 && !next.starts_with("0|"))
+}
+
 async fn user_search_submit(
    State(state): State<AppState>,
    jar: CookieJar,
@@ -1268,7 +1405,21 @@ mod counts_tests {
       TimelineKind,
       User,
       counts_promise_posts,
+      follow_cursor,
    };
+
+   #[test]
+   fn a_follow_list_stops_where_x_ends_it() {
+      assert_eq!(
+         follow_cursor(Some("1850|1800".to_owned()), 20).as_deref(),
+         Some("1850|1800")
+      );
+      // The last page that holds accounts carries a `0|…` cursor.
+      assert_eq!(follow_cursor(Some("0|1800".to_owned()), 7), None);
+      // A page with nobody on it leads nowhere, whatever cursor it carries.
+      assert_eq!(follow_cursor(Some("1850|1800".to_owned()), 0), None);
+      assert_eq!(follow_cursor(None, 20), None);
+   }
 
    fn user(tweets: i64, media: i64) -> User {
       User {

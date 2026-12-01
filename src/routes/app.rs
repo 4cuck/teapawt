@@ -35,10 +35,22 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::rss::router())
       .merge(super::list::router())
       .merge(super::broadcast::router())
+      .merge(super::space::router())
       .merge(super::game::router())
       .merge(super::trending::router())
       .merge(super::community::router())
       .merge(super::notes::router())
       .merge(super::unsupported::i_catchall_router())
       .merge(super::timeline::router())
+}
+
+#[cfg(test)]
+mod tests {
+   /// Axum panics while the table is being built if two routes claim the same
+   /// path or name one parameter two ways. Without this, the first sign of
+   /// that is a server that does not start.
+   #[test]
+   fn every_route_fits_beside_the_others() {
+      drop(super::router("0123456789abcdef0123456789abcdef"));
+   }
 }
