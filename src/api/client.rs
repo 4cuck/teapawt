@@ -323,6 +323,55 @@ fn graphql_post_body(
    Ok(Bytes::from(out))
 }
 
+/// Whether `endpoint` goes out as a POST with its variables in the body.
+///
+/// X's web client sends a query as a GET unless the call asks for a POST, and
+/// X no longer answers the GET for these two from a cookie session.
+/// `SearchTimeline` is refused at X's edge. `ListLatestTweetsTimeline` comes
+/// back as an empty 404: on 2026-12-01 each of 17 accounts got one, with a
+/// transaction id and without, and each of the 17 was answered the same call
+/// as a POST. An empty 404 is also what an account X refuses gets, so the
+/// call went to a second account, got the same, and the list page said "X
+/// did not return a result". A list's header and members are still answered
+/// as GETs.
+fn sends_post(kind: SessionKind, endpoint: &str) -> bool {
+   kind == SessionKind::Cookie
+      && matches!(
+         operation_name(endpoint),
+         "SearchTimeline" | "ListLatestTweetsTimeline"
+      )
+}
+
+#[cfg(test)]
+#[test]
+fn search_and_a_lists_posts_are_posted_and_the_rest_are_gets() {
+   for posted in [
+      endpoints::GRAPH_SEARCH_TIMELINE,
+      endpoints::GRAPH_SEARCH_LISTS,
+      endpoints::GRAPH_LIST_TWEETS,
+      // The id X's web client ships now is the same operation.
+      "UMc_lPEeKz_WiKSY8ZT7yw/ListLatestTweetsTimeline",
+   ] {
+      assert!(sends_post(SessionKind::Cookie, posted), "{posted}");
+      // Only a cookie session posts. An OAuth session signs its query string.
+      assert!(!sends_post(SessionKind::OAuth, posted), "{posted}");
+   }
+   for get in [
+      endpoints::GRAPH_LIST_BY_ID,
+      endpoints::GRAPH_LIST_BY_SLUG,
+      endpoints::GRAPH_LIST_MEMBERS,
+      endpoints::GRAPH_USER_TWEETS,
+      endpoints::GRAPH_USER,
+      endpoints::GRAPH_TWEET_DETAIL,
+      endpoints::GRAPH_COMMUNITY,
+      endpoints::GRAPH_COMMUNITY_TWEETS,
+      endpoints::GRAPH_FOLLOWERS,
+   ] {
+      assert!(!sends_post(SessionKind::Cookie, get), "{get}");
+      assert!(!sends_post(SessionKind::OAuth, get), "{get}");
+   }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ResponseLimits {
    /// `x-rate-limit-remaining <= 0` with a future `x-rate-limit-reset`, so the
@@ -2352,7 +2401,7 @@ impl ApiClient {
       // POST endpoints carry the method in the TID signature; key the refusal
       // cache on the actual method so a stale GET entry never suppresses a TID
       // on a POST request.
-      let use_post = session.kind == SessionKind::Cookie && endpoint.ends_with("/SearchTimeline");
+      let use_post = sends_post(session.kind, endpoint);
       let method = if use_post { "POST" } else { "GET" };
       let refused = sent_tid && self.tid.is_refused(method, &path).await;
       let mut result = self
@@ -2443,8 +2492,8 @@ impl ApiClient {
          SessionKind::Cookie => endpoints::GRAPHQL_URL,
       };
 
-      // X's edge rejects GET on SearchTimeline for cookie sessions; POST works.
-      let use_post = session.kind == SessionKind::Cookie && endpoint.ends_with("/SearchTimeline");
+      // X answers these to a cookie session as a POST and not as a GET.
+      let use_post = sends_post(session.kind, endpoint);
       let method = if use_post { "POST" } else { "GET" };
 
       let (url, body) = if use_post {

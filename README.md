@@ -150,6 +150,7 @@ The running `teapot` process automatically reconciles newly imported accounts fr
   - X refuses a suspended account every community call and still shows it profiles. A suspended account is never handed a community call. A community call X refuses marks the account suspended without retiring it, and the request goes to another account.
   - Queries rejected by X's Search Content Control denylist (`QueryDenylistedFailure`) are recorded in `search-denylist.json` (`TEAPOT_SEARCH_DENYLIST`) and automatically retried with `include:nativeretweets`.
 - **Live GraphQL query IDs**: `teapot` fetches current GraphQL query IDs and feature flags from X's web client bundles and persists them to `graphql-ops.json` (`TEAPOT_GRAPHQL_OPS_FILE`).
+- **Queries sent as POST**: cookie sessions send `SearchTimeline` and `ListLatestTweetsTimeline` (a list's posts) as a POST. X does not answer a GET for either. For a list's posts the GET comes back as an empty `404`, whichever account asks.
 
 ## Proxies
 
