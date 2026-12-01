@@ -167,7 +167,8 @@ pub struct SessionLimits {
    /// ("not permitted to access this feature"). The account is out of search,
    /// and the view pool gets exactly one attempt to show it can still read
    /// profiles. It is never handed a community call: X refuses a suspended
-   /// account those while it goes on showing it profiles.
+   /// account those while it goes on showing it profiles. It is never handed
+   /// a list call either.
    #[serde(default)]
    pub suspended:           bool,
    /// That one view attempt also came back suspended, so this account is done:
@@ -301,6 +302,26 @@ pub(crate) fn is_community_op(name: &str) -> bool {
    )
 }
 
+/// A call into a list: its header, its posts, its members.
+///
+/// An account the pool has marked suspended is kept off these as it is kept
+/// off communities, and stays in rotation for the rest. That is the
+/// operator's rule and not something X was seen to enforce: on 2026-12-01
+/// six accounts whose settings write X refuses as suspended were each
+/// answered a list's posts, header and members. None of them carried the
+/// pool's own mark, which only a refused read sets.
+pub(crate) fn is_list_op(name: &str) -> bool {
+   matches!(
+      name,
+      "ListByRestId" | "ListBySlug" | "ListLatestTweetsTimeline" | "ListMembers"
+   )
+}
+
+/// A call a suspended account is never handed: communities and lists.
+pub(crate) fn is_closed_to_suspended(name: &str) -> bool {
+   is_community_op(name) || is_list_op(name)
+}
+
 /// What a 429 did to the account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Damage {
@@ -341,7 +362,7 @@ impl SessionLimits {
          op_name == "SearchTimeline",
          is_self_service(op_name),
          is_profile_op(op_name),
-         is_community_op(op_name),
+         is_closed_to_suspended(op_name),
          now,
       )
    }
@@ -359,7 +380,7 @@ impl SessionLimits {
       is_search: bool,
       self_service: bool,
       profile_op: bool,
-      community_op: bool,
+      closed_to_suspended: bool,
       now: i64,
    ) -> Headroom {
       if self.rejected
@@ -369,7 +390,7 @@ impl SessionLimits {
             is_search,
             self_service,
             profile_op,
-            community_op,
+            closed_to_suspended,
             now,
          )
          || self.resting_at(api, now)
@@ -469,7 +490,7 @@ impl SessionLimits {
          name == "SearchTimeline",
          is_self_service(name),
          is_profile_op(name),
-         is_community_op(name),
+         is_closed_to_suspended(name),
          now,
       )
    }
@@ -504,7 +525,7 @@ impl SessionLimits {
       is_search: bool,
       self_service: bool,
       profile_op: bool,
-      community_op: bool,
+      closed_to_suspended: bool,
       now: i64,
    ) -> bool {
       // A rotated `ct0` closes every call the pool makes, not one of them.
@@ -525,8 +546,9 @@ impl SessionLimits {
       }
       // X refuses a suspended account every community call and still shows it
       // profiles. Asking would spend the call, and the reader's wait, on a
-      // refusal that is already on record.
-      if self.suspended && community_op {
+      // refusal that is already on record. A list call is closed to it the
+      // same way: an account known to be suspended is never tried on one.
+      if self.suspended && closed_to_suspended {
          return true;
       }
       if self.search_only && !is_search && !self_service {
@@ -942,14 +964,18 @@ mod tests {
    }
 
    #[test]
-   fn a_suspended_account_is_kept_off_communities_and_still_reads() {
-      let communities = [
+   fn a_suspended_account_is_kept_off_communities_and_lists_and_still_reads() {
+      let closed = [
          "x/CommunityQuery",
          "x/CommunityTweetsTimeline",
          "x/CommunityMediaTimeline",
          "x/CommunityHashtagsTimeline",
          "x/membersSliceTimeline_Query",
          "x/moderatorsSliceTimeline_Query",
+         "x/ListByRestId",
+         "x/ListBySlug",
+         "x/ListLatestTweetsTimeline",
+         "x/ListMembers",
       ];
       let reads = [
          "x/UserTweets",
@@ -958,22 +984,65 @@ mod tests {
          "x/Followers",
          "x/Following",
          "x/AudioSpaceById",
-         "x/ListLatestTweetsTimeline",
+         "x/Retweeters",
       ];
       let mut limits = SessionLimits::default();
-      for api in communities.iter().chain(&reads) {
+      for api in closed.iter().chain(&reads) {
          assert!(!limits.refuses(api), "{api}");
       }
 
-      // X refuses a suspended account every community call, and goes on
-      // showing it profiles, posts and lists.
+      // An account known to be suspended is never tried on a community or a
+      // list, and goes on reading profiles and posts.
       limits.suspended = true;
-      for api in communities {
+      for api in closed {
          assert!(limits.refuses(api), "{api}");
+         assert_eq!(
+            limits.headroom_at(api, operation_name(api), 0),
+            Headroom::Blocked,
+            "{api}"
+         );
       }
       for api in reads {
          assert!(!limits.refuses(api), "{api}");
       }
+
+      // A refused settings write is not that mark. X refuses the write to
+      // accounts it goes on answering lists and communities for.
+      let settings_refused = SessionLimits {
+         filters_failed: true,
+         ..SessionLimits::default()
+      };
+      for api in closed.iter().chain(&reads) {
+         assert!(!settings_refused.refuses(api), "{api}");
+      }
+   }
+
+   #[test]
+   fn only_x_lists_are_list_calls() {
+      for name in [
+         "ListByRestId",
+         "ListBySlug",
+         "ListLatestTweetsTimeline",
+         "ListMembers",
+      ] {
+         assert!(is_list_op(name), "{name}");
+         assert!(is_closed_to_suspended(name), "{name}");
+         assert!(!is_community_op(name), "{name}");
+      }
+      // The 1.1 follow lists, whose `operation_name` is `list.json`, and the
+      // Lists tab of search are named alike and are neither.
+      for name in [
+         "list.json",
+         "SearchTimeline",
+         "Followers",
+         "Following",
+         "Retweeters",
+         "UserTweets",
+      ] {
+         assert!(!is_list_op(name), "{name}");
+         assert!(!is_closed_to_suspended(name), "{name}");
+      }
+      assert_eq!(operation_name("/i/api/1.1/friends/list.json"), "list.json");
    }
 
    #[test]

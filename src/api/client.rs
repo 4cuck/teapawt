@@ -111,6 +111,7 @@ use crate::{
       Tweet,
       User,
       is_community_op,
+      is_list_op,
       operation_name,
    },
    utils::formatters,
@@ -1033,10 +1034,13 @@ fn is_settings_probe_endpoint(endpoint: &str) -> bool {
 
 /// What a 403 code 64 on `endpoint` says about the account that was refused.
 fn refusal_probe(endpoint: &str) -> SuspensionProbe {
+   let name = operation_name(endpoint);
    if is_settings_probe_endpoint(endpoint) {
       SuspensionProbe::Settings
-   } else if is_community_op(operation_name(endpoint)) {
+   } else if is_community_op(name) {
       SuspensionProbe::Communities
+   } else if is_list_op(name) {
+      SuspensionProbe::Lists
    } else {
       SuspensionProbe::Data
    }
@@ -1064,6 +1068,15 @@ fn a_refused_community_call_is_told_from_a_refused_read() {
       refusal_probe("someOtherId/CommunityQuery"),
       SuspensionProbe::Communities
    );
+   for list in [
+      endpoints::GRAPH_LIST_BY_ID,
+      endpoints::GRAPH_LIST_BY_SLUG,
+      endpoints::GRAPH_LIST_TWEETS,
+      endpoints::GRAPH_LIST_MEMBERS,
+      "someOtherId/ListLatestTweetsTimeline",
+   ] {
+      assert_eq!(refusal_probe(list), SuspensionProbe::Lists, "{list}");
+   }
    for read in [
       endpoints::GRAPH_USER_TWEETS,
       endpoints::GRAPH_USER,
@@ -3023,7 +3036,9 @@ impl ApiClient {
             // refusal marks the account, which keeps it off community calls,
             // and never retires it. The reader is not told an account is
             // suspended either, since it is not the one they asked about:
-            // the call goes to another account.
+            // the call goes to another account. A list call is handled the
+            // same way, so a suspended account is found out on the first one
+            // and never tried on a list again.
             let probe = refusal_probe(endpoint);
             if probe != SuspensionProbe::Settings {
                self.sessions.record_event(
@@ -3046,6 +3061,7 @@ impl ApiClient {
             let evidence = match probe {
                SuspensionProbe::Settings => "Settings write refused (code 64)",
                SuspensionProbe::Communities => "Community call refused (code 64)",
+               SuspensionProbe::Lists => "List call refused (code 64)",
                // `None` restriction: the event above already recorded it.
                SuspensionProbe::Data => "Account suspended",
             };
@@ -3053,7 +3069,7 @@ impl ApiClient {
                .sessions
                .note_suspended(session.id, probe, None, evidence)
                .await;
-            if probe == SuspensionProbe::Communities {
+            if matches!(probe, SuspensionProbe::Communities | SuspensionProbe::Lists) {
                return Err(Error::AccountRefused);
             }
             return Err(Error::UserSuspended(format!("Status {status}: {shown}")));

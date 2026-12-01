@@ -65,7 +65,7 @@ use crate::{
       SessionKind,
       SessionLimits,
       Spend,
-      is_community_op,
+      is_closed_to_suspended,
       is_profile_op,
       is_self_service,
       operation_name,
@@ -405,6 +405,9 @@ pub(crate) enum SuspensionProbe {
    /// shows profiles to, so the refusal says the account is suspended and
    /// nothing about whether it can still read.
    Communities,
+   /// A list call, read the same way: the refusal marks the account, which
+   /// keeps it off lists, and says nothing about whether it can still read.
+   Lists,
 }
 
 /// Pool of authentication sessions for Twitter API.
@@ -661,13 +664,13 @@ const SCAN_CLAIM_RETRIES: usize = 3;
 /// Pre-classified operation metadata reused across all slots in a scan pass.
 #[derive(Clone, Copy)]
 struct ApiSpec<'a> {
-   api:          &'a str,
-   op_name:      &'a str,
-   is_search:    bool,
-   self_service: bool,
-   profile_op:   bool,
-   /// A community call, which a suspended account is never handed.
-   community_op: bool,
+   api:                 &'a str,
+   op_name:             &'a str,
+   is_search:           bool,
+   self_service:        bool,
+   profile_op:          bool,
+   /// A community or list call, which a suspended account is never handed.
+   closed_to_suspended: bool,
 }
 
 impl<'a> ApiSpec<'a> {
@@ -679,7 +682,7 @@ impl<'a> ApiSpec<'a> {
          is_search: op_name == "SearchTimeline",
          self_service: is_self_service(op_name),
          profile_op: is_profile_op(op_name),
-         community_op: is_community_op(op_name),
+         closed_to_suspended: is_closed_to_suspended(op_name),
       }
    }
 }
@@ -1246,7 +1249,7 @@ impl SessionPool {
             spec.is_search,
             spec.self_service,
             spec.profile_op,
-            spec.community_op,
+            spec.closed_to_suspended,
             now,
          )
          && right_pool
@@ -1393,7 +1396,7 @@ impl SessionPool {
                         spec.is_search,
                         spec.self_service,
                         spec.profile_op,
-                        spec.community_op,
+                        spec.closed_to_suspended,
                         now,
                      )
                   })
@@ -1617,7 +1620,7 @@ impl SessionPool {
             spec.is_search,
             spec.self_service,
             spec.profile_op,
-            spec.community_op,
+            spec.closed_to_suspended,
             now,
          )
          || (spec.is_search && (!lim.search_only || !lim.verified_op(spec.op_name)))
@@ -1632,7 +1635,7 @@ impl SessionPool {
          spec.is_search,
          spec.self_service,
          spec.profile_op,
-         spec.community_op,
+         spec.closed_to_suspended,
          now,
       ) == Headroom::Blocked
       {
@@ -2194,7 +2197,7 @@ impl SessionPool {
                spec.is_search,
                spec.self_service,
                spec.profile_op,
-               spec.community_op,
+               spec.closed_to_suspended,
                now,
             );
             if headroom == Headroom::Blocked {
@@ -2685,6 +2688,9 @@ impl SessionPool {
    ///   the view attempt that retires it: an account refused a community still
    ///   reads profiles, and two community calls in flight on one account would
    ///   otherwise retire it.
+   /// * **`SuspensionProbe::Lists`** — a list call, handled as a community call
+   ///   is. The mark keeps the account off lists from then on, and the refusal
+   ///   never retires it.
    ///
    /// `restriction` is recorded in the census, or `None` when the caller
    /// already recorded it from the response it read.
@@ -2716,7 +2722,7 @@ impl SessionPool {
          // A view account refused on a real call has nothing left: it cannot
          // search, and the pool kept for it does not work either. A community
          // call is not that test. A suspended account is refused it and still
-         // reads profiles.
+         // reads profiles. A list call is not that test either.
          let retire = probe == SuspensionProbe::Data && already_suspended && !in_search;
          if retire {
             lim.retired = true;
@@ -5088,6 +5094,136 @@ mod tests {
          .await
          .expect("a reading account");
       assert_eq!(lease.id, 2);
+
+      fs::remove_file(path).await.unwrap();
+   }
+
+   /// An account known to be suspended is never tried on a list, by any of
+   /// the ways a call gets an account: the first pick, the replacement after
+   /// a failure, the second copy of a slow call, or by name.
+   #[tokio::test]
+   async fn a_suspended_account_is_never_handed_a_list_call() {
+      let path = env::temp_dir().join(format!("teapot-list-probe-{}.jsonl", process::id()));
+      fs::write(
+         &path,
+         concat!(
+            r#"{"id":1,"username":"suspended","kind":"cookie","auth_token":"a","ct0":"c"}"#,
+            "\n",
+            r#"{"id":2,"username":"healthy","kind":"cookie","auth_token":"b","ct0":"d"}"#,
+            "\n",
+            r#"{"id":3,"username":"spare","kind":"cookie","auth_token":"e","ct0":"f"}"#,
+            "\n"
+         ),
+      )
+      .await
+      .unwrap();
+      let pool = SessionPool::load(path.to_str().unwrap(), 4).await.unwrap();
+      let lists = [
+         "id/ListLatestTweetsTimeline",
+         "id/ListByRestId",
+         "id/ListBySlug",
+         "id/ListMembers",
+      ];
+      let profile = "id/UserTweets";
+      // Whether an account is marked suspended, and whether it is retired.
+      let marks = |id: i64| {
+         let slot = pool.slot(id).unwrap();
+         let lim = slot.read_limits();
+         (lim.suspended, lim.retired)
+      };
+
+      // Before anything is known, every account may read a list.
+      for api in lists {
+         assert_eq!(pool.available_for(api).await, 3, "{api}");
+         drop(pool.acquire_id(1, api).await.expect("not yet suspended"));
+      }
+
+      // The pool learns of the suspension from a read X refused.
+      pool
+         .note_suspended(1, SuspensionProbe::Data, None, "Account suspended")
+         .await;
+      assert_eq!(marks(1), (true, false));
+
+      for api in lists {
+         assert!(
+            matches!(pool.acquire_id(1, api).await, Err(Error::NoSessions)),
+            "{api}"
+         );
+         assert_eq!(pool.available_for(api).await, 2, "{api}");
+         // More picks than there are accounts, so rotation comes round to it.
+         for _ in 0..9 {
+            let lease = pool.acquire(api, None).await.expect("a healthy account");
+            assert_ne!(lease.id, 1, "{api}");
+         }
+         // The replacement after account 2 failed the call.
+         let replacement = pool
+            .acquire_where(api, None, |id| id != 2)
+            .await
+            .expect("the spare account");
+         assert_eq!(replacement.id, 3, "{api}");
+         drop(replacement);
+         // The second copy of a slow call.
+         let hedge = pool
+            .try_acquire_where(api, None, |id| id != 2)
+            .expect("the spare account");
+         assert_eq!(hedge.id, 3, "{api}");
+         drop(hedge);
+         let free = pool
+            .acquire_free(api, None)
+            .await
+            .expect("a free account")
+            .expect("a free account");
+         assert_ne!(free.id, 1, "{api}");
+         drop(free);
+         // No replacement is promised when the suspended one is all that is left.
+         assert!(
+            !pool.has_unlimited_excluding(api, None, &[2, 3]).await,
+            "{api}"
+         );
+         assert!(pool.has_unlimited_excluding(api, None, &[2]).await, "{api}");
+         assert!(
+            matches!(
+               pool.acquire_where(api, None, |id| id == 1).await,
+               Err(Error::RateLimited)
+            ),
+            "{api}"
+         );
+         assert!(
+            pool.try_acquire_where(api, None, |id| id == 1).is_none(),
+            "{api}"
+         );
+      }
+      // It goes on reading profiles.
+      drop(
+         pool
+            .acquire_id(1, profile)
+            .await
+            .expect("still reads profiles"),
+      );
+
+      // A list call X refuses marks the account and costs it nothing else,
+      // however many of them were in flight.
+      for _ in 0..2 {
+         pool
+            .note_suspended(
+               2,
+               SuspensionProbe::Lists,
+               None,
+               "List call refused (code 64)",
+            )
+            .await;
+      }
+      assert_eq!(marks(2), (true, false));
+      for api in lists {
+         let lease = pool.acquire(api, None).await.expect("the spare account");
+         assert_eq!(lease.id, 3, "{api}");
+      }
+      drop(
+         pool
+            .acquire_id(2, profile)
+            .await
+            .expect("still reads profiles"),
+      );
 
       fs::remove_file(path).await.unwrap();
    }
