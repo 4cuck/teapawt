@@ -58,6 +58,7 @@ use super::{
    header,
    hosted_by,
    parser,
+   search_answer_is_empty,
    settles_the_call,
    space_id_from_url,
    timeout,
@@ -307,6 +308,40 @@ impl OpenProfile {
    /// Profile, plus a rail task when `UserMedia` had not finished yet.
    pub fn into_parts(mut self) -> (Profile, Option<tokio::task::JoinHandle<Result<Timeline>>>) {
       (std::mem::take(&mut self.profile), self.media.take())
+   }
+}
+
+/// One page of a search as X answered it.
+pub struct RawSearch {
+   /// The response body, unparsed: what X sent, byte for byte.
+   pub body:  bytes::Bytes,
+   /// Whether the page holds no post, account, or list.
+   pub empty: bool,
+}
+
+/// The call a search tab makes: its endpoint, variables, and features.
+///
+/// `product` is X's name for the tab. These are the values
+/// [`ApiClient::search`], [`ApiClient::search_users`], and
+/// [`ApiClient::search_lists`] send, so a raw page is the answer to the
+/// request its parsed page is read from.
+fn search_call(
+   query: &str,
+   cursor: Option<&str>,
+   product: &str,
+) -> (&'static str, String, &'static str) {
+   if product == "Lists" {
+      (
+         endpoints::GRAPH_SEARCH_LISTS,
+         endpoints::search_list_vars(query, cursor),
+         endpoints::LIST_SEARCH_FEATURES,
+      )
+   } else {
+      (
+         endpoints::GRAPH_SEARCH_TIMELINE,
+         endpoints::search_vars(query, cursor, product),
+         endpoints::SEARCH_FEATURES,
+      )
    }
 }
 
@@ -1498,6 +1533,60 @@ impl ApiClient {
       Ok(parser::parse_list_search(&data))
    }
 
+   /// Search, answered with the body X sent instead of a page parsed from it.
+   ///
+   /// `product` is X's name for the tab: `Latest`, `Top`, `Media`, `People`,
+   /// or `Lists`. The request is the one [`search`](Self::search),
+   /// [`search_users`](Self::search_users), and
+   /// [`search_lists`](Self::search_lists) send for that tab. It runs on the
+   /// same accounts, passes the same checks, and a denylisted string is
+   /// remembered and rewritten the same way. Only the reading differs.
+   pub async fn search_raw(
+      &self,
+      query: &str,
+      cursor: Option<&str>,
+      product: &str,
+   ) -> Result<RawSearch> {
+      let sent = self.denylist.prepare(query);
+      match self.fetch_search_raw(&sent, cursor, product).await {
+         Err(Error::SearchDenylisted) => {
+            tracing::info!(query = sent, "X denylisted this search, remembering it");
+            self.denylist.remember(&sent);
+            let retry = bypass_denylist(&sent);
+            if retry == sent {
+               return Err(Error::SearchDenylisted);
+            }
+            match self.fetch_search_raw(&retry, cursor, product).await {
+               Err(Error::SearchDenylisted) => {
+                  self.denylist.remember(&retry);
+                  Err(Error::SearchDenylisted)
+               },
+               other => other,
+            }
+         },
+         other => other,
+      }
+   }
+
+   async fn fetch_search_raw(
+      &self,
+      query: &str,
+      cursor: Option<&str>,
+      product: &str,
+   ) -> Result<RawSearch> {
+      let (endpoint, vars, features) = search_call(query, cursor, product);
+      // `IgnoredAny` checks that `data` is there and reads past it. The body
+      // never goes through this build's types, so it cannot fail on a field
+      // X added or changed, and nothing in it is left out.
+      let (_, body) = self
+         .graphql_answer::<serde::de::IgnoredAny>(endpoint, &vars, features, None)
+         .await?;
+      Ok(RawSearch {
+         empty: search_answer_is_empty(&body),
+         body,
+      })
+   }
+
    /// The Explore home. Chrome loads this on `/explore`.
    pub async fn explore_page(&self, cursor: Option<&str>) -> Result<ExploreFeed> {
       let data = self
@@ -2560,6 +2649,34 @@ mod first_page_tests {
          has_highlights: true,
          ..User::default()
       }));
+   }
+}
+
+#[cfg(test)]
+mod raw_search_tests {
+   use super::{
+      endpoints,
+      search_call,
+   };
+
+   #[test]
+   fn a_raw_search_makes_the_call_its_tab_makes() {
+      // What `search` sends for the post tabs and `search_users` for People.
+      for product in ["Latest", "Top", "Media", "People"] {
+         let (endpoint, vars, features) = search_call("rust", Some("next"), product);
+         assert_eq!(endpoint, endpoints::GRAPH_SEARCH_TIMELINE, "{product}");
+         assert_eq!(
+            vars,
+            endpoints::search_vars("rust", Some("next"), product),
+            "{product}"
+         );
+         assert_eq!(features, endpoints::SEARCH_FEATURES, "{product}");
+      }
+      // What `search_lists` sends.
+      let (endpoint, vars, features) = search_call("rust", None, "Lists");
+      assert_eq!(endpoint, endpoints::GRAPH_SEARCH_LISTS);
+      assert_eq!(vars, endpoints::search_list_vars("rust", None));
+      assert_eq!(features, endpoints::LIST_SEARCH_FEATURES);
    }
 }
 

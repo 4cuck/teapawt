@@ -36,7 +36,7 @@ pub fn document(origin: &str) -> Value {
       "info": {
          "title": "teapawt API",
          "version": env!("CARGO_PKG_VERSION"),
-         "description": "Compact JSON for search, profiles, posts, lists, communities, and follow graphs. A search pass is required: send the API key, the paid_search_pass cookie, or call from a whitelisted address. Empty fields are omitted. Post and user ids are strings."
+         "description": "Compact JSON for search, profiles, posts, lists, communities, and follow graphs. A search pass is required: send the API key, the paid_search_pass cookie, or call from a whitelisted address. Empty fields are omitted. Post and user ids are strings. A search can answer with X's own response instead, unchanged, when it is called with format=raw."
       },
       "servers": [{ "url": origin }],
       "security": [
@@ -49,10 +49,10 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "searchTimeline",
                "SearchTimeline",
-               "Search posts, people, or lists. The same filters as the search page apply.",
+               "Search posts, people, or lists. The same filters as the search page apply. format=raw answers with X's SearchTimeline response instead of this API's JSON.",
                search_parameters(),
-               &["PostPage", "AccountPage", "ListPage"],
-               "Search results. Posts unless f is users or lists.",
+               &["PostPage", "AccountPage", "ListPage", "RawSearchTimeline"],
+               "Search results. Posts unless f is users or lists. With format=raw, the body X sent, on any f.",
             )
          },
          "/api/lists/{id}/tweets": {
@@ -361,6 +361,14 @@ fn search_parameters() -> Vec<Value> {
          "description": format!("{which} posts matching {}.", name.split_once('-').map(|(_, rest)| rest).unwrap_or(name))
       }));
    }
+   // Last, so a client generated from this document keeps every parameter
+   // it already had in the place it had it.
+   parameters.push(json!({
+      "name": "format",
+      "in": "query",
+      "schema": { "type": "string", "enum": ["compact", "raw"], "default": "compact" },
+      "description": "compact is this API's JSON: PostPage, AccountPage, or ListPage. raw is X's SearchTimeline response as it arrived, byte for byte, with nothing mapped or left out: RawSearchTimeline. With raw, q, f, the filters, and cursor work the same, the next cursor is the value of the cursor entry whose cursorType is Bottom, and tweet.fields and user.fields are refused."
+   }));
    parameters
 }
 
@@ -410,6 +418,7 @@ fn components() -> Value {
          }
       }),
    );
+   schemas.insert("RawSearchTimeline".into(), raw_search_schema());
    schemas.insert("PostEnvelope".into(), envelope("Post"));
    schemas.insert("AccountEnvelope".into(), envelope("Account"));
    schemas.insert("AboutEnvelope".into(), envelope("About"));
@@ -661,6 +670,51 @@ fn post_schema() -> Value {
    })
 }
 
+/// What `format=raw` answers with. The body is X's, so only its outline is
+/// written down: enough to find the results and the cursor, and no promise
+/// about the rest.
+fn raw_search_schema() -> Value {
+   let open = json!({ "type": "object", "additionalProperties": true });
+   json!({
+      "type": "object",
+      "description": "X's SearchTimeline response, passed on byte for byte when a search is called with format=raw. The shape is X's and X changes it without notice, so only its outline is described here. The results are the entries in data.search_by_raw_query.search_timeline.timeline.instructions. The cursor entry whose cursorType is Bottom holds the next page's cursor as value; on a later page X can send that entry in a TimelineReplaceEntry instruction. The last page carries a TimelineTerminateTimeline instruction whose direction is Bottom or TopAndBottom, with or without results on it; X usually still sends a cursor there, a new token each time. Nothing is deduplicated or dropped. Fields about the viewer, such as favorited and following, describe the account the search ran on.",
+      "required": ["data"],
+      "additionalProperties": true,
+      "properties": {
+         "data": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+               "search_by_raw_query": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                     "search_timeline": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "properties": {
+                           "timeline": {
+                              "type": "object",
+                              "additionalProperties": true,
+                              "properties": {
+                                 "instructions": { "type": "array", "items": open }
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         },
+         "errors": {
+            "type": "array",
+            "description": "X's own errors for single fields it could not fill, when it sent them beside data. A call that fails as a whole does not answer with this: it answers with Failure and a status that is not 200.",
+            "items": open
+         }
+      }
+   })
+}
+
 fn page_schema(item: &str) -> Value {
    json!({
       "type": "object",
@@ -730,5 +784,76 @@ mod tests {
       assert!(names.contains(&"f-images"));
       assert!(names.contains(&"e-replies"));
       assert!(names.contains(&"filters"));
+   }
+
+   /// The names of an operation's parameters, written out or referenced.
+   fn parameter_names(operation: &Value) -> Vec<&str> {
+      operation["parameters"]
+         .as_array()
+         .unwrap()
+         .iter()
+         .filter_map(|item| {
+            item["name"]
+               .as_str()
+               .or_else(|| item["$ref"].as_str()?.rsplit('/').next())
+         })
+         .collect()
+   }
+
+   #[test]
+   fn a_raw_search_is_added_after_what_was_already_described() {
+      let doc = document("https://xitter.cf");
+      let search = &doc["paths"]["/api/search"]["get"];
+
+      // Optional, compact unless raw is named, and after every parameter a
+      // generated client already has.
+      let names = parameter_names(search);
+      assert_eq!(names[..5], [
+         "q",
+         "f",
+         "Cursor",
+         "TweetFields",
+         "UserFields"
+      ]);
+      assert_eq!(names.last(), Some(&"format"));
+      let format = search["parameters"].as_array().unwrap().last().unwrap();
+      assert_eq!(format["schema"]["enum"], json!(["compact", "raw"]));
+      assert_eq!(format["schema"]["default"], "compact");
+      assert!(format.get("required").is_none());
+
+      // The compact answers keep their places, and raw is one more.
+      let answers = search["responses"]["200"]["content"]["application/json"]["schema"]["oneOf"]
+         .as_array()
+         .unwrap()
+         .iter()
+         .filter_map(|schema| schema["$ref"].as_str())
+         .collect::<Vec<_>>();
+      assert_eq!(answers, [
+         "#/components/schemas/PostPage",
+         "#/components/schemas/AccountPage",
+         "#/components/schemas/ListPage",
+         "#/components/schemas/RawSearchTimeline",
+      ]);
+
+      // `data` is an object in X's body and a list in every compact page, so
+      // one body fits one of them.
+      let schemas = &doc["components"]["schemas"];
+      assert_eq!(schemas["RawSearchTimeline"]["required"], json!(["data"]));
+      assert_eq!(
+         schemas["RawSearchTimeline"]["properties"]["data"]["type"],
+         "object"
+      );
+      for page in ["PostPage", "AccountPage", "ListPage"] {
+         assert_eq!(schemas[page]["properties"]["data"]["type"], "array");
+      }
+
+      // Search is the one call that takes it.
+      for (path, item) in doc["paths"].as_object().unwrap() {
+         assert_eq!(
+            parameter_names(&item["get"]).contains(&"format"),
+            path == "/api/search",
+            "{path}"
+         );
+      }
    }
 }

@@ -1698,6 +1698,27 @@ impl ApiClient {
    where
       T: DeserializeOwned,
    {
+      self
+         .graphql_answer(endpoint, variables, features, field_toggles)
+         .await
+         .map(|(data, _)| data)
+   }
+
+   /// [`graphql_request`](Self::graphql_request), and the body the answer was
+   /// read from: what X sent, byte for byte, with only its compression undone.
+   ///
+   /// A caller that joined a request already in flight gets that request's
+   /// body, which is the one its answer was read from too.
+   async fn graphql_answer<T>(
+      &self,
+      endpoint: &str,
+      variables: &str,
+      features: &str,
+      field_toggles: Option<&str>,
+   ) -> Result<(T, bytes::Bytes)>
+   where
+      T: DeserializeOwned,
+   {
       let key = if endpoint.ends_with("/SearchTimeline") && budget::has_search_pass() {
          format!(
             "pass\0{}",
@@ -1712,7 +1733,7 @@ impl ApiClient {
                && let Some(bytes) = rx.borrow_and_update().clone()
                && let Ok(parsed) = Self::parse_coalesced::<T>(&bytes)
             {
-               return Ok(parsed);
+               return Ok((parsed, bytes));
             }
             None
          },
@@ -1724,9 +1745,9 @@ impl ApiClient {
          .graphql_request_with_session(session, endpoint, variables, features, field_toggles, None)
          .await?;
       if let Some(guard) = guard {
-         guard.complete(bytes);
+         guard.complete(bytes.clone());
       }
-      Ok(data)
+      Ok((data, bytes))
    }
 
    /// `retry_kind` pins the replacement when the caller picked the endpoint and
@@ -3600,6 +3621,43 @@ mod tests {
       let payload = follower.borrow_and_update().clone().unwrap();
       let parsed: serde_json::Value = ApiClient::parse_coalesced(&payload).unwrap();
       assert_eq!(parsed["ok"], true);
+   }
+
+   #[test]
+   fn a_body_read_past_still_needs_its_data_and_keeps_its_errors() {
+      // A raw search reads the envelope and nothing under `data`, whatever
+      // shape X gave it.
+      let page = br#"{"data":{"search_by_raw_query":{"new_field":[1,{"x":null}]}},"errors":[{"message":"m","path":["a"]}]}"#;
+      let envelope: GqlResponse<serde::de::IgnoredAny> = serde_json::from_slice(page).unwrap();
+      assert!(envelope.data.is_some());
+      assert_eq!(envelope.errors.len(), 1);
+      assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(page).is_ok());
+
+      // A body with no `data` is not an answer, read or not.
+      for missing in [&br#"{"data":null}"#[..], &br#"{"errors":[]}"#[..]] {
+         let envelope: GqlResponse<serde::de::IgnoredAny> =
+            serde_json::from_slice(missing).unwrap();
+         assert!(envelope.data.is_none());
+         assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(missing).is_err());
+      }
+      assert!(serde_json::from_slice::<GqlResponse<serde::de::IgnoredAny>>(b"not json").is_err());
+   }
+
+   #[test]
+   fn a_raw_page_carries_the_cursor_its_parsed_page_reports() {
+      // Where the API documentation sends a raw client for the next cursor:
+      // the cursor entry whose `cursorType` is `Bottom`, among the entries of
+      // a first page and in a `TimelineReplaceEntry` on a later one. The
+      // compact format reports that same value as `meta.cursor`.
+      let first = br#"{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"entryId":"cursor-top-9","content":{"cursorType":"Top","value":"TOP"}},{"entryId":"cursor-bottom-0","content":{"cursorType":"Bottom","value":"NEXT"}}]}]}}}}}"#;
+      let later = br#"{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[]},{"type":"TimelineReplaceEntry","entry_id_to_replace":"cursor-top-9","entry":{"entryId":"cursor-top-9","content":{"cursorType":"Top","value":"TOP"}}},{"type":"TimelineReplaceEntry","entry_id_to_replace":"cursor-bottom-0","entry":{"entryId":"cursor-bottom-0","content":{"cursorType":"Bottom","value":"AFTER"}}}]}}}}}"#;
+      for (body, cursor) in [(&first[..], "NEXT"), (&later[..], "AFTER")] {
+         let page: SearchTimelineData = ApiClient::parse_coalesced(body).unwrap();
+         assert_eq!(
+            parser::parse_search_timeline(&page).bottom.as_deref(),
+            Some(cursor)
+         );
+      }
    }
 
    #[test]

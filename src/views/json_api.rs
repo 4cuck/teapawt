@@ -17,7 +17,7 @@ pub fn render(origin: &str, open: bool) -> Markup {
                a href="/search" { "/search" }
                ". The machine-readable description is "
                a href="/api/openapi.json" { "OpenAPI" }
-               "."
+               ". A search can also answer with X's own response, unchanged: see Raw search below."
            }
            @if open {
                p class="pass-notice is-good" {
@@ -181,6 +181,111 @@ pub fn render(origin: &str, open: bool) -> Markup {
   \"meta\": {\"result_count\": 1, \"cursor\": \"…\"}
 }"
            } }
+
+           h2 { "Raw search" }
+           p {
+               "A client that already reads X's own JSON can have it. Add "
+               code { "format=raw" }
+               " to "
+               code { "GET /api/search" }
+               " and the answer is X's "
+               code { "SearchTimeline" }
+               " response as it arrived: the same JSON, byte for byte, with nothing mapped, renamed, or left out. "
+               "Without "
+               code { "format" }
+               ", or with "
+               code { "format=compact" }
+               ", a search answers in the compact format the rest of this page describes."
+           }
+           pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) "/api/search?q=rust&f=latest&format=raw'" } }
+           p {
+               code { "q" }
+               ", "
+               code { "f" }
+               ", the filters, and "
+               code { "cursor" }
+               " work as they do above, on every tab. The results are under "
+               code { "data.search_by_raw_query.search_timeline.timeline.instructions" }
+               ". The cursor for the next page is in there too: the cursor entry whose "
+               code { "cursorType" }
+               " is "
+               code { "Bottom" }
+               " holds it as "
+               code { "value" }
+               ". On a later page X can send that entry in a "
+               code { "TimelineReplaceEntry" }
+               " instruction instead of among the entries. Send the value back as "
+               code { "cursor" }
+               ". It is the same token as "
+               code { "meta.cursor" }
+               ", so one format can carry on from the other."
+           }
+           p {
+               "The last page carries a "
+               code { "TimelineTerminateTimeline" }
+               " instruction whose "
+               code { "direction" }
+               " is "
+               code { "Bottom" }
+               " or "
+               code { "TopAndBottom" }
+               ". It can come with the last results or on an empty page after them, so read that page and stop. "
+               "Do not wait for the cursor to disappear or repeat: X usually sends one on the last page too, and it is a new token each time. "
+               "If the instruction never comes, stop after two pages in a row with no results."
+           }
+           p { "A first page, cut down to the parts named above:" }
+           pre { code {
+"{
+  \"data\": {\"search_by_raw_query\": {\"search_timeline\": {\"timeline\": {
+    \"instructions\": [{
+      \"type\": \"TimelineAddEntries\",
+      \"entries\": [
+        {
+          \"entryId\": \"tweet-20\",
+          \"content\": {\"itemContent\": {\"tweet_results\": {\"result\": {
+            \"rest_id\": \"20\",
+            \"legacy\": {\"full_text\": \"just setting up my twttr\", …},
+            …
+          }}}}
+        },
+        {
+          \"entryId\": \"cursor-bottom-0\",
+          \"content\": {\"cursorType\": \"Bottom\", \"value\": \"…\"}
+        }
+      ]
+    }]
+  }}}}
+}"
+           } }
+           p {
+               "Nothing is taken out on the way. Promoted entries, X's own prompts, and every repost of one post arrive as X listed them, and "
+               code { "f=media" }
+               " is X's Media tab as it is. "
+               code { "tweet.fields" }
+               " and "
+               code { "user.fields" }
+               " choose from the compact format, so a call that sends either with "
+               code { "format=raw" }
+               " is refused as "
+               code { "invalid" }
+               ". Fields about the viewer, such as "
+               code { "favorited" }
+               " and "
+               code { "following" }
+               ", describe the account the search ran on, not you."
+           }
+           p {
+               "The shape is X's, and X changes it without notice. "
+               "A call that fails still answers in the error shape below, with a status that is not 200. "
+               "When X could not fill one field of a page, its own "
+               code { "errors" }
+               " array arrives beside "
+               code { "data" }
+               ", under a 200. "
+               "Only search has a raw format. The other calls answer in the compact format, with or without "
+               code { "format" }
+               "."
+           }
 
            h2 { "Profiles and posts" }
            p { "Each path is the compact form of the X call named beside it. The same " code { "cursor" } ", " code { "tweet.fields" } ", and " code { "user.fields" } " parameters apply." }

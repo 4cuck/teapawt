@@ -5,6 +5,11 @@
 //! skip bios, cards, and video variants. Authors are embedded, because a
 //! second lookup costs more than a short name. Empty fields are left out.
 //!
+//! A search can ask for X's own answer instead, with `format=raw`: the
+//! `SearchTimeline` response as it arrived, for a client that already reads
+//! X's JSON. It has to be asked for by name. A call that does not name it
+//! gets the body it always got.
+//!
 //! A call is admitted by the same check as the search page: a paid pass
 //! cookie, a whitelisted address, or an API key. The key is what lets a
 //! script skip the checkbox.
@@ -335,6 +340,8 @@ struct SearchParams {
    tweet_fields: Option<String>,
    #[serde(default, rename = "user.fields")]
    user_fields:  Option<String>,
+   #[serde(default)]
+   format:       Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -435,9 +442,30 @@ impl Tab {
    /// The `product` X's `SearchTimeline` is asked for.
    const fn product(self) -> &'static str {
       match self {
+         Self::Latest => "Latest",
          Self::Top => "Top",
          Self::Media => "Media",
-         Self::Latest | Self::Users | Self::Lists => "Latest",
+         Self::Users => "People",
+         Self::Lists => "Lists",
+      }
+   }
+}
+
+/// The shape of a search answer, which `format` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+   /// This API's own JSON, and what a call that sends no `format` gets.
+   Compact,
+   /// The body X sent, passed on without being read into this API's types.
+   Raw,
+}
+
+impl Format {
+   fn parse(format: Option<&str>) -> Checked<Self> {
+      match format.map(str::trim) {
+         None | Some("" | "compact") => Ok(Self::Compact),
+         Some("raw") => Ok(Self::Raw),
+         Some(_) => Err(Refusal::invalid("format must be compact or raw.")),
       }
    }
 }
@@ -452,6 +480,11 @@ async fn search(
       return Err(Refusal::invalid(format!("Unknown filter \"{name}\".")));
    }
    let tab = Tab::parse(query.filter.as_deref())?;
+   if Format::parse(params.format.as_deref())? == Format::Raw {
+      // Boxed, so the raw call does not widen the future every compact
+      // search is served from.
+      return Box::pin(raw_search(&state, &params, tab)).await;
+   }
    let tweets = TweetFields::parse(params.tweet_fields.as_deref())?;
    let users = UserFields::parse(
       params.user_fields.as_deref(),
@@ -500,13 +533,7 @@ async fn search(
          Ok(admin_stats::search_result(json_ok(&body), empty))
       },
       Tab::Latest | Tab::Top | Tab::Media => {
-         let built = query.to_query().build();
-         if built.trim().is_empty() {
-            return Err(Refusal::invalid("q is required."));
-         }
-         if built.chars().count() > MAX_QUERY.saturating_mul(2) {
-            return Err(Refusal::invalid("That search is too long."));
-         }
+         let built = post_search_text(query)?;
          let product = tab.product();
          let key = cache_keys::search_timeline(&built, product, after);
          let fetch = {
@@ -537,6 +564,42 @@ async fn search(
          Ok(admin_stats::search_result(json_ok(&body), empty))
       },
    }
+}
+
+/// A `format=raw` search: the page as X sent it, on any tab.
+///
+/// The body is not stored for the next call. It is the largest answer this
+/// API gives, and the page store is capped by entries, not by bytes.
+async fn raw_search(state: &AppState, params: &SearchParams, tab: Tab) -> Reply {
+   let (text, after) = raw_request(params, tab)?;
+   let found = state.api.search_raw(&text, after, tab.product()).await?;
+   Ok(admin_stats::search_result(
+      json_bytes(StatusCode::OK, found.body),
+      found.empty,
+   ))
+}
+
+/// What a `format=raw` search sends X: the text and the cursor, each checked
+/// the way the compact search checks it.
+fn raw_request(params: &SearchParams, tab: Tab) -> Checked<(Cow<'_, str>, Option<&str>)> {
+   // Both select from the compact shape. Ignored, they would answer a client
+   // that asked for two fields with everything X sends.
+   if field_names(params.tweet_fields.as_deref()).is_some()
+      || field_names(params.user_fields.as_deref()).is_some()
+   {
+      return Err(Refusal::invalid(
+         "tweet.fields and user.fields select from the compact format. Leave them out with \
+          format=raw.",
+      ));
+   }
+   let query = &params.search;
+   check_query(query)?;
+   let after = cursor(query.cursor.as_deref())?;
+   let text = match tab {
+      Tab::Users | Tab::Lists => Cow::Borrowed(search_text(query)?),
+      Tab::Latest | Tab::Top | Tab::Media => Cow::Owned(post_search_text(query)?),
+   };
+   Ok((text, after))
 }
 
 async fn user(_: Pass, State(state): State<AppState>, Segment(username): Segment) -> Reply {
@@ -1100,6 +1163,18 @@ fn search_text(params: &SearchQuery) -> Checked<&str> {
    Ok(text)
 }
 
+/// The text a post search runs on: `q` with the filters written into it.
+fn post_search_text(params: &SearchQuery) -> Checked<String> {
+   let built = params.to_query().build();
+   if built.trim().is_empty() {
+      return Err(Refusal::invalid("q is required."));
+   }
+   if built.chars().count() > MAX_QUERY.saturating_mul(2) {
+      return Err(Refusal::invalid("That search is too long."));
+   }
+   Ok(built)
+}
+
 fn unknown_named_filter(params: &SearchQuery) -> Option<String> {
    for raw in [params.filters.as_deref(), params.exclude.as_deref()]
       .into_iter()
@@ -1150,7 +1225,13 @@ fn json_body(status: StatusCode, body: &impl Serialize) -> Response {
    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| {
       br#"{"errors":[{"code":"error","message":"Could not encode the response."}]}"#.to_vec()
    });
-   let mut response = (status, bytes).into_response();
+   json_bytes(status, bytes)
+}
+
+/// [`json_body`] for a body that is JSON already. It is sent as it is, under
+/// the same headers.
+fn json_bytes(status: StatusCode, body: impl IntoResponse) -> Response {
+   let mut response = (status, body).into_response();
    let headers = response.headers_mut();
    headers.insert(
       header::CONTENT_TYPE,
@@ -2481,6 +2562,169 @@ mod tests {
       // The origin is the one the reader came through, scheme included.
       let local = views::json_api::render("http://localhost:8080", true).into_string();
       assert!(local.contains("http://localhost:8080/api/search?q=rust"));
+   }
+
+   /// The query string of a search, read the way a request's is.
+   fn search_params(query: &str) -> SearchParams {
+      let uri: axum::http::Uri = format!("/api/search?{query}").parse().unwrap();
+      let Query(params) = Query::<SearchParams>::try_from_uri(&uri).unwrap();
+      params
+   }
+
+   #[test]
+   fn a_search_is_compact_until_it_asks_for_raw() {
+      for compact in [None, Some(""), Some("compact"), Some(" compact ")] {
+         assert_eq!(
+            Format::parse(compact).unwrap(),
+            Format::Compact,
+            "{compact:?}"
+         );
+      }
+      assert_eq!(Format::parse(Some("raw")).unwrap(), Format::Raw);
+      for unknown in ["RAW", "json", "x", "raw,compact"] {
+         let refusal = Format::parse(Some(unknown)).unwrap_err();
+         assert_eq!(
+            (refusal.status, refusal.code),
+            (StatusCode::BAD_REQUEST, "invalid"),
+            "{unknown}"
+         );
+      }
+
+      // A call as clients make it today names no format, and reads as before.
+      let today = search_params(
+         "q=rust&f=latest&tweet.fields=created_at%2Cauthor&user.fields=all&cursor=abc",
+      );
+      assert!(today.format.is_none());
+      assert_eq!(
+         Format::parse(today.format.as_deref()).unwrap(),
+         Format::Compact
+      );
+      assert_eq!(today.search.query.as_deref(), Some("rust"));
+      assert_eq!(today.tweet_fields.as_deref(), Some("created_at,author"));
+      assert_eq!(today.user_fields.as_deref(), Some("all"));
+      assert_eq!(today.search.cursor.as_deref(), Some("abc"));
+
+      let asked = search_params("q=rust&format=raw");
+      assert_eq!(Format::parse(asked.format.as_deref()).unwrap(), Format::Raw);
+   }
+
+   #[test]
+   fn each_tab_asks_x_for_its_own_product() {
+      for (tab, product) in [
+         (Tab::Latest, "Latest"),
+         (Tab::Top, "Top"),
+         (Tab::Media, "Media"),
+         (Tab::Users, "People"),
+         (Tab::Lists, "Lists"),
+      ] {
+         assert_eq!(tab.product(), product);
+      }
+   }
+
+   #[test]
+   fn a_raw_search_sends_x_what_the_compact_search_would() {
+      // Posts: `q` with the filters written into it.
+      let params = search_params("q=cats&f-images=on&exclude=replies&cursor=next&format=raw");
+      let (text, after) = raw_request(&params, Tab::Latest).unwrap();
+      assert_eq!(text, post_search_text(&params.search).unwrap());
+      assert!(text.contains("cats"), "{text}");
+      assert!(text.contains("filter:images"), "{text}");
+      assert!(text.contains("-filter:replies"), "{text}");
+      assert_eq!(after, Some("next"));
+
+      // People and lists: `q` alone.
+      for tab in [Tab::Users, Tab::Lists] {
+         let params = search_params("q=%20rust%20&f-images=on&format=raw");
+         let (text, after) = raw_request(&params, tab).unwrap();
+         assert_eq!(text, "rust");
+         assert_eq!(after, None);
+      }
+   }
+
+   #[test]
+   fn a_raw_search_is_checked_like_a_compact_one_and_takes_no_field_lists() {
+      for query in [
+         "q=rust&format=raw&tweet.fields=created_at",
+         "q=rust&format=raw&user.fields=all",
+      ] {
+         let refusal = raw_request(&search_params(query), Tab::Latest).unwrap_err();
+         assert_eq!(
+            (refusal.status, refusal.code),
+            (StatusCode::BAD_REQUEST, "invalid"),
+            "{query}"
+         );
+         assert!(refusal.message.contains("format=raw"), "{query}");
+      }
+      // Sent empty, a field list was left out, as it is for a compact search.
+      let empty = search_params("q=rust&format=raw&tweet.fields=&user.fields=");
+      assert!(raw_request(&empty, Tab::Latest).is_ok());
+
+      for (query, tab) in [
+         ("format=raw", Tab::Latest),
+         ("f=users&format=raw", Tab::Users),
+         ("f=lists&format=raw", Tab::Lists),
+         ("q=rust&format=raw&since=yesterday", Tab::Latest),
+         ("q=rust&format=raw&min_faves=ten", Tab::Latest),
+         ("q=rust&format=raw&cursor=a%0Ab", Tab::Latest),
+      ] {
+         let refusal = raw_request(&search_params(query), tab).unwrap_err();
+         assert_eq!(refusal.code, "invalid", "{query}");
+      }
+   }
+
+   #[tokio::test]
+   async fn a_raw_body_is_sent_as_it_arrived() {
+      // Spacing, key order, escapes, and a last newline that writing the
+      // JSON out again would not keep.
+      let sent = "{ \"data\" : {\"b\":1, \"a\":\"caf\\u00e9 \\ud83d\\ude00\"} ,\"errors\":[] }\n";
+      let response = json_bytes(StatusCode::OK, bytes::Bytes::from_static(sent.as_bytes()));
+      assert_eq!(response.status(), StatusCode::OK);
+      // Under the headers every answer of this API has.
+      let headers = response.headers();
+      assert_eq!(
+         headers[header::CONTENT_TYPE],
+         "application/json; charset=utf-8"
+      );
+      assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+      assert_eq!(headers["cdn-cache-control"], "no-store");
+      assert_eq!(headers["cloudflare-cdn-cache-control"], "no-store");
+      let received = response.into_body().collect().await.unwrap().to_bytes();
+      assert_eq!(received, sent.as_bytes());
+   }
+
+   #[test]
+   fn both_descriptions_say_how_to_ask_for_the_raw_answer() {
+      let page = views::json_api::render("https://xitter.cf", false).into_string();
+      assert!(page.contains("<h2>Raw search</h2>"));
+      assert!(page.contains("<code>format=raw</code>"));
+      assert!(page.contains("<code>format=compact</code>"));
+      assert!(page.contains("https://xitter.cf/api/search?q=rust&amp;f=latest&amp;format=raw"));
+      // Where the results and the next cursor are in X's body.
+      assert!(
+         page.contains(
+            "<code>data.search_by_raw_query.search_timeline.timeline.instructions</code>"
+         )
+      );
+      assert!(page.contains("<code>Bottom</code>"));
+      // How a walk ends. X keeps sending cursors, so its own end marker is
+      // named, in both directions it uses for the end.
+      assert!(page.contains("<code>TimelineTerminateTimeline</code>"));
+      assert!(page.contains("<code>TopAndBottom</code>"));
+
+      let spec = super::super::json_openapi::document("https://xitter.cf");
+      let search = &spec["paths"]["/api/search"]["get"];
+      assert!(
+         search["description"]
+            .as_str()
+            .unwrap()
+            .contains("format=raw")
+      );
+      assert!(
+         spec["info"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("format=raw")
+      );
    }
 
    async fn body_of(response: Response) -> serde_json::Value {
