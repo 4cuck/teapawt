@@ -267,10 +267,17 @@ fn render_media_meta_tags(tweet: &Tweet, config: &Config, url_prefix: &str, prox
    let has_gif = gif_source.is_some();
 
    html! {
+       // A post is an article whatever it shows, as it is on Mastodon's pages
+       // and X's own. Messages lays a page out as a post, with its text, only
+       // where the type is `article`: a photo post that said `photo`, which
+       // is not an Open Graph type, kept the plain card (#9).
+       //
+       // A video keeps `video.other` and its `player` card, which play it
+       // inline elsewhere. Messages also wants a `summary` or
+       // `summary_large_image` card, so `article` alone would not make a
+       // video post a post there.
        @if has_video {
            meta property="og:type" content="video.other";
-       } @else if !images.is_empty() {
-           meta property="og:type" content="photo";
        } @else {
            meta property="og:type" content="article";
        }

@@ -869,9 +869,92 @@ fn a_status_page_has_what_messages_asks_of_a_post() {
    assert!(html.contains(r#"property="og:description" content="plain text""#));
    assert!(html.contains(r#"name="twitter:card" content="summary""#));
    assert!(html.contains(r#"type="application/activity+json""#));
-   // Not in the technote. Mastodon's and X's own pages both call a post an
-   // article, and Messages reads the type.
+   // Not in the technote, and Messages asks for it all the same. Mastodon's
+   // and X's own pages both call a post an article, and on iOS 27.2.1 a page
+   // of another type kept the plain card (#9).
    assert!(html.contains(r#"property="og:type" content="article""#));
+}
+
+/// A post with one photo.
+fn photo_post(id: i64) -> Tweet {
+   let mut post = tweet(id, "photos", "photo text");
+   post.photos.push(Photo {
+      url: "https://pbs.twimg.com/media/photo.jpg".to_owned(),
+      width: 2048,
+      height: 1536,
+      ..Photo::default()
+   });
+   post
+}
+
+#[test]
+fn a_photo_post_has_what_messages_asks_of_a_post_too() {
+   let html = status_page(&photo_post(414), Unfurl::default());
+
+   // What a post without a photo has, with the large card in place of the
+   // small one. The photo is the picture, and the text is still the post.
+   assert!(html.contains(r#"property="og:description" content="photo text""#));
+   assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
+   assert!(html.contains(r#"type="application/activity+json""#));
+   assert!(html.contains(r#"property="og:type" content="article""#));
+   assert!(html.contains(r#"property="og:image" content="https://pbs.twimg.com/media/photo.jpg""#));
+   // Messages reads the first type a page gives, so there is only the one.
+   assert_eq!(html.matches(r#"property="og:type""#).count(), 1, "{html}");
+}
+
+#[test]
+fn a_post_is_an_article_whatever_picture_it_shows() {
+   let mut gif_post = tweet(415, "gifs", "animated");
+   gif_post.gifs.push(Gif {
+      url:      "https://video.twimg.com/tweet_video/animation.mp4".to_owned(),
+      thumb:    "https://pbs.twimg.com/tweet_video_thumb/animation.jpg".to_owned(),
+      alt_text: String::new(),
+      width:    400,
+      height:   400,
+   });
+
+   let mut card_post = tweet(416, "links", "a link");
+   card_post.card = Some(Card {
+      kind: CardKind::SummaryLarge,
+      url: "https://example.com/story".to_owned(),
+      title: "A story".to_owned(),
+      image: "https://pbs.twimg.com/card_img/1/story?format=jpg&name=800x419".to_owned(),
+      ..Card::default()
+   });
+
+   // Its own text, and the photo of the post it quotes.
+   let mut quoting = tweet(417, "outer", "look at this");
+   quoting.quote = Some(Box::new(photo_post(418)));
+
+   for post in [photo_post(419), gif_post, card_post, quoting] {
+      for html in [
+         status_page(&post, Unfurl::default()),
+         render_tweet_embed(&post, &test_config(), false, &Prefs::default()).into_string(),
+      ] {
+         let who = &post.user.username;
+         assert!(
+            html.contains(r#"property="og:type" content="article""#),
+            "{who}: {html}"
+         );
+         assert!(
+            html.contains(r#"name="twitter:card" content="summary_large_image""#),
+            "{who}: {html}"
+         );
+         assert_eq!(html.matches(r#"property="og:type""#).count(), 1, "{who}");
+      }
+   }
+}
+
+#[test]
+fn a_video_post_keeps_the_type_and_card_that_play_it() {
+   let mut post = tweet(420, "videos", "a video");
+   post.video = Some(video());
+
+   let html = status_page(&post, Unfurl::default());
+   assert!(html.contains(r#"property="og:type" content="video.other""#));
+   assert!(html.contains(r#"name="twitter:card" content="player""#));
+   assert!(html.contains(r#"property="og:video:type" content="video/mp4""#));
+   assert_eq!(html.matches(r#"property="og:type""#).count(), 1, "{html}");
 }
 
 #[test]
