@@ -431,7 +431,7 @@ pub fn render(origin: &str, open: bool) -> Markup {
                thead { tr { th { "Code" } th { "Status" } th { "When" } } }
                tbody {
                    tr { td { code { "pass_required" } } td { "401" } td { "No paid pass on this request, or an API key that was not accepted: mistyped, revoked, or on a pass that has run out." } }
-                   tr { td { code { "invalid" } } td { "400" } td { "A missing or malformed parameter, an unknown field, or a bad username or id." } }
+                   tr { td { code { "invalid" } } td { "400" } td { "A missing or malformed parameter, an unknown field, a bad username or id, or a query or cursor X would not take. The message says which." } }
                    tr { td { code { "blocked" } } td { "400" } td { "X will not run that search." } }
                    tr { td { code { "not_found" } } td { "404" } td { "No such account or post." } }
                    tr { td { code { "suspended" } } td { "403" } td { "The account is suspended." } }

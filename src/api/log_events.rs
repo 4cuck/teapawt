@@ -34,10 +34,12 @@ pub enum Event {
    SearchRested,
    /// X failed a search on its own side and said so in the answer.
    SearchFailed,
+   /// X refused a search as a bad request: its cursor or its query.
+   SearchRejected,
 }
 
 impl Event {
-   const ALL: [Self; 11] = [
+   const ALL: [Self; 12] = [
       Self::HeaderStall,
       Self::LateHeaders,
       Self::StalledTwice,
@@ -49,6 +51,7 @@ impl Event {
       Self::SearchEmpty,
       Self::SearchRested,
       Self::SearchFailed,
+      Self::SearchRejected,
    ];
 
    const fn label(self) -> &'static str {
@@ -64,6 +67,7 @@ impl Event {
          Self::SearchEmpty => "empty searches",
          Self::SearchRested => "searches rested",
          Self::SearchFailed => "searches X failed",
+         Self::SearchRejected => "searches X rejected",
       }
    }
 }
@@ -130,5 +134,17 @@ mod tests {
          Some("2 header stalls, 1 bare 429s")
       );
       assert_eq!(events.report(), None);
+   }
+
+   #[test]
+   fn a_rejected_search_is_counted_apart_from_a_failed_one() {
+      let events = LogEvents::new();
+      events.note(Event::SearchFailed);
+      events.note(Event::SearchRejected);
+      events.note(Event::SearchRejected);
+      assert_eq!(
+         events.report().as_deref(),
+         Some("1 searches X failed, 2 searches X rejected")
+      );
    }
 }

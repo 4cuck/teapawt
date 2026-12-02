@@ -664,6 +664,54 @@ fn search_timeline_failure<'a>(bytes: &[u8], errors: &'a [ApiError]) -> Option<&
       .then_some(failure.message.as_str())
 }
 
+/// Shown when X does not know the cursor a search was paged with.
+const SEARCH_CURSOR_REFUSED: &str = "X does not know that cursor. It is not one this search \
+                                     returned, or it has expired. Start again from the first page.";
+/// How much of X's own wording about a refused search is passed on.
+const SEARCH_REFUSAL_DETAIL_CHARS: usize = 160;
+
+/// What to tell the caller when X refused a search as a bad request: a cursor
+/// it does not know, or a query it will not run. `None` for a failure that is
+/// X's own or the account's.
+///
+/// X reports these on the same `timeline` field as "Internal server error",
+/// as `InvalidArgument: MalformedCursor: …` and `InvalidArgument: BadRequest:
+/// …`. The answer does not depend on the account. In four days of logs no
+/// such search was answered by another account: nine in ten were refused by
+/// all six tried, 80 ms apart, and the rest stopped before the sixth.
+///
+/// Read as six failed accounts, each one rested six for 45 s. On 2026-12-02
+/// that left no search account three times: after eleven over-long queries
+/// in ten seconds, and twice after a client sent some thirty cursors in half
+/// a minute that no search here had returned. Each time every search, by
+/// anyone, was answered 429 for the next 10 to 16 s.
+///
+/// `InvalidArgument: ProductDisabled: … (LatestTabSrpDenySuspendedUsers)` is
+/// not one of these. That is X refusing a suspended account, and the next
+/// account answers the same search.
+fn search_request_refusal(message: &str) -> Option<String> {
+   let reason = message
+      .strip_prefix("InvalidArgument:")
+      .unwrap_or(message)
+      .trim_start();
+   if reason.starts_with("MalformedCursor") {
+      return Some(SEARCH_CURSOR_REFUSED.to_owned());
+   }
+   let detail = reason
+      .strip_prefix("BadRequest")?
+      .trim_start_matches(':')
+      .trim()
+      .chars()
+      .filter(|ch| !ch.is_control())
+      .take(SEARCH_REFUSAL_DETAIL_CHARS)
+      .collect::<String>();
+   Some(if detail.is_empty() {
+      "X refused that search as a bad request.".to_owned()
+   } else {
+      format!("X refused that search: {detail}")
+   })
+}
+
 /// The errors that fail a request. X returns the page plus an error for
 /// each field it could not fill, such as a list banner it cannot decode or
 /// one post's long-form text. Such an error names the field in `path`, so
@@ -2637,6 +2685,19 @@ impl ApiClient {
       if endpoint.ends_with("/SearchTimeline")
          && let Some(message) = search_timeline_failure(&bytes, &resp.errors)
       {
+         // X refused the search itself, and would from any account. The
+         // account is not rested and no other is tried: the caller is told
+         // what X would not take, once, instead of "try again".
+         if let Some(reason) = search_request_refusal(message) {
+            log_events::note(Event::SearchRejected);
+            tracing::debug!(
+               session_id = session.id,
+               query = search_query_of(variables),
+               error = message,
+               "X refused this search as a bad request"
+            );
+            return Err(Error::InvalidUrl(reason));
+         }
          tracing::info!(
             session_id = session.id,
             session_user = %session.username,
@@ -3661,6 +3722,69 @@ mod tests {
          ApiClient::map_api_errors(&serious_deny),
          Err(Error::SearchDenylisted)
       ));
+   }
+
+   #[test]
+   fn a_search_x_refused_as_a_bad_request_is_not_an_account_failing() {
+      // X reports it on the field its backend failures use, so it reaches
+      // that check first.
+      let refused = br#"{"data":{"search_by_raw_query":{"search_timeline":{}}},"errors":[{"message":"InvalidArgument: MalformedCursor: Unknown request cursor: not-a-cursor-from-this-search","path":["search_by_raw_query","search_timeline","timeline"]}]}"#;
+      let envelope: GqlResponse<SearchTimelineData> = serde_json::from_slice(refused).unwrap();
+      let reported = search_timeline_failure(refused, &envelope.errors).unwrap();
+      assert_eq!(
+         search_request_refusal(reported).as_deref(),
+         Some(SEARCH_CURSOR_REFUSED)
+      );
+
+      // X's wording, as it was logged.
+      for (message, told) in [
+         (
+            "InvalidArgument: BadRequest: Raw query length 622 exceeds max allowed 512",
+            "X refused that search: Raw query length 622 exceeds max allowed 512",
+         ),
+         (
+            "InvalidArgument: BadRequest: empty raw query",
+            "X refused that search: empty raw query",
+         ),
+         (
+            "BadRequest: SearchQueryParsingException(ERROR_NONCLOSE_FORM)",
+            "X refused that search: SearchQueryParsingException(ERROR_NONCLOSE_FORM)",
+         ),
+         (
+            "InvalidArgument: BadRequest",
+            "X refused that search as a bad request.",
+         ),
+      ] {
+         assert_eq!(
+            search_request_refusal(message).as_deref(),
+            Some(told),
+            "{message}"
+         );
+      }
+
+      // The account's, or X's own. These still rest the account and go to
+      // another one.
+      for message in [
+         "InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline \
+          (LatestTabSrpDenySuspendedUsers)",
+         "Internal server error",
+         "DeadlineExceeded: Unspecified",
+      ] {
+         assert_eq!(search_request_refusal(message), None, "{message}");
+      }
+
+      // X's wording can carry the caller's own text, so it is cut to length
+      // and loses its control characters.
+      let wordy = format!(
+         "InvalidArgument: BadRequest: un\u{7}closed {}",
+         "(".repeat(400)
+      );
+      let told = search_request_refusal(&wordy).unwrap();
+      assert!(told.starts_with("X refused that search: unclosed (("));
+      assert_eq!(
+         told.chars().count(),
+         "X refused that search: ".len() + SEARCH_REFUSAL_DETAIL_CHARS
+      );
    }
 
    #[test]
