@@ -1273,6 +1273,54 @@ impl Drop for InflightGuard {
    }
 }
 
+/// Where the live iOS-search toggle is persisted, so a restart keeps whatever
+/// the operator last set from the admin panel.
+const IOS_SEARCH_FLAG_FILE: &str = "ios-search-transport.flag";
+
+/// The saved iOS-search setting, read once at startup. Missing or unreadable
+/// means off, the safe default that keeps the current web transport.
+fn ios_search_persisted() -> bool {
+   std::fs::read_to_string(IOS_SEARCH_FLAG_FILE)
+      .map(|body| body.trim() == "on")
+      .unwrap_or(false)
+}
+
+/// SplitMix64, for turning a seed into device-looking identifiers without a
+/// dependency.
+const fn splitmix(mut state: u64) -> u64 {
+   state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+   let mut result = state;
+   result = (result ^ (result >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+   result = (result ^ (result >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+   result ^ (result >> 31)
+}
+
+/// A UUID-shaped identifier that stays the same for one account across
+/// restarts, so the iOS transport presents a steady device id and client UUID
+/// the way a real install would. `salt` separates the two ids.
+fn device_uuid(session_id: i64, salt: u64) -> String {
+   let a = splitmix(session_id as u64 ^ salt);
+   let b = splitmix(a);
+   format!(
+      "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+      (a >> 32) as u32,
+      (a >> 16) as u16,
+      a as u16,
+      (b >> 48) as u16,
+      b & 0xffff_ffff_ffff
+   )
+}
+
+/// A fresh 128-bit B3 (Zipkin) trace id, random per request as the app sends.
+fn b3_trace_id() -> String {
+   let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |dur| dur.as_nanos());
+   let a = splitmix(now as u64);
+   let b = splitmix(a ^ (now >> 64) as u64);
+   format!("{a:016x}{b:016x}")
+}
+
 /// Twitter/X API client.
 #[derive(Clone)]
 pub struct ApiClient {
@@ -1285,6 +1333,11 @@ pub struct ApiClient {
    /// Retweeter lists per caller, on whatever `clientBudget` says.
    list_budget:                    ClientBudget,
    pub(crate) tid_enabled:         bool,
+   /// Experimental: route cookie `SearchTimeline` through the Twitter-for-iPhone
+   /// transport (api.twitter.com + Safari-on-iOS fingerprint + `X-Twitter-*`
+   /// headers, no TID, no cf_clearance). Toggled live from the admin panel and
+   /// persisted so a restart keeps the operator's choice.
+   ios_search:                     Arc<std::sync::atomic::AtomicBool>,
    denylist:                       super::search_denylist::SearchDenylist,
    latency:                        Arc<Latency>,
    hedges:                         Arc<Semaphore>,
@@ -1389,6 +1442,7 @@ impl ApiClient {
          budget: ClientBudget::new(config.config.client_budget),
          list_budget: ClientBudget::with_tiers(true, &budget::LIST_PAGE_TIERS),
          tid_enabled: !config.config.disable_tid,
+         ios_search: Arc::new(std::sync::atomic::AtomicBool::new(ios_search_persisted())),
          denylist: super::search_denylist::SearchDenylist::load(denylist_path),
          latency: Arc::new(Latency::default()),
          hedges: Arc::new(Semaphore::new(MAX_HEDGES)),
@@ -1760,11 +1814,44 @@ impl ApiClient {
 
    pub(crate) fn egress_for_id(&self, session_id: i64) -> Egress {
       Egress {
-         session: session_id,
-         proxy:   self
+         session:  session_id,
+         proxy:    self
             .proxies
             .as_ref()
             .map(|pool| pool.for_session(session_id)),
+         identity: None,
+      }
+   }
+
+   /// The session's pinned proxy, but presenting the Safari-on-iOS browser
+   /// instead of its own desktop one. Used by the experimental iOS search
+   /// transport so the TLS fingerprint matches the `Twitter-iPhone` headers.
+   pub(crate) fn egress_ios_for(&self, session_id: i64) -> Egress {
+      Egress {
+         session:  session_id,
+         proxy:    self
+            .proxies
+            .as_ref()
+            .map(|pool| pool.for_session(session_id)),
+         identity: Some(super::browser::ios_app_identity()),
+      }
+   }
+
+   /// Whether cookie `SearchTimeline` goes out over the experimental
+   /// Twitter-for-iPhone transport.
+   #[must_use]
+   pub fn ios_search_enabled(&self) -> bool {
+      self.ios_search.load(std::sync::atomic::Ordering::Relaxed)
+   }
+
+   /// Flip the iOS-search transport live and persist the choice for restarts.
+   pub fn set_ios_search(&self, on: bool) {
+      self
+         .ios_search
+         .store(on, std::sync::atomic::Ordering::Relaxed);
+      let body = if on { "on" } else { "off" };
+      if let Err(err) = std::fs::write(IOS_SEARCH_FLAG_FILE, body) {
+         tracing::warn!("iOS search transport flag not persisted: {err}");
       }
    }
 
@@ -2463,12 +2550,18 @@ impl ApiClient {
    where
       T: DeserializeOwned,
    {
+      // The Twitter-for-iPhone transport hits api.twitter.com, which sits
+      // behind neither x.com's Cloudflare bot gate nor its transaction-id
+      // check, so it mints no cf_clearance and sends no TID. When on, every
+      // cookie GraphQL call the pool makes — search, lists, profiles, posts —
+      // goes out as the iOS app, so one account never mixes two fingerprints.
+      let ios = session.kind == SessionKind::Cookie && self.ios_search_enabled();
       // Search rides a cf_clearance cookie. Mint one for this session first
       // (no-op once it has a fresh one, or once the breaker has tripped).
-      if endpoint.ends_with("/SearchTimeline") {
+      if endpoint.ends_with("/SearchTimeline") && !ios {
          self.ensure_search_clearance(session).await;
       }
-      let sent_tid = self.tid_enabled && session.kind == SessionKind::Cookie;
+      let sent_tid = self.tid_enabled && session.kind == SessionKind::Cookie && !ios;
       let wire = self.wire_operation(session, endpoint, features);
       let path = format!("/i/api/graphql/{}", wire.path.as_str());
       // POST endpoints carry the method in the TID signature; key the refusal
@@ -2477,8 +2570,18 @@ impl ApiClient {
       let use_post = sends_post(session.kind, endpoint);
       let method = if use_post { "POST" } else { "GET" };
       let refused = sent_tid && self.tid.is_refused(method, &path).await;
+      // The iOS transport never sends a transaction id, so it also never asks
+      // the TID client for a bearer that requires one.
       let mut result = self
-         .graphql_attempt(session, endpoint, &wire, variables, field_toggles, !refused)
+         .graphql_attempt(
+            session,
+            endpoint,
+            &wire,
+            variables,
+            field_toggles,
+            !refused && !ios,
+            ios,
+         )
          .await;
 
       if sent_tid && matches!(result, Err(Error::TransientUpstream)) {
@@ -2486,7 +2589,7 @@ impl ApiClient {
             self.tid.clear_refused(method, &path).await;
          }
          result = self
-            .graphql_attempt(session, endpoint, &wire, variables, field_toggles, refused)
+            .graphql_attempt(session, endpoint, &wire, variables, field_toggles, refused, ios)
             .await;
          // A search without the transaction id comes back as a parsed page with
          // no posts, which is a success here, for the same query that returns
@@ -2554,15 +2657,20 @@ impl ApiClient {
       variables: &str,
       field_toggles: Option<&str>,
       with_tid: bool,
+      ios: bool,
    ) -> Result<(T, bytes::Bytes)>
    where
       T: DeserializeOwned,
    {
       let path = wire.path.as_str();
       let features = wire.features.as_str();
-      let base_url = match session.kind {
-         SessionKind::OAuth => endpoints::API_URL,
-         SessionKind::Cookie => endpoints::GRAPHQL_URL,
+      let base_url = if ios {
+         endpoints::IOS_GRAPHQL_URL
+      } else {
+         match session.kind {
+            SessionKind::OAuth => endpoints::API_URL,
+            SessionKind::Cookie => endpoints::GRAPHQL_URL,
+         }
       };
 
       // X answers these to a cookie session as a POST and not as a GET.
@@ -2596,13 +2704,21 @@ impl ApiClient {
             features,
             field_toggles,
             with_tid,
+            ios,
          )
          .await?;
 
+      // The iOS transport presents Safari-on-iOS; everything else keeps the
+      // session's own desktop browser.
+      let egress = if ios {
+         self.egress_ios_for(session.id)
+      } else {
+         self.egress_for(session)
+      };
       let response = if use_post {
          match self
             .client
-            .post_on(&url, &headers, body, Some(&self.egress_for(session)))
+            .post_on(&url, &headers, body, Some(&egress))
             .await
          {
             Ok(response) => response,
@@ -2617,7 +2733,7 @@ impl ApiClient {
             .get_on_with_deadline(
                &url,
                &headers,
-               Some(&self.egress_for(session)),
+               Some(&egress),
                Some(self.latency.header_deadline(endpoint)),
             )
             .await
@@ -3240,6 +3356,7 @@ impl ApiClient {
       features: &str,
       field_toggles: Option<&str>,
       with_tid: bool,
+      ios: bool,
    ) -> Result<header::HeaderMap> {
       let mut headers = header::HeaderMap::new();
 
@@ -3277,41 +3394,84 @@ impl ApiClient {
                header::HeaderValue::from_str(bearer)
                   .map_err(|_| Error::Internal("invalid bearer token value".into()))?,
             );
-            headers.insert(
-               "x-twitter-auth-type",
-               header::HeaderValue::from_static("OAuth2Session"),
-            );
             let ct0 = self
                .sessions
                .ct0(session.id)
                .unwrap_or_else(|| session.ct0.clone());
             install_csrf(&mut headers, &session.auth_token, &ct0)?;
-            // A same-origin GraphQL GET does not send Origin; POST requests do.
-            if method == "POST" {
-               headers.insert(
-                  header::ORIGIN,
-                  header::HeaderValue::from_static("https://x.com"),
-               );
-            }
             headers.insert(
                header::CONTENT_TYPE,
                header::HeaderValue::from_static("application/json"),
             );
-            // Client hints, fetch metadata and the user agent come from the
-            // session's browser profile; setting them here would contradict it.
 
-            if let Some(tid) = tid
-               && let Ok(val) = tid.parse()
-            {
-               headers.insert("x-client-transaction-id", val);
-            }
-            if let Some(referer) = endpoints::search_referer(endpoint, variables)
-               .or_else(|| endpoints::explore_referer(endpoint, variables))
-               .or_else(|| endpoints::trend_referer(endpoint, variables))
-               .or_else(|| endpoints::game_referer(endpoint, variables))
-               && let Ok(val) = header::HeaderValue::from_str(&referer)
-            {
-               headers.insert(header::REFERER, val);
+            if ios {
+               // Present as the Twitter-for-iPhone 12.49 app. The native app
+               // signs OAuth1 and sends no ct0; teapot keeps the cookie
+               // bearer + csrf (its only credential) but matches every other
+               // header the IPA sends, over a Safari-on-iOS TLS fingerprint.
+               // No OAuth2Session type, no Origin, no referer, no TID: the app
+               // sends none of those, and api.twitter.com requires none.
+               let ua = super::browser::ios_app_user_agent(
+                  endpoints::IOS_APP_VERSION,
+                  endpoints::IOS_DEVICE_MODEL,
+               );
+               if let Ok(val) = header::HeaderValue::from_str(&ua) {
+                  headers.insert(header::USER_AGENT, val);
+               }
+               headers.insert(
+                  "x-twitter-client",
+                  header::HeaderValue::from_static(endpoints::IOS_CLIENT_NAME),
+               );
+               headers.insert(
+                  "x-twitter-client-version",
+                  header::HeaderValue::from_static(endpoints::IOS_APP_VERSION),
+               );
+               headers.insert(
+                  "x-twitter-api-version",
+                  header::HeaderValue::from_static(endpoints::IOS_API_VERSION),
+               );
+               // A device id and client UUID are stable per account, the way a
+               // real install's are; the B3 trace id is fresh per request.
+               if let Ok(val) =
+                  header::HeaderValue::from_str(&device_uuid(session.id, 0x1105).to_uppercase())
+               {
+                  headers.insert("x-twitter-client-deviceid", val);
+               }
+               if let Ok(val) = header::HeaderValue::from_str(&device_uuid(session.id, 0xC11D)) {
+                  headers.insert("x-client-uuid", val);
+               }
+               if let Ok(val) = header::HeaderValue::from_str(&b3_trace_id()) {
+                  headers.insert("x-b3-traceid", val);
+               }
+            } else {
+               headers.insert(
+                  "x-twitter-auth-type",
+                  header::HeaderValue::from_static("OAuth2Session"),
+               );
+               // A same-origin GraphQL GET does not send Origin; POST does.
+               if method == "POST" {
+                  headers.insert(
+                     header::ORIGIN,
+                     header::HeaderValue::from_static("https://x.com"),
+                  );
+               }
+               // Client hints, fetch metadata and the user agent come from the
+               // session's browser profile; setting them here would contradict
+               // it.
+
+               if let Some(tid) = tid
+                  && let Ok(val) = tid.parse()
+               {
+                  headers.insert("x-client-transaction-id", val);
+               }
+               if let Some(referer) = endpoints::search_referer(endpoint, variables)
+                  .or_else(|| endpoints::explore_referer(endpoint, variables))
+                  .or_else(|| endpoints::trend_referer(endpoint, variables))
+                  .or_else(|| endpoints::game_referer(endpoint, variables))
+                  && let Ok(val) = header::HeaderValue::from_str(&referer)
+               {
+                  headers.insert(header::REFERER, val);
+               }
             }
          },
       }

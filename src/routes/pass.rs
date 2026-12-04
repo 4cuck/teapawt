@@ -82,6 +82,7 @@ pub fn router() -> Router<AppState> {
       .route("/search-pass/renewal", guarded(stop_renewal))
       .route("/search-pass/grant", guarded(grant))
       .route("/search-pass/gate", guarded(set_search_gate))
+      .route("/search-pass/ios-transport", guarded(set_ios_transport))
       .route("/search-pass/pool-move", guarded(move_search_pool))
       .route("/search-pass/nowpayments/ipn", post(nowpayments_ipn))
       .route("/search-pass/lzt/callback", post(lzt_callback))
@@ -244,6 +245,13 @@ fn note(key: &str) -> Option<Notice> {
       },
       "pool-move-empty" => (Info, "No active accounts were available in that pool to move."),
       "pool-move-bad" => (Bad, "Enter a whole number of at least 1 account to move."),
+      "ios-on" => {
+         (
+            Good,
+            "Search transport switched to the Twitter-for-iPhone path (api.twitter.com).",
+         )
+      },
+      "ios-off" => (Good, "Search transport switched back to the web path (x.com)."),
       _ => return None,
    };
    Some(Notice { tone, text })
@@ -386,6 +394,7 @@ fn account_page(
       search_gate: &search_gate,
       public_search_count,
       pass_search_count,
+      ios_search: state.api.ios_search_enabled(),
    });
    let content = view::render_account(&view::AccountPage {
       username: &account.username,
@@ -971,6 +980,36 @@ async fn set_search_gate(
          see_note("unavailable")
       },
    }
+}
+
+#[derive(Deserialize)]
+struct IosTransportForm {
+   #[serde(default)]
+   mode: String,
+}
+
+/// Toggles the experimental Twitter-for-iPhone search transport live. Only the
+/// admin account's session may use it.
+async fn set_ios_transport(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Form(form): Form<IosTransportForm>,
+) -> Response {
+   let Some(account_id) = state.passes.signed_in(&jar) else {
+      return see("/search-pass/login");
+   };
+   match state.passes.account(account_id).await {
+      Ok(Some(account)) if account.is_admin() => {},
+      Ok(Some(_)) => return private(StatusCode::NOT_FOUND.into_response()),
+      Ok(None) => return see("/search-pass/login"),
+      Err(err) => {
+         tracing::warn!("search pass account not read: {err}");
+         return see_note("unavailable");
+      },
+   }
+   let on = form.mode.trim().eq_ignore_ascii_case("on");
+   state.api.set_ios_search(on);
+   see_note(if on { "ios-on" } else { "ios-off" })
 }
 
 #[derive(Deserialize)]

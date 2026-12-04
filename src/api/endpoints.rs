@@ -98,6 +98,21 @@ pub const STRATO_TRANSLATE: &str = "strato/translateTweet";
 // Base URLs
 pub const GRAPHQL_URL: &str = "https://x.com/i/api/graphql";
 pub const API_URL: &str = "https://api.x.com/graphql";
+
+/// Experimental Twitter-for-iPhone search transport. The native app signs
+/// `api.twitter.com/graphql` with OAuth1; teapot has only cookies, so this
+/// path keeps the cookie bearer + `ct0` but mimics the 12.49 IPA everywhere
+/// else: the host, HTTP/2 (api.twitter.com advertises no h3), the
+/// `X-Twitter-*` client headers, and a Safari-on-iOS TLS fingerprint.
+pub const IOS_GRAPHQL_URL: &str = "https://api.twitter.com/graphql";
+/// `X-Twitter-Client` and the User-Agent app token, from the IPA.
+pub const IOS_CLIENT_NAME: &str = "Twitter-iPhone";
+/// `CFBundleShortVersionString` of the decrypted 12.49 IPA.
+pub const IOS_APP_VERSION: &str = "12.49";
+/// `X-Twitter-API-Version`, the `apiVersion5` constant in the IPA.
+pub const IOS_API_VERSION: &str = "5";
+/// Device the User-Agent reports. A current model the 12.49 build runs on.
+pub const IOS_DEVICE_MODEL: &str = "iPhone16,2";
 pub const STRATO_URL: &str = "https://x.com/i/api/1.1/strato/column/None";
 /// A cookie session's own account settings. The body is a form.
 pub const ACCOUNT_SETTINGS_URL: &str = "https://api.x.com/1.1/account/settings.json";

@@ -208,6 +208,39 @@ pub fn identity_for(session_id: i64) -> Identity {
    Identity { engine, os }
 }
 
+/// The experimental Twitter-for-iPhone search identity: Safari's iOS TLS and
+/// HTTP/2 fingerprint, the closest koon-core can emit to the native app's
+/// CFNetwork stack (both ride Apple's BoringSSL). Used only for the iOS search
+/// transport, never drawn from a session id.
+#[must_use]
+pub fn ios_app_identity() -> Identity {
+   Identity {
+      engine: Engine::Safari,
+      os:     Os::Ios,
+   }
+}
+
+/// The Twitter-for-iPhone `User-Agent`, e.g.
+/// `Twitter-iPhone/12.49 iOS/18.7 (Apple;iPhone16,2;;;;;;;;)`.
+///
+/// The iOS version is read back from the Safari-on-iOS profile that carries
+/// the TLS fingerprint, so the User-Agent and the handshake name the same iOS
+/// release instead of contradicting each other.
+#[must_use]
+pub fn ios_app_user_agent(app_version: &str, model: &str) -> String {
+   let os_version = ios_app_identity()
+      .profile()
+      .headers
+      .iter()
+      .find(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+      .and_then(|(_, ua)| ua.split("CPU iPhone OS ").nth(1))
+      .and_then(|rest| rest.split(' ').next())
+      .map(|raw| raw.replace('_', "."))
+      .unwrap_or_else(|| "18.7".to_owned());
+   let client = super::endpoints::IOS_CLIENT_NAME;
+   format!("{client}/{app_version} iOS/{os_version} (Apple;{model};;;;;;;;)")
+}
+
 /// `navigator.platform` for an OS, as a real browser reports it. The JSD
 /// payload carries this string, so it must match the session's headers.
 #[must_use]
