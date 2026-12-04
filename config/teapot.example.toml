@@ -124,13 +124,26 @@ merchantId = 0
 secretKey = ""
 currency = "usd"
 
-# Checkbox shown before a search is sent upstream. Set search = true and both
-# keys to enable it. Create a Managed widget so the visitor has to press it.
-# A pass lasts 5 minutes. Anti-DDoS uses these keys even when search is false.
+# Checkbox shown before a search is sent upstream when [searchGate] mode is
+# "turnstile" (or omitted with search = true). Create a Managed widget so the
+# visitor has to press it. A pass lasts 5 minutes. Anti-DDoS uses these keys
+# even when search is false.
 [turnstile]
 search = false
 siteKey = ""
 secretKey = ""
+
+# Search gate: controls who may run searches (/search, /hashtag/*, /*/search,
+# quote search, search RSS, and agent search).
+# Modes:
+#   "pass_only" — only active search-pass holders may search (free users blocked)
+#   "turnstile" — free visitors solve a 5-minute Cloudflare Turnstile checkbox
+#   "off"       — search is open to everyone
+# When omitted, falls back to [turnstile] search. Can be changed live without a
+# restart in the admin panel (/admin/stats and /search-pass); saved changes are
+# stored in Postgres over this section until reset.
+[searchGate]
+mode = "pass_only"
 
 # Paid search pass at /search-pass: skips the checkbox for signed-in browsers and
 # whitelisted IP addresses. Paid through the [donations] providers and stored in
@@ -150,15 +163,31 @@ mailAccounts = ""
 #
 # automatic is the one that matters: the API client reports each minute how
 # many profile pages had to leave UserTweets because every account with quota
-# was busy or spent. At or above floodPercent in a single minute — or at or
-# above sustainedPercent for sustainedMinutes in a row (`0` disables the
-# sustained trigger) — the gate switches itself on for everyone and stays up
-# floodHoldMinutes past the last flooded minute. It switches itself off again
-# when the share falls back.
+# was busy or spent. At or above floodPercent over the last floodWindowMinutes
+# — or at or above sustainedPercent for sustainedMinutes in a row (`0`
+# disables the sustained trigger) — the gate switches itself on for everyone
+# and stays up floodHoldMinutes past the last flooded report. It switches
+# itself off again when the share falls back.
+#
+# floodWindowMinutes is 15 because that is X's rate-limit window. A pool that
+# is being spent gets its calls back on that beat, and in the minute before it
+# does every account is spent: that one minute reads 99% with no flood at all,
+# every quarter of an hour. Over the whole window the share is the gap between
+# demand and pool, which is what floodPercent is a threshold on. The pages of
+# each minute are weighed, so a flood that multiplies them fills the window in
+# a few minutes. `1` judges every minute on its own. Nothing is called a flood
+# in the first floodWindowMinutes after a start.
+#
+# This section is where the gate starts. Every setting in it, `enabled`
+# included, is changed while the site runs on /admin/stats/antiddos, where a
+# check that is up can also be lifted: none of it takes a restart. What is
+# saved there is kept in Postgres and is in force over this section at every
+# start after, until "Use the configuration file" is pressed on that page.
 [antiDdos]
 enabled = true
 automatic = true
 floodPercent = 50
+floodWindowMinutes = 15
 sustainedPercent = 3
 sustainedMinutes = 5
 floodHoldMinutes = 15
@@ -167,6 +196,21 @@ blockedAsns = [ ]
 watchedCountries = [ ]
 surgePerMinute = 300
 passMinutes = 60
+
+# Buys X accounts when the search pools run low, from a seller that speaks the
+# "Twitter Seller API v1" (wallet, stock, idempotent orders). Leave both empty
+# to keep it off. With both set, the buyer starts switched on: it watches the
+# search budget ceiling and orders accounts when it stays under the threshold.
+# The threshold, the refill target, the price cap, the daily budget and the
+# pool split are set on /admin/stats/autobuy and stored in Postgres.
+#
+# The same key and address also drive the X Login tool on that page, which
+# signs username:password:2fa_secret lines into auth_token/ct0 in bulk.
+#
+# apiKey spends the seller wallet. Keep it in the gitignored config only.
+[autobuy]
+apiKey  = "" # tsa_live_...
+baseUrl = "" # the seller's address without a path, e.g. "http://203.0.113.7:5000"
 
 # Shown on /contact. Anything left empty is left off the page.
 [contact]

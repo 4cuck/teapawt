@@ -12,10 +12,14 @@ use time::{
 };
 
 mod account;
+mod antiddos;
+mod autobuy;
 mod fingerprints;
 mod investigation;
 mod out;
 pub(crate) use account::account;
+pub(crate) use antiddos::antiddos;
+pub(crate) use autobuy::autobuy;
 pub(crate) use fingerprints::fingerprints;
 pub(crate) use investigation::restrictions;
 pub(crate) use out::out_accounts;
@@ -28,8 +32,12 @@ use crate::{
          PoolCensus,
       },
    },
-   pressure::Cause,
+   pressure::{
+      Cause,
+      Status as PressureStatus,
+   },
    routes::anti_ddos::GateStatus,
+   search_gate::SearchGateStatus,
 };
 
 #[derive(Serialize)]
@@ -39,6 +47,7 @@ pub(crate) struct Dashboard {
    pub capacity:        Option<f64>,
    pub census:          PoolCensus,
    pub gate:            GateStatus,
+   pub search_gate:     SearchGateStatus,
    pub clearance:       ClearanceStatus,
    pub dropped_events:  u64,
    pub buckets:         Vec<Bucket>,
@@ -72,6 +81,8 @@ pub(crate) struct Bucket {
    pub incoming:     i64,
    pub success:      i64,
    pub empty:        i64,
+   /// Callers turned away with 401, 402 or 403: a search feed or an API call
+   /// without a pass, or an account X keeps closed. Not a fault.
    pub rejected:     i64,
    pub rate_limited: i64,
    pub failed:       i64,
@@ -132,10 +143,10 @@ impl Health {
 
    const fn detail(self) -> &'static str {
       match self {
-         Self::Unknown => "No origin search/quote traffic was recorded in this window.",
-         Self::Healthy => "Under 1% of origin responses were service faults.",
-         Self::Degraded => "Between 1% and 5% of origin responses were service faults.",
-         Self::Failing => "More than 5% of origin responses were service faults.",
+         Self::Unknown => "No admitted search or quote request was recorded in this window.",
+         Self::Healthy => "Under 1% of admitted requests were rate limited or failed.",
+         Self::Degraded => "Between 1% and 5% of admitted requests were rate limited or failed.",
+         Self::Failing => "More than 5% of admitted requests were rate limited or failed.",
       }
    }
 }
@@ -161,8 +172,16 @@ impl TrafficSummary {
       self.successful + self.empty
    }
 
+   /// What went wrong for a request that was let in: it was rate limited, or
+   /// it failed upstream.
+   ///
+   /// A caller turned away is not counted, as a fault or among the requests
+   /// faults are a share of. A search feed asked for without a pass answers
+   /// 402, and a scraper asks for thousands: scored as faults they read as
+   /// 13% of a quarter hour in which X failed nothing, and hid the minutes in
+   /// which it did. They are counted on their own, as challenges are.
    const fn bad(&self) -> i128 {
-      self.rejected + self.rate_limited + self.failed
+      self.rate_limited + self.failed
    }
 
    fn error_rate(&self) -> Option<f64> {
@@ -231,7 +250,8 @@ struct Sample {
 impl Sample {
    fn of(bucket: &Bucket) -> Self {
       let answered = (bucket.success + bucket.empty) as f64;
-      let bad = (bucket.rejected + bucket.rate_limited + bucket.failed) as f64;
+      // The faults of `TrafficSummary::bad`: a caller turned away is not one.
+      let bad = (bucket.rate_limited + bucket.failed) as f64;
       let total = answered + bad;
       Self {
          minute: bucket.minute,
@@ -299,7 +319,8 @@ impl HourAccumulator {
 
    fn finish(self) -> Sample {
       let denom = (self.count.max(1)) as f64;
-      let bad = self.rejected + self.rate_limited + self.failed;
+      // The faults of `TrafficSummary::bad`: a caller turned away is not one.
+      let bad = self.rate_limited + self.failed;
       let total = self.answered + bad;
       Sample {
          minute:       self.hour_unix,
@@ -406,6 +427,8 @@ pub(crate) fn frame(
 ) -> Markup {
    let mode = theme_mode(theme);
    let nav_overview = active == "dashboard" || active == "overview";
+   let nav_autobuy = active == "autobuy";
+   let nav_antiddos = active == "antiddos";
    let nav_out = active == "out";
    let nav_restrictions = active == "restrictions" || active == "account";
    let nav_fingerprints = active == "fingerprints";
@@ -417,8 +440,8 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=10";
-            script src="/js/admin-stats.js?v=11" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=14";
+            script src="/js/admin-stats.js?v=17" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=2" defer="" {}
@@ -432,6 +455,8 @@ pub(crate) fn frame(
                      span { "operations" }
                   }
                   a href="/admin/stats" aria-current=[nav_overview.then_some("page")] { "Overview & pools" }
+                  a href="/admin/stats/autobuy" aria-current=[nav_autobuy.then_some("page")] { "Account auto-buy" }
+                  a href="/admin/stats/antiddos" aria-current=[nav_antiddos.then_some("page")] { "Anti-DDoS" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
                   a href="/admin/stats/restrictions" aria-current=[nav_restrictions.then_some("page")] { "Restrictions" }
                   a href="/admin/stats/fingerprints" aria-current=[nav_fingerprints.then_some("page")] { "Fingerprints" }
@@ -600,11 +625,15 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
                   strong { "Origin search health: " (health.label()) }
                   span class="admin-verdict-rate" { (error_rate) " fault share" }
                }
-               p class="admin-verdict-detail" { (health.detail()) }
+               p class="admin-verdict-detail" {
+                  (health.detail())
+                  " Callers turned away or challenged are not counted."
+               }
                dl class="admin-verdict-facts" {
                   div { dt { "Incoming" } dd { (summary.incoming) } }
                   div { dt { "Answered" } dd { (summary.answered()) } }
                   div { dt { "Faults" } dd { (summary.bad()) } }
+                  div { dt { "Denied" } dd { (summary.rejected) } }
                   div { dt { "Challenged" } dd { (summary.challenged) } }
                   div {
                      dt { "Mean latency" }
@@ -623,6 +652,7 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
 
             @if let Some(dashboard) = data {
                (gate_card(&dashboard.gate, now_unix))
+               (search_gate_card(&dashboard.search_gate, dashboard.census.search, dashboard.census.search_pass))
                (clearance_card(&dashboard.clearance))
             }
          }
@@ -675,9 +705,9 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
                   p { "Separated per HTTP/pool failure class so small 429 bursts remain visible." }
                }
             }
-            @if summary.bad() == 0 && summary.other == 0 {
+            @if summary.bad() == 0 && summary.rejected == 0 && summary.other == 0 {
                p class="admin-zero-faults" {
-                  "0 origin faults, rate-limits, or unclassified errors recorded in this window."
+                  "0 origin faults, rate-limits, denials, or unclassified errors recorded in this window."
                }
             } @else {
                div id="stats-breakdown" class="admin-panel-grid admin-panel-grid--compact" {
@@ -776,14 +806,52 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
    }
 }
 
+/// The reading the flood trigger is held against: the share over the
+/// window, not the last minute's, which can be the pool's dry minute.
+fn flood_reading_label(pressure: &PressureStatus) -> String {
+   if pressure.window_reports == 0 {
+      "No report yet".to_owned()
+   } else if pressure.window_ready {
+      format!(
+         "{}% over {}m",
+         pressure.window_share, pressure.window_reports
+      )
+   } else {
+      format!(
+         "{}% over {}/{}m, not judged yet",
+         pressure.window_share, pressure.window_reports, pressure.window_minutes
+      )
+   }
+}
+
+/// How far the sustained trigger's streak has run, or that it is off.
+fn sustained_label(pressure: &PressureStatus) -> String {
+   if pressure.sustained_percent == 0 {
+      "Off".to_owned()
+   } else {
+      format!(
+         "{}/{}m @ ≥{}%",
+         pressure.streak_minutes, pressure.sustained_minutes, pressure.sustained_percent
+      )
+   }
+}
+
 fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
    let pressure = &gate.pressure;
-   let (tone, badge_tone, state_label, summary_line) = if !gate.armed {
+   let (tone, badge_tone, state_label, summary_line) = if !gate.enabled {
+      (
+         "idle",
+         "neutral",
+         "Off",
+         "Anti-DDoS is switched off: no visitor is asked to solve a check. The fallback share is \
+          still measured.",
+      )
+   } else if !gate.armed {
       (
          "idle",
          "neutral",
          "Unarmed",
-         "Anti-DDoS is disabled or Turnstile keys are not configured.",
+         "Turnstile keys are not configured, so there is no check to show.",
       )
    } else if gate.everyone {
       (
@@ -795,9 +863,18 @@ fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
    } else if gate.checking_everyone {
       let reason_text = match pressure.cause {
          Some(Cause::Sustained) => "Sustained profile-timeline fallback crossed threshold.",
-         Some(Cause::Spike) | None => "Profile-timeline fallback spike crossed flood threshold.",
+         Some(Cause::Spike) | None => {
+            "Profile-timeline fallback over the flood window crossed the flood threshold."
+         },
       };
       ("bad", "bad", "Active — Flood", reason_text)
+   } else if !gate.automatic {
+      (
+         "ok",
+         "ok",
+         "Armed — Manual",
+         "The automatic switch is off: a flooded pool does not put the check up by itself.",
+      )
    } else if pressure.streak_minutes > 0 {
       (
          "warn",
@@ -818,15 +895,6 @@ fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
       .until
       .map(|until| (until - now_unix).max(0))
       .filter(|&secs| secs > 0);
-
-   let sustained_label = if pressure.sustained_percent == 0 {
-      "Off".to_string()
-   } else {
-      format!(
-         "{}/{}m @ ≥{}%",
-         pressure.streak_minutes, pressure.sustained_minutes, pressure.sustained_percent
-      )
-   };
 
    html! {
       div class=(format!("admin-gate-card admin-gate-card--{tone}")) {
@@ -851,12 +919,19 @@ fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
                }
             }
             div {
+               dt { "Flood reading" }
+               dd { (flood_reading_label(pressure)) }
+            }
+            div {
                dt { "Sustained trigger" }
-               dd { (sustained_label) }
+               dd { (sustained_label(pressure)) }
             }
             div {
                dt { "Spike / hold" }
-               dd { "≥" (pressure.flood_percent) "% · " (pressure.hold_minutes) "m" }
+               dd {
+                  "≥" (pressure.flood_percent) "% over " (pressure.window_minutes) "m · "
+                  (pressure.hold_minutes) "m"
+               }
             }
             div {
                dt { "Pass / edges" }
@@ -864,6 +939,190 @@ fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
                   (gate.pass_minutes) "m · "
                   (gate.blocked_networks) " ASN · "
                   (gate.watched_countries) " CC"
+               }
+            }
+         }
+         // Changed, switched off, or lifted without a restart. A check that
+         // went up by itself can be lifted from here as well; one pinned up
+         // by hand is a setting, and is taken down on its page.
+         div class="admin-action-buttons" {
+            @if gate.checking_everyone && !gate.everyone {
+               button
+                  id="gate-lift"
+                  class="admin-btn admin-btn--primary"
+                  type="button"
+                  title="Takes the check down now and starts the readings over. No restart."
+               {
+                  "Lift the check now"
+               }
+            }
+            a class="admin-btn" href="/admin/stats/antiddos" { "Anti-DDoS settings →" }
+         }
+      }
+   }
+}
+
+/// Live Search Gate control card on `/admin/stats`.
+fn search_gate_card(
+   status: &SearchGateStatus,
+   public_search_accounts: usize,
+   pass_search_accounts: usize,
+) -> Markup {
+   use crate::config::SearchGateMode;
+   let (tone, badge, label, detail) = match status.mode {
+      SearchGateMode::PassOnly => {
+         (
+            "ok",
+            "ok",
+            "Paid pass only",
+            "Free visitors are blocked from /search, hashtags, profile search, quote search, and \
+             search RSS. Only active search-pass holders can search.",
+         )
+      },
+      SearchGateMode::Turnstile => {
+         (
+            "warn",
+            "warn",
+            "Turnstile checkbox",
+            "Free visitors solve a 5-minute Cloudflare Turnstile checkbox before searching. \
+             Search-pass holders skip it.",
+         )
+      },
+      SearchGateMode::Off => {
+         if status.configured_mode == SearchGateMode::Turnstile && !status.keys {
+            (
+               "warn",
+               "warn",
+               "Off — No keys",
+               "Turnstile checkbox mode is configured, but [turnstile] keys are missing, so \
+                search is currently open to everyone.",
+            )
+         } else {
+            (
+               "idle",
+               "neutral",
+               "Off — Open",
+               "Search gate is off. All visitors can run searches without a pass or checkbox.",
+            )
+         }
+      },
+   };
+   let btn_class = |mode: SearchGateMode| {
+      if status.mode == mode {
+         "admin-btn admin-btn--primary"
+      } else {
+         "admin-btn"
+      }
+   };
+   let default_move = pass_search_accounts.clamp(1, 10);
+
+   html! {
+      div id="search-gate-card" class=(format!("admin-gate-card admin-gate-card--{tone}")) {
+         div class="admin-gate-header" {
+            strong { "Search gate" }
+            span class=(format!("admin-badge admin-badge--{badge}")) { (label) }
+         }
+         p class="admin-gate-detail" {
+            (detail)
+            @if status.mode != SearchGateMode::PassOnly && public_search_accounts == 0 {
+               " Note: the public search pool currently has 0 accounts — move accounts below to \
+                let public searches run."
+            }
+            @if let Some(err) = &status.store_error {
+               " Saved setting could not be read (" (err) "); running on config file."
+            }
+         }
+         dl class="admin-gate-facts" {
+            div {
+               dt { "Active mode" }
+               dd { (status.mode.label()) }
+            }
+            div {
+               dt { "Public / search-pass" }
+               dd { (public_search_accounts) " / " (pass_search_accounts) }
+            }
+            div {
+               dt { "Settings from" }
+               dd {
+                  @if let Some(at) = status.saved_at {
+                     "Saved here, " (minute_label(at))
+                  } @else {
+                     "Config file (" (status.file_mode.label()) ")"
+                  }
+               }
+            }
+            div {
+               dt { "Turnstile keys" }
+               dd { (if status.keys { "Configured" } else { "Not configured" }) }
+            }
+         }
+         div class="admin-action-buttons" {
+            button
+               class=(btn_class(SearchGateMode::PassOnly))
+               type="button"
+               data-search-gate-mode="pass_only"
+            {
+               "Paid pass only"
+            }
+            button
+               class=(btn_class(SearchGateMode::Turnstile))
+               type="button"
+               data-search-gate-mode="turnstile"
+               disabled[!status.keys]
+            {
+               "Turnstile"
+            }
+            button
+               class=(btn_class(SearchGateMode::Off))
+               type="button"
+               data-search-gate-mode="off"
+            {
+               "Off (open)"
+            }
+            @if status.saved_at.is_some() {
+               button id="search-gate-reset" class="admin-btn" type="button" {
+                  "Use config file"
+               }
+            }
+         }
+         div class="admin-pool-transfer" {
+            label for="pool-move-count" { "Move accounts" }
+            input
+               id="pool-move-count"
+               type="number"
+               min="1"
+               max="10000"
+               step="1"
+               value=(default_move)
+               inputmode="numeric"
+               aria-label="Number of accounts to move between search pools";
+            button
+               class="admin-btn"
+               type="button"
+               data-pool-move-to="search"
+               disabled[pass_search_accounts == 0]
+               title="Move healthy active accounts from search-pass into the public search pool"
+            {
+               "→ Public pool"
+            }
+            button
+               class="admin-btn"
+               type="button"
+               data-pool-move-to="search-pass"
+               disabled[public_search_accounts == 0]
+               title="Move active accounts from the public search pool back into search-pass"
+            {
+               "→ Search-pass"
+            }
+            @if public_search_accounts > 0 {
+               button
+                  class="admin-btn"
+                  type="button"
+                  data-pool-move-to="search-pass"
+                  data-pool-move-all=(public_search_accounts)
+                  title="Move all active accounts from public search back into search-pass"
+               {
+                  "Move all → search-pass"
                }
             }
          }
@@ -1404,7 +1663,8 @@ const PANELS: [Panel; 4] = [
       key:       "error_rate",
       title:     "Fault rate",
       unit:      "%",
-      note:      "Share of non-challenge responses that failed (dashed line at 5%).",
+      note:      "Rate limits and upstream failures as a share of admitted requests (dashed line \
+                  at 5%). Denied and challenged callers are left out.",
       tone:      "errors",
       value:     |sample| sample.error_rate,
       threshold: Some(5.0),
@@ -1434,7 +1694,8 @@ const BREAKDOWN: [Panel; 4] = [
       key:       "rejected",
       title:     "Access denied",
       unit:      "resp/min",
-      note:      "HTTP 401/402/403 responses.",
+      note:      "HTTP 401/402/403: a feed or API call without a search pass, or a protected or \
+                  suspended account. Not a fault.",
       tone:      "rejected",
       value:     |sample| sample.rejected,
       threshold: None,
@@ -1634,10 +1895,10 @@ fn panel(
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::pressure::Status as PressureStatus;
 
    fn sample_gate() -> GateStatus {
       GateStatus {
+         enabled:           true,
          armed:             true,
          automatic:         true,
          everyone:          false,
@@ -1656,6 +1917,10 @@ mod tests {
             observed_at:       Some(1_700_000_000),
             streak_minutes:    0,
             flood_percent:     50,
+            window_minutes:    15,
+            window_share:      0,
+            window_reports:    15,
+            window_ready:      true,
             sustained_percent: 3,
             sustained_minutes: 5,
             hold_minutes:      15,
@@ -1729,8 +1994,113 @@ mod tests {
       let sample = Sample::of(&row);
       assert_eq!(sample.answered, 10.0);
       assert_eq!(sample.empty, 1.0);
-      assert!((sample.error_rate - 50.0).abs() < 0.01);
+      // 5 rate limited and 2 failed, of the 10 answered and those 7. The 3
+      // turned away are on neither side.
+      assert!((sample.error_rate - 100.0 * 7.0 / 17.0).abs() < 0.01);
       assert_eq!(sample.latency, 245.0);
+   }
+
+   /// A minute that answered ten requests and challenged five hundred, with
+   /// `denied` callers turned away and this many faults beside them.
+   fn minute_with(denied: i64, rate_limited: i64, failed: i64) -> Bucket {
+      Bucket {
+         minute: 0,
+         incoming: 600,
+         success: 9,
+         empty: 1,
+         rejected: denied,
+         rate_limited,
+         failed,
+         other: 0,
+         challenged: 500,
+         latency_ms: 20,
+         finished: 510 + denied + rate_limited + failed,
+      }
+   }
+
+   #[test]
+   fn a_caller_turned_away_is_neither_a_fault_nor_a_request_faults_are_a_share_of() {
+      // Ninety feeds refused for want of a pass, and nothing wrong: a healthy
+      // minute. It used to read as 90% failed.
+      let refused = minute_with(90, 0, 0);
+      let quiet = TrafficSummary::from_buckets(&[&refused], 60);
+      assert_eq!(quiet.rejected, 90);
+      assert_eq!(quiet.bad(), 0);
+      assert!(quiet.error_rate().unwrap().abs() < 0.01);
+      assert_eq!(quiet.health(), Health::Healthy);
+      assert!(Sample::of(&refused).error_rate.abs() < 0.01);
+
+      // Five rate limited and five failed, of ten answered and those ten: half,
+      // however many were refused in the same minute.
+      let failing = Bucket {
+         minute: 60,
+         ..minute_with(90, 5, 5)
+      };
+      let broken = TrafficSummary::from_buckets(&[&failing], 120);
+      assert_eq!(broken.bad(), 10);
+      assert!((broken.error_rate().unwrap() - 50.0).abs() < 0.01);
+      assert_eq!(broken.health(), Health::Failing);
+      assert!((Sample::of(&failing).error_rate - 50.0).abs() < 0.01);
+
+      // The hour the 7d chart draws agrees with its minutes: those ten faults,
+      // of the twenty answered in both and themselves.
+      let hour = samples(&[&refused, &failing], true);
+      assert_eq!(hour.len(), 1);
+      assert!((hour[0].error_rate - 100.0 * 10.0 / 30.0).abs() < 0.01);
+      assert!((hour[0].rejected - 90.0).abs() < 0.01);
+
+      // Nothing but refusals and challenges is no sample at all, not a failure.
+      let only_refused = Bucket {
+         success: 0,
+         empty: 0,
+         ..minute_with(90, 0, 0)
+      };
+      let idle = TrafficSummary::from_buckets(&[&only_refused], 60);
+      assert_eq!(idle.error_rate(), None);
+      assert_eq!(idle.health(), Health::Unknown);
+   }
+
+   fn sample_search_gate() -> SearchGateStatus {
+      SearchGateStatus {
+         mode:            crate::config::SearchGateMode::PassOnly,
+         configured_mode: crate::config::SearchGateMode::PassOnly,
+         file_mode:       crate::config::SearchGateMode::PassOnly,
+         saved_at:        None,
+         store_error:     None,
+         keys:            true,
+      }
+   }
+
+   #[test]
+   fn a_window_of_refusals_reads_healthy_and_still_shows_how_many() {
+      let refused = Dashboard {
+         minutes:         15,
+         pool:            Some((10, 20)),
+         capacity:        Some(33.3),
+         census:          PoolCensus::default(),
+         gate:            sample_gate(),
+         search_gate:     sample_search_gate(),
+         clearance:       sample_clearance(),
+         dropped_events:  0,
+         buckets:         vec![Bucket {
+            minute: 3600,
+            ..minute_with(90, 0, 0)
+         }],
+         restrictions:    Vec::new(),
+         search_accounts: Vec::new(),
+      };
+      let markup = page("dark", Some(&refused), 15).into_string();
+      assert!(markup.contains("Origin search health: Healthy"));
+      assert!(markup.contains("0.00% fault share"));
+      assert!(markup.contains("Callers turned away or challenged are not counted."));
+      assert!(markup.contains("<dt>Faults</dt><dd>0</dd>"));
+      assert!(markup.contains("<dt>Denied</dt><dd>90</dd>"));
+      // Nothing failed, and the breakdown is still drawn: the refusals are in
+      // it, under a note that says they are not a fault.
+      assert!(!markup.contains("admin-zero-faults"));
+      assert!(markup.contains("id=\"stats-breakdown\""));
+      assert!(markup.contains("data-panel-key=\"rejected\""));
+      assert!(markup.contains("suspended account. Not a fault."));
    }
 
    #[test]
@@ -1783,6 +2153,7 @@ mod tests {
          capacity: Some(1786.6),
          census,
          gate: sample_gate(),
+         search_gate: sample_search_gate(),
          clearance: sample_clearance(),
          dropped_events: 0,
          buckets: (0..=120)
@@ -1811,8 +2182,22 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=10"));
-      assert!(markup.contains("/js/admin-stats.js?v=11"));
+      assert!(markup.contains("/css/admin-stats.css?v=14"));
+      assert!(markup.contains("/js/admin-stats.js?v=17"));
+      assert!(markup.contains("id=\"search-gate-card\""));
+      assert!(markup.contains("data-search-gate-mode=\"pass_only\""));
+      assert!(markup.contains("data-search-gate-mode=\"off\""));
+      assert!(markup.contains("id=\"pool-move-count\""));
+      assert!(markup.contains("data-pool-move-to=\"search\""));
+      // Account auto-buy has a page of its own, linked from the sidebar.
+      assert!(markup.contains("<a href=\"/admin/stats/autobuy\">Account auto-buy</a>"));
+      assert!(!markup.contains("stats-autobuy"));
+      // So has Anti-DDoS: linked from the sidebar, and from its card here.
+      assert!(markup.contains("<a href=\"/admin/stats/antiddos\">Anti-DDoS</a>"));
+      assert!(markup.contains(
+         "<a class=\"admin-btn\" href=\"/admin/stats/antiddos\">Anti-DDoS settings →</a>"
+      ));
+      assert!(!markup.contains("stats-antiddos"));
       assert!(markup.contains("Resurrect all dead CT0"));
       assert!(markup.contains("href=\"/admin/stats/out?op=UserTweets\""));
       assert!(!markup.contains("style=\""));
@@ -1876,6 +2261,7 @@ mod tests {
          capacity:        Some(33.3),
          census:          PoolCensus::default(),
          gate:            sample_gate(),
+         search_gate:     sample_search_gate(),
          clearance:       sample_clearance(),
          dropped_events:  0,
          buckets:         vec![bucket(3600, 10, 10, 10, 120)],
@@ -1895,5 +2281,122 @@ mod tests {
       assert!(empty_markup.contains("class=\"admin-chart-controls\" hidden"));
       assert!(empty_markup.contains("id=\"stats-inspector\" class=\"admin-inspector\" hidden"));
       assert!(empty_markup.contains("data-series=\"[]\""));
+   }
+
+   #[test]
+   fn the_gate_card_shows_the_window_reading_beside_the_last_minute() {
+      // The pool's dry minute: 99% of the last minute's pages fell back,
+      // 24% of the quarter hour's, and the trigger is held against the 24.
+      let mut gate = sample_gate();
+      gate.pressure.flood_percent = 99;
+      gate.pressure.share = 99;
+      gate.pressure.sample = 15_065;
+      gate.pressure.window_share = 24;
+      let card = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(card.contains("Armed — Calm"));
+      assert!(card.contains("<dt>Fallback share</dt><dd>99% (15065/m)</dd>"));
+      assert!(card.contains("<dt>Flood reading</dt><dd>24% over 15m</dd>"));
+      assert!(card.contains("<dt>Spike / hold</dt><dd>≥99% over 15m · 15m</dd>"));
+
+      // After a start the window is still filling, and nothing is judged.
+      gate.pressure.window_reports = 3;
+      gate.pressure.window_ready = false;
+      let filling = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(filling.contains("<dd>24% over 3/15m, not judged yet</dd>"));
+
+      // It starts over when a verdict goes up.
+      gate.pressure.window_reports = 0;
+      gate.pressure.window_ready = true;
+      let started_over = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(started_over.contains("<dt>Flood reading</dt><dd>No report yet</dd>"));
+   }
+
+   #[test]
+   fn the_gate_card_says_which_switch_is_off() {
+      let badge = |gate: &GateStatus| {
+         let card = gate_card(gate, 1_700_000_000).into_string();
+         let from = card.find("<span class=\"admin-badge").unwrap();
+         let to = from + card[from..].find("</span>").unwrap();
+         card[from..to].rsplit('>').next().unwrap().to_owned()
+      };
+      let mut gate = sample_gate();
+      assert_eq!(badge(&gate), "Armed — Calm");
+
+      // The automatic switch off: a streak is still counted, and it is not
+      // what the card should be warning about.
+      gate.automatic = false;
+      gate.pressure.streak_minutes = 4;
+      assert_eq!(badge(&gate), "Armed — Manual");
+
+      // The whole gate off outranks everything, a pinned check included.
+      gate.enabled = false;
+      gate.armed = false;
+      gate.everyone = true;
+      assert_eq!(badge(&gate), "Off");
+      let card = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(card.contains("Anti-DDoS is switched off"));
+
+      // On, without the keys to show a check with.
+      gate.enabled = true;
+      assert_eq!(badge(&gate), "Unarmed");
+   }
+
+   #[test]
+   fn a_check_that_went_up_by_itself_can_be_lifted_from_the_overview() {
+      let lift = "<button id=\"gate-lift\" class=\"admin-btn admin-btn--primary\" type=\"button\"";
+      let mut gate = sample_gate();
+      // Calm: there is nothing to lift, only the way to the settings.
+      let card = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(!card.contains("gate-lift"));
+      assert!(card.contains("href=\"/admin/stats/antiddos\""));
+
+      // Up for a flood.
+      gate.checking_everyone = true;
+      gate.pressure.flooding = true;
+      gate.pressure.cause = Some(Cause::Spike);
+      gate.pressure.until = Some(1_700_000_600);
+      let card = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(card.contains("Active — Flood"));
+      assert!(card.contains("Hold remaining: 10m."));
+      assert!(card.contains(lift));
+
+      // Pinned up by hand: that is a setting, changed on its own page.
+      gate.everyone = true;
+      let card = gate_card(&gate, 1_700_000_000).into_string();
+      assert!(card.contains("Active — Everyone"));
+      assert!(!card.contains("gate-lift"));
+   }
+
+   #[test]
+   fn the_search_gate_card_renders_modes_warning_and_reset() {
+      use crate::config::SearchGateMode;
+      let paid = sample_search_gate();
+      let html = search_gate_card(&paid, 0, 25).into_string();
+      assert!(html.contains("Paid pass only"));
+      assert!(html.contains("data-search-gate-mode=\"pass_only\""));
+      assert!(html.contains("data-search-gate-mode=\"off\""));
+      assert!(html.contains("<dt>Public / search-pass</dt><dd>0 / 25</dd>"));
+      assert!(html.contains("data-pool-move-to=\"search\""));
+      assert!(!html.contains("public search pool currently has 0 accounts"));
+      assert!(!html.contains("id=\"search-gate-reset\""));
+      assert!(!html.contains("Move all → search-pass"));
+
+      let open = SearchGateStatus {
+         mode:            SearchGateMode::Off,
+         configured_mode: SearchGateMode::Off,
+         file_mode:       SearchGateMode::PassOnly,
+         saved_at:        Some(1_700_000_000),
+         store_error:     None,
+         keys:            false,
+      };
+      let html = search_gate_card(&open, 0, 12).into_string();
+      assert!(html.contains("Off — Open"));
+      assert!(html.contains("public search pool currently has 0 accounts"));
+      assert!(html.contains("id=\"search-gate-reset\""));
+      assert!(html.contains("data-search-gate-mode=\"turnstile\" disabled"));
+
+      let mixed = search_gate_card(&open, 8, 12).into_string();
+      assert!(mixed.contains("<dt>Public / search-pass</dt><dd>8 / 12</dd>"));
+      assert!(mixed.contains("Move all → search-pass"));
    }
 }

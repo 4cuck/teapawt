@@ -5,7 +5,10 @@ use std::{
    process::Command,
 };
 
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 
 use crate::{
    error::{
@@ -77,7 +80,13 @@ pub struct Config {
    /// Anti-DDoS uses the keys on its own.
    #[serde(default)]
    pub turnstile:       TurnstileConfig,
-   /// Paid pass that skips the checkbox. Paid through the donation providers.
+   /// Controls who may run searches (`pass_only`, `turnstile`, or `off`).
+   /// Overridden at runtime from `/admin/stats` (or `/search-pass`) and stored
+   /// in Postgres.
+   #[serde(default, rename = "searchGate")]
+   pub search_gate:     SearchGateConfig,
+   /// Paid pass that unlocks search and the JSON API. Paid through the donation
+   /// providers.
    #[serde(default)]
    pub pass:            PassConfig,
    /// Turnstile in front of floods that drain the account pool.
@@ -86,6 +95,10 @@ pub struct Config {
    /// Where people reach the operator. Shown on `/contact`.
    #[serde(default)]
    pub contact:         ContactConfig,
+   /// The account seller the search pools are refilled from. The thresholds
+   /// are set on `/admin/stats/autobuy`, not here.
+   #[serde(default)]
+   pub autobuy:         AutobuyConfig,
    /// Precomputed `{scheme}://{hostname}` value set in `Config::load`.
    #[serde(skip)]
    pub url_prefix:      String,
@@ -240,6 +253,79 @@ impl TurnstileConfig {
    }
 }
 
+/// Who may use search (`/search`, `/hashtag/*`, `/*/search`, quote search,
+/// search RSS, and agent search endpoints).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchGateMode {
+   /// Only active paid search-pass holders may search; free visitors are
+   /// blocked.
+   PassOnly,
+   /// Free visitors solve a 5-minute Cloudflare Turnstile checkbox; search-pass
+   /// holders skip it.
+   Turnstile,
+   /// Search gate is off; all visitors may search freely.
+   #[default]
+   Off,
+}
+
+impl SearchGateMode {
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::PassOnly => "pass_only",
+         Self::Turnstile => "turnstile",
+         Self::Off => "off",
+      }
+   }
+
+   #[must_use]
+   pub fn parse(raw: &str) -> Option<Self> {
+      match raw.trim().to_ascii_lowercase().as_str() {
+         "pass_only" | "pass-only" | "paid_only" | "paid-only" | "paid" => Some(Self::PassOnly),
+         "turnstile" | "checkbox" => Some(Self::Turnstile),
+         "off" | "open" | "disabled" => Some(Self::Off),
+         _ => None,
+      }
+   }
+
+   #[must_use]
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::PassOnly => "Paid pass only",
+         Self::Turnstile => "Turnstile checkbox",
+         Self::Off => "Off (open)",
+      }
+   }
+}
+
+/// `[searchGate]` in the configuration file.
+///
+/// This is where the search gate starts. `search_gate::SearchGate` holds the
+/// setting in force: an operator can change it live from the admin panel
+/// without a restart, and what is saved there is kept in Postgres over this
+/// section at every start after.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SearchGateConfig {
+   #[serde(default)]
+   pub mode: Option<SearchGateMode>,
+}
+
+impl SearchGateConfig {
+   /// The starting mode from the configuration file. When `[searchGate] mode`
+   /// is omitted, falls back to `[turnstile] search`.
+   #[must_use]
+   pub fn resolve(&self, turnstile: &TurnstileConfig) -> SearchGateMode {
+      self.mode.unwrap_or_else(|| {
+         if turnstile.guards_search() {
+            SearchGateMode::Turnstile
+         } else {
+            SearchGateMode::Off
+         }
+      })
+   }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct PassConfig {
    #[serde(default = "default_pass_cents", rename = "priceCents")]
@@ -273,44 +359,59 @@ const fn default_pass_cents() -> i64 {
 /// The Anti-DDoS gate: a Turnstile in front of visitors whose traffic is
 /// draining the account pool. Read from headers Cloudflare sets, and only
 /// when the request came through a trusted proxy.
-#[derive(Clone, Debug, Deserialize)]
+///
+/// This is where the gate's settings start. `gate` holds the ones in force:
+/// an operator changes them on `/admin/stats/antiddos` without a restart,
+/// and what is saved there is written to Postgres under these same names
+/// and read back over the file at the next start.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AntiDdosConfig {
    #[serde(default = "default_true")]
-   pub enabled:            bool,
+   pub enabled:              bool,
    /// Networks challenged on every page, from the `asn-num` header.
    #[serde(default = "default_blocked_asns", rename = "blockedAsns")]
-   pub blocked_asns:       Vec<u32>,
+   pub blocked_asns:         Vec<u32>,
    /// Countries challenged while their page rate is above
    /// `surgePerMinute`, from `cf-ipcountry`.
    #[serde(default = "default_watched_countries", rename = "watchedCountries")]
-   pub watched_countries:  Vec<String>,
+   pub watched_countries:    Vec<String>,
    #[serde(default = "default_surge_per_minute", rename = "surgePerMinute")]
-   pub surge_per_minute:   u32,
+   pub surge_per_minute:     u32,
    /// How long one solved check lets a visitor's address through.
    #[serde(default = "default_gate_pass_minutes", rename = "passMinutes")]
-   pub pass_minutes:       i64,
+   pub pass_minutes:         i64,
    /// Challenge every visitor while the pool is being drained. Raised and
    /// lifted by `pressure`, not by hand.
    #[serde(default = "default_true")]
-   pub automatic:          bool,
+   pub automatic:            bool,
    /// Fallback share, in percent, that counts as a flood.
    #[serde(default = "default_flood_percent", rename = "floodPercent")]
-   pub flood_percent:      u32,
+   pub flood_percent:        u32,
+   /// Minutes of reports that share is taken over. One X rate-limit window
+   /// by default: a spent pool refills on that beat, and the minute before
+   /// it does reads 99% whether or not anything is flooding the site. `1`
+   /// judges every minute on its own.
+   #[serde(
+      default = "default_flood_window_minutes",
+      rename = "floodWindowMinutes"
+   )]
+   pub flood_window_minutes: u32,
    /// Sustained fallback share, in percent, that counts as a flood once held
    /// for `sustainedMinutes` (`0` disables it).
    #[serde(default = "default_sustained_percent", rename = "sustainedPercent")]
-   pub sustained_percent:  u32,
+   pub sustained_percent:    u32,
    /// Consecutive minutes at or above `sustainedPercent` before raising the
    /// gate.
    #[serde(default = "default_sustained_minutes", rename = "sustainedMinutes")]
-   pub sustained_minutes:  u32,
-   /// How long the verdict outlives the last minute above `floodPercent`.
+   pub sustained_minutes:    u32,
+   /// How long the verdict outlives the last report at or above
+   /// `floodPercent`.
    #[serde(default = "default_flood_hold_minutes", rename = "floodHoldMinutes")]
-   pub flood_hold_minutes: i64,
+   pub flood_hold_minutes:   i64,
    /// Every visitor is checked, wherever they come from, until the operator
    /// turns it off.
    #[serde(default)]
-   pub everyone:           bool,
+   pub everyone:             bool,
 }
 
 impl AntiDdosConfig {
@@ -323,23 +424,28 @@ impl AntiDdosConfig {
 impl Default for AntiDdosConfig {
    fn default() -> Self {
       Self {
-         enabled:            true,
-         blocked_asns:       default_blocked_asns(),
-         watched_countries:  default_watched_countries(),
-         surge_per_minute:   default_surge_per_minute(),
-         pass_minutes:       default_gate_pass_minutes(),
-         automatic:          true,
-         flood_percent:      crate::pressure::DEFAULT_PERCENT,
-         sustained_percent:  crate::pressure::DEFAULT_SUSTAINED_PERCENT,
-         sustained_minutes:  crate::pressure::DEFAULT_SUSTAINED_MINUTES,
-         flood_hold_minutes: crate::pressure::DEFAULT_HOLD_MINUTES,
-         everyone:           false,
+         enabled:              true,
+         blocked_asns:         default_blocked_asns(),
+         watched_countries:    default_watched_countries(),
+         surge_per_minute:     default_surge_per_minute(),
+         pass_minutes:         default_gate_pass_minutes(),
+         automatic:            true,
+         flood_percent:        crate::pressure::DEFAULT_PERCENT,
+         flood_window_minutes: crate::pressure::DEFAULT_WINDOW_MINUTES,
+         sustained_percent:    crate::pressure::DEFAULT_SUSTAINED_PERCENT,
+         sustained_minutes:    crate::pressure::DEFAULT_SUSTAINED_MINUTES,
+         flood_hold_minutes:   crate::pressure::DEFAULT_HOLD_MINUTES,
+         everyone:             false,
       }
    }
 }
 
 const fn default_flood_percent() -> u32 {
    crate::pressure::DEFAULT_PERCENT
+}
+
+const fn default_flood_window_minutes() -> u32 {
+   crate::pressure::DEFAULT_WINDOW_MINUTES
 }
 
 const fn default_sustained_percent() -> u32 {
@@ -399,6 +505,63 @@ impl ContactConfig {
 
 fn default_mailer_export() -> String {
    "sendMail".to_owned()
+}
+
+/// Where X accounts are bought when the search pools run low, and the key
+/// that spends the wallet there. Both are needed before anything is bought.
+#[derive(Clone, Default, Deserialize)]
+pub struct AutobuyConfig {
+   /// The seller's address without a path, as in `http://203.0.113.7:5000`.
+   #[serde(default, rename = "baseUrl")]
+   pub base_url: String,
+   /// The `tsa_live_…` key, sent as `X-Api-Key`.
+   #[serde(default, rename = "apiKey")]
+   pub api_key:  String,
+}
+
+impl AutobuyConfig {
+   #[must_use]
+   pub fn configured(&self) -> bool {
+      !self.base_url.is_empty() && !self.api_key.is_empty()
+   }
+
+   /// Trim both values, and keep them only if they can be used: an address
+   /// that is `http://` or `https://`, and a key that fits in a header. `Err`
+   /// names what is wrong, and leaves the section unconfigured.
+   fn settle(&mut self) -> std::result::Result<(), &'static str> {
+      let base_url = self.base_url.trim().trim_end_matches('/').to_owned();
+      let api_key = self.api_key.trim().to_owned();
+      self.base_url.clear();
+      self.api_key.clear();
+      if base_url.is_empty() && api_key.is_empty() {
+         return Ok(());
+      }
+      if base_url.is_empty() {
+         return Err("autobuy.apiKey is set without autobuy.baseUrl");
+      }
+      if api_key.is_empty() {
+         return Err("autobuy.baseUrl is set without autobuy.apiKey");
+      }
+      if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+         return Err("autobuy.baseUrl must start with http:// or https://");
+      }
+      if !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+         return Err("autobuy.apiKey has characters a header cannot carry");
+      }
+      self.base_url = base_url;
+      self.api_key = api_key;
+      Ok(())
+   }
+}
+
+impl std::fmt::Debug for AutobuyConfig {
+   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      formatter
+         .debug_struct("AutobuyConfig")
+         .field("base_url", &self.base_url)
+         .field("configured", &self.configured())
+         .finish()
+   }
 }
 
 impl std::fmt::Debug for TurnstileConfig {
@@ -746,6 +909,12 @@ impl Config {
          "donation providers"
       );
 
+      // A seller that cannot be used leaves account buying off. The site
+      // does not need it to run, so this is not a reason to refuse to start.
+      if let Err(problem) = config.autobuy.settle() {
+         tracing::error!("{problem} — account auto-buy stays off");
+      }
+
       let scheme = if config.server.https { "https" } else { "http" };
       let default_port = if config.server.https { 443 } else { 80 };
       let url_port = config.server.public_port.unwrap_or(config.server.port);
@@ -779,5 +948,107 @@ impl Config {
       .expect("the test config parses");
       "https://teapot.test".clone_into(&mut config.url_prefix);
       config
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn seller(
+      base_url: &str,
+      api_key: &str,
+   ) -> (AutobuyConfig, std::result::Result<(), &'static str>) {
+      let mut config = AutobuyConfig {
+         base_url: base_url.to_owned(),
+         api_key:  api_key.to_owned(),
+      };
+      let settled = config.settle();
+      (config, settled)
+   }
+
+   #[test]
+   fn a_seller_is_configured_only_by_an_address_and_a_key_that_can_be_used() {
+      let (config, settled) = seller(" http://203.0.113.7:5000/ ", " tsa_live_abc_def\n");
+      assert_eq!(settled, Ok(()));
+      assert!(config.configured());
+      assert_eq!(config.base_url, "http://203.0.113.7:5000");
+      assert_eq!(config.api_key, "tsa_live_abc_def");
+
+      // Left empty, account buying is simply off.
+      let (config, settled) = seller("", "  ");
+      assert_eq!(settled, Ok(()));
+      assert!(!config.configured());
+      let unset: Config = toml::from_str(concat!(
+         "[server]\n[cache]\n[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+      ))
+      .unwrap();
+      assert!(!unset.autobuy.configured());
+
+      // Half of it, or something that cannot be sent, is reported and off.
+      for (base_url, api_key) in [
+         ("http://203.0.113.7:5000", ""),
+         ("", "tsa_live_abc_def"),
+         ("203.0.113.7:5000", "tsa_live_abc_def"),
+         ("ftp://203.0.113.7", "tsa_live_abc_def"),
+         ("http://203.0.113.7:5000", "tsa live abc"),
+         ("http://203.0.113.7:5000", "tsa_live_\u{e9}"),
+      ] {
+         let (config, settled) = seller(base_url, api_key);
+         assert!(settled.is_err(), "{base_url:?} {api_key:?}");
+         assert!(!config.configured(), "{base_url:?} {api_key:?}");
+         assert!(config.api_key.is_empty());
+      }
+   }
+
+   #[test]
+   fn the_sellers_key_is_read_from_the_file_and_never_printed() {
+      let parsed: Config = toml::from_str(concat!(
+         "[server]\n[cache]\n[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+         "[autobuy]\n",
+         "apiKey = \"tsa_live_0123456789abcdef_secret\"\n",
+         "baseUrl = \"http://203.0.113.7:5000\"\n",
+      ))
+      .unwrap();
+      assert!(parsed.autobuy.configured());
+      let printed = format!("{:?} {parsed:?}", parsed.autobuy);
+      assert!(printed.contains("203.0.113.7"));
+      assert!(printed.contains("configured: true"));
+      assert!(!printed.contains("tsa_live"));
+      assert!(!printed.contains("secret"));
+   }
+
+   #[test]
+   fn the_example_config_sets_the_gate_as_documented() {
+      let example: Config = toml::from_str(include_str!("../config/teapot.example.toml")).unwrap();
+      let gate = &example.anti_ddos;
+      assert!(gate.enabled && gate.automatic && !gate.everyone);
+      assert_eq!(gate.flood_percent, 50);
+      assert_eq!(gate.flood_window_minutes, 15);
+      assert_eq!((gate.sustained_percent, gate.sustained_minutes), (3, 5));
+      assert_eq!(gate.flood_hold_minutes, 15);
+
+      // Left out, the flood share is still taken over X's rate-limit window
+      // and not over a single minute.
+      let unset: Config = toml::from_str(concat!(
+         "[server]\n[cache]\n[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+      ))
+      .unwrap();
+      assert_eq!(unset.anti_ddos.flood_window_minutes, 15);
+
+      // One minute at a time is how it was judged before, and can be again.
+      let by_the_minute: Config = toml::from_str(concat!(
+         "[server]\n[cache]\n[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+         "[antiDdos]\n",
+         "floodPercent = 99\n",
+         "floodWindowMinutes = 1\n",
+      ))
+      .unwrap();
+      assert_eq!(by_the_minute.anti_ddos.flood_percent, 99);
+      assert_eq!(by_the_minute.anti_ddos.flood_window_minutes, 1);
    }
 }

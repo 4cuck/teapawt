@@ -5,11 +5,7 @@ use axum::{
       Query,
       State,
    },
-   http::{
-      HeaderValue,
-      StatusCode,
-      header,
-   },
+   http::StatusCode,
    response::{
       IntoResponse,
       Response,
@@ -96,15 +92,12 @@ fn search_feed_blocked(state: &AppState) -> Response {
    let mut response = (
       StatusCode::PAYMENT_REQUIRED,
       format!(
-         "Search feeds need a search pass ({origin}/search-pass). Sign in, send an API key, or \
-          whitelist this reader's IP address on the pass page."
+         "Search and search RSS feeds require a paid Search Pass ({origin}/search-pass). Sign in, \
+          send an API key, or whitelist this reader's IP address on the pass page."
       ),
    )
       .into_response();
-   response.headers_mut().insert(
-      header::CACHE_CONTROL,
-      HeaderValue::from_static("private, no-store"),
-   );
+   super::import::no_store(response.headers_mut());
    response
 }
 
@@ -304,14 +297,15 @@ async fn search_rss(
       return Err(Error::InvalidUrl("Search query is required".into()));
    }
 
+   if !super::search_gate::cleared(&state, &jar) {
+      return Ok(search_feed_blocked(&state));
+   }
+
    let rss_cache_key = feed_key(cache_keys::rss_search(search_query), proxy);
    if let Some(cached) = check_rss_cache(&state, &rss_cache_key) {
       // The cached response includes Min-Id exactly when the search had tweets.
       let empty = !cached.headers().contains_key("min-id");
       return Ok(admin_stats::search_result(cached, empty));
-   }
-   if !super::search_gate::cleared(&state, &jar) {
-      return Ok(search_feed_blocked(&state));
    }
 
    let timeline = state
@@ -358,15 +352,16 @@ async fn user_search_rss(
       return Err(Error::InvalidUrl("Search query is required".into()));
    }
 
+   if !super::search_gate::cleared(&state, &jar) {
+      return Ok(search_feed_blocked(&state));
+   }
+
    let api_query = format!("from:{username} {search_query}");
    let rss_cache_key = feed_key(cache_keys::rss_user_search(&username, search_query), proxy);
    if let Some(cached) = check_rss_cache(&state, &rss_cache_key) {
       // The cached response includes Min-Id exactly when the search had tweets.
       let empty = !cached.headers().contains_key("min-id");
       return Ok(admin_stats::search_result(cached, empty));
-   }
-   if !super::search_gate::cleared(&state, &jar) {
-      return Ok(search_feed_blocked(&state));
    }
 
    let timeline = state.api.search(&api_query, None, "Latest").await?;

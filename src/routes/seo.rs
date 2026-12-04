@@ -434,175 +434,89 @@ fn text_response(body: String, content_type: &'static str) -> Response {
       .into_response()
 }
 
-async fn robots_txt(State(state): State<AppState>, headers: HeaderMap) -> Response {
-   let origin = public_origin(&headers, &state.config);
-   let body = format!(
+const ROBOTS_AGENTS: &[&str] = &[
+   "Googlebot",
+   "Googlebot-Image",
+   "Googlebot-News",
+   "Googlebot-Video",
+   "AdsBot-Google",
+   "APIs-Google",
+   "Mediapartners-Google",
+   "Bingbot",
+   "bingbot",
+   "BingPreview",
+   "msnbot",
+   "AdIdxBot",
+   "Yandex",
+   "YandexBot",
+   "YandexImages",
+   "YandexVideo",
+   "YandexMedia",
+   "YandexNews",
+   "DuckDuckBot",
+   "DuckAssistBot",
+   "Slurp",
+   "Yahoo",
+   "Baiduspider",
+   "Baiduspider-image",
+   "Baiduspider-video",
+   "Sogou",
+   "Sogou web spider",
+   "Applebot",
+   "Applebot-Extended",
+   "FacebookBot",
+   "facebookexternalhit",
+   "Facebot",
+   "Twitterbot",
+   "LinkedInBot",
+   "Pinterest",
+   "Pinterestbot",
+   "ia_archiver",
+   "archive.org_bot",
+   "ia_archiver-web.archive.org",
+   "Qwantify",
+   "SeznamBot",
+   "MojeekBot",
+   "PetalBot",
+   "Bytespider",
+   "GPTBot",
+   "ChatGPT-User",
+   "ClaudeBot",
+   "anthropic-ai",
+   "PerplexityBot",
+   "YouBot",
+];
+
+fn robots_txt_body(origin: &str) -> String {
+   use std::fmt::Write as _;
+   const RULES: &str = "\
+Allow: /
+Disallow: /search
+Disallow: /hashtag/
+Disallow: /*/search
+Disallow: /*/status/*/quotes
+";
+   let mut body = format!(
       "\
-# nitter.cf / xitter.cf — public Twitter/X frontend. Crawl everything.
-# Google, Bing, Yandex, \
-       DuckDuckGo, Baidu, and every other crawler are welcome.
+# nitter.cf / xitter.cf — public Twitter/X frontend. Crawl profiles and posts.
+# Search requires a paid Search Pass and is disallowed for automated crawlers.
 
 User-agent: *
-# Cloudflare Content Signals. \
-       Bing does not parse this line; crawlers ignore it.
+# Cloudflare Content Signals. Bing does not parse this line; crawlers ignore it.
 # https://contentsignals.org/
 Content-Signal: ai-train=yes, search=yes, ai-input=yes
-Allow: /
-
-User-agent: Googlebot
-Allow: /
-
-User-agent: Googlebot-Image
-Allow: /
-
-User-agent: Googlebot-News
-Allow: /
-
-User-agent: Googlebot-Video
-Allow: /
-
-User-agent: AdsBot-Google
-Allow: /
-
-User-agent: APIs-Google
-Allow: /
-
-User-agent: Mediapartners-Google
-Allow: /
-
-User-agent: Bingbot
-Allow: /
-
-User-agent: bingbot
-Allow: /
-
-User-agent: BingPreview
-Allow: /
-
-User-agent: msnbot
-Allow: /
-
-User-agent: AdIdxBot
-Allow: /
-
-User-agent: Yandex
-Allow: /
-
-User-agent: YandexBot
-Allow: /
-
-User-agent: YandexImages
-Allow: /
-
-User-agent: YandexVideo
-Allow: /
-
-User-agent: YandexMedia
-Allow: /
-
-User-agent: YandexNews
-Allow: /
-
-User-agent: DuckDuckBot
-Allow: /
-
-User-agent: DuckAssistBot
-Allow: /
-
-User-agent: Slurp
-Allow: /
-
-User-agent: Yahoo
-Allow: /
-
-User-agent: Baiduspider
-Allow: /
-
-User-agent: Baiduspider-image
-Allow: /
-
-User-agent: Baiduspider-video
-Allow: /
-
-User-agent: Sogou
-Allow: /
-
-User-agent: Sogou web spider
-Allow: /
-
-User-agent: Applebot
-Allow: /
-
-User-agent: Applebot-Extended
-Allow: /
-
-User-agent: FacebookBot
-Allow: /
-
-User-agent: facebookexternalhit
-Allow: /
-
-User-agent: Facebot
-Allow: /
-
-User-agent: Twitterbot
-Allow: /
-
-User-agent: LinkedInBot
-Allow: /
-
-User-agent: Pinterest
-Allow: /
-
-User-agent: Pinterestbot
-Allow: /
-
-User-agent: ia_archiver
-Allow: /
-
-User-agent: archive.org_bot
-Allow: /
-
-User-agent: ia_archiver-web.archive.org
-Allow: /
-
-User-agent: Qwantify
-Allow: /
-
-User-agent: SeznamBot
-Allow: /
-
-User-agent: MojeekBot
-Allow: /
-
-User-agent: PetalBot
-Allow: /
-
-User-agent: Bytespider
-Allow: /
-
-User-agent: GPTBot
-Allow: /
-
-User-agent: ChatGPT-User
-Allow: /
-
-User-agent: ClaudeBot
-Allow: /
-
-User-agent: anthropic-ai
-Allow: /
-
-User-agent: PerplexityBot
-Allow: /
-
-User-agent: YouBot
-Allow: /
-
-Sitemap: {origin}/sitemap.xml
-"
+{RULES}"
    );
-   text_response(body, "text/plain; charset=utf-8")
+   for agent in ROBOTS_AGENTS {
+      let _ = write!(body, "\nUser-agent: {agent}\n{RULES}");
+   }
+   let _ = writeln!(body, "\nSitemap: {origin}/sitemap.xml");
+   body
+}
+
+async fn robots_txt(State(state): State<AppState>, headers: HeaderMap) -> Response {
+   let origin = public_origin(&headers, &state.config);
+   text_response(robots_txt_body(&origin), "text/plain; charset=utf-8")
 }
 
 fn today() -> String {
@@ -655,7 +569,6 @@ async fn sitemap_static(State(state): State<AppState>, headers: HeaderMap) -> Re
       ("/contact", "monthly", "0.5"),
       ("/explore", "hourly", "0.7"),
       ("/help", "weekly", "0.4"),
-      ("/search", "hourly", "0.8"),
       ("/robots.txt", "daily", "0.2"),
       ("/sitemap.xml", "hourly", "0.2"),
    ];
@@ -738,4 +651,24 @@ async fn sitemap_profiles(State(state): State<AppState>, headers: HeaderMap) -> 
    }
    body.push_str("</urlset>\n");
    text_response(body, XML_CONTENT_TYPE)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn robots_txt_disallows_search_for_wildcard_and_ai_bots() {
+      let body = robots_txt_body("https://xitter.cf");
+      assert!(body.contains("User-agent: *\n"));
+      assert!(body.contains("Disallow: /search\n"));
+      assert!(body.contains("Disallow: /hashtag/\n"));
+      assert!(body.contains("Disallow: /*/search\n"));
+      assert!(body.contains("Disallow: /*/status/*/quotes\n"));
+      for bot in ["GPTBot", "ChatGPT-User", "ClaudeBot", "PerplexityBot"] {
+         let block = format!("User-agent: {bot}\nAllow: /\nDisallow: /search\n");
+         assert!(body.contains(&block), "missing search disallow for {bot}");
+      }
+      assert!(body.contains("Sitemap: https://xitter.cf/sitemap.xml\n"));
+   }
 }

@@ -17,6 +17,8 @@ Live status for those instances: [status.d420.net](https://status.d420.net). Scr
 - **Browser-impersonating HTTP/3 & HTTP/2 client (`koon-core`)**: Each account deterministically presents a real desktop browser's TLS, HTTP/2, and HTTP/3 (QUIC) fingerprint (Chrome, Edge, Firefox, Safari, or Opera), including HTTP/3 over SOCKS5 `UDP ASSOCIATE` with automatic TCP/HTTP/2 fallback
 - **Separate `search` and `view` account pools**: Search accounts stay isolated from profile and tweet reads, with per-account cookie jars, background NSFW/search-safety filter sync, search auditing, and live imports without restarts
 - **SOCKS5 exit pool**: Stable session-to-port pinning, per-port edge-block circuit breaking, and optional fallback exits for HTML 429s
+- **Account auto-buy** (optional): when the search budget ceiling stays under a threshold, buys X accounts from a configured seller and splits each delivery between the public search pool and the search-pass pool, see [Account auto-buy](#account-auto-buy)
+- **Anti-DDoS gate** (optional): a Cloudflare Turnstile check that goes up by itself while a flood drains the view accounts, and is tuned, switched off, or lifted from the admin panel without a restart, see [Anti-DDoS gate](#anti-ddos-gate)
 - **PostgreSQL-backed state**: Account inventory, cookie jars, per-account rate limits, sharded screen-name-to-numeric-id directory, plus optional operational telemetry (`/admin/stats`) and paid search passes (`/search-pass`). HTML pages themselves are not cached in the process
 - **FxEmbed-style Discord embeds**:
   - Multiple images displayed in carousel on mobile
@@ -152,6 +154,56 @@ The running `teapot` process automatically reconciles newly imported accounts fr
 - **Live GraphQL query IDs**: `teapot` fetches current GraphQL query IDs and feature flags from X's web client bundles and persists them to `graphql-ops.json` (`TEAPOT_GRAPHQL_OPS_FILE`).
 - **Queries sent as POST**: cookie sessions send `SearchTimeline` and `ListLatestTweetsTimeline` (a list's posts) as a POST. X does not answer a GET for either. For a list's posts the GET comes back as an empty `404`, whichever account asks.
 
+## Account auto-buy
+
+Search accounts wear out, and the search budget ceiling on `/admin/stats` falls with them: it is the number of verified search accounts times X's documented 50 calls per 15 minutes. With a seller configured, `teapot` refills the pools by itself.
+
+```toml
+# config/teapot.toml
+[autobuy]
+apiKey  = "tsa_live_..."
+baseUrl = "http://203.0.113.7:5000"
+```
+
+The seller has to speak the "Twitter Seller API v1": `X-Api-Key` authentication, `/wallet/balance`, `/stock`, and `/orders` with an `Idempotency-Key`. Everything else is set on `/admin/stats/autobuy` (**Account auto-buy** in the admin sidebar) and stored in PostgreSQL:
+
+- **When**: the ceiling has to stay under *Buy under* (default 2,000 searches/min) for *Stay under for* minutes. Accounts are then bought until the pools hold enough for *Refill to* (2,300). Accounts already in the pools count towards that while they wait to be verified, for up to three hours, so nothing is bought twice.
+- **What**: the cheapest X accounts in stock (`web`, `android`, `ios`) under *Highest price each*. Microsoft mailboxes (`email`) are never bought. A product never bought before gets a small trial order first; if its lines do not import as accounts it is blocked until an operator allows it again.
+- **How much**: each order is cut to the stock, *Largest order*, the *Daily budget* (any 24 hours) and the wallet balance above *Keep in wallet*.
+- **Where**: *Public pool share* of each delivery (default 3%) goes to the public `search` pool, the rest to `search-pass`. The share is exact over time: fractions of an account carry over to the next delivery.
+
+The page also shows the wallet balance, the seller's stock, what was spent and bought over 24 hours, 7 days and 30 days, and every order. *Buy* places an order by hand under the same caps, and switching *Buy automatically* off leaves the buyer watching and saying what it would do.
+
+Orders are safe to interrupt. Each is written to PostgreSQL with its idempotency key before the seller hears of it, and a request that got no clear answer is repeated under the same key, so it is charged at most once. A delivery is kept until it is imported, and accounts already in the pool are skipped. An order whose outcome stays unknown stops all buying until an operator dismisses it on the dashboard.
+
+### X Login — signing accounts in
+
+The same page has an **X Login** tool for accounts you already hold. Paste `username:password:2fa_secret` lines and the seller's X Login service (`/x-login/*`, same `X-Api-Key`) signs each into X and returns its `auth_token` and `ct0`, which are imported into the pools under the same *Public pool share* split. The seller charges only for logins that succeed or definitely fail (wrong password, suspended, locked, 2FA failed); our-side errors and invalid 2FA secrets are free, and the up-front reservation is refunded down to what was billed.
+
+Each job is written to PostgreSQL with its idempotency key and the pasted lines before the seller hears of it, so a job is created at most once and survives a restart; its lines are dropped as soon as the seller has them. A job polls until the seller is done, then its successful sessions are downloaded and imported. *Cancel* stops a running job: lines already signed in are still charged and imported, the rest is refunded. The page shows the price, how many sessions have been signed in, what was captured and refunded, and every recent job.
+
+## Anti-DDoS gate
+
+Every profile page costs a call on one of the view accounts. When a flood spends them, the first page of a timeline has to leave `UserTweets` for a fallback timeline, and the share of first pages that had to is what the gate watches. With both keys set under `[turnstile]`, a Cloudflare check goes up in front of every visitor without a search pass while that share is at or over the trigger, and comes down again by itself.
+
+```toml
+# config/teapot.toml
+[antiDdos]
+enabled            = true
+automatic          = true
+floodPercent       = 50 # this share of first pages off UserTweets...
+floodWindowMinutes = 15 # ...over this many minutes puts the check up
+floodHoldMinutes   = 15 # and it stays up this long after the last flooded report
+```
+
+The share is taken over `floodWindowMinutes`, and 15 is X's rate-limit window. A pool that is being spent gets its calls back on that beat, and in the minute before it does every account is spent: judged alone, that one minute reads 99% with no flood at all. `sustainedPercent` for `sustainedMinutes` in a row is a second, lower trigger (`0` turns it off). Networks in `blockedAsns` are asked on every page, and a country in `watchedCountries` while it loads more than `surgePerMinute` pages a minute. One solved check lets an address through for `passMinutes`.
+
+`[antiDdos]` is only where these start. They are changed on `/admin/stats/antiddos` (**Anti-DDoS** in the admin sidebar) while the site runs, and nothing there takes a restart:
+
+- **Every setting** above is in force from the next request, the switch that turns the whole gate off included.
+- **Lift the check now** takes down a check that went up by itself, for a flood or for a surging country, and starts the readings over, so the same minutes cannot put it straight back.
+- **What is saved** is stored in PostgreSQL and stays in force across restarts, over the file. *Use the configuration file* forgets it.
+
 ## Proxies
 
 ### SOCKS5 exit pool
@@ -203,6 +255,8 @@ All tables are created automatically in the target database (default: `host=/var
 | `user_ids` | Best-effort | Lowercase screen name ↔ numeric id directory so profiles can request header and posts in parallel; loaded in the background into sharded maps (stays in-memory only if unavailable) |
 | `stats_minute_buckets`, `stats_restrictions`, `stats_account_events`, `stats_search_account_minutes` | Best-effort | 30-day operational telemetry for `/admin/stats` (optional separate DB via `TEAPOT_STATS_DATABASE_URL`) |
 | `pass_accounts`, `pass_orders`, `pass_sessions`, `pass_ips` | Best-effort | Optional paid search passes (`/search-pass`), whitelisted IPs, and the `admin` login used for `/admin/import` and `/admin/stats` |
+| `autobuy_settings`, `autobuy_orders`, `autobuy_products`, `autobuy_login_jobs` | Only with `[autobuy]` | Account auto-buy settings, the ledger of every order, which seller products import, and X Login jobs. Nothing is bought while this cannot be written |
+| `anti_ddos_settings` | Best-effort | The Anti-DDoS settings saved on `/admin/stats/antiddos`, one JSONB row, read over `[antiDdos]` at start. Without it the gate runs on the configuration file |
 
 ## Running
 
@@ -238,6 +292,8 @@ Donation providers can also be configured via environment variables instead of `
 - `/import` — public pool totals and recent import batch counts (`/pool-counts` returns JSON)
 - `/admin/import` — live account upload form (requires signing in via `/search-pass/login` as the `admin` account in `pass_accounts`)
 - `/admin/stats` — operational dashboard, search account health, out/unverified account inspector, live probes, pool switching, and `ct0` replacement (same `admin` login)
+- `/admin/stats/autobuy` — account auto-buy: wallet balance, seller stock, spend, orders, its settings, and the **X Login** tool for signing `username:password:2fa_secret` lines into `auth_token`/`ct0` (same `admin` login)
+- `/admin/stats/antiddos` — Anti-DDoS gate: what it is doing and why, every setting, the switch that turns it off, and the lift of a check that is up, all without a restart (same `admin` login)
 - `/.health`, `/.sessions` — JSON debug endpoints when `config.enableDebug = true` and `config.debugToken` (≥32 chars) is sent as `Authorization: Bearer <token>`
 
 ## Getting Twitter Sessions
@@ -260,8 +316,10 @@ teapawt/
 │   ├── account_repair.rs  # One-time startup state repairs
 │   ├── stats.rs           # PostgreSQL operational telemetry store
 │   ├── passes/            # Paid search pass store, checkout, IP whitelist
+│   ├── autobuy/           # Buys search accounts from a seller when the pools run low
 │   ├── donations.rs       # Stripe / NOWPayments / LZT donation ledger
 │   ├── pressure.rs        # Pool-pressure detector for automatic Anti-DDoS gate
+│   ├── gate.rs            # Anti-DDoS settings in force: config file, admin-panel overrides in Postgres
 │   ├── transcode.rs       # Local/external GIF transcoding
 │   ├── translation.rs     # Kagi Translate integration
 │   ├── error.rs           # Error types and HTTP error pages

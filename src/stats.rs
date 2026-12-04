@@ -145,6 +145,9 @@ ON CONFLICT (session_id, kind) DO UPDATE SET
 pub enum Outcome {
    Success,
    Empty,
+   /// The caller was turned away with 401, 402 or 403, nearly always a search
+   /// feed asked for without a pass. Counted, and like a challenge not scored
+   /// as a fault: X refused nothing.
    Rejected,
    RateLimited,
    Failed,

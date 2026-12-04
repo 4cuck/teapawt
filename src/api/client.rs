@@ -1393,12 +1393,12 @@ impl ApiClient {
          latency: Arc::new(Latency::default()),
          hedges: Arc::new(Semaphore::new(MAX_HEDGES)),
          timeline_routes: Arc::new(TimelineRoutes::default()),
-         pressure: Arc::new(Pressure::with_sustained(
-            config.anti_ddos.flood_percent,
-            config.anti_ddos.sustained_percent,
-            config.anti_ddos.sustained_minutes,
-            config.anti_ddos.flood_hold_minutes,
-         )),
+         // The file's limits to begin with. `gate` puts the ones an operator
+         // saved on the dashboard in force before the first minute is judged.
+         pressure: Arc::new(Pressure::with_limits(crate::gate::limits(
+            &config.anti_ddos,
+            config.turnstile.configured(),
+         ))),
          inflight: Arc::new(InflightCoalescer::new()),
          telemetry: None,
          clearance: super::clearance::ClearanceGate::new(config.config.search_clearance),
@@ -1533,8 +1533,10 @@ impl ApiClient {
    }
 
    pub(crate) async fn search_budget_estimate(&self) -> f64 {
-      // The documented SearchTimeline budget is 50 calls in 15 minutes.
-      self.sessions.available_for("SearchTimeline").await as f64 * (50.0 / 15.0)
+      // The documented SearchTimeline budget is 50 calls in 15 minutes. The
+      // account auto-buyer reads the same count, so the ceiling it acts on
+      // is the one the dashboard shows.
+      self.sessions.search_capacity().calls_per_minute()
    }
 
    /// Wake the account reconciliation task so newly imported accounts join the
@@ -1641,29 +1643,39 @@ impl ApiClient {
                tracing::info!("account queue {line}");
             }
             let eligible_accounts = api.user_timeline_accounts().await;
-            if let Some(report) = api.timeline_routes.report(eligible_accounts) {
-               match api
-                  .pressure
-                  .observe(report.off_primary, report.total, crate::pressure::now())
-               {
-                  Some(crate::pressure::Change::Raised { share, cause }) => {
-                     let trigger = match cause {
-                        crate::pressure::Cause::Spike => "single-minute spike",
-                        crate::pressure::Cause::Sustained => "sustained fallback streak",
-                     };
-                     tracing::warn!(
-                        share,
-                        cause = ?cause,
-                        hold_minutes = api.pressure.hold_minutes(),
-                        "Anti-DDoS gate on ({trigger}): {share}% of profile pages ran past the \
-                         account pool; every visitor is checked until the flood stops"
-                     );
-                  },
-                  Some(crate::pressure::Change::Lifted) => {
-                     tracing::info!("Anti-DDoS gate off: the pool keeps up with demand again");
-                  },
-                  None => {},
-               }
+            let report = api.timeline_routes.report(eligible_accounts);
+            // A minute with no first page is still a minute of the window
+            // the flood share is taken over.
+            let (off_primary, total) = report
+               .as_ref()
+               .map_or((0, 0), |report| (report.off_primary, report.total));
+            match api
+               .pressure
+               .observe(off_primary, total, crate::pressure::now())
+            {
+               Some(crate::pressure::Change::Raised { share, cause }) => {
+                  let window_minutes = api.pressure.window_minutes();
+                  let trigger = match cause {
+                     crate::pressure::Cause::Spike => {
+                        format!("flood over the last {window_minutes} min")
+                     },
+                     crate::pressure::Cause::Sustained => "sustained fallback streak".to_owned(),
+                  };
+                  tracing::warn!(
+                     share,
+                     cause = ?cause,
+                     window_minutes,
+                     hold_minutes = api.pressure.hold_minutes(),
+                     "Anti-DDoS gate on ({trigger}): {share}% of profile pages ran past the \
+                      account pool; every visitor is checked until the flood stops"
+                  );
+               },
+               Some(crate::pressure::Change::Lifted) => {
+                  tracing::info!("Anti-DDoS gate off: the pool keeps up with demand again");
+               },
+               None => {},
+            }
+            if let Some(report) = report {
                if report.fallback_needed {
                   tracing::warn!("profile timelines {}", report.line);
                } else {

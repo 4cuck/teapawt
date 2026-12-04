@@ -522,6 +522,11 @@ async fn search(
 
    // Handle empty query - show search UI without calling API
    if raw_q.is_empty() && params.from.is_none() {
+      if state.search_gate.effective_mode() == crate::config::SearchGateMode::PassOnly
+         && !state.passes.admits(&jar)
+      {
+         return Ok(super::search_gate::pass_required(&state, &prefs, "/search"));
+      }
       let filters = params.to_filters();
       let content = match active_tab {
          "users" => {

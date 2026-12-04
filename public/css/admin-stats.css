@@ -1709,6 +1709,29 @@ td a:hover strong {
   gap: 8px 10px;
 }
 
+.admin-pool-transfer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--admin-border);
+}
+
+.admin-pool-transfer label {
+  color: var(--admin-muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.admin-pool-transfer input[type="number"] {
+  width: 84px;
+  min-height: 36px;
+  padding: 6px 10px;
+}
+
 .admin-notice,
 #stats-status,
 #investigation-status,
@@ -2335,3 +2358,269 @@ svg [hidden] {
   color: var(--admin-accent);
 }
 
+
+/* ── Account auto-buy ────────────────────────────────────────────────────── */
+
+.autobuy-headline {
+  margin: 0;
+  color: var(--admin-fg-strong);
+  font-size: 15px;
+  font-weight: 550;
+  line-height: 1.5;
+  max-width: 110ch;
+}
+
+.autobuy-gauge {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 18px;
+  border: 1px solid var(--admin-border);
+  border-radius: 10px;
+  background: var(--admin-panel);
+  box-shadow: var(--admin-shadow);
+}
+
+.autobuy-gauge-svg {
+  height: 14px;
+}
+
+.autobuy-mark--threshold {
+  fill: var(--admin-bad);
+}
+
+.autobuy-mark--target {
+  fill: var(--admin-fg-strong);
+}
+
+.autobuy-swatch--threshold {
+  background: var(--admin-bad);
+}
+
+.autobuy-swatch--target {
+  background: var(--admin-fg-strong);
+}
+
+/* A second line under a row heading: the parse type, the order number. */
+.autobuy-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--admin-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Wide enough to read: the table scrolls sideways before this is squeezed. */
+.admin-table td.autobuy-note {
+  min-width: 300px;
+}
+
+.autobuy-manual {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 12px 18px;
+  border: 1px solid var(--admin-border);
+  border-radius: 10px;
+  background: var(--admin-panel);
+  box-shadow: var(--admin-shadow);
+}
+
+.autobuy-manual label {
+  color: var(--admin-fg-strong);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.autobuy-manual input {
+  width: 130px;
+}
+
+.autobuy-manual .admin-hint {
+  flex: 1 1 320px;
+}
+
+.autobuy-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+}
+
+.autobuy-group {
+  margin: 4px 0 -4px;
+  color: var(--admin-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.autobuy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 14px 16px;
+  align-items: start;
+}
+
+.autobuy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.autobuy-field--wide {
+  grid-column: span 2;
+}
+
+.autobuy-label {
+  padding: 0;
+  color: var(--admin-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.autobuy-field input[type="number"],
+.autobuy-field input[type="text"] {
+  width: 100%;
+}
+
+.autobuy-hint {
+  color: var(--admin-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.autobuy-check {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--admin-fg);
+  font-size: 13.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.autobuy-check input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--admin-accent);
+}
+
+.autobuy-check--main {
+  padding: 12px 14px;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  background: var(--admin-surface);
+}
+
+.autobuy-platforms {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+
+.autobuy-platforms .autobuy-label,
+.autobuy-platforms .autobuy-hint {
+  flex: 1 0 100%;
+}
+
+.autobuy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--admin-border);
+}
+
+/* ── X Login: sign accounts in for auth_token and ct0 ─────────────────────── */
+
+.autobuy-login {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.autobuy-login-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.autobuy-login-head h2 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--admin-fg-strong);
+}
+
+.autobuy-login-figures {
+  margin: 0;
+}
+
+.autobuy-login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.autobuy-login-lines {
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--admin-border);
+  border-radius: 10px;
+  background: var(--admin-panel);
+  color: var(--admin-fg-strong);
+  font-family: var(--admin-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.autobuy-login-lines:focus-visible {
+  outline: 2px solid var(--admin-accent, #4c8dff);
+  outline-offset: 1px;
+}
+
+.autobuy-login .autobuy-actions {
+  border-top: 0;
+  padding-top: 0;
+}
+
+@media (max-width: 640px) {
+  .autobuy-field--wide {
+    grid-column: auto;
+  }
+
+  .autobuy-form {
+    padding: 14px;
+  }
+}
+
+
+/* ── Anti-DDoS settings ──────────────────────────────────────────────────── */
+
+/* What the configuration file says, under a setting saved on the page as
+   something else. */
+.gate-file {
+  display: block;
+  margin-top: 2px;
+  color: var(--admin-warn-fg);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}

@@ -1,5 +1,7 @@
 //! HTTP routes.
 
+mod admin_antiddos;
+mod admin_autobuy;
 pub(crate) mod admin_stats;
 pub(crate) mod agents;
 pub(crate) mod anti_ddos;

@@ -45,10 +45,9 @@ pub fn render(origin: &str, open: bool) -> Markup {
                " is the same key. A signed-in browser can use the "
                code { "paid_search_pass" }
                " cookie instead, and a whitelisted address needs neither. "
-               "The same key skips the checkbox on "
+               "The same key unlocks "
                a href="/search" { "/search" }
-               " and on search RSS. "
-               "The five-minute search checkbox does not unlock this."
+               " and search RSS."
            }
            p {
                "Responses are "

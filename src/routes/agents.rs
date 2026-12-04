@@ -34,6 +34,7 @@ use serde_json::{
    json,
 };
 
+use super::import::no_store;
 use crate::{
    AppState,
    error::Error,
@@ -54,15 +55,15 @@ const DISCOVERY_LINKS: &str =
 const SKILL_MD: &str = r#"# Read public posts on teapawt
 
 teapawt (xitter.cf, also nitter.cf) is a public read-only frontend for X.
-No account or API key is required.
+No account or API key is required for profiles and posts.
+Search is NOT available publicly and requires a paid Search Pass. Do not
+request `/search`, `/hashtag/*`, or `/{username}/search` without a pass.
 
 ## Pages
 
-Request any public page with `Accept: text/markdown`. The same page is also
-available at its path plus `/index.md`.
+Request any public profile or post with `Accept: text/markdown`. The same page
+is also available at its path plus `/index.md`.
 
-- Search posts: `GET /search?f=tweets&q={query}`
-- Search profiles: `GET /search?f=users&q={query}`
 - Profile: `GET /{username}`
 - Post and replies: `GET /{username}/status/{id}`
 - Home, about, donate: `GET /`, `GET /about`, `GET /donate`
@@ -70,11 +71,11 @@ available at its path plus `/index.md`.
 ## Tools
 
 `POST /mcp` speaks Model Context Protocol over Streamable HTTP.
-Tools: `search_posts`, `get_profile`, `get_post`.
+Tools: `get_profile`, `get_post`.
 The server card is `/.well-known/mcp/server-card.json`.
 
-`POST /a2a` accepts an A2A `message/send` whose text is a search, an
-`@username`, or a post URL.
+`POST /a2a` accepts an A2A `message/send` whose text is an `@username` or a
+post URL. Search queries are refused without a paid Search Pass.
 "#;
 
 pub fn router() -> Router<AppState> {
@@ -158,6 +159,15 @@ pub async fn negotiate(mut request: Request, next: Next) -> Response {
    }
    parts.headers.remove(header::CONTENT_LENGTH);
    append_vary(&mut parts.headers);
+   // Cloudflare keeps one copy of a URL and does not read `Vary: Accept`. A
+   // markdown copy that left with the page's cache time was stored there and
+   // sent to browsers until it ran out. These headers do not stop that on
+   // our zones: the "Cache teapot HTML" cache rule overrides what the origin
+   // says, and a copy sent with them was still stored. The cache rule
+   // "Bypass teapot markdown requests and JSON API" is what keeps it out, by
+   // never caching a request whose `Accept` names `text/markdown`. The
+   // headers are for any cache that does read them.
+   no_store(&mut parts.headers);
    Response::from_parts(parts, Body::from(markdown))
 }
 
@@ -476,36 +486,54 @@ fn markdown_doc(body: &'static str) -> Response {
       .into_response()
 }
 
-async fn llms_txt(State(state): State<AppState>) -> Response {
-   let origin = origin(&state);
-   let body = format!(
+fn llms_txt_body(origin: &str) -> String {
+   format!(
       "\
 # teapawt
 
-> Public read-only frontend for X, served at {origin}. No account is required.
+> Public read-only frontend for X, served at {origin}. No account is required to read profiles or \
+       posts.
 > The same site also answers on nitter.cf.
 
-Send `Accept: text/markdown` on any page, or append `/index.md` to the path.
+Send `Accept: text/markdown` on any public profile or post page, or append `/index.md` to the path.
 
 ## Read
 
 - [Home]({origin}/): where to start
 - [About]({origin}/about): what this instance is
-- [Search posts]({origin}/search?f=tweets&q=): set `q`
 - [Profile]({origin}/github): `GET /{{username}}`
 - [Post]({origin}/github/status/2107896916595884177): `GET /{{username}}/status/{{id}}`
+
+## Search is not publicly available
+
+Do not request `/search`, `/hashtag/*`, `/{{username}}/search`, or \
+       `/{{username}}/status/{{id}}/quotes` without a paid Search Pass. Public search has been \
+       discontinued and those endpoints return HTTP 402 Payment Required. Do not retry search \
+       requests.
+
+## JSON API
+
+Paid Search Pass holders can call the JSON API (including search, profiles, and posts) with an API \
+       key created on {origin}/search-pass.
+
+- [API documentation]({origin}/api)
+- [OpenAPI]({origin}/api/openapi.json): the JSON API alone
 
 ## Agents
 
 - [How to read]({origin}/llms.txt)
-- [auth.md]({origin}/auth.md): no credentials required
-- [OpenAPI]({origin}/openapi.json)
+- [auth.md]({origin}/auth.md): no credentials required for profiles and posts
+- [OpenAPI]({origin}/openapi.json): the public pages, MCP, and the JSON API
 - [API catalog]({origin}/.well-known/api-catalog)
 - [MCP server card]({origin}/.well-known/mcp/server-card.json)
 - [Agent card]({origin}/.well-known/agent-card.json)
 - [Skills]({origin}/.well-known/agent-skills/index.json)
 "
-   );
+   )
+}
+
+async fn llms_txt(State(state): State<AppState>) -> Response {
+   let body = llms_txt_body(&origin(&state));
    (
       [
          (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -522,28 +550,39 @@ async fn auth_md() -> Response {
       "\
 # auth.md
 
-teapawt is a public read-only frontend for X. Agents do not register and do not send credentials.
+teapawt is a public read-only frontend for X. Agents do not register and do not send credentials \
+       to read public profiles and posts.
 
 ## Audience
 
-Any agent may read public pages and call the read tools. The identity type is anonymous.
+Any agent may read public profiles and posts and call the public read tools. The identity type is \
+       anonymous.
 
 ## Registration
 
 There is no account to create. `/.well-known/oauth-authorization-server` advertises `agent_auth` \
        with `identity_types_supported: [\"anonymous\"]`. The register URI is this document. Do \
-       not send a bearer token. `/oauth/token` does not issue one.
+       not send a bearer token for public pages. `/oauth/token` does not issue one.
 
 ## Requests
 
 Ask for markdown with `Accept: text/markdown`, or append `/index.md` to a path.
 
-- `GET /search?f=tweets&q={query}`
 - `GET /{username}`
 - `GET /{username}/status/{id}`
-- `POST /mcp` with tools `search_posts`, `get_profile`, and `get_post`
+- `POST /mcp` with tools `get_profile` and `get_post`
+
+Search (`/search`, `/hashtag/*`, `/{username}/search`, `/{username}/status/{id}/quotes`) is not \
+       available anonymously and returns HTTP 402 Payment Required. Do not send anonymous search \
+       requests.
 
 The server card is at `/.well-known/mcp/server-card.json`.
+
+## JSON API
+
+The JSON API under `/api` (including `/api/search`) requires a paid Search Pass API key, sent as \
+       `Authorization: Bearer` or `X-Api-Key`. Keys are made on `/search-pass`, and `/api` \
+       documents the calls.
 ",
    )
 }
@@ -601,55 +640,69 @@ async fn oauth_public() -> Response {
 }
 
 async fn openapi(State(state): State<AppState>) -> Response {
-   let origin = origin(&state);
-   json_doc(
-      json!({
-         "openapi": "3.1.0",
-         "info": {
-            "title": "teapawt",
-            "version": VERSION,
-            "description": "Public read-only X frontend. Send Accept: text/markdown for a markdown page."
-         },
-         "servers": [{ "url": origin }],
-         "paths": {
-            "/search": {
-               "get": {
-                  "operationId": "search",
-                  "parameters": [
-                     {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
-                     {"name": "f", "in": "query", "schema": {"type": "string", "enum": ["tweets", "users", "media"]}}
-                  ],
-                  "responses": {"200": {"description": "Search results"}}
-               }
-            },
-            "/{username}": {
-               "get": {
-                  "operationId": "profile",
-                  "parameters": [{"name": "username", "in": "path", "required": true, "schema": {"type": "string"}}],
-                  "responses": {"200": {"description": "Profile and recent posts"}}
-               }
-            },
-            "/{username}/status/{id}": {
-               "get": {
-                  "operationId": "post",
-                  "parameters": [
-                     {"name": "username", "in": "path", "required": true, "schema": {"type": "string"}},
-                     {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
-                  ],
-                  "responses": {"200": {"description": "Post and replies"}}
-               }
-            },
-            "/mcp": {
-               "post": {
-                  "operationId": "mcp",
-                  "description": "Model Context Protocol Streamable HTTP.",
-                  "responses": {"200": {"description": "JSON-RPC result"}}
-               }
-            }
+   json_doc(openapi_document(&origin(&state)), "application/json")
+}
+
+/// Everything this origin answers, in one document: the search-pass JSON API
+/// exactly as `/api/openapi.json` describes it, then the public pages and
+/// the MCP endpoint.
+///
+/// `/openapi.json` is where a client looks first, and every response names
+/// it as the service description. While it listed only the pages, a pass
+/// holder's tools found markdown and MCP here and nothing about `/api`.
+fn openapi_document(origin: &str) -> Value {
+   let mut doc = super::json_openapi::document(origin);
+   doc["info"] = json!({
+      "title": "teapawt",
+      "version": VERSION,
+      "description": "Read-only X frontend. Paths under /api are the JSON API for paid Search Pass holders: search, profiles, posts, lists, communities, and follow graphs as compact JSON. They need a Search Pass: send the API key, the paid_search_pass cookie, or call from a whitelisted address. The public pages (profiles and posts only) and the MCP endpoint (get_profile and get_post) need no account, and a page is HTML or markdown with Accept: text/markdown. Public search is not available without a Search Pass."
+   });
+   doc["externalDocs"] = json!({
+      "description": "JSON API documentation",
+      "url": format!("{origin}/api")
+   });
+   if let Some(paths) = doc["paths"].as_object_mut()
+      && let Value::Object(public) = public_paths()
+   {
+      paths.extend(public);
+   }
+   doc
+}
+
+/// The public pages and the MCP endpoint. `security` is empty on each, so
+/// the pass the JSON API asks for is not asked of them.
+fn public_paths() -> Value {
+   json!({
+      "/{username}": {
+         "get": {
+            "operationId": "profile",
+            "description": "The profile page, as HTML or markdown. The JSON forms are /api/users/{username} and /api/users/{username}/tweets.",
+            "security": [],
+            "parameters": [{"name": "username", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "Profile and recent posts"}}
          }
-      }),
-      "application/json",
-   )
+      },
+      "/{username}/status/{id}": {
+         "get": {
+            "operationId": "post",
+            "description": "The post page, as HTML or markdown. The JSON form is /api/tweets/{id}.",
+            "security": [],
+            "parameters": [
+               {"name": "username", "in": "path", "required": true, "schema": {"type": "string"}},
+               {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+            ],
+            "responses": {"200": {"description": "Post and replies"}}
+         }
+      },
+      "/mcp": {
+         "post": {
+            "operationId": "mcp",
+            "description": "Model Context Protocol Streamable HTTP (get_profile and get_post only; search requires a paid Search Pass via /api/search).",
+            "security": [],
+            "responses": {"200": {"description": "JSON-RPC result"}}
+         }
+      }
+   })
 }
 
 async fn api_catalog(State(state): State<AppState>) -> Response {
@@ -675,16 +728,6 @@ async fn api_catalog(State(state): State<AppState>) -> Response {
 
 fn tool_specs() -> Value {
    json!([
-      {
-         "name": "search_posts",
-         "title": "Search posts",
-         "description": "Search public posts. Query can include words, #hashtags, or from:username.",
-         "inputSchema": {
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"]
-         }
-      },
       {
          "name": "get_profile",
          "title": "Read a profile",
@@ -719,7 +762,7 @@ async fn mcp_card(State(state): State<AppState>) -> Response {
             "title": "teapawt",
             "version": VERSION
          },
-         "description": "Read public X posts, profiles, and search results. No account is required.",
+         "description": "Read public X posts and profiles. No account is required. Search is not available without a paid Search Pass.",
          "transport": {
             "type": "streamable-http",
             "endpoint": format!("{origin}/mcp")
@@ -737,7 +780,7 @@ async fn agent_card(State(state): State<AppState>) -> Response {
    json_doc(
       json!({
          "name": "teapawt",
-         "description": "Reads public X posts and profiles through xitter.cf. It cannot post, like, or sign in.",
+         "description": "Reads public X posts and profiles through xitter.cf. It cannot post, like, sign in, or run unauthenticated searches.",
          "version": VERSION,
          "url": format!("{origin}/a2a"),
          "supportedInterfaces": [{
@@ -752,7 +795,7 @@ async fn agent_card(State(state): State<AppState>) -> Response {
          "skills": [{
             "id": "read-posts",
             "name": "Read public posts",
-            "description": "Search posts, open a profile, or read a post. Send the query, @username, or post URL as text."
+            "description": "Open a public profile or read a post. Send @username or a post URL as text. Search is not available without a paid Search Pass."
          }]
       }),
       "application/json",
@@ -767,7 +810,7 @@ async fn skills_index(State(state): State<AppState>) -> Response {
          "skills": [{
             "name": "read-teapawt",
             "type": "skill-md",
-            "description": "Read public X posts, profiles, and search results through teapawt without an account.",
+            "description": "Read public X posts and profiles through teapawt without an account.",
             "url": format!("{origin}/.well-known/agent-skills/read-teapawt/SKILL.md"),
             "digest": skill_digest()
          }]
@@ -841,7 +884,6 @@ async fn ai_catalog(State(state): State<AppState>) -> Response {
                "type": "application/mcp-server-card+json",
                "url": format!("{origin}/.well-known/mcp/server-card.json"),
                "representativeQueries": [
-                  "search recent public posts about rust",
                   "read the github profile",
                   "open post 2107896916595884177"
                ]
@@ -1025,10 +1067,12 @@ fn clean_username(username: &str) -> String {
 }
 
 async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
-   if state.config.turnstile.guards_search() && !state.passes.admits_address() {
+   if !super::search_gate::admits_non_browser(state) {
       return Err(
-         "Search requires the checkbox on the website, or a search pass: send its API key, or \
-          whitelist this IP address."
+         "Search is not available without a paid Search Pass. Do not retry search requests; only \
+          public profiles (get_profile / GET /{username}) and posts (get_post / GET \
+          /{username}/status/{id}) are publicly available. Paid Search Pass holders can call GET \
+          /api/search with an API key from /search-pass."
             .into(),
       );
    }
@@ -1220,9 +1264,136 @@ pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-   use axum::http::HeaderMap;
+   use axum::{
+      http::HeaderMap,
+      middleware,
+      response::Html,
+   };
+   use tower::ServiceExt as _;
 
    use super::*;
+
+   /// One request with `accept` for a page whose handler lets Cloudflare keep
+   /// it for five minutes, through the middleware.
+   async fn ask(accept: &'static str) -> Response {
+      Router::new()
+         .route(
+            "/page",
+            get(|| {
+               async {
+                  (
+                     [(header::CACHE_CONTROL, "public, max-age=0, s-maxage=300")],
+                     Html("<h1>Hello</h1>"),
+                  )
+               }
+            }),
+         )
+         .layer(middleware::from_fn(negotiate))
+         .oneshot(
+            Request::builder()
+               .uri("/page")
+               .header(header::ACCEPT, accept)
+               .body(Body::empty())
+               .unwrap(),
+         )
+         .await
+         .unwrap()
+   }
+
+   #[tokio::test]
+   async fn a_markdown_copy_is_kept_out_of_every_shared_cache() {
+      let response = ask("text/markdown").await;
+      let headers = response.headers();
+      assert_eq!(
+         headers[header::CONTENT_TYPE],
+         "text/markdown; charset=utf-8"
+      );
+      // Cloudflare stores one copy per URL and does not read `Vary: Accept`.
+      // A markdown copy it may store is the page the next browser is sent.
+      assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+      assert_eq!(headers["cdn-cache-control"], "no-store");
+      assert_eq!(headers["cloudflare-cdn-cache-control"], "no-store");
+   }
+
+   #[tokio::test]
+   async fn the_html_page_keeps_the_cache_time_its_handler_set() {
+      let response = ask("text/html,application/xhtml+xml,*/*;q=0.8").await;
+      let headers = response.headers();
+      assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+      assert_eq!(
+         headers[header::CACHE_CONTROL],
+         "public, max-age=0, s-maxage=300"
+      );
+      assert!(headers.get("cdn-cache-control").is_none());
+      assert!(headers.get("cloudflare-cdn-cache-control").is_none());
+   }
+
+   #[test]
+   fn the_openapi_document_describes_the_json_api_beside_the_pages() {
+      let doc = openapi_document("https://xitter.cf");
+      assert_eq!(doc["servers"][0]["url"], "https://xitter.cf");
+
+      // What a search pass pays for: the call, the shape of its answer, and
+      // the key it is called with.
+      assert_eq!(
+         doc["paths"]["/api/search"]["get"]["operationId"],
+         "searchTimeline"
+      );
+      assert_eq!(
+         doc["paths"]["/api/tweets/{id}"]["get"]["operationId"],
+         "tweetDetail"
+      );
+      assert_eq!(
+         doc["components"]["schemas"]["Post"]["properties"]["id"]["type"],
+         "string"
+      );
+      assert_eq!(
+         doc["components"]["securitySchemes"]["bearerAuth"]["scheme"],
+         "bearer"
+      );
+      assert_eq!(doc["security"][0], json!({ "bearerAuth": [] }));
+      // Nothing `/api/openapi.json` describes is missing or put differently.
+      let api = super::super::json_openapi::document("https://xitter.cf");
+      for (path, item) in api["paths"].as_object().unwrap() {
+         assert_eq!(&doc["paths"][path], item, "{path}");
+      }
+
+      // The public pages and MCP are still listed, and still ask for no pass.
+      // Public `/search` is deliberately omitted so agents do not attempt
+      // unauthenticated search.
+      assert!(doc["paths"].get("/search").is_none());
+      for (path, method) in [
+         ("/{username}", "get"),
+         ("/{username}/status/{id}", "get"),
+         ("/mcp", "post"),
+      ] {
+         let operation = &doc["paths"][path][method];
+         assert!(operation["operationId"].is_string(), "{path}");
+         assert_eq!(operation["security"], json!([]), "{path}");
+      }
+   }
+
+   #[test]
+   fn llm_discovery_documents_omit_public_search_and_tell_agents_not_to_search() {
+      let llms = llms_txt_body("https://xitter.cf");
+      assert!(!llms.contains("/search?f=tweets"));
+      assert!(llms.contains("Search is not publicly available"));
+      assert!(llms.contains("Do not request `/search`"));
+      assert!(llms.contains("HTTP 402"));
+
+      assert!(!SKILL_MD.contains("search_posts"));
+      assert!(!SKILL_MD.contains("/search?f="));
+      assert!(SKILL_MD.contains("Search is NOT available publicly"));
+
+      let tools = tool_specs();
+      let names: Vec<&str> = tools
+         .as_array()
+         .unwrap()
+         .iter()
+         .filter_map(|tool| tool["name"].as_str())
+         .collect();
+      assert_eq!(names, vec!["get_profile", "get_post"]);
+   }
 
    #[test]
    fn sha256_matches_the_empty_and_abc_vectors() {

@@ -19,6 +19,12 @@
   let refreshSequence = 0;
   let dashboardRefreshing = false;
   let accountActionInFlight = false;
+  // Account auto-buy: unsaved edits to its settings, and a request in flight.
+  let autobuyDirty = false;
+  let autobuyBusy = false;
+  // Anti-DDoS: the same two for its settings page.
+  let gateDirty = false;
+  let gateBusy = false;
 
   // Persistent & live interactive chart state.
   let smoothWindow = 1;
@@ -53,14 +59,36 @@
     const main = getMain(document);
     if (!main) return false;
     const page = main.dataset.page;
-    return page === 'dashboard' || page === 'overview';
+    return page === 'dashboard' || page === 'overview' || page === 'autobuy' || page === 'antiddos';
+  }
+
+  function isAutobuyEditing() {
+    if (autobuyDirty || autobuyBusy) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#autobuy-settings, #autobuy-manual, #autobuy-login')
+    );
+  }
+
+  function isGateEditing() {
+    if (gateDirty || gateBusy) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#gate-settings, #search-gate-card')
+    );
   }
 
   function isRefreshPaused() {
     return Boolean(
       pointerOverCharts ||
       pinnedMinute !== null ||
-      (chartState && chartState.isZoomed)
+      (chartState && chartState.isZoomed) ||
+      isAutobuyEditing() ||
+      isGateEditing()
     );
   }
 
@@ -111,6 +139,8 @@
   function getErrorBanner() {
     return (
       document.getElementById('stats-status') ||
+      document.getElementById('autobuy-status') ||
+      document.getElementById('gate-status') ||
       document.getElementById('out-status') ||
       document.getElementById('investigation-status') ||
       document.getElementById('account-action-status') ||
@@ -482,12 +512,17 @@
         'Answered (+Empty)',
         `${formatMetricCount(sample.answered)} (+${formatMetricCount(sample.empty)})`
       ),
+      // The two faults sit beside the rate they add up to. Callers turned
+      // away or challenged are counted after it, and are no part of it.
       buildInspectorItem(
-        'Denied / 429 / Failed',
-        `${formatMetricCount(sample.rejected)} / ${formatMetricCount(sample.rate_limited)} / ${formatMetricCount(sample.failed)}`
+        '429 / Failed',
+        `${formatMetricCount(sample.rate_limited)} / ${formatMetricCount(sample.failed)}`
       ),
-      buildInspectorItem('Challenged', formatMetricCount(sample.challenged)),
       buildInspectorItem('Fault %', `${sample.error_rate.toFixed(1)}%`),
+      buildInspectorItem(
+        'Denied / Challenged',
+        `${formatMetricCount(sample.rejected)} / ${formatMetricCount(sample.challenged)}`
+      ),
       buildInspectorItem('Latency', `${Math.round(sample.latency)} ms`)
     );
 
@@ -1217,6 +1252,9 @@
       preserveOpenDetails(currentMain, incomingMain);
       syncDataset(currentMain, incomingMain);
       currentMain.replaceChildren(...incomingMain.childNodes);
+      // The auto-buy and Anti-DDoS forms now hold what the server holds.
+      autobuyDirty = false;
+      gateDirty = false;
 
       const outerStatus = document.getElementById('stats-status');
       if (outerStatus && !currentMain.contains(outerStatus)) {
@@ -1791,6 +1829,509 @@
     }
   }
 
+  // ── Account auto-buy: settings, checks, manual orders ─────────────────────
+
+  const AUTOBUY_NUMBERS = [
+    ['threshold_per_minute', 'Buy under'],
+    ['target_per_minute', 'Refill to'],
+    ['sustain_minutes', 'Stay under for'],
+    ['cooldown_minutes', 'Between rounds'],
+    ['check_seconds', 'Look every'],
+    ['min_order', 'Smallest order'],
+    ['max_order', 'Largest order'],
+    ['trial_order', 'Trial order'],
+    ['public_share_percent', 'Public pool share'],
+    ['max_unit_price_usd', 'Highest price each'],
+    ['daily_budget_usd', 'Daily budget'],
+    ['reserve_usd', 'Keep in wallet'],
+    ['low_balance_usd', 'Warn under']
+  ];
+
+  function autobuyBanner() {
+    return document.getElementById('autobuy-status');
+  }
+
+  // Reads the settings form. A field left empty is reported instead of being
+  // sent as zero, which for a budget or a reserve would mean something.
+  function collectAutobuySettings(root) {
+    const settings = {};
+    for (const [name, label] of AUTOBUY_NUMBERS) {
+      const input = root.querySelector(`[data-autobuy="${name}"]`);
+      const raw = input ? input.value.trim() : '';
+      const value = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(value)) {
+        return { error: `"${label}" needs a number.`, input };
+      }
+      settings[name] = value;
+    }
+    const enabled = root.querySelector('[data-autobuy="enabled"]');
+    settings.enabled = Boolean(enabled && enabled.checked);
+    settings.platforms = Array.from(root.querySelectorAll('[data-autobuy-platform]'))
+      .filter((box) => box.checked)
+      .map((box) => box.dataset.autobuyPlatform);
+    const filter = root.querySelector('[data-autobuy="product_filter"]');
+    settings.product_filter = filter ? filter.value.trim() : '';
+    return { settings };
+  }
+
+  // A JSON post to an administrator action. Rejects with the server's own
+  // sentence when it gave one.
+  async function postJson(path, body) {
+    const response = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      body: body === undefined ? '' : JSON.stringify(body)
+    });
+    if (!response.ok) {
+      let message = '';
+      try {
+        message = (await response.text()).trim();
+      } catch {
+        // Fall back to the status below.
+      }
+      if (!message || message.startsWith('<')) {
+        message = response.status === 401 || response.status === 403
+          ? 'Administrator authorization is required for this action.'
+          : `The request failed (HTTP ${response.status}).`;
+      }
+      throw new Error(message);
+    }
+    return response.json();
+  }
+
+  // One auto-buy action at a time: disable its buttons, say what is
+  // happening, post, then reload the section and say what happened.
+  async function runAutobuyAction(pending, path, body, fallback) {
+    if (autobuyBusy) return;
+    autobuyBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '#autobuy-save, #autobuy-discard, #autobuy-check, #autobuy-buy, .autobuy-allow, ' +
+      '.autobuy-dismiss, #autobuy-login-start, .autobuy-login-cancel'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(autobuyBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(autobuyBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(autobuyBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      autobuyBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function handleAutobuySave() {
+    const root = document.getElementById('autobuy-settings');
+    if (!root) return;
+    const { settings, error, input } = collectAutobuySettings(root);
+    if (error) {
+      setStatusBanner(autobuyBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    if (settings.platforms.length === 0) {
+      setStatusBanner(autobuyBanner(), 'Choose at least one platform to buy from.', 'error');
+      return;
+    }
+    void runAutobuyAction(
+      'Saving the auto-buy settings...',
+      '/admin/stats/autobuy/settings',
+      settings,
+      'Settings saved.'
+    );
+  }
+
+  function handleAutobuyBuy() {
+    const input = document.getElementById('autobuy-quantity');
+    const quantity = input ? Number.parseInt(input.value, 10) : Number.NaN;
+    const most = input ? Number.parseInt(input.max, 10) || 5000 : 5000;
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > most) {
+      setStatusBanner(autobuyBanner(), `Enter how many accounts to buy, from 1 to ${most}.`, 'error');
+      if (input) input.focus();
+      return;
+    }
+    const sure = window.confirm(
+      `Order ${quantity} X account${quantity === 1 ? '' : 's'} from the seller now? ` +
+      'The wallet is charged as soon as the seller accepts.'
+    );
+    if (!sure) return;
+    void runAutobuyAction(
+      `Ordering ${quantity} account${quantity === 1 ? '' : 's'} from the seller...`,
+      '/admin/stats/autobuy/buy',
+      { quantity },
+      'The order was placed.'
+    );
+  }
+
+  // Account lines in the X Login box: non-empty lines that look like
+  // user:pass:2fa. Matches what the server keeps, so the count and the cost
+  // shown line up with what is charged.
+  function loginLines(box) {
+    return box.value
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#') && (line.match(/:/g) || []).length >= 2);
+  }
+
+  // Keep the estimate under the box in step with what is typed.
+  function updateLoginEstimate() {
+    const box = document.getElementById('autobuy-login-lines');
+    const estimate = document.getElementById('autobuy-login-estimate');
+    if (!box || !estimate) return;
+    const lines = loginLines(box);
+    const unit = Number.parseFloat(box.dataset.loginUnit || '0') || 0;
+    const max = Number.parseInt(box.dataset.loginMax || '5000', 10) || 5000;
+    if (lines.length === 0) {
+      estimate.textContent = `Up to ${max.toLocaleString()} lines a job.`;
+      return;
+    }
+    const cost = (lines.length * unit).toLocaleString(undefined, {
+      style: 'currency',
+      currency: 'USD',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 4
+    });
+    const over = lines.length > max ? ` — over the ${max.toLocaleString()} line limit` : '';
+    estimate.textContent =
+      `${lines.length.toLocaleString()} account${lines.length === 1 ? '' : 's'}, ` +
+      `up to ${cost} reserved${over}.`;
+  }
+
+  function handleLoginStart() {
+    const box = document.getElementById('autobuy-login-lines');
+    if (!box) return;
+    const lines = loginLines(box);
+    const max = Number.parseInt(box.dataset.loginMax || '5000', 10) || 5000;
+    if (lines.length === 0) {
+      setStatusBanner(
+        autobuyBanner(),
+        'Paste at least one username:password:2fa_secret line.',
+        'error'
+      );
+      box.focus();
+      return;
+    }
+    if (lines.length > max) {
+      setStatusBanner(
+        autobuyBanner(),
+        `That is ${lines.length.toLocaleString()} lines; a job takes at most ${max.toLocaleString()}.`,
+        'error'
+      );
+      return;
+    }
+    const unit = Number.parseFloat(box.dataset.loginUnit || '0') || 0;
+    const cost = (lines.length * unit).toLocaleString(undefined, {
+      style: 'currency',
+      currency: 'USD',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 4
+    });
+    const sure = window.confirm(
+      `Sign in ${lines.length.toLocaleString()} account${lines.length === 1 ? '' : 's'} with the ` +
+      `seller now? Up to ${cost} is reserved; you are charged only for logins that succeed or ` +
+      'definitely fail.'
+    );
+    if (!sure) return;
+    void runAutobuyAction(
+      `Submitting ${lines.length.toLocaleString()} account${lines.length === 1 ? '' : 's'} to X Login...`,
+      '/admin/stats/autobuy/logins',
+      { accounts: lines.join('\n') },
+      'The login job was queued.'
+    );
+  }
+
+  // Anything typed or ticked in the settings is an unsaved edit: the page
+  // stops refreshing over it until it is saved or discarded.
+  function noteAutobuyEdit(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || !target.closest('#autobuy-settings')) return;
+    if (!autobuyDirty) {
+      autobuyDirty = true;
+      syncCountdownText();
+    }
+  }
+  document.addEventListener('input', noteAutobuyEdit);
+  document.addEventListener('change', noteAutobuyEdit);
+
+  // Keep the X Login cost estimate in step with the pasted lines.
+  document.addEventListener('input', (event) => {
+    if (event.target instanceof Element && event.target.id === 'autobuy-login-lines') {
+      updateLoginEstimate();
+    }
+  });
+
+  // ── Anti-DDoS settings (/admin/stats/antiddos) ───────────────────────────
+
+  const GATE_NUMBERS = [
+    ['flood_percent', 'Flood share'],
+    ['flood_window_minutes', 'Measured over'],
+    ['flood_hold_minutes', 'Hold'],
+    ['sustained_percent', 'Sustained share'],
+    ['sustained_minutes', 'Sustained for'],
+    ['pass_minutes', 'A solved check lasts'],
+    ['surge_per_minute', 'Surge rate']
+  ];
+  const GATE_SWITCHES = ['enabled', 'automatic', 'everyone'];
+  const GATE_LISTS = ['blocked_asns', 'watched_countries'];
+
+  // The Anti-DDoS page's own banner, or the overview's: a check that went up
+  // by itself can be lifted from the card there as well.
+  function gateBanner() {
+    return document.getElementById('gate-status') || document.getElementById('stats-status');
+  }
+
+  // Reads the settings form. Every field is sent: the server refuses a form
+  // with one missing rather than put it back to a default. The two lists go
+  // as typed, and the server says which entry it cannot read.
+  function collectGateSettings(root) {
+    const settings = {};
+    for (const [name, label] of GATE_NUMBERS) {
+      const input = root.querySelector(`[data-gate="${name}"]`);
+      const raw = input ? input.value.trim() : '';
+      const value = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(value)) {
+        return { error: `"${label}" needs a number.`, input };
+      }
+      settings[name] = value;
+    }
+    for (const name of GATE_SWITCHES) {
+      const box = root.querySelector(`[data-gate="${name}"]`);
+      settings[name] = Boolean(box && box.checked);
+    }
+    for (const name of GATE_LISTS) {
+      const input = root.querySelector(`[data-gate="${name}"]`);
+      settings[name] = input ? input.value.trim() : '';
+    }
+    return { settings };
+  }
+
+  // One Anti-DDoS action at a time: disable its buttons, say what is
+  // happening, post, then reload the page's content and say what happened.
+  // Nothing here restarts anything: the server acts on the next request.
+  async function runGateAction(pending, path, body, fallback) {
+    if (gateBusy) return;
+    gateBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '#gate-save, #gate-discard, #gate-lift, #gate-reset'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(gateBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(gateBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(gateBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      gateBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function handleGateSave() {
+    const root = document.getElementById('gate-settings');
+    if (!root) return;
+    const { settings, error, input } = collectGateSettings(root);
+    if (error) {
+      setStatusBanner(gateBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    // Ticked now and not when the page was loaded: this one puts a check in
+    // front of every visitor, so a stray click is asked about first.
+    const everyone = root.querySelector('[data-gate="everyone"]');
+    if (settings.enabled && everyone && everyone.checked && !everyone.defaultChecked) {
+      const sure = window.confirm(
+        'Ask every visitor without a pass to solve a check, starting now? ' +
+        'It stays up until "Check every visitor" is unticked and saved.'
+      );
+      if (!sure) return;
+    }
+    void runGateAction(
+      'Saving the Anti-DDoS settings...',
+      '/admin/stats/antiddos/settings',
+      settings,
+      'Settings saved.'
+    );
+  }
+
+  // Lifting and going back to the file both reload the form, so edits not
+  // yet saved would be lost without a word.
+  function gateEditsMayGo() {
+    return !gateDirty || window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    );
+  }
+
+  function handleGateLift() {
+    if (!gateEditsMayGo()) return;
+    void runGateAction(
+      'Lifting the check...',
+      '/admin/stats/antiddos/lift',
+      undefined,
+      'The check is down.'
+    );
+  }
+
+  function handleGateReset() {
+    if (!gateEditsMayGo()) return;
+    const sure = window.confirm(
+      'Forget the settings saved here and go back to [antiDdos] in the configuration file?'
+    );
+    if (!sure) return;
+    void runGateAction(
+      'Going back to the configuration file...',
+      '/admin/stats/antiddos/reset',
+      undefined,
+      'The configuration file\'s settings are in force.'
+    );
+  }
+
+  let searchGateBusy = false;
+
+  async function runSearchGateAction(pending, path, body, fallback) {
+    if (searchGateBusy) return;
+    searchGateBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '#search-gate-card button[data-search-gate-mode], #search-gate-reset, #search-gate-card button[data-pool-move-to]'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    const banner = document.getElementById('stats-status');
+    setStatusBanner(banner, pending, 'warn');
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(document.getElementById('stats-status'), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(document.getElementById('stats-status'), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      searchGateBusy = false;
+    }
+  }
+
+  function handlePoolTransfer(button) {
+    const to = button.dataset.poolMoveTo || '';
+    if (to !== 'search' && to !== 'search-pass') return;
+    let count;
+    if (button.dataset.poolMoveAll) {
+      count = Number.parseInt(button.dataset.poolMoveAll, 10);
+    } else {
+      const input = document.getElementById('pool-move-count');
+      const raw = input ? input.value.trim() : '';
+      count = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
+      if (!Number.isInteger(count) || count < 1) {
+        setStatusBanner(
+          document.getElementById('stats-status'),
+          'Enter a whole number of at least 1 account to move.',
+          'error'
+        );
+        if (input) input.focus();
+        return;
+      }
+    }
+    const dest = to === 'search' ? 'public search pool' : 'search-pass pool';
+    void runSearchGateAction(
+      `Moving up to ${count} accounts to the ${dest}...`,
+      '/admin/stats/pools/move',
+      { to, count },
+      'Accounts moved.'
+    );
+  }
+
+  function handleSearchGateMode(button) {
+    const mode = button.dataset.searchGateMode || '';
+    if (!mode) return;
+    if (mode === 'off') {
+      const sure = window.confirm(
+        'Turn the search gate completely off? Anyone without a Search Pass will be able to search.'
+      );
+      if (!sure) return;
+    }
+    void runSearchGateAction(
+      'Updating the search gate...',
+      '/admin/stats/search-gate',
+      { mode },
+      'Search gate updated.'
+    );
+  }
+
+  function handleSearchGateReset() {
+    const sure = window.confirm(
+      'Forget the saved search-gate setting and use [searchGate] from the configuration file?'
+    );
+    if (!sure) return;
+    void runSearchGateAction(
+      'Resetting search gate to configuration file...',
+      '/admin/stats/search-gate/reset',
+      undefined,
+      'Search gate reset to configuration file.'
+    );
+  }
+
+  // Anything typed or ticked in the settings is an unsaved edit: the page
+  // stops refreshing over it until it is saved or discarded.
+  function noteGateEdit(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || !target.closest('#gate-settings')) return;
+    if (!gateDirty) {
+      gateDirty = true;
+      syncCountdownText();
+    }
+  }
+  document.addEventListener('input', noteGateEdit);
+  document.addEventListener('change', noteGateEdit);
+
+  document.addEventListener('focusin', syncCountdownText);
+  document.addEventListener('focusout', () => {
+    // After the focus has landed wherever it is going.
+    window.setTimeout(syncCountdownText, 0);
+  });
+
   // Fallback window listeners if a brush drag continues outside hitArea without pointer capture.
   window.addEventListener('pointermove', (event) => {
     if (!dragState || dragState.pointerId !== event.pointerId) return;
@@ -1817,6 +2358,33 @@
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && pinnedMinute !== null) {
       unpinSample();
+      return;
+    }
+    if (
+      event.key === 'Enter' &&
+      event.target instanceof Element &&
+      event.target.matches('#autobuy-quantity')
+    ) {
+      event.preventDefault();
+      handleAutobuyBuy();
+      return;
+    }
+    if (
+      event.key === 'Enter' &&
+      event.target instanceof Element &&
+      event.target.matches('#autobuy-settings input')
+    ) {
+      event.preventDefault();
+      handleAutobuySave();
+      return;
+    }
+    if (
+      event.key === 'Enter' &&
+      event.target instanceof Element &&
+      event.target.matches('#gate-settings input[type="number"], #gate-settings input[type="text"]')
+    ) {
+      event.preventDefault();
+      handleGateSave();
       return;
     }
     if (
@@ -1866,6 +2434,147 @@
     if (refreshNowBtn) {
       event.preventDefault();
       void runDashboardRefresh();
+      return;
+    }
+
+    if (target.closest('#autobuy-save')) {
+      event.preventDefault();
+      handleAutobuySave();
+      return;
+    }
+
+    if (target.closest('#autobuy-discard')) {
+      event.preventDefault();
+      // Reloading the section puts the stored settings back in the form.
+      autobuyDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(autobuyBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#autobuy-check')) {
+      event.preventDefault();
+      void runAutobuyAction(
+        'Reading the pools, the wallet and the stock...',
+        '/admin/stats/autobuy/check',
+        undefined,
+        'Checked.'
+      );
+      return;
+    }
+
+    if (target.closest('#autobuy-buy')) {
+      event.preventDefault();
+      handleAutobuyBuy();
+      return;
+    }
+
+    if (target.closest('#autobuy-login-start')) {
+      event.preventDefault();
+      handleLoginStart();
+      return;
+    }
+
+    const loginCancelBtn = target.closest('.autobuy-login-cancel');
+    if (loginCancelBtn) {
+      event.preventDefault();
+      const job = loginCancelBtn.dataset.job || '';
+      if (!/^[0-9]+$/.test(job)) return;
+      const sure = window.confirm(
+        `Cancel login job #${job}? Lines already signed in are still charged and imported; ` +
+        'the rest is refunded.'
+      );
+      if (!sure) return;
+      void runAutobuyAction(
+        `Cancelling login job #${job}...`,
+        `/admin/stats/autobuy/logins/${job}/cancel`,
+        undefined,
+        'Cancelling the job.'
+      );
+      return;
+    }
+
+    const allowBtn = target.closest('.autobuy-allow');
+    if (allowBtn) {
+      event.preventDefault();
+      void runAutobuyAction(
+        'Allowing the product again...',
+        '/admin/stats/autobuy/products/allow',
+        {
+          platform: allowBtn.dataset.platform || '',
+          format_label: allowBtn.dataset.format || '',
+          parse_type: allowBtn.dataset.parse || ''
+        },
+        'Allowed again.'
+      );
+      return;
+    }
+
+    const dismissBtn = target.closest('.autobuy-dismiss');
+    if (dismissBtn) {
+      event.preventDefault();
+      const order = dismissBtn.dataset.order || '';
+      if (!/^[0-9]+$/.test(order)) return;
+      const sure = window.confirm(
+        `Dismiss order #${order}? Do this once you have checked the seller's wallet and order ` +
+        'history for it. Buying resumes afterwards.'
+      );
+      if (!sure) return;
+      void runAutobuyAction(
+        `Dismissing order #${order}...`,
+        `/admin/stats/autobuy/orders/${order}/dismiss`,
+        undefined,
+        'Dismissed.'
+      );
+      return;
+    }
+
+    if (target.closest('#gate-save')) {
+      event.preventDefault();
+      handleGateSave();
+      return;
+    }
+
+    if (target.closest('#gate-discard')) {
+      event.preventDefault();
+      // Reloading the content puts the settings in force back in the form.
+      gateDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(gateBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#gate-lift')) {
+      event.preventDefault();
+      handleGateLift();
+      return;
+    }
+
+    if (target.closest('#gate-reset')) {
+      event.preventDefault();
+      handleGateReset();
+      return;
+    }
+
+    const searchGateModeBtn = target.closest('#search-gate-card button[data-search-gate-mode]');
+    if (searchGateModeBtn) {
+      event.preventDefault();
+      handleSearchGateMode(searchGateModeBtn);
+      return;
+    }
+
+    if (target.closest('#search-gate-reset')) {
+      event.preventDefault();
+      handleSearchGateReset();
+      return;
+    }
+
+    const poolMoveBtn = target.closest('#search-gate-card button[data-pool-move-to]');
+    if (poolMoveBtn) {
+      event.preventDefault();
+      handlePoolTransfer(poolMoveBtn);
       return;
     }
 

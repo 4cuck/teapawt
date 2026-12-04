@@ -30,6 +30,7 @@ const LOCK_KEY: i64 = 0x7465_6170_6163_6374;
 
 const REPAIR_FALSE_SUSPENSIONS: &str = "repair-false-suspensions-v1";
 const REPAIR_PERSIST_REJECTED: &str = "persist-rejected-credentials-v1";
+const MIGRATE_PUBLIC_SEARCH_TO_PASS: &str = "move-public-search-to-search-pass-v1";
 const MAX_REASONABLE_RETRY_UNIX: i64 = 4_000_000_000;
 
 fn db_error(err: tokio_postgres::Error) -> Error {
@@ -41,14 +42,16 @@ fn db_error(err: tokio_postgres::Error) -> Error {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
    /// Accounts returned to the search pool.
-   pub restored_to_search: usize,
+   pub restored_to_search:   usize,
    /// Accounts taken back out of retirement.
-   pub unretired:          usize,
+   pub unretired:            usize,
    /// Accounts whose suspension flag rested on evidence that proved nothing.
-   pub cleared_suspended:  usize,
+   pub cleared_suspended:    usize,
    /// Accounts whose prior credentials rejection was persisted so restarts and
    /// the 24-hour filter rescan do not keep retrying locked/dead accounts.
-   pub persisted_rejected: usize,
+   pub persisted_rejected:   usize,
+   /// Accounts moved from the public `search` pool into `search-pass`.
+   pub moved_to_search_pass: usize,
 }
 
 impl Summary {
@@ -58,6 +61,7 @@ impl Summary {
          || self.unretired != 0
          || self.cleared_suspended != 0
          || self.persisted_rejected != 0
+         || self.moved_to_search_pass != 0
    }
 }
 
@@ -114,7 +118,14 @@ pub(crate) async fn apply(client: &mut tokio_postgres::Client) -> Result<Summary
       .await
       .map_err(db_error)?
       .is_some();
-   if false_suspensions_applied && persist_rejected_applied {
+   let public_to_pass_applied = tx
+      .query_opt("SELECT 1 FROM account_migrations WHERE name = $1", &[
+         &MIGRATE_PUBLIC_SEARCH_TO_PASS,
+      ])
+      .await
+      .map_err(db_error)?
+      .is_some();
+   if false_suspensions_applied && persist_rejected_applied && public_to_pass_applied {
       tx.commit().await.map_err(db_error)?;
       return Ok(Summary::default());
    }
@@ -122,13 +133,14 @@ pub(crate) async fn apply(client: &mut tokio_postgres::Client) -> Result<Summary
    let optional_tables = tx
       .query_one(
          "SELECT to_regclass('session_limits') IS NOT NULL, to_regclass('stats_account_events') \
-          IS NOT NULL",
+          IS NOT NULL, to_regclass('autobuy_settings') IS NOT NULL",
          &[],
       )
       .await
       .map_err(db_error)?;
    let has_limits: bool = optional_tables.try_get(0).map_err(db_error)?;
    let has_events: bool = optional_tables.try_get(1).map_err(db_error)?;
+   let has_autobuy_settings: bool = optional_tables.try_get(2).map_err(db_error)?;
 
    let mut summary = Summary::default();
 
@@ -166,9 +178,83 @@ pub(crate) async fn apply(client: &mut tokio_postgres::Client) -> Result<Summary
       .await
       .map_err(db_error)?;
    }
+
+   if !public_to_pass_applied {
+      move_public_search_to_pass(&tx, has_limits, has_autobuy_settings, &mut summary).await?;
+      tx.execute("INSERT INTO account_migrations (name) VALUES ($1)", &[
+         &MIGRATE_PUBLIC_SEARCH_TO_PASS,
+      ])
+      .await
+      .map_err(db_error)?;
+   }
    tx.commit().await.map_err(db_error)?;
 
    Ok(summary)
+}
+
+async fn move_public_search_to_pass(
+   tx: &Transaction<'_>,
+   has_limits: bool,
+   has_autobuy_settings: bool,
+   summary: &mut Summary,
+) -> Result<()> {
+   let moved = tx
+      .execute(
+         "UPDATE account_sessions
+          SET body = jsonb_set(body, '{pool}', '\"search-pass\"'::jsonb)
+          WHERE lower(COALESCE(body->>'pool', '')) = 'search'",
+         &[],
+      )
+      .await
+      .map_err(db_error)?;
+   summary.moved_to_search_pass = usize::try_from(moved).unwrap_or(usize::MAX);
+
+   // Keep demoted search accounts recovering into `search-pass` instead of
+   // returning to the public `search` pool.
+   tx.execute(
+      "UPDATE account_sessions
+       SET body = jsonb_set(body, '{demoted_from}', '\"search-pass\"'::jsonb)
+       WHERE lower(COALESCE(body->>'demoted_from', '')) = 'search'",
+      &[],
+   )
+   .await
+   .map_err(db_error)?;
+
+   if has_limits {
+      tx.execute(
+         "UPDATE session_limits
+          SET body = body || '{\"search_pass_only\":true}'::jsonb
+          WHERE COALESCE((body->>'search_only')::boolean, false) = true
+            AND COALESCE((body->>'search_pass_only')::boolean, false) = false",
+         &[],
+      )
+      .await
+      .map_err(db_error)?;
+
+      tx.execute(
+         "UPDATE session_limits
+          SET body = body || '{\"demoted_from_search_pass\":true}'::jsonb
+          WHERE COALESCE((body->>'demoted_from_search')::boolean, false) = true
+            AND COALESCE((body->>'demoted_from_search_pass')::boolean, false) = false",
+         &[],
+      )
+      .await
+      .map_err(db_error)?;
+   }
+
+   if has_autobuy_settings {
+      tx.execute(
+         "UPDATE autobuy_settings
+          SET body = jsonb_set(body, '{public_share_percent}', '0.0'::jsonb)
+          WHERE id = 1
+            AND COALESCE((body->>'public_share_percent')::double precision, 0) > 0",
+         &[],
+      )
+      .await
+      .map_err(db_error)?;
+   }
+
+   Ok(())
 }
 
 async fn persist_rejected_credentials(
@@ -504,6 +590,13 @@ mod tests {
       assert!(
          Summary {
             persisted_rejected: 4,
+            ..Summary::default()
+         }
+         .changed()
+      );
+      assert!(
+         Summary {
+            moved_to_search_pass: 5,
             ..Summary::default()
          }
          .changed()

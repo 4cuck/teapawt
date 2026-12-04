@@ -193,17 +193,35 @@ pub struct SessionLimits {
    pub ct0_dead:            bool,
    /// Calls X refused this account with a bare 429, by endpoint. Kept apart
    /// from `apis`, which holds X's real window.
-   #[serde(skip)]
+   ///
+   /// Persisted, because a restart that forgot it put every resting account
+   /// back in rotation at once. On 2026-12-02 one restart spent a call on
+   /// each of the 3,474 accounts sitting out `UserTweets`, nearly all of
+   /// them refused again within half a minute. From then on they rested in
+   /// step, so there were minutes in which no account came back from a
+   /// rest. The next one that fell on the minute before the pool's windows
+   /// reset left `UserTweets` with nothing at all, and the Anti-DDoS gate
+   /// read that minute as a flood.
+   #[serde(default, skip_serializing_if = "HashMap::is_empty")]
    pub resting:             HashMap<String, Rest>,
 }
 
 /// One endpoint an account sits out after a bare 429.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rest {
    pub until:    i64,
    /// Refusals in a row, each within [`BARE_429_MEMORY_SECS`] of the last rest
    /// ending.
    pub relapses: u32,
+}
+
+impl Rest {
+   /// Whether a refusal at `now` is a relapse of this rest: it is still
+   /// running, or ended less than [`BARE_429_MEMORY_SECS`] ago.
+   const fn remembered_at(&self, now: i64) -> bool {
+      self.until.saturating_add(BARE_429_MEMORY_SECS) > now
+   }
 }
 
 /// How long an account first sits out a call X refused it with a bare 429.
@@ -453,21 +471,27 @@ impl SessionLimits {
    }
 
    fn rest_at(&mut self, api: &str, now: i64) -> i64 {
-      let remembered = |rest: &Rest| rest.until + BARE_429_MEMORY_SECS > now;
       let relapses = self
          .resting
          .get(api)
-         .filter(|last| remembered(last))
+         .filter(|last| last.remembered_at(now))
          .map_or(0, |last| last.relapses.saturating_add(1));
       let secs = BARE_429_REST_SECS
          .saturating_mul(1 << relapses.min(8))
          .min(BARE_429_REST_MAX_SECS);
-      self.resting.retain(|_, rest| remembered(rest));
+      self.forget_lapsed_rests(now);
       self.resting.insert(api.to_owned(), Rest {
          until: now + secs,
          relapses,
       });
       secs
+   }
+
+   /// Drop the rests that are over and too long ago for the next refusal to
+   /// count as a relapse. A start does this to what it reads back, so a row
+   /// saved days ago does not carry its rests forward.
+   pub(crate) fn forget_lapsed_rests(&mut self, now: i64) {
+      self.resting.retain(|_, rest| rest.remembered_at(now));
    }
 
    pub(crate) fn resting_at(&self, api: &str, now: i64) -> bool {
@@ -819,6 +843,53 @@ mod tests {
       }
       assert_eq!(rests, [120, 240, 480, 900, 900]);
       assert!(!limits.resting_at("x/TweetDetail", now));
+   }
+
+   #[test]
+   fn a_rest_is_saved_with_the_limits_and_read_back() {
+      let mut limits = SessionLimits::default();
+      let api = "x/UserTweets";
+      let now = 1_000_000;
+      // Refused, and refused again straight after the rest.
+      assert_eq!(limits.rest_at(api, now), 120);
+      assert_eq!(limits.rest_at(api, now + 121), 240);
+
+      // What a restart reads back, ten seconds into the second rest.
+      let saved = serde_json::to_string(&limits).unwrap();
+      let mut restored: SessionLimits = serde_json::from_str(&saved).unwrap();
+      restored.forget_lapsed_rests(now + 131);
+      assert_eq!(restored.resting[api], Rest {
+         until:    now + 121 + 240,
+         relapses: 1,
+      });
+      assert!(restored.resting_at(api, now + 131));
+      assert_eq!(
+         restored.headroom_at(api, "UserTweets", now + 131),
+         Headroom::Blocked
+      );
+      // The next refusal is the third in a row, not the first.
+      assert_eq!(restored.rest_at(api, now + 121 + 241), 480);
+
+      // A row saved before rests were kept has none, and an account with
+      // none writes no key.
+      let legacy: SessionLimits = serde_json::from_str(r#"{"limited":false}"#).unwrap();
+      assert!(legacy.resting.is_empty());
+      let unrested = serde_json::to_string(&SessionLimits::default()).unwrap();
+      assert!(!unrested.contains("resting"));
+   }
+
+   #[test]
+   fn a_rest_that_ended_long_ago_is_not_read_back() {
+      let mut limits = SessionLimits::default();
+      assert_eq!(limits.rest_at("x/UserTweets", 1_000_000), 120);
+      limits.rest_for_at("x/SearchTimeline", 45, 1_000_300);
+
+      // The first rest ended at 1_000_120, and a refusal this long after it
+      // would start over. The second ended a minute ago and is remembered.
+      limits.forget_lapsed_rests(1_000_120 + BARE_429_MEMORY_SECS);
+      assert!(!limits.resting.contains_key("x/UserTweets"));
+      assert!(limits.resting.contains_key("x/SearchTimeline"));
+      assert!(!limits.resting_at("x/SearchTimeline", 1_000_120 + BARE_429_MEMORY_SECS));
    }
 
    #[test]

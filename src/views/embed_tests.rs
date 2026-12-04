@@ -66,9 +66,11 @@ fn test_config() -> Config {
       gif_transcoding: GifTranscodingConfig::default(),
       donations:       crate::config::DonationsConfig::default(),
       turnstile:       crate::config::TurnstileConfig::default(),
+      search_gate:     crate::config::SearchGateConfig::default(),
       pass:            crate::config::PassConfig::default(),
       anti_ddos:       crate::config::AntiDdosConfig::default(),
       contact:         crate::config::ContactConfig::default(),
+      autobuy:         crate::config::AutobuyConfig::default(),
       url_prefix:      "https://teapot.test".to_owned(),
    }
 }

@@ -74,12 +74,12 @@ fn mirror_hosts(host: &str) -> Vec<&'static str> {
       .collect()
 }
 
-fn home_json_ld(origin: &str, host: &str) -> String {
+fn home_json_ld(origin: &str, host: &str, include_search_action: bool) -> String {
    let same_as: Vec<String> = mirror_hosts(host)
       .into_iter()
       .map(|item| format!("https://{item}"))
       .collect();
-   let value = serde_json::json!({
+   let mut value = serde_json::json!({
       "@context": "https://schema.org",
       "@type": "WebSite",
       "name": host,
@@ -87,15 +87,17 @@ fn home_json_ld(origin: &str, host: &str) -> String {
       "url": format!("{origin}/"),
       "description": home_description(host),
       "sameAs": same_as,
-      "potentialAction": {
+   });
+   if include_search_action {
+      value["potentialAction"] = serde_json::json!({
          "@type": "SearchAction",
          "target": {
             "@type": "EntryPoint",
             "urlTemplate": format!("{origin}/search?f=tweets&q={{search_term_string}}")
          },
          "query-input": "required name=search_term_string"
-      }
-   });
+      });
+   }
    value.to_string().replace('<', "\\u003c")
 }
 
@@ -205,16 +207,20 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    let warning_hidden = jar
       .get("hideFirefoxWarning")
       .is_some_and(|cookie| cookie.value() == "on");
+   let paid_search_only =
+      state.search_gate.effective_mode() == crate::config::SearchGateMode::PassOnly;
    let pool_counts = state.accounts.stats().await.ok();
    let hub = html! {
        @if let Some(stats) = pool_counts {
            section class="pool-counter" aria-label="Account inventory" {
-               span class="pool-counter-item" title="Accounts in the search pool" { (stats.search) " search" }
-               @if stats.search_pass > 0 {
+               @if stats.search > 0 {
+                   span class="pool-counter-item" title="Accounts in the search pool" { (stats.search) " search" }
                    span class="pool-counter-sep" aria-hidden="true" { "·" }
-                   span class="pool-counter-item" title="Accounts in the search-pass pool" { (stats.search_pass) " search-pass" }
                }
-               span class="pool-counter-sep" aria-hidden="true" { "·" }
+               @if stats.search_pass > 0 {
+                   span class="pool-counter-item" title="Accounts in the search-pass pool" { (stats.search_pass) " search-pass" }
+                   span class="pool-counter-sep" aria-hidden="true" { "·" }
+               }
                span class="pool-counter-item" title="Accounts in the view pool" { (stats.view) " view" }
                span class="pool-counter-sep" aria-hidden="true" { "·" }
                span class="pool-counter-item pool-counter-total" { (stats.total) " accounts" }
@@ -223,7 +229,11 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
        }
        section class="landing-hub" aria-label="Popular profiles" {
            h2 { "Browse public profiles" }
-           p { "Every public timeline is crawlable. Start with these, or search any @username." }
+           @if paid_search_only {
+               p { "Every public profile and post is free to browse directly at /{username}. Start with these:" }
+           } @else {
+               p { "Every public timeline is crawlable. Start with these, or search any @username." }
+           }
            ul class="landing-hub-list" {
                @for handle in HOME_PROFILES {
                    li {
@@ -238,6 +248,10 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
                " · "
                a href="/contact" { "Contact" }
                " · "
+               @if paid_search_only {
+                   a href="/search-pass" { "Search Pass" }
+                   " · "
+               }
                a href="/search" { "Search posts" }
                " · "
                a href="/sitemap.xml" { "Sitemap" }
@@ -254,33 +268,37 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    let drive = Some(donate_view::donate_drive_banner(&progress));
    let firefox_note = (firefox && !prefs.proxy_media && !warning_hidden)
       .then(|| crate::views::preferences::firefox_media_warning(false));
-   let gate = &state.config.anti_ddos;
+   // The settings in force, which an operator changes while the site runs.
+   let gate = state.gate.settings();
    let flood_share = gate
       .automatic
-      .then(|| state.api.pressure().flood_share(crate::pressure::now()))
+      .then(|| state.gate.flood_share(crate::pressure::now()))
       .flatten();
    let gate_active_globally = gate.enabled
       && state.config.turnstile.configured()
       && (gate.gates_everyone() || flood_share.is_some());
    let gate_note = gate_active_globally.then(|| {
-      let check_minutes = (!super::anti_ddos::cleared(&state, &jar) && gate.pass_minutes > 0)
-         .then_some(gate.pass_minutes);
+      let check_minutes = (gate.pass_minutes > 0).then_some(gate.pass_minutes);
       crate::views::anti_ddos::gate_notice(check_minutes)
    });
    let price = crate::donations::format_usd(state.passes.price_cents());
    let api_note = api_announcement(&price);
-   let search_pass_note = search_pass_pool_announcement(&price);
+   let search_pass_note = if paid_search_only {
+      search_paid_only_announcement(&price)
+   } else {
+      search_pass_pool_announcement(&price)
+   };
    let notice = Some(html! {
-       (api_note)
        (search_pass_note)
+       (api_note)
        @if let Some(gate_note) = gate_note { (gate_note) }
        @if let Some(drive) = drive { (drive) }
        @if let Some(firefox_note) = firefox_note { (firefox_note) }
    });
-   let content = search_view::render_search_page(notice, Some(below));
+   let content = search_view::render_search_page(notice, Some(below), paid_search_only);
    let title = format!("{host} — Nitter replacement");
    let description = home_description(&host);
-   let json_ld = home_json_ld(&origin, &host);
+   let json_ld = home_json_ld(&origin, &host, !paid_search_only);
    let head = html! {
        meta property="og:type" content="website";
        script type="application/ld+json" {
@@ -313,6 +331,37 @@ fn api_announcement(price: &str) -> maud::Markup {
                " for search, profiles, posts, lists, communities, and follows. "
                "Create a key on the pass page. The description is "
                a href="/api/openapi.json" { "OpenAPI" }
+               "."
+           }
+       }
+   }
+}
+
+fn search_paid_only_announcement(price: &str) -> maud::Markup {
+   html! {
+       aside class="home-announce" {
+           strong { "Search now requires a Search Pass" }
+           p {
+               "Public free search has been retired, and all search accounts have been "
+               "consolidated into the dedicated "
+               a href="/search-pass" { "Search Pass" }
+               " pool (" (price) " a month). Browsing public profiles and posts remains free."
+           }
+           p {
+               "Unlike other Nitter instances that do not offer proper search, full search runs "
+               "directly against X's authenticated search endpoint. Maintaining it requires "
+               "paying for accounts, email addresses, and proxies, keeping up with X's evolving "
+               "anti-bot systems, and replacing accounts suspended due to abusive and illegal "
+               "queries from open public traffic. Absorbing those ongoing costs and engineering "
+               "labor for unpaid public access is no longer sustainable."
+           }
+           p {
+               "Subscribers get web search, profile and quote search, search RSS, and the "
+               a href="/api" { "JSON API" }
+               ". "
+               a href="/search-pass" { "Get a Search Pass" }
+               " or "
+               a href="/search-pass/login" { "log in" }
                "."
            }
        }
@@ -493,14 +542,29 @@ mod tests {
          ("www.nitter.cf:443", "nitter.cf"),
       ] {
          assert!(!mirror_hosts(host).contains(&excluded), "{host}");
-         let json_ld = home_json_ld(&format!("https://{host}"), host);
+         let json_ld = home_json_ld(&format!("https://{host}"), host, true);
          assert!(
             !json_ld.contains(&format!("\"https://{excluded}\"")),
             "{host}"
          );
+         assert!(json_ld.contains("SearchAction"));
+         let no_search = home_json_ld(&format!("https://{host}"), host, false);
+         assert!(!no_search.contains("SearchAction"));
          let announce = mirror_announcement(host).into_string();
          assert!(!announce.contains(excluded), "{host}");
       }
+   }
+
+   #[test]
+   fn front_page_announces_paid_only_search_professionally() {
+      let html = search_paid_only_announcement("$15").into_string();
+      assert!(html.contains("Search now requires a Search Pass"));
+      assert!(html.contains("consolidated into the dedicated"));
+      assert!(html.contains("authenticated search endpoint"));
+      assert!(html.contains("anti-bot systems"));
+      assert!(html.contains("abusive and illegal"));
+      assert!(html.contains("href=\"/search-pass\""));
+      assert!(html.contains("$15 a month"));
    }
 
    #[test]

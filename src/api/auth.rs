@@ -236,6 +236,18 @@ pub struct OutAccountEntry {
    pub reasons:             OutReasons,
 }
 
+/// Summary of a bulk operator transfer between `search` and `search-pass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PoolTransferSummary {
+   pub moved:             usize,
+   pub requested:         usize,
+   pub available_before:  usize,
+   pub from:              &'static str,
+   pub to:                &'static str,
+   pub search_after:      usize,
+   pub search_pass_after: usize,
+}
+
 /// Counts per reason across the currently scoped operation/pool/search filter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct OutBreakdown {
@@ -341,6 +353,80 @@ pub struct OperationPool {
    pub spent:     usize,
    /// Cannot take this call: rejected, refused, limited, or unverified.
    pub out:       usize,
+}
+
+/// X's documented `SearchTimeline` budget for one account: this many calls
+/// in every [`SEARCH_BUDGET_MINUTES`].
+pub const SEARCH_BUDGET_CALLS: u32 = 50;
+pub const SEARCH_BUDGET_MINUTES: u32 = 15;
+
+/// How long a search account may wait to be verified and still be counted as
+/// capacity on its way. The search check takes ten seconds an account, so a
+/// full order queued behind a backlog can need most of this.
+pub const SEARCH_VERIFY_GRACE_SECS: u64 = 3 * 60 * 60;
+
+/// The search budget one account is credited with, in calls a minute.
+pub const SEARCH_CALLS_PER_ACCOUNT_MINUTE: f64 =
+   SEARCH_BUDGET_CALLS as f64 / SEARCH_BUDGET_MINUTES as f64;
+
+/// Where the accounts of one search pool stand for `SearchTimeline`.
+///
+/// Every account counted here is still in the pool: one that is rejected,
+/// retired, holding a stale `ct0`, suspended or banned from search is in none
+/// of these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SearchPoolCapacity {
+   /// Verified and not refused search. These are the accounts the search
+   /// budget ceiling counts: one resting after a bare 429, or with its
+   /// window spent, is still among them, as it is on the dashboard.
+   pub ready:      usize,
+   /// Verified, but out until an account-wide limit or a search 404
+   /// cooldown lapses. They come back without anyone acting.
+   pub recovering: usize,
+   /// Waiting for the search check to verify them, for the first time or
+   /// again after a refusal.
+   pub unverified: usize,
+   /// Unverified for longer than [`SEARCH_VERIFY_GRACE_SECS`]. The search
+   /// check keeps trying them, and they are no longer counted on.
+   pub overdue:    usize,
+}
+
+impl SearchPoolCapacity {
+   /// Every account the pool can count on for search, now or soon.
+   #[must_use]
+   pub const fn owned(&self) -> usize {
+      self.ready + self.recovering + self.unverified
+   }
+}
+
+/// Both search pools in one reading, for the account auto-buyer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SearchCapacity {
+   /// The public `search` pool.
+   pub public: SearchPoolCapacity,
+   /// The paid `search-pass` pool.
+   pub pass:   SearchPoolCapacity,
+}
+
+impl SearchCapacity {
+   /// Accounts that can take a search now, in either pool.
+   #[must_use]
+   pub const fn ready(&self) -> usize {
+      self.public.ready + self.pass.ready
+   }
+
+   /// Accounts either pool still holds for search, usable now or not.
+   #[must_use]
+   pub const fn owned(&self) -> usize {
+      self.public.owned() + self.pass.owned()
+   }
+
+   /// The search budget ceiling in calls a minute: what the dashboard shows,
+   /// and what [`crate::api::ApiClient::search_budget_estimate`] returns.
+   #[must_use]
+   pub fn calls_per_minute(&self) -> f64 {
+      self.ready() as f64 * SEARCH_CALLS_PER_ACCOUNT_MINUTE
+   }
 }
 
 #[derive(Serialize)]
@@ -810,6 +896,10 @@ struct SessionSlot {
    has_search_failures:       AtomicBool,
    /// Consecutive tweet-search `"Internal server error"` failure streaks.
    search_failures:           std::sync::Mutex<SearchFailureState>,
+   /// Unix seconds since when this search account has been waiting to be
+   /// verified. Zero while it is verified, or not kept for search. Kept in
+   /// step with `limits` by `sync_flags`.
+   unverified_since:          AtomicU64,
 }
 
 impl SessionSlot {
@@ -818,6 +908,7 @@ impl SessionSlot {
       let search_only = limits.search_only;
       let search_pass_only = limits.search_pass_only;
       let unavailable = limits.ct0_dead || limits.retired;
+      let unverified_since = Self::waiting_since(&limits, 0);
       Self {
          credentials: Arc::new(credentials),
          fresh_ct0: std::sync::RwLock::new(None),
@@ -839,6 +930,22 @@ impl SessionSlot {
          last_search_empty: AtomicU64::new(0),
          has_search_failures: AtomicBool::new(false),
          search_failures: std::sync::Mutex::new(SearchFailureState::default()),
+         unverified_since: AtomicU64::new(unverified_since),
+      }
+   }
+
+   /// Since when `lim` has been waiting for the search check, given what
+   /// was last recorded: kept while it still waits, now when it has just
+   /// begun to, zero when it does not.
+   fn waiting_since(lim: &SessionLimits, known: u64) -> u64 {
+      if !lim.search_only || lim.verified_op("SearchTimeline") {
+         0
+      } else if known != 0 {
+         known
+      } else {
+         u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp())
+            .unwrap_or(0)
+            .max(1)
       }
    }
 
@@ -896,6 +1003,11 @@ impl SessionSlot {
       self
          .unavailable
          .store(lim.ct0_dead || lim.retired, Ordering::Relaxed);
+      let known = self.unverified_since.load(Ordering::Relaxed);
+      let since = Self::waiting_since(lim, known);
+      if since != known {
+         self.unverified_since.store(since, Ordering::Relaxed);
+      }
    }
 }
 
@@ -984,27 +1096,12 @@ impl SessionPool {
       // from a legacy file in the web process.
       let db = limits_db::Connected::connect().await?;
       let saved = db.load().await?;
-      let mut restored = 0;
-      {
-         let roster = pool.roster();
-         for (id, mut previous) in saved {
-            if let Some(&index) = roster.by_id.get(&id) {
-               roster.slots[index].write_limits(|current| {
-                  // The store says which pool an account is in and which one it
-                  // came from; the saved limits only remember what X answered.
-                  previous.search_only = current.search_only;
-                  previous.search_pass_only = current.search_pass_only;
-                  previous.demoted_from_search = current.demoted_from_search;
-                  previous.demoted_from_search_pass = current.demoted_from_search_pass;
-                  *current = previous;
-               });
-               restored += 1;
-            }
-         }
-      }
+      let (restored, resting) =
+         pool.restore_limits(saved, time::OffsetDateTime::now_utc().unix_timestamp());
       tracing::info!(
          sessions = pool.len(),
          restored,
+         resting,
          "loaded account pool from PostgreSQL"
       );
       let snapshot_sessions = Arc::clone(&pool.sessions);
@@ -1020,6 +1117,37 @@ impl SessionPool {
       pool.account_store = Some(store.clone());
       pool.spawn_account_writer(store);
       Ok(pool)
+   }
+
+   /// Put back what the last run saved for the accounts still in the pool.
+   /// Returns how many had limits saved, and how many of those are still
+   /// sitting out a bare 429.
+   fn restore_limits(&self, saved: HashMap<i64, SessionLimits>, now: i64) -> (usize, usize) {
+      let roster = self.roster();
+      let mut restored = 0;
+      let mut resting = 0;
+      for (id, mut previous) in saved {
+         let Some(&index) = roster.by_id.get(&id) else {
+            continue;
+         };
+         // An account that was sitting out a bare 429 goes on sitting it
+         // out. Rests that ended long ago are not carried forward.
+         previous.forget_lapsed_rests(now);
+         if previous.resting.values().any(|rest| rest.until > now) {
+            resting += 1;
+         }
+         roster.slots[index].write_limits(|current| {
+            // The store says which pool an account is in and which one it
+            // came from; the saved limits only remember what X answered.
+            previous.search_only = current.search_only;
+            previous.search_pass_only = current.search_pass_only;
+            previous.demoted_from_search = current.demoted_from_search;
+            previous.demoted_from_search_pass = current.demoted_from_search_pass;
+            *current = previous;
+         });
+         restored += 1;
+      }
+      (restored, resting)
    }
 
    #[cfg(test)]
@@ -2442,6 +2570,53 @@ impl SessionPool {
          .count()
    }
 
+   /// Where each search pool stands for `SearchTimeline`: the accounts the
+   /// search budget ceiling counts, the ones sitting something out, and the
+   /// ones still waiting to be verified.
+   ///
+   /// `ready` is decided exactly as [`Self::available_for`] decides it for
+   /// the name `SearchTimeline`, so across both pools the two always agree.
+   pub fn search_capacity(&self) -> SearchCapacity {
+      // The bare operation name, as the dashboard's ceiling asks for it.
+      // Rests and windows are kept under the full endpoint, so neither takes
+      // an account out of `ready`.
+      let spec = ApiSpec::new("SearchTimeline");
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let clock = u64::try_from(now).unwrap_or(0);
+      let mut capacity = SearchCapacity::default();
+      for slot in self.slots().iter() {
+         if slot.rejected.load(Ordering::Relaxed)
+            || slot.unavailable.load(Ordering::Relaxed)
+            || !slot.search_only.load(Ordering::Relaxed)
+         {
+            continue;
+         }
+         let lim = slot.read_limits();
+         let pool = if lim.search_pass_only {
+            &mut capacity.pass
+         } else {
+            &mut capacity.public
+         };
+         if Self::serves_visitor_slot(&lim, spec, now) {
+            pool.ready += 1;
+         } else if lim.suspended || lim.search_banned {
+            // Nothing brings these back but an operator.
+         } else if lim.verified_op(spec.op_name) {
+            pool.recovering += 1;
+         } else if slot.credentials.kind == SessionKind::Cookie {
+            // The search check verifies cookie accounts only. One it has
+            // not verified in the grace is not counted on any longer.
+            let since = slot.unverified_since.load(Ordering::Relaxed);
+            if clock.saturating_sub(since) <= SEARCH_VERIFY_GRACE_SECS || since == 0 {
+               pool.unverified += 1;
+            } else {
+               pool.overdue += 1;
+            }
+         }
+      }
+      capacity
+   }
+
    /// Return a local spend when the call failed before X counted it.
    pub(crate) async fn refund_if_metered(&self, session: &SessionLease, api: &str) {
       if !session.metered.swap(false, Ordering::Relaxed) {
@@ -2547,6 +2722,10 @@ impl SessionPool {
    /// clear within a couple of minutes, so it sits out only that long, longer
    /// each time X refuses it again straight after, with no strike and its
    /// real window untouched. Returns the rest in seconds.
+   ///
+   /// The rest is saved with the account's limits. A restart that forgot it
+   /// handed every resting account a call in its first seconds, to be
+   /// refused again, and started all of them resting in step.
    pub async fn rest_endpoint(&self, session_id: i64, api: &str) -> Option<i64> {
       self.queue.note_rest(api);
       self.record_restriction(
@@ -2556,7 +2735,9 @@ impl SessionPool {
          "Temporary cooldown after an upstream 429 without a rate-limit window",
       );
       let slot = self.slot(session_id)?;
-      Some(slot.write_limits(|lim| lim.rest(api)))
+      let secs = slot.write_limits(|lim| lim.rest(api));
+      self.persist_soon(session_id);
+      Some(secs)
    }
 
    /// Record that a session got results for `api`, which moves it ahead of
@@ -2984,6 +3165,119 @@ impl SessionPool {
          );
       }
       Ok(changed)
+   }
+
+   /// Active `(search, search-pass)` account counts, matching the dashboard
+   /// census (excluding `rejected`, `retired`, and `ct0_dead` slots).
+   #[must_use]
+   pub fn search_pool_counts(&self) -> (usize, usize) {
+      let mut search = 0;
+      let mut search_pass = 0;
+      for slot in self.slots().iter() {
+         let lim = slot.read_limits();
+         match Self::effective_pool(&lim) {
+            "search" => search += 1,
+            "search-pass" => search_pass += 1,
+            _ => {},
+         }
+      }
+      (search, search_pass)
+   }
+
+   /// Operator bulk transfer of up to `count` active accounts between the
+   /// public `search` pool and the dedicated `search-pass` pool.
+   ///
+   /// Verified, healthy accounts are prioritized first so the destination pool
+   /// gets immediately usable capacity; `rejected`, `retired`, and `ct0_dead`
+   /// slots are never moved. Verification status and rate-limit state are kept
+   /// intact.
+   pub async fn move_search_pool_accounts(
+      &self,
+      from: AccountPool,
+      to: AccountPool,
+      count: usize,
+   ) -> crate::error::Result<PoolTransferSummary> {
+      if !from.is_search() || !to.is_search() || from == to {
+         return Err(Error::InvalidUrl(
+            "Bulk transfer is only supported between the search and search-pass pools.".to_owned(),
+         ));
+      }
+      let from_name = from.as_str();
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let search_api = super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let mut candidates: Vec<(u8, i64)> = Vec::new();
+      for slot in self.slots().iter() {
+         let lim = slot.read_limits();
+         if Self::effective_pool(&lim) != from_name {
+            continue;
+         }
+         let clean = !lim.suspended && !lim.search_banned && !lim.refuses("SearchTimeline");
+         let verified = lim.verified_op("SearchTimeline");
+         let ready_now = clean
+            && verified
+            && !lim.is_globally_limited_at(now)
+            && !lim.resting_at(search_api, now);
+         let tier = if ready_now {
+            0
+         } else if clean && verified {
+            1
+         } else if clean {
+            2
+         } else {
+            3
+         };
+         candidates.push((tier, slot.credentials.id));
+      }
+      let available_before = candidates.len();
+      candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+      let selected: Vec<i64> = candidates
+         .into_iter()
+         .take(count)
+         .map(|(_, id)| id)
+         .collect();
+
+      if !selected.is_empty() {
+         for &id in &selected {
+            self.writes.cancel_demotion(id);
+         }
+         if let Some(store) = &self.account_store {
+            store.set_pool_batch(&selected, to).await?;
+         }
+         let want_search_pass = to == AccountPool::SearchPass;
+         let note = match to {
+            AccountPool::Search => "Operator moved account to the public search pool",
+            AccountPool::SearchPass => "Operator moved account to the search-pass pool",
+            AccountPool::View => "Operator moved account to the view pool",
+         };
+         for &id in &selected {
+            if let Some(slot) = self.slot(id) {
+               slot.write_limits(|lim| {
+                  lim.search_only = true;
+                  lim.search_pass_only = want_search_pass;
+                  lim.demoted_from_search = false;
+                  lim.demoted_from_search_pass = false;
+               });
+               self.persist_soon(id);
+               self.record_restriction(
+                  id,
+                  crate::stats::Restriction::Reinstated,
+                  "admin",
+                  note,
+               );
+            }
+         }
+      }
+
+      let (search_after, search_pass_after) = self.search_pool_counts();
+      Ok(PoolTransferSummary {
+         moved: selected.len(),
+         requested: count,
+         available_before,
+         from: from.as_str(),
+         to: to.as_str(),
+         search_after,
+         search_pass_after,
+      })
    }
 
    /// Accounts moved out of search that are eligible for trickle recovery.
@@ -4166,6 +4460,7 @@ mod tests {
       MAX_PARK,
       QUEUE_PER_SLOT,
       SearchFailureAction,
+      SearchPoolCapacity,
       SessionKind,
       SessionPool,
       SuspensionProbe,
@@ -6592,5 +6887,325 @@ mod tests {
             .await,
          Err(Error::RateLimited)
       ));
+   }
+
+   #[tokio::test]
+   async fn search_capacity_sorts_each_pool_and_agrees_with_the_budget_ceiling() {
+      let pool = SessionPool::empty(2);
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
+      let account = |id: i64, home: &str| {
+         crate::types::Session {
+            id,
+            username: format!("account_{id}"),
+            kind: SessionKind::Cookie,
+            auth_token: format!("a{id}"),
+            ct0: format!("c{id}"),
+            pool: home.to_owned(),
+            ..crate::types::Session::default()
+         }
+      };
+      let mut sessions = vec![
+         account(1, "search"),
+         account(2, "search"),
+         account(3, "search"),
+         account(4, "search"),
+         account(5, "search"),
+         account(6, "search-pass"),
+         account(7, "search-pass"),
+         account(8, "search-pass"),
+         account(9, "search-pass"),
+         account(10, "search-pass"),
+         account(11, "search-pass"),
+         account(12, ""),
+      ];
+      // The search check verifies cookie accounts only, so an OAuth account
+      // left unverified in a search pool is never going to be capacity.
+      sessions.push(crate::types::Session {
+         kind: SessionKind::OAuth,
+         ..account(13, "search")
+      });
+      assert_eq!(pool.append_sessions(sessions).await, 13);
+
+      // Public pool: #1 verified; #2 verified with its window spent and a
+      // rest running; #3 verified under an account-wide limit; #4 never
+      // verified; #5 rejected.
+      for id in [1, 2, 3] {
+         pool.mark_verified(id, api).await;
+      }
+      pool.update_session_limit(2, api, 187, 0, reset).await;
+      pool.rest_endpoint(2, api).await;
+      pool.mark_limited(3).await;
+      pool.mark_rejected(5).await;
+
+      // Search-pass pool: #6 verified; #7 verified in a 404 cooldown; #8
+      // verified and then refused, which unverifies it; #9 never verified;
+      // #10 moved to the view pool; #11 holding a stale ct0.
+      for id in [6, 7, 8, 10, 11] {
+         pool.mark_verified(id, api).await;
+      }
+      pool.slot(7).unwrap().write_limits(|lim| {
+         lim.search_404_at = Some(time::OffsetDateTime::now_utc().unix_timestamp());
+      });
+      pool.mark_refused(8, api).await;
+      pool.demote_to_view(10, None, "search refused").await;
+      pool.mark_ct0_dead(11).await;
+
+      let capacity = pool.search_capacity();
+      assert_eq!(capacity.public, SearchPoolCapacity {
+         ready:      2,
+         recovering: 1,
+         unverified: 1,
+         overdue:    0,
+      });
+      assert_eq!(capacity.pass, SearchPoolCapacity {
+         ready:      1,
+         recovering: 1,
+         unverified: 2,
+         overdue:    0,
+      });
+      assert_eq!(capacity.ready(), 3);
+      assert_eq!(capacity.owned(), 8);
+
+      // The ceiling is the dashboard's: the same accounts, the same rate.
+      assert_eq!(capacity.ready(), pool.available_for("SearchTimeline").await);
+      assert!((capacity.calls_per_minute() - 10.0).abs() < 1.0e-9);
+
+      // A search-pool account an operator has to act on is not capacity that
+      // is on its way back.
+      pool
+         .slot(4)
+         .unwrap()
+         .write_limits(|lim| lim.search_banned = true);
+      pool
+         .slot(9)
+         .unwrap()
+         .write_limits(|lim| lim.suspended = true);
+      let capacity = pool.search_capacity();
+      assert_eq!(capacity.public.unverified, 0);
+      assert_eq!(capacity.pass.unverified, 1);
+      assert_eq!(capacity.ready(), pool.available_for("SearchTimeline").await);
+
+      // One that has waited too long to be verified is not counted on any
+      // longer, and is counted again the moment it is verified.
+      let relaxed = std::sync::atomic::Ordering::Relaxed;
+      let waiting = pool.slot(8).unwrap();
+      assert_ne!(waiting.unverified_since.load(relaxed), 0);
+      waiting.unverified_since.store(1, relaxed);
+      let capacity = pool.search_capacity();
+      assert_eq!((capacity.pass.unverified, capacity.pass.overdue), (0, 1));
+      assert_eq!(capacity.pass.owned(), 2);
+      waiting.write_limits(|lim| {
+         lim.refused_ops.clear();
+         lim.verify(api);
+      });
+      assert_eq!(waiting.unverified_since.load(relaxed), 0);
+      let capacity = pool.search_capacity();
+      assert_eq!((capacity.pass.ready, capacity.pass.overdue), (2, 0));
+      // A view account is never waiting on the search check.
+      assert_eq!(pool.slot(12).unwrap().unverified_since.load(relaxed), 0);
+   }
+
+   /// A restart used to forget every rest, hand each resting account a call
+   /// in its first seconds, and have X refuse the lot again.
+   #[tokio::test]
+   async fn a_restart_finds_a_resting_account_still_resting() {
+      let api = super::super::endpoints::GRAPH_USER_TWEETS;
+      let accounts = || {
+         [1_i64, 2, 3]
+            .into_iter()
+            .map(|id| {
+               crate::types::Session {
+                  id,
+                  username: format!("account_{id}"),
+                  kind: SessionKind::Cookie,
+                  auth_token: format!("a{id}"),
+                  ct0: format!("c{id}"),
+                  ..crate::types::Session::default()
+               }
+            })
+            .collect::<Vec<_>>()
+      };
+
+      // The run before: X refused account 1 with a bare 429 just now, and
+      // account 2 long enough ago that its rest and the memory of it are over.
+      let before = SessionPool::empty(2);
+      assert_eq!(before.append_sessions(accounts()).await, 3);
+      assert_eq!(before.rest_endpoint(1, api).await, Some(120));
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      before
+         .slot(2)
+         .unwrap()
+         .write_limits(|lim| lim.rest_for_at(api, 120, now - 3_600));
+
+      // What it saved, as the limits table hands it back.
+      let saved = [1_i64, 2, 3]
+         .into_iter()
+         .map(|id| {
+            let row = serde_json::to_value(&*before.slot(id).unwrap().read_limits()).unwrap();
+            (id, serde_json::from_value(row).unwrap())
+         })
+         .collect::<std::collections::HashMap<i64, crate::types::SessionLimits>>();
+
+      let after = SessionPool::empty(2);
+      assert_eq!(after.append_sessions(accounts()).await, 3);
+      assert_eq!(after.available_for(api).await, 3);
+      assert_eq!(after.restore_limits(saved, now), (3, 1));
+
+      // Account 1 is still sitting its rest out, and is not handed a call.
+      assert_eq!(after.available_for(api).await, 2);
+      let first = after.acquire(api, None).await.unwrap().id;
+      let second = after
+         .acquire_excluding(api, None, Some(first))
+         .await
+         .unwrap()
+         .id;
+      let mut handed_out = [first, second];
+      handed_out.sort_unstable();
+      assert_eq!(handed_out, [2, 3]);
+      // The rest that ended an hour ago was not carried over.
+      assert!(after.slot(2).unwrap().read_limits().resting.is_empty());
+
+      // X refusing it again straight after is a relapse, as it would have
+      // been without the restart: the second rest is twice the first.
+      let relapse = after.slot(1).unwrap().write_limits(|lim| {
+         let until = lim.resting[api].until;
+         lim.resting.get_mut(api).unwrap().until = until - 121;
+         lim.rest(api)
+      });
+      assert_eq!(relapse, 240);
+   }
+
+   /// The same through the limits table: the rest is written when it starts,
+   /// and the pool a restart loads has the account still sitting it out.
+   #[tokio::test]
+   #[ignore = "requires a fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn a_rest_is_written_to_postgres_and_a_restart_reads_it_back() {
+      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
+      let socket = url
+         .strip_prefix("host=")
+         .and_then(|url| url.strip_suffix(" user=postgres dbname=postgres"))
+         .unwrap();
+      assert!(socket.starts_with("/tmp/teapot-runtime-test-"));
+      let store = super::AccountStore::connect().await.unwrap();
+      let file = format!("{socket}/rests.jsonl");
+      fs::write(
+         &file,
+         concat!(
+            r#"{"id":1,"username":"one","kind":"cookie","auth_token":"a1","ct0":"c1"}"#,
+            "\n",
+            r#"{"id":2,"username":"two","kind":"cookie","auth_token":"a2","ct0":"c2"}"#,
+            "\n",
+         ),
+      )
+      .await
+      .unwrap();
+      store.migrate_legacy(&file, "").await.unwrap();
+
+      let api = super::super::endpoints::GRAPH_USER_TWEETS;
+      let pool = SessionPool::from_store(store.clone(), 1).await.unwrap();
+      assert_eq!(pool.available_for(api).await, 2);
+      assert_eq!(pool.rest_endpoint(1, api).await, Some(120));
+      assert_eq!(pool.available_for(api).await, 1);
+
+      // The writer gathers accounts for two seconds before it flushes.
+      timeout(Duration::from_secs(25), async {
+         let limits = super::limits_db::Connected::connect().await.unwrap();
+         loop {
+            let saved = limits.load().await.unwrap();
+            if saved
+               .get(&1)
+               .is_some_and(|row| row.resting.contains_key(api))
+            {
+               break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+         }
+      })
+      .await
+      .unwrap();
+
+      let restart = SessionPool::from_store(store, 1).await.unwrap();
+      assert_eq!(restart.available_for(api).await, 1);
+      assert_eq!(restart.acquire(api, None).await.unwrap().id, 2);
+   }
+
+   #[tokio::test]
+   async fn bulk_pool_transfer_prioritizes_ready_accounts_and_skips_dead_ones() {
+      let pool = SessionPool::empty(2);
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let sessions = vec![
+         crate::types::Session {
+            id: 1,
+            username: "pass_unverified".to_owned(),
+            kind: SessionKind::Cookie,
+            auth_token: "a1".to_owned(),
+            ct0: "c1".to_owned(),
+            pool: "search-pass".to_owned(),
+            ..crate::types::Session::default()
+         },
+         crate::types::Session {
+            id: 2,
+            username: "pass_ready".to_owned(),
+            kind: SessionKind::Cookie,
+            auth_token: "a2".to_owned(),
+            ct0: "c2".to_owned(),
+            pool: "search-pass".to_owned(),
+            ..crate::types::Session::default()
+         },
+         crate::types::Session {
+            id: 3,
+            username: "pass_rejected".to_owned(),
+            kind: SessionKind::Cookie,
+            auth_token: "a3".to_owned(),
+            ct0: "c3".to_owned(),
+            pool: "search-pass".to_owned(),
+            ..crate::types::Session::default()
+         },
+         crate::types::Session {
+            id: 4,
+            username: "viewer".to_owned(),
+            kind: SessionKind::Cookie,
+            auth_token: "a4".to_owned(),
+            ct0: "c4".to_owned(),
+            ..crate::types::Session::default()
+         },
+      ];
+      assert_eq!(pool.append_sessions(sessions).await, 4);
+      pool.mark_verified(2, api).await;
+      pool.mark_rejected(3).await;
+
+      assert_eq!(pool.search_pool_counts(), (0, 2));
+
+      // Moving 1 account from search-pass to public search picks the ready,
+      // verified account (#2) and preserves its verified status.
+      let moved = pool
+         .move_search_pool_accounts(super::AccountPool::SearchPass, super::AccountPool::Search, 1)
+         .await
+         .unwrap();
+      assert_eq!(moved.moved, 1);
+      assert_eq!(moved.available_before, 2);
+      assert_eq!((moved.search_after, moved.search_pass_after), (1, 1));
+      let state2 = pool.account_state(2).await.unwrap();
+      assert_eq!(state2.pool, "search");
+      assert!(state2.verified_operations.contains_key("SearchTimeline"));
+      assert_eq!(pool.account_state(1).await.unwrap().pool, "search-pass");
+      assert_eq!(pool.account_state(3).await.unwrap().pool, "rejected");
+      assert_eq!(pool.account_state(4).await.unwrap().pool, "view");
+
+      // Public search immediately acquires #2 without re-verifying.
+      let lease = pool.acquire(api, None).await.unwrap();
+      assert_eq!(lease.id, 2);
+      drop(lease);
+
+      // Moving more than available back to search-pass moves all public search
+      // accounts cleanly.
+      let back = pool
+         .move_search_pool_accounts(super::AccountPool::Search, super::AccountPool::SearchPass, 50)
+         .await
+         .unwrap();
+      assert_eq!(back.moved, 1);
+      assert_eq!((back.search_after, back.search_pass_after), (0, 2));
+      assert_eq!(pool.account_state(2).await.unwrap().pool, "search-pass");
    }
 }

@@ -9,14 +9,20 @@
 //! set, every visitor is asked until the operator turns it off.
 //!
 //! With `antiDdos.automatic` set, the gate also puts itself up when
-//! `pressure` sees the account pool being drained: more than
-//! `antiDdos.floodPercent` of first pages had to leave `UserTweets` for a
-//! fallback route, which nobody reaches by reading profiles. That verdict
-//! lapses on its own `antiDdos.floodHoldMinutes` after the last flooded
-//! minute, so an attack that pauses does not walk straight back in.
+//! `pressure` sees the account pool being drained: over the last
+//! `antiDdos.floodWindowMinutes`, more than `antiDdos.floodPercent` of
+//! first pages had to leave `UserTweets` for a fallback route, which nobody
+//! reaches by reading profiles. That verdict lapses on its own
+//! `antiDdos.floodHoldMinutes` after the last flooded report, so an attack
+//! that pauses does not walk straight back in.
 //!
 //! Search pass holders (signed-in browsers, API keys and whitelisted
 //! addresses) and crawlers Cloudflare has verified never see the check.
+//!
+//! Every setting named here is read from `state.gate` on each request, not
+//! from the configuration file: an operator changes them on
+//! `/admin/stats/antiddos` while the site runs, the switch that turns the
+//! whole gate off included.
 
 use std::{
    collections::HashMap,
@@ -61,15 +67,13 @@ use axum_extra::extract::{
 };
 use data_encoding::HEXLOWER;
 use ring::hmac;
-use serde::{
-   Deserialize,
-   Serialize,
-};
+use serde::Deserialize;
 use time::{
    Duration,
    OffsetDateTime,
 };
 
+pub(crate) use crate::gate::GateStatus;
 use crate::{
    AppState,
    api::budget,
@@ -164,12 +168,15 @@ fn with_window<T>(key: &str, work: impl FnOnce(&mut Window) -> T) -> T {
    work(windows.entry(key.to_owned()).or_default())
 }
 
+/// What a country's window is filed under, before its code.
+const COUNTRY_PREFIX: &str = "cc:";
+
 fn asn_key(asn: u32) -> String {
    format!("asn:{asn}")
 }
 
 fn country_key(country: &str) -> String {
-   format!("cc:{}", country.to_ascii_uppercase())
+   format!("{COUNTRY_PREFIX}{}", country.to_ascii_uppercase())
 }
 
 /// Requests from `asn` that met the check in the last minute.
@@ -187,6 +194,42 @@ fn surging(key: &str, threshold: u32, now: i64) -> bool {
       }
       window.surging_until > now
    })
+}
+
+/// The countries in `windows` held as surging at `now`, in order.
+fn held_countries(windows: &HashMap<String, Window>, now: i64) -> Vec<String> {
+   let mut countries = windows
+      .iter()
+      .filter(|&(_, window)| window.surging_until > now)
+      .filter_map(|(key, _)| key.strip_prefix(COUNTRY_PREFIX))
+      .map(str::to_owned)
+      .collect::<Vec<_>>();
+   countries.sort_unstable();
+   countries
+}
+
+/// Let go of every country in `windows`, with the page counts its hold was
+/// worked out from. Returns how many were held at `now`.
+fn release_countries(windows: &mut HashMap<String, Window>, now: i64) -> usize {
+   let held = held_countries(windows, now).len();
+   windows.retain(|key, _| !key.starts_with(COUNTRY_PREFIX));
+   held
+}
+
+/// The watched countries held as surging right now, for the admin page.
+#[must_use]
+pub(crate) fn surging_countries(now: i64) -> Vec<String> {
+   held_countries(&WINDOWS.lock().unwrap_or_else(PoisonError::into_inner), now)
+}
+
+/// Stop asking every country held as surging, because an operator lifted
+/// the check. Returns how many were held. One still loading more than
+/// `surgePerMinute` is held again once a fresh minute of its pages says so.
+pub(crate) fn clear_surges(now: i64) -> usize {
+   release_countries(
+      &mut WINDOWS.lock().unwrap_or_else(PoisonError::into_inner),
+      now,
+   )
 }
 
 /// What Cloudflare says about a request: the headers its transform rules
@@ -268,54 +311,16 @@ fn reason_shown(config: &AntiDdosConfig, visitor: &Visitor<'_>, flood: Option<u3
    Reason::Surge
 }
 
-/// The pressure verdict, when the automatic switch is allowed to act on it.
+/// The pressure verdict. `pressure` raises none while the gate or its
+/// automatic switch is off, and takes down the one it had when either is
+/// turned off.
 fn flood_share(state: &AppState, now: i64) -> Option<u32> {
-   state
-      .api
-      .pressure()
-      .flood_share(now)
-      .filter(|_| state.config.anti_ddos.automatic)
-}
-
-/// What the gate is doing right now, for the admin dashboard.
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct GateStatus {
-   /// `antiDdos.enabled` with Turnstile keys set: the gate can act at all.
-   pub armed:             bool,
-   /// `antiDdos.automatic`: a flood verdict puts the check up by itself.
-   pub automatic:         bool,
-   /// `antiDdos.everyone`: the operator has the check up for every visitor.
-   pub everyone:          bool,
-   /// Every visitor without a pass is being asked right now, either because
-   /// the operator said so or because the flood verdict is up.
-   pub checking_everyone: bool,
-   /// Networks asked on every page.
-   pub blocked_networks:  usize,
-   /// Countries asked while their page rate surges.
-   pub watched_countries: usize,
-   pub surge_per_minute:  u32,
-   /// Minutes one solved check lets an address through.
-   pub pass_minutes:      i64,
-   /// The pool-pressure verdict and the numbers behind it.
-   pub pressure:          crate::pressure::Status,
+   state.gate.flood_share(now)
 }
 
 /// The gate's switches and the pressure verdict in one reading.
 pub(crate) fn status(state: &AppState, now: i64) -> GateStatus {
-   let config = &state.config.anti_ddos;
-   let armed = config.enabled && state.config.turnstile.configured();
-   let pressure = state.api.pressure().status(now);
-   GateStatus {
-      armed,
-      automatic: config.automatic,
-      everyone: config.everyone,
-      checking_everyone: armed && (config.everyone || (config.automatic && pressure.flooding)),
-      blocked_networks: config.blocked_asns.len(),
-      watched_countries: config.watched_countries.len(),
-      surge_per_minute: config.surge_per_minute,
-      pass_minutes: config.pass_minutes,
-      pressure,
-   }
+   state.gate.status(now)
 }
 
 /// The home page costs no X call and carries the notice explaining the
@@ -351,7 +356,9 @@ pub async fn gate(
    request: Request,
    next: Next,
 ) -> Response {
-   let config = &state.config.anti_ddos;
+   // The settings in force for this request. Switched off on the admin
+   // page, the gate is out of the way from the next request on.
+   let config = state.gate.settings();
    if !config.enabled
       || !state.config.turnstile.configured()
       || !state.trusted_proxies.contains(&peer.ip())
@@ -360,11 +367,11 @@ pub async fn gate(
       return next.run(request).await;
    }
    let visitor = Visitor::from_headers(request.headers());
-   if visitor.verified_bot || cleared(&state, &jar) {
+   if visitor.verified_bot || cleared_for(&state, &jar, config.pass_minutes) {
       return next.run(request).await;
    }
    let now = now();
-   let Some(reason) = reason(config, &visitor, flood_share(&state, now), now) else {
+   let Some(reason) = reason(&config, &visitor, flood_share(&state, now), now) else {
       return next.run(request).await;
    };
    // An embed is shown inside another site's page, where the check can be
@@ -382,7 +389,7 @@ pub async fn gate(
       .path_and_query()
       .map_or("/", |path| path.as_str())
       .to_owned();
-   challenge(&state, &jar, reason, &resume, false)
+   challenge(&state, &jar, reason, &resume, config.pass_minutes, false)
 }
 
 pub fn router() -> Router<AppState> {
@@ -404,25 +411,18 @@ pub(super) async fn check(
    Form(check): Form<Check>,
 ) -> Response {
    let resume = safe_resume(&check.resume);
+   let config = state.gate.settings();
    let flood = flood_share(&state, now());
    if check.token.is_empty() {
-      let reason = reason_shown(
-         &state.config.anti_ddos,
-         &Visitor::from_headers(&headers),
-         flood,
-      );
-      return challenge(&state, &jar, reason, resume, true);
+      let reason = reason_shown(&config, &Visitor::from_headers(&headers), flood);
+      return challenge(&state, &jar, reason, resume, config.pass_minutes, true);
    }
    if let Err(codes) =
       super::search_gate::verify(&state.config.turnstile.secret_key, &check.token).await
    {
       tracing::info!(errors = %codes.join(","), "anti-DDoS check failed");
-      let reason = reason_shown(
-         &state.config.anti_ddos,
-         &Visitor::from_headers(&headers),
-         flood,
-      );
-      return challenge(&state, &jar, reason, resume, true);
+      let reason = reason_shown(&config, &Visitor::from_headers(&headers), flood);
+      return challenge(&state, &jar, reason, resume, config.pass_minutes, true);
    }
    let Some(client) = budget::current_client() else {
       return private(Redirect::to(resume).into_response());
@@ -431,7 +431,7 @@ pub(super) async fn check(
    let cookie = pass_cookie(
       &state.config.config.hmac_key,
       client.as_str(),
-      state.config.anti_ddos.pass_minutes,
+      config.pass_minutes,
       state.config.server.https,
    );
    let origin = crate::utils::host::current_origin(state.config.url_prefix());
@@ -450,14 +450,14 @@ fn safe_resume(resume: &str) -> &str {
    if local { resume } else { "/" }
 }
 
-pub(super) fn cleared(state: &AppState, jar: &CookieJar) -> bool {
+fn cleared_for(state: &AppState, jar: &CookieJar, pass_minutes: i64) -> bool {
    state.passes.admits(jar)
       || budget::current_client().is_some_and(|client| {
          pass_valid(
             &state.config.config.hmac_key,
             jar,
             client.as_str(),
-            state.config.anti_ddos.pass_minutes,
+            pass_minutes,
          )
       })
 }
@@ -467,6 +467,7 @@ fn challenge(
    jar: &CookieJar,
    reason: Reason,
    resume: &str,
+   pass_minutes: i64,
    failed: bool,
 ) -> Response {
    let prefs = Prefs::from_cookies(jar, &state.config);
@@ -493,7 +494,7 @@ fn challenge(
       resume,
       why,
       price: &price,
-      pass_minutes: state.config.anti_ddos.pass_minutes,
+      pass_minutes,
       failed,
    });
    let markup = PageLayout::new(&state.config, title, content)
@@ -669,6 +670,34 @@ mod tests {
          reason(&off, &visitor(Some(7922), Some("US")), Some(92), 1_000),
          None
       );
+   }
+
+   #[test]
+   fn a_lift_lets_go_of_the_countries_held_as_surging_and_of_nothing_else() {
+      let mut windows = HashMap::new();
+      let now = 7_000_000_000;
+      // Two countries over the rate, one that was and whose hold has run
+      // out, and a blocked network's page count.
+      for country in ["sg", "DE"] {
+         let window: &mut Window = windows.entry(country_key(country)).or_default();
+         window.hit(now);
+         window.surging_until = now + SURGE_HOLD_SECS;
+      }
+      windows.insert(country_key("fr"), Window {
+         surging_until: now - 1,
+         ..Window::default()
+      });
+      let mut network = Window::default();
+      network.hit(now);
+      windows.insert(asn_key(132_203), network);
+
+      assert_eq!(held_countries(&windows, now), ["DE", "SG"]);
+      assert_eq!(release_countries(&mut windows, now), 2);
+      assert!(held_countries(&windows, now).is_empty());
+      // The network's count is what its check page shows, and is kept.
+      assert_eq!(windows.len(), 1);
+      assert_eq!(windows[&asn_key(132_203)].current, 1);
+      assert_eq!(release_countries(&mut windows, now), 0);
    }
 
    #[test]

@@ -472,10 +472,43 @@ struct PoolUpdateResponse {
    pool:    &'static str,
 }
 
+#[derive(Deserialize)]
+struct SearchGateUpdateRequest {
+   mode: String,
+}
+
+#[derive(Serialize)]
+struct SearchGateUpdateResponse {
+   ok:      bool,
+   mode:    &'static str,
+   message: String,
+}
+
+#[derive(Deserialize)]
+struct PoolTransferRequest {
+   to:    String,
+   count: usize,
+}
+
+#[derive(Serialize)]
+struct PoolTransferResponse {
+   ok:                bool,
+   moved:             usize,
+   requested:         usize,
+   from:              &'static str,
+   to:                &'static str,
+   search_after:      usize,
+   search_pass_after: usize,
+   message:           String,
+}
+
 pub(super) fn router() -> Router<AppState> {
    Router::new()
       .route("/admin/stats", get(page))
       .route("/admin/stats/data", get(data))
+      .route("/admin/stats/search-gate", post(set_search_gate))
+      .route("/admin/stats/search-gate/reset", post(reset_search_gate))
+      .route("/admin/stats/pools/move", post(move_search_pool))
       .route("/admin/stats/out", get(out_accounts_page))
       .route("/admin/stats/out/data", get(out_accounts_data))
       .route("/admin/stats/restrictions", get(restrictions))
@@ -597,6 +630,7 @@ async fn snapshot(state: &AppState, minutes: i32) -> Option<Dashboard> {
          capacity: Some(capacity),
          census,
          gate,
+         search_gate: state.search_gate.status(),
          clearance: state.api.clearance_status(),
          dropped_events: data.dropped_events,
          buckets: data
@@ -758,6 +792,9 @@ async fn page(State(state): State<AppState>, jar: CookieJar, request: Request) -
    let theme = Prefs::from_cookies(&jar, &state.config).theme;
    if !administrator(&state, &jar).await {
       return forbidden_html(&theme);
+   }
+   if state.search_gate.unread() {
+      let _ = tokio::time::timeout(Duration::from_secs(3), state.search_gate.restore()).await;
    }
    let minutes = range(&request);
    let stats = snapshot(&state, minutes).await;
@@ -1628,6 +1665,184 @@ async fn set_pool(
          .into_response()
       },
       Err(Error::NotFound(message)) => (StatusCode::NOT_FOUND, message).into_response(),
+      Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+   }
+}
+
+async fn set_search_gate(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   let origin = current_origin(state.config.url_prefix());
+   if cross_origin(request.headers(), &origin) {
+      return (
+         StatusCode::FORBIDDEN,
+         "Cross-origin requests are not permitted.",
+      )
+         .into_response();
+   }
+   if !administrator(&state, &jar).await {
+      return StatusCode::FORBIDDEN.into_response();
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return (StatusCode::BAD_REQUEST, "Could not read request body.").into_response();
+   };
+   let Ok(payload) = serde_json::from_slice::<SearchGateUpdateRequest>(&body) else {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Expected JSON {\"mode\": \"pass_only\" | \"turnstile\" | \"off\"}.",
+      )
+         .into_response();
+   };
+   let Some(mode) = crate::config::SearchGateMode::parse(&payload.mode) else {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Mode must be \"pass_only\", \"turnstile\", or \"off\".",
+      )
+         .into_response();
+   };
+   match state.search_gate.save(mode).await {
+      Ok(()) => {
+         let message = match mode {
+            crate::config::SearchGateMode::PassOnly => {
+               "Search gate set to Paid pass only. Free visitors are now blocked from search."
+            },
+            crate::config::SearchGateMode::Turnstile => {
+               "Search gate set to Turnstile checkbox. Free visitors must solve a checkbox."
+            },
+            crate::config::SearchGateMode::Off => {
+               "Search gate turned off. Search is open to everyone."
+            },
+         };
+         Json(SearchGateUpdateResponse {
+            ok:      true,
+            mode:    mode.as_str(),
+            message: message.to_owned(),
+         })
+         .into_response()
+      },
+      Err(err) => (StatusCode::BAD_REQUEST, err).into_response(),
+   }
+}
+
+async fn reset_search_gate(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   let origin = current_origin(state.config.url_prefix());
+   if cross_origin(request.headers(), &origin) {
+      return (
+         StatusCode::FORBIDDEN,
+         "Cross-origin requests are not permitted.",
+      )
+         .into_response();
+   }
+   if !administrator(&state, &jar).await {
+      return StatusCode::FORBIDDEN.into_response();
+   }
+   match state.search_gate.reset().await {
+      Ok(_) => {
+         let mode = state.search_gate.effective_mode();
+         Json(SearchGateUpdateResponse {
+            ok:      true,
+            mode:    mode.as_str(),
+            message: format!(
+               "Search gate reset to configuration file ({}).",
+               mode.label()
+            ),
+         })
+         .into_response()
+      },
+      Err(err) => (StatusCode::SERVICE_UNAVAILABLE, err).into_response(),
+   }
+}
+
+async fn move_search_pool(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   let origin = current_origin(state.config.url_prefix());
+   if cross_origin(request.headers(), &origin) {
+      return (
+         StatusCode::FORBIDDEN,
+         "Cross-origin requests are not permitted.",
+      )
+         .into_response();
+   }
+   if !administrator(&state, &jar).await {
+      return StatusCode::FORBIDDEN.into_response();
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return (StatusCode::BAD_REQUEST, "Could not read request body.").into_response();
+   };
+   let Ok(payload) = serde_json::from_slice::<PoolTransferRequest>(&body) else {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Expected JSON {\"to\": \"search\" | \"search-pass\", \"count\": <positive integer>}.",
+      )
+         .into_response();
+   };
+   if payload.count == 0 {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Count must be a whole number of at least 1.",
+      )
+         .into_response();
+   }
+   let (from, to) = match AccountPool::parse(&payload.to) {
+      Some(AccountPool::Search) => (AccountPool::SearchPass, AccountPool::Search),
+      Some(AccountPool::SearchPass) => (AccountPool::Search, AccountPool::SearchPass),
+      _ => {
+         return (
+            StatusCode::BAD_REQUEST,
+            "Destination pool must be \"search\" or \"search-pass\".",
+         )
+            .into_response();
+      },
+   };
+   match state
+      .api
+      .sessions
+      .move_search_pool_accounts(from, to, payload.count)
+      .await
+   {
+      Ok(summary) => {
+         if summary.moved > 0 {
+            state.api.wake_search_check();
+         }
+         let dest_label = if to == AccountPool::Search {
+            "public search"
+         } else {
+            "search-pass"
+         };
+         let noun = if summary.moved == 1 {
+            "account"
+         } else {
+            "accounts"
+         };
+         let message = if summary.moved == 0 {
+            format!("No active accounts were available in {} to move.", summary.from)
+         } else {
+            format!(
+               "Moved {} {noun} from {} to {dest_label} (now {} public search · {} search-pass).",
+               summary.moved, summary.from, summary.search_after, summary.search_pass_after
+            )
+         };
+         Json(PoolTransferResponse {
+            ok: true,
+            moved: summary.moved,
+            requested: summary.requested,
+            from: summary.from,
+            to: summary.to,
+            search_after: summary.search_after,
+            search_pass_after: summary.search_pass_after,
+            message,
+         })
+         .into_response()
+      },
       Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
    }
 }

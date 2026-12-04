@@ -13,18 +13,6 @@
 
     const tools = [
         {
-            name: "search_posts",
-            description: "Search public posts on this Twitter/X frontend.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    query: { type: "string", description: "Words, hashtags, or from:username." }
-                },
-                required: ["query"]
-            },
-            execute: (args) => markdown("/search?f=tweets&q=" + encodeURIComponent(args.query || ""))
-        },
-        {
             name: "get_profile",
             description: "Read a public profile and its recent posts.",
             inputSchema: {

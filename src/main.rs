@@ -1,13 +1,16 @@
 mod account_repair;
 mod accounts;
 mod api;
+mod autobuy;
 mod cache;
 mod config;
 mod donations;
 mod error;
+mod gate;
 mod passes;
 mod pressure;
 mod routes;
+mod search_gate;
 mod stats;
 mod transcode;
 mod translation;
@@ -107,6 +110,17 @@ pub struct AppState {
    pub trusted_proxies:     Arc<[IpAddr]>,
    pub donations:           Arc<donations::DonationLedger>,
    pub passes:              Arc<passes::PassStore>,
+   /// Buys X accounts when the search pools run low. Inert without a
+   /// configured seller.
+   pub autobuy:             autobuy::AutoBuy,
+   /// The Anti-DDoS gate's settings as they are in force: `[antiDdos]`
+   /// with what was saved on `/admin/stats/antiddos` laid over it. Read
+   /// these, not `config.anti_ddos`, which is only where they start.
+   pub gate:                gate::Gate,
+   /// The search gate's setting as it is in force (`pass_only`, `turnstile`,
+   /// or `off`): `[searchGate]` with what was saved in the admin panel laid
+   /// over it.
+   pub search_gate:         search_gate::SearchGate,
 }
 
 /// Log lines held for stdout before new ones are dropped.
@@ -207,6 +221,7 @@ async fn main() -> eyre::Result<()> {
             unretired = summary.unretired,
             cleared_suspended = summary.cleared_suspended,
             persisted_rejected = summary.persisted_rejected,
+            moved_to_search_pass = summary.moved_to_search_pass,
             "account repair applied"
          )
       },
@@ -307,6 +322,26 @@ async fn main() -> eyre::Result<()> {
    let passes = passes::PassStore::open(Arc::clone(&config)).await;
    passes.spawn_upkeep();
 
+   // Refills the search pools from the configured seller. It starts after
+   // the pool has loaded, since what it buys depends on what the pool holds.
+   let autobuy = autobuy::AutoBuy::start(&config.autobuy, api.clone(), accounts.clone());
+
+   // The Anti-DDoS settings an operator saved on the dashboard, over the
+   // file's. Read before the first request is served, and well before the
+   // pool's first minute is judged by them.
+   let gate = gate::Gate::open(
+      &config.anti_ddos,
+      config.turnstile.configured(),
+      Arc::clone(api.pressure()),
+   )
+   .await;
+
+   let search_gate = search_gate::SearchGate::open(
+      config.search_gate.resolve(&config.turnstile),
+      config.turnstile.configured(),
+   )
+   .await;
+
    // Create application state
    let state = AppState {
       config: Arc::clone(&config),
@@ -320,6 +355,9 @@ async fn main() -> eyre::Result<()> {
       trusted_proxies: trusted_proxies.into(),
       donations: donations::DonationLedger::open(&config.donations.ledger_file),
       passes,
+      autobuy,
+      gate,
+      search_gate,
    };
 
    // Build the router with specific routes before static files

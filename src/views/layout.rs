@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt12";
-pub const CLEAN_CSS: &str = "/css/clean.css?teapawt50";
+pub const CLEAN_CSS: &str = "/css/clean.css?teapawt51";
 pub const FONTELLO_CSS: &str = "/css/fontello.css";
 
 pub(crate) fn theme_stylesheet(theme: &str) -> Option<String> {
@@ -350,7 +350,7 @@ pub fn render_navbar_full(config: &Config, rss: &str, canonical: &str, referer: 
                    a class="nav-icon" title="Preferences" href=(&settings_href) {
                        span class="icon-cog" aria-hidden="true" {}
                    }
-                   a class="nav-icon nav-pass" title="Search pass: skip the search check" aria-label="Search pass" href="/search-pass" {
+                   a class="nav-icon nav-pass" title="Search Pass: unlock search and JSON API" aria-label="Search Pass" href="/search-pass" {
                        "$"
                    }
                }

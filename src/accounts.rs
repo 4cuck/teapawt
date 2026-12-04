@@ -128,6 +128,17 @@ pub struct AccountIdentity {
    pub pool:     String,
 }
 
+/// An account newly in the store, for the auto-buy page to list and link to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecentAccount {
+   pub id:       i64,
+   pub username: String,
+   pub kind:     SessionKind,
+   pub pool:     String,
+   /// A `ct0` is stored, so the cookie export and search both work.
+   pub has_ct0:  bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ImportSummary {
    pub imported:   usize,
@@ -152,7 +163,7 @@ fn db_error(_: tokio_postgres::Error) -> Error {
 
 // tokio-postgres prints bound parameters with Debug when debug logging is on.
 // Never pass a credential, its container, or a cookie value unwrapped.
-struct Secret<T>(T);
+pub(crate) struct Secret<T>(pub(crate) T);
 
 impl<T> fmt::Debug for Secret<T> {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -413,6 +424,28 @@ impl AccountStore {
       Ok(())
    }
 
+   /// Explicitly assign a batch of accounts to `pool`, clearing any demotion
+   /// markers in a single statement.
+   pub async fn set_pool_batch(&self, ids: &[i64], pool: AccountPool) -> Result<usize> {
+      if ids.is_empty() {
+         return Ok(0);
+      }
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let stored = pool.stored();
+      let updated = client
+         .execute(
+            "UPDATE account_sessions
+          SET body = (body - 'demoted_from') || jsonb_build_object('pool', $2::text)
+          WHERE id = ANY($1)",
+            &[&ids, &stored],
+         )
+         .await
+         .map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+   }
+
    pub async fn save_ct0(&self, updates: &[(i64, String)]) -> Result<()> {
       let mut client = self.client.lock().await;
       let tx = client.transaction().await.map_err(db_error)?;
@@ -604,6 +637,39 @@ impl AccountStore {
                   .unwrap_or(SessionKind::Cookie),
                pool: row.try_get(3).map_err(db_error)?,
             }))
+         })
+         .collect()
+   }
+
+   /// The accounts most recently added to the store, newest first. The
+   /// `ordinal` column is a serial, so this is reverse import order whatever
+   /// the ids are.
+   pub async fn recent_accounts(&self, limit: i64) -> Result<Vec<RecentAccount>> {
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let rows = client
+         .query(
+            "SELECT id, coalesce(body->>'username', ''), body->>'kind', coalesce(body->>'pool', \
+             ''), coalesce(body->>'ct0', '') <> ''
+          FROM account_sessions ORDER BY ordinal DESC LIMIT $1",
+            &[&limit.clamp(1, 200)],
+         )
+         .await
+         .map_err(db_error)?;
+      rows
+         .into_iter()
+         .map(|row| {
+            Ok(RecentAccount {
+               id:       row.try_get(0).map_err(db_error)?,
+               username: row.try_get(1).map_err(db_error)?,
+               kind:     row
+                  .try_get::<_, Option<String>>(2)
+                  .map_err(db_error)?
+                  .and_then(|kind| serde_json::from_value(Value::String(kind)).ok())
+                  .unwrap_or(SessionKind::Cookie),
+               pool:     row.try_get(3).map_err(db_error)?,
+               has_ct0:  row.try_get(4).map_err(db_error)?,
+            })
          })
          .collect()
    }
@@ -906,6 +972,21 @@ fn parse_import(text: &str) -> (Vec<(Session, CookieJar)>, ImportSummary) {
       }
    }
    (accounts, summary)
+}
+
+/// What an import of `text` would find, without storing anything: the
+/// `auth_token` of each account, and how many lines are not an account.
+#[cfg(test)]
+#[allow(dead_code, reason = "only the web process's tests ask")]
+pub(crate) fn tally_import(text: &str) -> (Vec<String>, usize) {
+   let (accounts, summary) = parse_import(text);
+   (
+      accounts
+         .into_iter()
+         .map(|(session, _)| session.auth_token)
+         .collect(),
+      summary.invalid,
+   )
 }
 
 fn cookie_header(line: &str) -> Option<&str> {

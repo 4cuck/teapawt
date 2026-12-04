@@ -44,11 +44,12 @@ pub struct Notice {
 }
 
 pub struct BuyPage<'a> {
-   pub price:         &'a str,
-   pub methods:       &'a Methods,
-   pub mail:          bool,
-   pub max_addresses: usize,
-   pub notice:        Option<Notice>,
+   pub price:            &'a str,
+   pub methods:          &'a Methods,
+   pub mail:             bool,
+   pub max_addresses:    usize,
+   pub paid_search_only: bool,
+   pub notice:           Option<Notice>,
 }
 
 pub struct AccountPage<'a> {
@@ -72,9 +73,12 @@ pub struct AccountPage<'a> {
 }
 
 pub struct Admin<'a> {
-   pub default_days: i64,
-   pub max_days:     i64,
-   pub issued:       Option<&'a Issued<'a>>,
+   pub default_days:        i64,
+   pub max_days:            i64,
+   pub issued:              Option<&'a Issued<'a>>,
+   pub search_gate:         &'a crate::search_gate::SearchGateStatus,
+   pub public_search_count: usize,
+   pub pass_search_count:   usize,
 }
 
 /// A pass the admin just issued. `password` is `None` when an existing pass
@@ -237,17 +241,36 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
        }
    });
 
+   let (hero_title, hero_lede, perk_title, perk_desc) = if page.paid_search_only {
+      (
+         "Unlock full X search",
+         "Get full access to web search, profile search, quote search, search RSS, and the JSON \
+          API on our consolidated search-pass account pool.",
+         "Full search access",
+         "Search posts, media, users, lists, profiles, quotes, and search RSS directly in this \
+          browser.",
+      )
+   } else {
+      (
+         "Search without the checkbox",
+         "Skip the Cloudflare check on search, search RSS, and the JSON API, with a dedicated \
+          search-pass account pool for better response times and fewer rate limits.",
+         "No checkbox",
+         "Search and search RSS open straight away in this browser.",
+      )
+   };
+
    shell(false, html! {
        section class="pass-hero" {
            span class="pass-eyebrow" { "Search pass" }
-           h1 { "Search without the checkbox" }
-           p class="pass-lede" { "Skip the Cloudflare check on search, search RSS, and the JSON API, with a dedicated search-pass account pool for better response times and fewer rate limits." }
+           h1 { (hero_title) }
+           p class="pass-lede" { (hero_lede) }
            p class="pass-price" { strong { (page.price) } span { "a month" } }
        }
        ul class="pass-perks" {
            li {
-               strong { "No checkbox" }
-               span { "Search and search RSS open straight away in this browser." }
+               strong { (perk_title) }
+               span { (perk_desc) }
            }
            li {
                strong { "Feed readers" }
@@ -286,6 +309,7 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
 pub fn render_account(page: &AccountPage<'_>) -> Markup {
    let blocks = [
       Some(status(page)),
+      page.admin.as_ref().map(admin_search_gate_card),
       page.admin.as_ref().map(admin_card),
       page.admin.is_none().then(|| add_time(page)),
       Some(addresses(page)),
@@ -301,7 +325,7 @@ pub fn render_account(page: &AccountPage<'_>) -> Markup {
 
 fn status(page: &AccountPage<'_>) -> Markup {
    let (badge, state, until) = if page.active {
-      ("pass-badge is-good", "Active", "Skips the checkbox until")
+      ("pass-badge is-good", "Active", "Active until")
    } else {
       ("pass-badge is-bad", "Expired", "Ran out on")
    };
@@ -333,6 +357,106 @@ fn status(page: &AccountPage<'_>) -> Markup {
            }
        }
    }
+}
+
+fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
+   use crate::config::SearchGateMode;
+   let gate = admin.search_gate;
+   let mode_desc = match gate.mode {
+      SearchGateMode::PassOnly => {
+         "Paid pass only — free visitors are completely blocked from search."
+      },
+      SearchGateMode::Turnstile => {
+         "Turnstile checkbox — free visitors solve a 5-minute checkbox; pass holders skip it."
+      },
+      SearchGateMode::Off => "Off — search is open to everyone without a pass or checkbox.",
+   };
+   let source = if gate.saved_at.is_some() {
+      "Saved in Postgres (overrides config file)."
+   } else {
+      "Using configuration file default."
+   };
+   let default_move = admin.pass_search_count.clamp(1, 10);
+   Card {
+      title: "Search gate",
+      class: "is-admin",
+      hint:  Some(html! {
+          (mode_desc) " " (source) " Active pools: "
+          strong { (admin.public_search_count) " public" }
+          " / "
+          strong { (admin.pass_search_count) " search-pass" }
+          ". Also configurable on "
+          a href="/admin/stats" { "/admin/stats" }
+          "."
+      }),
+      aside: Some(html! { span class="pass-tag" { (gate.mode.label()) } }),
+   }
+   .wrap(html! {
+       @if let Some(err) = &gate.store_error {
+           p class="pass-notice is-bad" { "Could not read saved search-gate setting: " (err) }
+       }
+       form class="pass-inline" method="post" action="/search-pass/gate" {
+           button
+               type="submit"
+               name="mode"
+               value="pass_only"
+               class=(if gate.mode == SearchGateMode::PassOnly { "pass-btn" } else { "pass-btn is-ghost" })
+           {
+               "Paid pass only"
+           }
+           button
+               type="submit"
+               name="mode"
+               value="turnstile"
+               class=(if gate.mode == SearchGateMode::Turnstile { "pass-btn" } else { "pass-btn is-ghost" })
+               disabled[!gate.keys]
+           {
+               "Turnstile checkbox"
+           }
+           button
+               type="submit"
+               name="mode"
+               value="off"
+               class=(if gate.mode == SearchGateMode::Off { "pass-btn" } else { "pass-btn is-ghost" })
+           {
+               "Off (open)"
+           }
+           @if gate.saved_at.is_some() {
+               button type="submit" name="mode" value="reset" class="pass-btn is-ghost is-small" {
+                   "Use config file"
+               }
+           }
+       }
+       form class="pass-inline" method="post" action="/search-pass/pool-move" {
+           input
+               id="pass-pool-move-count"
+               name="count"
+               type="number"
+               min="1"
+               max="10000"
+               value=(default_move)
+               aria-label="Accounts to move"
+               required;
+           button
+               type="submit"
+               name="to"
+               value="search"
+               class="pass-btn is-ghost"
+               disabled[admin.pass_search_count == 0]
+           {
+               "Move → public pool"
+           }
+           button
+               type="submit"
+               name="to"
+               value="search-pass"
+               class="pass-btn is-ghost"
+               disabled[admin.public_search_count == 0]
+           {
+               "Move → search-pass"
+           }
+       }
+   })
 }
 
 fn admin_card(admin: &Admin<'_>) -> Markup {
@@ -423,7 +547,7 @@ fn addresses(page: &AccountPage<'_>) -> Markup {
    Card {
       title: "Whitelisted IP addresses",
       hint: Some(html! {
-          "Requests from these addresses skip the checkbox while the pass is paid up, with no cookies. "
+          "Requests from these addresses unlock search and skip checks while the pass is paid up, with no cookies. "
           "Use one for a feed reader, a script, or the JSON API. An IPv6 address covers its whole /64."
       }),
       aside: Some(html! {
@@ -475,7 +599,7 @@ fn api_keys(page: &AccountPage<'_>) -> Markup {
    Card {
       title: "API keys",
       hint: Some(html! {
-          "A key skips the search checkbox and calls the "
+          "A key unlocks search and calls the "
           a href="/api" { "JSON API" }
           ". Send it as "
           code { "Authorization: Bearer" }

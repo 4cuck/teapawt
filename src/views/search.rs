@@ -56,8 +56,14 @@ fn search_tab_url(query: &str, tab: &str, view: &str) -> String {
    search_page_url(query, tab, None, view)
 }
 
-/// Render the empty search page (home search bar).
-pub fn render_search_page(notice: Option<Markup>, extra: Option<Markup>) -> Markup {
+/// Render the landing page. Always renders the same markup regardless of
+/// whether the visitor is signed in, so CDN/Cloudflare caching never serves a
+/// logged-in or logged-out variant to the wrong visitor.
+pub fn render_search_page(
+   notice: Option<Markup>,
+   extra: Option<Markup>,
+   paid_search_only: bool,
+) -> Markup {
    html! {
        section class="landing-page" aria-labelledby="landing-title" {
            @if let Some(notice) = notice {
@@ -66,7 +72,11 @@ pub fn render_search_page(notice: Option<Markup>, extra: Option<Markup>) -> Mark
            div class="landing-copy" {
                span class="landing-kicker" { "Private by default" }
                h1 id="landing-title" { "Find what people are talking about." }
-               p { "Search public posts without ads, tracking, or an account." }
+               @if paid_search_only {
+                   p { "Browse public profiles and posts without ads, tracking, or an account. Search requires a Search Pass." }
+               } @else {
+                   p { "Search public posts without ads, tracking, or an account." }
+               }
            }
            div class="landing-search" {
                form method="get" action="/search" autocomplete="off" role="search" {
@@ -74,10 +84,20 @@ pub fn render_search_page(notice: Option<Markup>, extra: Option<Markup>) -> Mark
                    label for="home-search" class="sr-only" { "Search public posts" }
                    span class="icon-search landing-search-icon" aria-hidden="true" {}
                    input id="home-search" type="text" name="q" autofocus=""
-                       placeholder="Search posts, people, or topics" dir="auto";
+                       placeholder=(if paid_search_only { "Search posts (Search Pass required)" } else { "Search posts, people, or topics" })
+                       dir="auto";
                    button type="submit" { "Search" }
                }
-               p class="landing-hint" { "Try a phrase, @username, or #topic" }
+               @if paid_search_only {
+                   p class="landing-hint" {
+                       "Search requires a "
+                       a href="/search-pass" { "Search Pass" }
+                       " · "
+                       a href="/search-pass/login" { "Log in" }
+                   }
+               } @else {
+                   p class="landing-hint" { "Try a phrase, @username, or #topic" }
+               }
            }
            @if let Some(extra) = extra {
                (extra)
@@ -491,6 +511,54 @@ pub fn render_search_panel_with_action(
                        }
                    }
                }
+           }
+       }
+   }
+}
+
+/// Notice shown on search routes when free search is disabled and the visitor
+/// does not hold an active Search Pass.
+pub fn render_search_pass_required(price: &str) -> Markup {
+   html! {
+       section class="turnstile-panel search-paywall" aria-labelledby="search-paywall-title" {
+           span class="search-paywall-eyebrow" { "Search Pass required" }
+           h1 id="search-paywall-title" { "Search is available to Search Pass subscribers only" }
+           p {
+               "Public free search has been discontinued. Browsing public profiles, timelines, "
+               "and individual posts remains free, while search (posts, users, lists, hashtags, "
+               "profile search, quote search, and search RSS) requires an active "
+               a href="/search-pass" { "Search Pass" }
+               " (" (price) " a month)."
+           }
+           p {
+               "Unlike other Nitter instances—most of which do not offer working search at all—"
+               "full search here calls X's authenticated search endpoint directly. Keeping that "
+               "endpoint functional requires continuously purchasing and replacing X accounts, "
+               "email addresses, and proxy infrastructure."
+           }
+           p {
+               "X's increasingly aggressive anti-bot systems demand substantial ongoing "
+               "engineering and operational work to keep accounts usable. Open public search also "
+               "attracted abusive and illegal queries that repeatedly triggered waves of account "
+               "suspensions. Absorbing both the financial cost and the maintenance labor for "
+               "unpaid public traffic is no longer sustainable."
+           }
+           p {
+               "All search accounts have been consolidated into the dedicated Search Pass pool "
+               "so paying subscribers get reliable search, search RSS feeds, and full "
+               a href="/api" { "JSON API" }
+               " access."
+           }
+           div class="search-paywall-actions" {
+               a class="search-paywall-btn is-primary" href="/search-pass" {
+                   "Get a Search Pass (" (price) "/month)"
+               }
+               a class="search-paywall-btn" href="/search-pass/login" { "Log in" }
+           }
+           p class="turnstile-pass" {
+               "Already donated before? "
+               a href="/contact" { "Contact us" }
+               " with your receipt to request a Search Pass."
            }
        }
    }

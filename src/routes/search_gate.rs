@@ -1,7 +1,5 @@
-//! A five-minute search pass, granted by a checkbox Turnstile.
-//!
-//! Off unless `[turnstile] search = true` and both keys are set. Anti-DDoS
-//! uses the same keys on its own.
+//! Search access gate: paid search-pass enforcement, optional five-minute
+//! Turnstile checkbox, or open access, controlled live by `state.search_gate`.
 
 use std::{
    collections::HashMap,
@@ -40,6 +38,7 @@ use time::{
 
 use crate::{
    AppState,
+   config::SearchGateMode,
    types::Prefs,
    views::{
       layout,
@@ -77,8 +76,8 @@ pub struct Prompt<'a> {
    pub fields: &'a [(&'a str, &'a str)],
 }
 
-/// `Ok` means search may call X. `Err` is the checkbox page or the redirect
-/// that stores the pass.
+/// `Ok` means search may call X. `Err` is either the paid-only notice, the
+/// Turnstile checkbox page, or the redirect that stores a solved check.
 pub async fn admit(
    state: &AppState,
    jar: &CookieJar,
@@ -86,44 +85,85 @@ pub async fn admit(
    token: Option<&str>,
    prompt: Prompt<'_>,
 ) -> Result<(), Response> {
-   if !state.config.turnstile.guards_search() {
-      return Ok(());
-   }
-   if pass_valid(&state.config.config.hmac_key, jar) || state.passes.admits(jar) {
-      if token.is_some_and(|token| !token.is_empty()) {
-         let origin = crate::utils::host::current_origin(state.config.url_prefix());
-         return Err(redirect(None, &absolute(&origin, prompt.resume)));
-      }
-      return Ok(());
-   }
+   match state.search_gate.effective_mode() {
+      SearchGateMode::Off => Ok(()),
+      SearchGateMode::PassOnly => {
+         if state.passes.admits(jar) {
+            return Ok(());
+         }
+         Err(pass_required(state, prefs, prompt.resume))
+      },
+      SearchGateMode::Turnstile => {
+         if pass_valid(&state.config.config.hmac_key, jar) || state.passes.admits(jar) {
+            if token.is_some_and(|token| !token.is_empty()) {
+               let origin = crate::utils::host::current_origin(state.config.url_prefix());
+               return Err(redirect(None, &absolute(&origin, prompt.resume)));
+            }
+            return Ok(());
+         }
 
-   let Some(token) = token.filter(|token| !token.is_empty()) else {
-      return Err(challenge(state, prefs, &prompt, false));
-   };
-   let fresh = verify(&state.config.turnstile.secret_key, token).await;
-   let accepted = fresh.is_ok() || (fresh.is_err() && already_accepted(token));
-   if accepted {
-      if fresh.is_ok() {
-         remember(token);
-      }
-      tracing::info!("search check passed");
-      let cookie = pass_cookie(&state.config.config.hmac_key, state.config.server.https);
-      let origin = crate::utils::host::current_origin(state.config.url_prefix());
-      return Err(redirect(Some(cookie), &absolute(&origin, prompt.resume)));
+         let Some(token) = token.filter(|token| !token.is_empty()) else {
+            return Err(challenge(state, prefs, &prompt, false));
+         };
+         let fresh = verify(&state.config.turnstile.secret_key, token).await;
+         let accepted = fresh.is_ok() || (fresh.is_err() && already_accepted(token));
+         if accepted {
+            if fresh.is_ok() {
+               remember(token);
+            }
+            tracing::info!("search check passed");
+            let cookie = pass_cookie(&state.config.config.hmac_key, state.config.server.https);
+            let origin = crate::utils::host::current_origin(state.config.url_prefix());
+            return Err(redirect(Some(cookie), &absolute(&origin, prompt.resume)));
+         }
+         let codes = fresh.unwrap_err();
+         tracing::info!(errors = %codes.join(","), "search check failed");
+         Err(challenge(state, prefs, &prompt, true))
+      },
    }
-   let codes = fresh.unwrap_err();
-   tracing::info!(errors = %codes.join(","), "search check failed");
-   Err(challenge(state, prefs, &prompt, true))
 }
 
-/// Search feeds and machine clients have no checkbox. A checkbox pass still
-/// lets a browser's feed through, and a paid pass lets its signed-in browsers
-/// and whitelisted addresses through.
+/// Whether this visitor may use non-interactive search feeds (search RSS).
 #[must_use]
 pub fn cleared(state: &AppState, jar: &CookieJar) -> bool {
-   !state.config.turnstile.guards_search()
-      || pass_valid(&state.config.config.hmac_key, jar)
-      || state.passes.admits(jar)
+   match state.search_gate.effective_mode() {
+      SearchGateMode::Off => true,
+      SearchGateMode::PassOnly => state.passes.admits(jar),
+      SearchGateMode::Turnstile => {
+         pass_valid(&state.config.config.hmac_key, jar) || state.passes.admits(jar)
+      },
+   }
+}
+
+/// Whether a cookie-less machine caller (MCP / A2A) may run search right now.
+#[must_use]
+pub fn admits_non_browser(state: &AppState) -> bool {
+   match state.search_gate.effective_mode() {
+      SearchGateMode::Off => true,
+      SearchGateMode::PassOnly | SearchGateMode::Turnstile => state.passes.admits_address(),
+   }
+}
+
+/// Paid-only refusal page for HTML search routes.
+///
+/// Uses HTTP 402 (not 403) and strict `no-store` cache headers so Cloudflare
+/// never caches a refusal for visitors who authenticate by IP whitelist, API
+/// key, or a freshly signed-in session.
+pub fn pass_required(state: &AppState, prefs: &Prefs, referer: &str) -> Response {
+   let price = crate::donations::format_usd(state.passes.price_cents());
+   let content = search_view::render_search_pass_required(&price);
+   let markup = layout::PageLayout::new(&state.config, "Search requires a Search Pass", content)
+      .description("Search requires an active Search Pass subscription.")
+      .prefs(prefs)
+      .referer(referer)
+      .render();
+   let mut response = (
+      StatusCode::PAYMENT_REQUIRED,
+      axum::response::Html(markup.into_string()),
+   )
+      .into_response();
+   super::import::no_store(response.headers_mut());
+   response
 }
 
 fn challenge(state: &AppState, prefs: &Prefs, prompt: &Prompt<'_>, failed: bool) -> Response {
@@ -307,6 +347,42 @@ mod tests {
          ..keys_only
       };
       assert!(on.guards_search());
+   }
+
+   #[test]
+   fn search_gate_config_resolves_explicit_mode_or_falls_back_to_turnstile() {
+      use crate::config::{
+         SearchGateConfig,
+         SearchGateMode,
+         TurnstileConfig,
+      };
+      let keys_on = TurnstileConfig {
+         search:     true,
+         site_key:   "site".into(),
+         secret_key: "secret".into(),
+      };
+      assert_eq!(
+         SearchGateConfig::default().resolve(&keys_on),
+         SearchGateMode::Turnstile
+      );
+      assert_eq!(
+         SearchGateConfig::default().resolve(&TurnstileConfig::default()),
+         SearchGateMode::Off
+      );
+      assert_eq!(
+         SearchGateConfig {
+            mode: Some(SearchGateMode::PassOnly),
+         }
+         .resolve(&TurnstileConfig::default()),
+         SearchGateMode::PassOnly
+      );
+      assert_eq!(
+         SearchGateConfig {
+            mode: Some(SearchGateMode::Off),
+         }
+         .resolve(&keys_on),
+         SearchGateMode::Off
+      );
    }
 
    #[test]

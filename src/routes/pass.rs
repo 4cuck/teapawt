@@ -81,6 +81,8 @@ pub fn router() -> Router<AppState> {
       .route("/search-pass/password", guarded(new_password))
       .route("/search-pass/renewal", guarded(stop_renewal))
       .route("/search-pass/grant", guarded(grant))
+      .route("/search-pass/gate", guarded(set_search_gate))
+      .route("/search-pass/pool-move", guarded(move_search_pool))
       .route("/search-pass/nowpayments/ipn", post(nowpayments_ipn))
       .route("/search-pass/lzt/callback", post(lzt_callback))
 }
@@ -197,6 +199,51 @@ fn note(key: &str) -> Option<Notice> {
             "Something went wrong on our side. Try again in a minute.",
          )
       },
+      "gate-pass-only" => {
+         (
+            Good,
+            "Search gate set to Paid pass only. Free visitors are now blocked from search.",
+         )
+      },
+      "gate-turnstile" => {
+         (
+            Good,
+            "Search gate set to Turnstile checkbox. Free visitors must solve a checkbox.",
+         )
+      },
+      "gate-off" => {
+         (
+            Good,
+            "Search gate turned off. Search is open to everyone.",
+         )
+      },
+      "gate-reset" => {
+         (
+            Good,
+            "Search gate reset to the configuration file's setting.",
+         )
+      },
+      "gate-no-keys" => {
+         (
+            Bad,
+            "Turnstile checkbox mode requires [turnstile] siteKey and secretKey in the \
+             configuration file.",
+         )
+      },
+      "pool-moved-public" => {
+         (
+            Good,
+            "Moved active accounts from search-pass into the public search pool.",
+         )
+      },
+      "pool-moved-pass" => {
+         (
+            Good,
+            "Moved active accounts from the public search pool into search-pass.",
+         )
+      },
+      "pool-move-empty" => (Info, "No active accounts were available in that pool to move."),
+      "pool-move-bad" => (Bad, "Enter a whole number of at least 1 account to move."),
       _ => return None,
    };
    Some(Notice { tone, text })
@@ -246,7 +293,7 @@ fn methods(state: &AppState) -> view::Methods {
 fn render(state: &AppState, jar: &CookieJar, title: &str, content: Markup) -> Response {
    let prefs = Prefs::from_cookies(jar, &state.config);
    let markup = PageLayout::new(&state.config, title, content)
-      .description("Skip the search checkbox on search and search RSS feeds")
+      .description("Search Pass for full X search, search RSS feeds, and the JSON API")
       .prefs(&prefs)
       .render();
    private(Html(markup.into_string()).into_response())
@@ -265,7 +312,16 @@ async fn page(
    let message = query.note.as_deref().and_then(note);
    if let Some(account_id) = state.passes.signed_in(&jar) {
       match state.passes.account(account_id).await {
-         Ok(Some(account)) => return account_page(&state, &jar, &account, message, None),
+         Ok(Some(account)) => {
+            if account.is_admin() && state.search_gate.unread() {
+               let _ = tokio::time::timeout(
+                  std::time::Duration::from_secs(3),
+                  state.search_gate.restore(),
+               )
+               .await;
+            }
+            return account_page(&state, &jar, &account, message, None);
+         },
          Ok(None) => {},
          Err(err) => {
             tracing::warn!("search pass account not read: {err}");
@@ -288,11 +344,14 @@ async fn page(
 fn buy_page(state: &AppState, jar: CookieJar, notice: Option<Notice>) -> Response {
    let price = donations::format_usd(state.passes.price_cents());
    let methods = methods(state);
+   let paid_search_only =
+      state.search_gate.effective_mode() == crate::config::SearchGateMode::PassOnly;
    let content = view::render_buy(&view::BuyPage {
       price: &price,
       methods: &methods,
       mail: state.passes.mail_enabled(),
       max_addresses: passes::MAX_ADDRESSES,
+      paid_search_only,
       notice,
    });
    let jar = jar.add(cookie(
@@ -318,10 +377,15 @@ fn account_page(
    let methods = methods(state);
    let paid_until = passes::date(account.paid_until);
    let current = passes::current_address();
+   let search_gate = state.search_gate.status();
+   let (public_search_count, pass_search_count) = state.api.sessions.search_pool_counts();
    let admin = account.is_admin().then_some(view::Admin {
       default_days: passes::PASS_DAYS,
       max_days: passes::MAX_GRANT_DAYS,
       issued,
+      search_gate: &search_gate,
+      public_search_count,
+      pass_search_count,
    });
    let content = view::render_account(&view::AccountPage {
       username: &account.username,
@@ -849,6 +913,134 @@ async fn grant(
       Err(err) => {
          tracing::warn!("admin pass not issued: {err}");
          refuse("The pass was not saved. Check the logs.")
+      },
+   }
+}
+
+#[derive(Deserialize)]
+struct SearchGateForm {
+   #[serde(default)]
+   mode: String,
+}
+
+/// Switches the live search gate mode. Only the admin account's session may use it.
+async fn set_search_gate(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Form(form): Form<SearchGateForm>,
+) -> Response {
+   let Some(account_id) = state.passes.signed_in(&jar) else {
+      return see("/search-pass/login");
+   };
+   match state.passes.account(account_id).await {
+      Ok(Some(account)) if account.is_admin() => {},
+      Ok(Some(_)) => return private(StatusCode::NOT_FOUND.into_response()),
+      Ok(None) => return see("/search-pass/login"),
+      Err(err) => {
+         tracing::warn!("search pass account not read: {err}");
+         return see_note("unavailable");
+      },
+   }
+   let requested = form.mode.trim();
+   if requested.eq_ignore_ascii_case("reset") {
+      return match state.search_gate.reset().await {
+         Ok(_) => see_note("gate-reset"),
+         Err(err) => {
+            tracing::warn!("search gate reset failed: {err}");
+            see_note("unavailable")
+         },
+      };
+   }
+   let Some(mode) = crate::config::SearchGateMode::parse(requested) else {
+      return see_note("unavailable");
+   };
+   if mode == crate::config::SearchGateMode::Turnstile && !state.config.turnstile.configured() {
+      return see_note("gate-no-keys");
+   }
+   match state.search_gate.save(mode).await {
+      Ok(()) => {
+         let key = match mode {
+            crate::config::SearchGateMode::PassOnly => "gate-pass-only",
+            crate::config::SearchGateMode::Turnstile => "gate-turnstile",
+            crate::config::SearchGateMode::Off => "gate-off",
+         };
+         see_note(key)
+      },
+      Err(err) => {
+         tracing::warn!("search gate update failed: {err}");
+         see_note("unavailable")
+      },
+   }
+}
+
+#[derive(Deserialize)]
+struct PoolMoveForm {
+   #[serde(default)]
+   to:    String,
+   #[serde(default)]
+   count: String,
+}
+
+/// Bulk-moves active search accounts between `search-pass` and public `search`.
+/// Only the admin account's session may use it.
+async fn move_search_pool(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Form(form): Form<PoolMoveForm>,
+) -> Response {
+   use crate::types::AccountPool;
+   let Some(account_id) = state.passes.signed_in(&jar) else {
+      return see("/search-pass/login");
+   };
+   match state.passes.account(account_id).await {
+      Ok(Some(account)) if account.is_admin() => {},
+      Ok(Some(_)) => return private(StatusCode::NOT_FOUND.into_response()),
+      Ok(None) => return see("/search-pass/login"),
+      Err(err) => {
+         tracing::warn!("search pass account not read: {err}");
+         return see_note("unavailable");
+      },
+   }
+   let Ok(count) = form.count.trim().parse::<usize>() else {
+      return see_note("pool-move-bad");
+   };
+   if count == 0 {
+      return see_note("pool-move-bad");
+   }
+   let (from, to, ok_note) = match AccountPool::parse(&form.to) {
+      Some(AccountPool::Search) => {
+         (
+            AccountPool::SearchPass,
+            AccountPool::Search,
+            "pool-moved-public",
+         )
+      },
+      Some(AccountPool::SearchPass) => {
+         (
+            AccountPool::Search,
+            AccountPool::SearchPass,
+            "pool-moved-pass",
+         )
+      },
+      _ => return see_note("pool-move-bad"),
+   };
+   match state
+      .api
+      .sessions
+      .move_search_pool_accounts(from, to, count)
+      .await
+   {
+      Ok(summary) => {
+         if summary.moved > 0 {
+            state.api.wake_search_check();
+            see_note(ok_note)
+         } else {
+            see_note("pool-move-empty")
+         }
+      },
+      Err(err) => {
+         tracing::warn!("admin pool transfer failed: {err}");
+         see_note("unavailable")
       },
    }
 }
