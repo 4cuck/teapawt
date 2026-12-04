@@ -240,17 +240,6 @@ impl ProxyConfig {
 pub struct Egress {
    pub session: i64,
    pub proxy:   Option<ProxyConfig>,
-   /// Browser to present instead of the one the session id picks. Set only by
-   /// the experimental iOS search transport, which presents Safari-on-iOS.
-   /// `None` keeps the session's own deterministic desktop browser.
-   pub identity: Option<Identity>,
-}
-
-impl Egress {
-   fn resolved_identity(&self) -> Identity {
-      self.identity
-         .unwrap_or_else(|| browser::identity_for(self.session))
-   }
 }
 
 /// What a client's requests are for, which decides the fetch-context headers
@@ -1036,7 +1025,7 @@ impl HttpClient {
    /// every account presenting that browser shares them. Kept per account,
    /// each one would gather a client per exit and reuse almost none.
    fn client_key(&self, egress: &Egress) -> (i64, u64) {
-      let identity = egress.resolved_identity();
+      let identity = browser::identity_for(egress.session);
       let tag = proxy_tag(egress.proxy.as_ref());
       let pooled = self
          .fallback_pool
@@ -1044,10 +1033,6 @@ impl HttpClient {
          .is_some_and(|pool| pool.tags.contains(&tag));
       let owner = if pooled {
          identity_owner(identity)
-      } else if egress.identity.is_some() {
-         // An overridden identity shares the session's proxy but not its
-         // browser, so it must not land on the session's own cached client.
-         egress.session ^ identity_owner(identity)
       } else {
          egress.session
       };
@@ -1088,7 +1073,7 @@ impl HttpClient {
       }
       // A new connection asks the rotating fallback proxy for a new exit IP.
       let pooled = !self.is_fallback(egress.proxy.as_ref());
-      let identity = egress.resolved_identity();
+      let identity = browser::identity_for(egress.session);
       let client = build_client(
          identity,
          egress.proxy.as_ref(),
@@ -1189,7 +1174,6 @@ impl HttpClient {
       Some(Egress {
          session: egress.session,
          proxy:   Some(alternate),
-         identity: egress.identity,
       })
    }
 
@@ -1330,7 +1314,6 @@ impl HttpClient {
          Some(Egress {
             session: via.expect("direct egress").session,
             proxy:   self.take_fallback(),
-            identity: via.and_then(|egress| egress.identity),
          })
       } else if let Some(egress) = via
          && self.primary_is_blocked(egress)
@@ -1433,7 +1416,6 @@ impl HttpClient {
       let proxied = Egress {
          session: via.expect("direct egress").session,
          proxy:   self.take_fallback(),
-         identity: via.and_then(|egress| egress.identity),
       };
       self.dispatch(spec, Some(&proxied), header_deadline).await
    }
@@ -2340,9 +2322,8 @@ mod tests {
          proxy_on(10003),
       ]);
       let pinned = Egress {
-         session:  42,
-         proxy:    Some(proxy_on(10001)),
-         identity: None,
+         session: 42,
+         proxy:   Some(proxy_on(10001)),
       };
       assert!(!client.primary_is_blocked(&pinned));
       assert_eq!(client.block_primary(&pinned), Some(EDGE_PARKING.first));
@@ -2374,9 +2355,8 @@ mod tests {
          proxy_on(10003),
       ]);
       let pinned = Egress {
-         session:  42,
-         proxy:    Some(proxy_on(10001)),
-         identity: None,
+         session: 42,
+         proxy:   Some(proxy_on(10001)),
       };
       assert!(
          !client.exit_still_served(&pinned),
@@ -2436,17 +2416,15 @@ mod tests {
       assert_eq!(client.parked_exits().len(), 1);
 
       let pinned = Egress {
-         session:  7,
-         proxy:    Some(slow.clone()),
-         identity: None,
+         session: 7,
+         proxy:   Some(slow.clone()),
       };
       assert!(client.primary_is_blocked(&pinned));
       let moved = client.alternate_primary(&pinned).unwrap();
       assert_ne!(moved.proxy.unwrap().port, slow.port);
       let healthy = Egress {
-         session:  7,
-         proxy:    Some(proxies[0].clone()),
-         identity: None,
+         session: 7,
+         proxy:   Some(proxies[0].clone()),
       };
       assert!(!client.primary_is_blocked(&healthy));
    }
@@ -2642,7 +2620,6 @@ mod tests {
             let egress = Egress {
                session,
                proxy: client.take_fallback(),
-               identity: None,
             };
             client.client_for(Some(&egress)).unwrap();
          }
@@ -2846,9 +2823,8 @@ mod tests {
       );
       headers.insert("x-csrf-token", HeaderValue::from_static("fake-csrf"));
       let egress = Egress {
-         session:  5089,
-         proxy:    None,
-         identity: None,
+         session: 5089,
+         proxy:   None,
       };
       tokio::time::timeout(
          Duration::from_secs(5),
@@ -2915,7 +2891,6 @@ mod tests {
          let egress = Egress {
             session,
             proxy: Some(proxy.clone()),
-            identity: None,
          };
          let resp = client
             .get_on("https://x.com/", &HeaderMap::new(), Some(&egress))

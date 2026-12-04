@@ -373,12 +373,11 @@ impl TidClient {
             .map_err(|_| "invalid cookie header value".to_owned())?,
       );
       let egress = Egress {
-         session:  session_id,
-         proxy:    self
+         session: session_id,
+         proxy:   self
             .proxies
             .as_ref()
             .map(|pool| pool.for_session(session_id)),
-         identity: None,
       };
 
       let home_html = self

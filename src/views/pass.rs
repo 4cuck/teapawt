@@ -79,8 +79,6 @@ pub struct Admin<'a> {
    pub search_gate:         &'a crate::search_gate::SearchGateStatus,
    pub public_search_count: usize,
    pub pass_search_count:   usize,
-   /// Whether the experimental Twitter-for-iPhone search transport is live.
-   pub ios_search:          bool,
 }
 
 /// A pass the admin just issued. `password` is `None` when an existing pass
@@ -312,7 +310,6 @@ pub fn render_account(page: &AccountPage<'_>) -> Markup {
    let blocks = [
       Some(status(page)),
       page.admin.as_ref().map(admin_search_gate_card),
-      page.admin.as_ref().map(admin_ios_transport_card),
       page.admin.as_ref().map(admin_card),
       page.admin.is_none().then(|| add_time(page)),
       Some(addresses(page)),
@@ -357,35 +354,6 @@ fn status(page: &AccountPage<'_>) -> Markup {
                div { dt { (until) } dd { (page.paid_until) } }
                div { dt { "Renewal" } dd { (renewal) } }
                div { dt { "IP addresses" } dd { (page.addresses.len()) " of " (page.max_addresses) } }
-           }
-       }
-   }
-}
-
-fn admin_ios_transport_card(admin: &Admin<'_>) -> Markup {
-   let (badge, state_label, next, action_label) = if admin.ios_search {
-      ("pass-badge is-good", "On", "off", "Switch to web transport")
-   } else {
-      ("pass-badge", "Off", "on", "Switch to iOS transport")
-   };
-   html! {
-       section class="pass-card" {
-           div class="pass-hero-top" {
-               h2 { "Search transport (experimental)" }
-               span class=(badge) { (state_label) }
-           }
-           p class="pass-hint" {
-               "When on, every cookie GraphQL call — search, lists, profiles, posts — goes to "
-               code { "api.twitter.com" }
-               " as the Twitter-for-iPhone 12.49 app (Safari-on-iOS fingerprint, "
-               code { "X-Twitter-*" }
-               " headers, no Cloudflare clearance or transaction id), so one account never "
-               "mixes a web and an iOS fingerprint. Auth stays the account cookie. "
-               "Experimental — compare suspension rates before trusting it."
-           }
-           form method="post" action="/search-pass/ios-transport" {
-               input type="hidden" name="mode" value=(next);
-               button type="submit" class="pass-btn is-small" { (action_label) }
            }
        }
    }

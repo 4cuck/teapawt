@@ -1451,9 +1451,8 @@ mod tests {
       // so these requests negotiate HTTP/2.
       let client = HttpClient::new("", "", crate::api::http::Purpose::Api);
       let egress = Egress {
-         session:  sid,
-         proxy:    None,
-         identity: None,
+         session: sid,
+         proxy:   None,
       };
       let target = ClearanceTarget::classic("https://cfdata.lol/tools/connection");
 
