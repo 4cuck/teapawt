@@ -928,7 +928,17 @@ fn a_post_is_an_article_whatever_picture_it_shows() {
    let mut quoting = tweet(417, "outer", "look at this");
    quoting.quote = Some(Box::new(photo_post(418)));
 
-   for post in [photo_post(419), gif_post, card_post, quoting] {
+   let mut video_post = tweet(420, "videos", "a video");
+   video_post.video = Some(video());
+
+   for post in [
+      photo_post(419),
+      gif_post,
+      card_post,
+      quoting,
+      video_post,
+      quoted_video_tweet(),
+   ] {
       for html in [
          status_page(&post, Unfurl::default()),
          render_tweet_embed(&post, &test_config(), false, &Prefs::default()).into_string(),
@@ -943,20 +953,104 @@ fn a_post_is_an_article_whatever_picture_it_shows() {
             "{who}: {html}"
          );
          assert_eq!(html.matches(r#"property="og:type""#).count(), 1, "{who}");
+         assert_eq!(html.matches(r#"twitter:card""#).count(), 1, "{who}");
       }
    }
 }
 
 #[test]
-fn a_video_post_keeps_the_type_and_card_that_play_it() {
+fn a_video_post_has_what_messages_asks_of_a_post_while_keeping_video_tags() {
    let mut post = tweet(420, "videos", "a video");
    post.video = Some(video());
 
    let html = status_page(&post, Unfurl::default());
-   assert!(html.contains(r#"property="og:type" content="video.other""#));
-   assert!(html.contains(r#"name="twitter:card" content="player""#));
-   assert!(html.contains(r#"property="og:video:type" content="video/mp4""#));
+   // Apple Messages needs `article`, `summary_large_image`, the activity link,
+   // and the post text to render a video post with its text and author icon (#9).
+   assert!(html.contains(r#"property="og:description" content="a video""#));
+   assert!(html.contains(r#"property="og:type" content="article""#));
+   assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
+   assert!(html.contains(r#"type="application/activity+json""#));
    assert_eq!(html.matches(r#"property="og:type""#).count(), 1, "{html}");
+   assert_eq!(html.matches(r#"twitter:card""#).count(), 1, "{html}");
+
+   // The poster frame is used for both OG and Twitter images (no bogus "0").
+   assert!(html.contains(
+      r#"property="og:image" content="https://pbs.twimg.com/ext_tw_video_thumb/thumb.jpg""#
+   ));
+   assert!(html.contains(
+      r#"property="twitter:image" content="https://pbs.twimg.com/ext_tw_video_thumb/thumb.jpg""#
+   ));
+   assert!(!html.contains(r#"property="twitter:image" content="0""#));
+
+   // Inline video playback tags stay in place for iMessage, Discord OG
+   // fallback, and Mastodon (`twitter:player`).
+   assert!(html.contains(r#"property="og:video:type" content="video/mp4""#));
+   assert!(html.contains(
+      r#"property="og:video" content="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/video.mp4?tag=12""#
+   ));
+   assert!(html.contains(r#"name="twitter:player" content="https://teapot.test/i/videos/tweet/420""#));
+   assert!(html.contains(
+      r#"name="twitter:player:stream" content="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/video.mp4?tag=12""#
+   ));
+   assert!(html.contains(r#"name="twitter:player:stream:content_type" content="video/mp4""#));
+
+   // Discord takes its own activity path (bypassing CDN cache), keeping its
+   // `player` card and ActivityPub status link untouched.
+   let discord = status_page(&post, DISCORD);
+   assert!(discord.contains(r#"property="twitter:card" content="player""#));
+   assert!(discord.contains(r#"type="application/activity+json""#));
+   assert!(!discord.contains(r#"property="og:video""#));
+}
+
+#[test]
+fn a_video_without_mp4_still_declares_a_card_and_article_type() {
+   let mut hls_only = tweet(421, "hls", "stream only");
+   hls_only.video = Some(Video {
+      thumb: "https://pbs.twimg.com/ext_tw_video_thumb/hls.jpg".to_owned(),
+      variants: vec![VideoVariant {
+         content_type: VideoType::M3u8,
+         url:          "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8".to_owned(),
+         bitrate:      0,
+         resolution:   0,
+      }],
+      ..Video::default()
+   });
+   let html = status_page(&hls_only, Unfurl::default());
+   assert!(html.contains(r#"property="og:type" content="article""#));
+   assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
+   assert!(html.contains(
+      r#"property="og:image" content="https://pbs.twimg.com/ext_tw_video_thumb/hls.jpg""#
+   ));
+   assert!(html.contains(
+      r#"property="twitter:image" content="https://pbs.twimg.com/ext_tw_video_thumb/hls.jpg""#
+   ));
+   assert!(!html.contains(r#"property="og:video""#));
+
+   // Neither MP4 nor poster thumbnail: falls back to author avatar + summary.
+   let mut bare = tweet(422, "bare", "bare video");
+   bare.video = Some(Video::default());
+   let bare_html = status_page(&bare, Unfurl::default());
+   assert!(bare_html.contains(r#"property="og:type" content="article""#));
+   assert!(bare_html.contains(r#"name="twitter:card" content="summary""#));
+   assert!(bare_html.contains(
+      r#"property="og:image" content="https://pbs.twimg.com/profile_images/avatar.jpg""#
+   ));
+}
+
+#[test]
+fn a_mixed_photo_and_video_post_keeps_real_images_without_bogus_twitter_image() {
+   let mut mixed = photo_post(423);
+   mixed.video = Some(video());
+
+   let html = status_page(&mixed, Unfurl::default());
+   assert!(html.contains(r#"property="og:type" content="article""#));
+   assert!(html.contains(r#"name="twitter:card" content="summary_large_image""#));
+   assert!(html.contains(r#"property="og:image" content="https://pbs.twimg.com/media/photo.jpg""#));
+   assert!(
+      html.contains(r#"property="twitter:image" content="https://pbs.twimg.com/media/photo.jpg""#)
+   );
+   assert!(!html.contains(r#"property="twitter:image" content="0""#));
+   assert!(html.contains(r#"property="og:video:type" content="video/mp4""#));
 }
 
 #[test]

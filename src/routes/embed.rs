@@ -233,10 +233,14 @@ async fn tweet_embed(
       .get(header::USER_AGENT)
       .and_then(|value| value.to_str().ok())
       .is_some_and(|user_agent| user_agent.contains("Discordbot"));
-   framed(
+   let mut response = framed(
       StatusCode::OK,
       embed_view::render_tweet_embed(&tweet, &state.config, discord_activity, &prefs),
-   )
+   );
+   if discord_activity {
+      super::import::no_store(response.headers_mut());
+   }
+   response
 }
 
 /// Video embed endpoint: the post's video alone, for a frame.
@@ -294,7 +298,9 @@ async fn activity_pub_status(
       || accept.contains("application/activity+json")
       || accept.contains("application/ld+json")
    {
-      return activity_response(&state, activity).await;
+      let mut response = activity_response(&state, activity).await?;
+      super::import::no_store(response.headers_mut());
+      return Ok(response);
    }
 
    // Otherwise redirect to normal status page

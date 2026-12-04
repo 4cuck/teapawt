@@ -260,30 +260,35 @@ fn render_media_meta_tags(tweet: &Tweet, config: &Config, url_prefix: &str, prox
    let images = og_images_with_quote(tweet);
    let photos = photos_with_quote(tweet);
    let video_source = video_source_with_quote(tweet);
-   let has_video = video_source.is_some();
+   let playable_video = video_source.and_then(|(media_tweet, video)| {
+      video
+         .best_mp4_url()
+         .map(|mp4_url| (media_tweet, video, mp4_url))
+   });
    // GIF tweets provide their own og:image (the transcoded .gif URL)
    // in the GIF branch below, so skip the thumbnail from the image loop.
    let gif_source = gif_source_with_quote(tweet);
-   let has_gif = gif_source.is_some();
+   let use_gif_og_image = playable_video.is_none() && gif_source.is_some();
 
    html! {
-       // A post is an article whatever it shows, as it is on Mastodon's pages
-       // and X's own. Messages lays a page out as a post, with its text, only
-       // where the type is `article`: a photo post that said `photo`, which
-       // is not an Open Graph type, kept the plain card (#9).
+       // Every post is an `article`, whether it shows text, photos, GIFs, a
+       // link card, or a video, matching Mastodon's and X's own status pages.
+       // Messages lays a page out as a post, with its text and author icon,
+       // only when `og:type` is `article`, `twitter:card` is `summary` or
+       // `summary_large_image`, and the `application/activity+json` link is
+       // present (#9).
        //
-       // A video keeps `video.other` and its `player` card, which play it
-       // inline elsewhere. Messages also wants a `summary` or
-       // `summary_large_image` card, so `article` alone would not make a
-       // video post a post there.
-       @if has_video {
-           meta property="og:type" content="video.other";
-       } @else {
-           meta property="og:type" content="article";
-       }
+       // Discord gets its own `render_discord_activity_meta_tags` path (and
+       // bypasses the CDN cache on status URLs), where video posts keep the
+       // `player` card and stream via `/api/v1/statuses/{id}`. For every
+       // other reader, video posts keep `og:video:*` and `twitter:player*`
+       // alongside `article` and `summary_large_image` so Messages renders
+       // the post layout with the video, Mastodon still picks up
+       // `twitter:player`, and Discord's OG fallback still plays `og:video`.
+       meta property="og:type" content="article";
 
        // Skip image meta tags for GIF tweets because their branch provides og:image
-       @if !has_gif {
+       @if !use_gif_og_image {
            @for image in &images {
                @let pic_url = formatters::get_pic_url(image, config.config.base64_media, proxy);
                @let full_pic_url = formatters::join_base(url_prefix, &pic_url);
@@ -295,11 +300,7 @@ fn render_media_meta_tags(tweet: &Tweet, config: &Config, url_prefix: &str, prox
                    }
                }
            }
-       }
 
-       @if has_video {
-           meta property="twitter:image" content="0";
-       } @else if !has_gif {
            @for image in &images {
                @let pic_url = formatters::get_pic_url(image, config.config.base64_media, proxy);
                @let full_pic_url = formatters::join_base(url_prefix, &pic_url);
@@ -314,28 +315,25 @@ fn render_media_meta_tags(tweet: &Tweet, config: &Config, url_prefix: &str, prox
        }
 
        // Video meta tags for inline playback
-       @if let Some((media_tweet, video)) = video_source {
+       @if let Some((media_tweet, video, mp4_url)) = playable_video {
            @let (raw_w, raw_h) = video.best_dimensions();
            @let (width, height) = formatters::scale_dimensions_for_embed(raw_w, raw_h);
            @let embed_url = formatters::get_video_embed_url(config, media_tweet.id);
+           @let vid_url = formatters::get_vid_url(mp4_url, &config.config.hmac_key, config.config.base64_media, proxy);
+           @let full_vid_url = formatters::join_base(url_prefix, &vid_url);
 
-           @if let Some(mp4_url) = video.best_mp4_url() {
-               @let vid_url = formatters::get_vid_url(mp4_url, &config.config.hmac_key, config.config.base64_media, proxy);
-               @let full_vid_url = formatters::join_base(url_prefix, &vid_url);
+           meta property="og:video" content=(full_vid_url);
+           meta property="og:video:secure_url" content=(full_vid_url);
+           meta property="og:video:type" content="video/mp4";
+           meta property="og:video:width" content=(width);
+           meta property="og:video:height" content=(height);
 
-               meta property="og:video" content=(full_vid_url);
-               meta property="og:video:secure_url" content=(full_vid_url);
-               meta property="og:video:type" content="video/mp4";
-               meta property="og:video:width" content=(width);
-               meta property="og:video:height" content=(height);
-
-               meta name="twitter:card" content="player";
-               meta name="twitter:player" content=(embed_url);
-               meta name="twitter:player:width" content=(width);
-               meta name="twitter:player:height" content=(height);
-               meta name="twitter:player:stream" content=(full_vid_url);
-               meta name="twitter:player:stream:content_type" content="video/mp4";
-           }
+           meta name="twitter:card" content="summary_large_image";
+           meta name="twitter:player" content=(embed_url);
+           meta name="twitter:player:width" content=(width);
+           meta name="twitter:player:height" content=(height);
+           meta name="twitter:player:stream" content=(full_vid_url);
+           meta name="twitter:player:stream:content_type" content="video/mp4";
        } @else if let Some((_, gif)) = gif_source {
            // Point og:image for GIF tweets directly at the transcoded GIF.
            // Discord's image proxy will fetch it, get image/gif content,

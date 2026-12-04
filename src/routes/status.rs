@@ -548,7 +548,15 @@ fn render_conversation(
    };
 
    let markup = embed::render_status_page(tweet, &content, prefs, config, username, id, unfurl);
-   Html(markup.into_string()).into_response()
+   let mut response = Html(markup.into_string()).into_response();
+   if unfurl.discord {
+      // Discord gets a stripped `<head>` without `og:type` or `og:image`
+      // (it reads media from `/api/v1/statuses/{id}`). Keep that copy out of
+      // shared caches so another reader — notably Apple Messages — is never
+      // served it in place of the full metadata.
+      super::import::no_store(response.headers_mut());
+   }
+   response
 }
 
 async fn status_by_id(
@@ -952,5 +960,70 @@ async fn edit_history(
    } else {
       let markup = layout::render_error(&state.config, "Not Found", "Tweet edit history not found");
       Ok((StatusCode::NOT_FOUND, Html(markup.into_string())).into_response())
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::types::{
+      Tweet,
+      User,
+   };
+
+   fn sample_conversation() -> Conversation {
+      Conversation {
+         tweet: Tweet {
+            id: 420,
+            text: "hello world".to_owned(),
+            available: true,
+            user: User {
+               id: "1".to_owned(),
+               username: "author".to_owned(),
+               fullname: "Author".to_owned(),
+               ..User::default()
+            },
+            ..Tweet::default()
+         },
+         ..Conversation::default()
+      }
+   }
+
+   #[test]
+   fn discord_status_responses_are_kept_out_of_shared_caches() {
+      let conv = sample_conversation();
+      let config = Config::for_tests();
+      let prefs = Prefs::default();
+
+      let discord = render_conversation(
+         &conv,
+         false,
+         "author",
+         "420",
+         &prefs,
+         &config,
+         "relevance",
+         embed::Unfurl {
+            photo:   None,
+            discord: true,
+         },
+      );
+      let headers = discord.headers();
+      assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+      assert_eq!(headers["cdn-cache-control"], "no-store");
+      assert_eq!(headers["cloudflare-cdn-cache-control"], "no-store");
+
+      let generic = render_conversation(
+         &conv,
+         false,
+         "author",
+         "420",
+         &prefs,
+         &config,
+         "relevance",
+         embed::Unfurl::default(),
+      );
+      assert!(generic.headers().get(header::CACHE_CONTROL).is_none());
+      assert!(generic.headers().get("cdn-cache-control").is_none());
    }
 }
