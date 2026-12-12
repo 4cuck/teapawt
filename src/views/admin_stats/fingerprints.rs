@@ -160,7 +160,7 @@ pub(crate) fn fingerprints(theme: &str) -> Markup {
             table class="admin-table fp-list-table" {
                thead {
                   tr {
-                     th scope="col" { "Captured (UTC)" }
+                     th scope="col" { "Captured (local)" }
                      th scope="col" { "Browser & OS" }
                      th scope="col" { "Display & GPU" }
                      th scope="col" { "Castle token" }
@@ -246,7 +246,7 @@ mod tests {
       let dark = fingerprints("Teapot").into_string();
       assert!(dark.contains("data-theme=\"dark\""));
       assert!(dark.contains("/css/admin-captures.css?v=1"));
-      assert!(dark.contains("/js/admin-captures.js?v=2"));
+      assert!(dark.contains("/js/admin-captures.js?v=3"));
       assert!(dark.contains("href=\"/admin/fingerprint\""));
       assert!(!dark.contains("style=\""));
       assert!(!dark.contains("<script>"));

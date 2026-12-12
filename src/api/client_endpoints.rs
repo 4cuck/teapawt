@@ -11,6 +11,11 @@ use std::{
 
 use super::{
    super::{
+      budget,
+      log_events::{
+         self,
+         Event,
+      },
       search_denylist::bypass_denylist,
       timeline_route::Route,
    },
@@ -22,6 +27,7 @@ use super::{
    AudioSpaceData,
    AudioSpaceMetadata,
    AudioSpaceParticipant,
+   BroadcastQueryData,
    BroadcastsData,
    CardKind,
    Conversation,
@@ -67,7 +73,14 @@ use super::{
    space_id_from_url,
    timeout,
 };
-use crate::types::ExploreFeed;
+use crate::{
+   types::ExploreFeed,
+   utils::media::{
+      MediaKind,
+      is_playlist_url,
+      validate_media_url,
+   },
+};
 
 /// A failure another timeline could get past: quota, a busy pool, X's edge.
 /// Not one about the account itself, nor the caller's own budget.
@@ -110,6 +123,22 @@ fn tag_cursor(mut timeline: Timeline, tag: &str) -> Timeline {
       .take()
       .map(|cursor| format!("{tag}{cursor}"));
    timeline
+}
+
+/// Whether a first page of posts is `UserTweets`' own answer, and not that of
+/// a timeline standing in for it.
+///
+/// A stand-in page has no reposts, so it is not the page to keep or to
+/// compare a kept page with. Its next cursor carries its timeline's tag, and
+/// [`tag_cursor`] drops its top cursor. The missing top cursor is what tells
+/// a stand-in page with no page after it from a `UserTweets` page.
+#[must_use]
+pub fn from_user_tweets(timeline: &Timeline) -> bool {
+   timeline.top.is_some()
+      && timeline
+         .bottom
+         .as_deref()
+         .is_none_or(|cursor| matches!(PostsCursor::parse(cursor), PostsCursor::Tweets(_)))
 }
 
 const fn secondary_route(primary_answered_empty: bool, fallback: Route) -> Route {
@@ -379,9 +408,8 @@ impl MediaFetch {
          None => {
             let api = api.clone();
             let user_id = user_id.to_owned();
-            Some(MediaInner::Flying(tokio::spawn(async move {
-               api.get_user_media(&user_id, None).await
-            })))
+            let fetch = budget::scoped(async move { api.get_user_media(&user_id, None).await });
+            Some(MediaInner::Flying(tokio::spawn(fetch)))
          },
       };
       Self { inner }
@@ -414,7 +442,9 @@ fn poll_join<T>(
 
 #[must_use]
 const fn user_has_no_timeline_posts(user: &User) -> bool {
-   user.tweets == 0 && user.media == 0 && user.pinned_tweet == 0 && !user.has_highlights
+   // Highlights are a separate feed. They neither populate this page nor
+   // require us to load an otherwise empty timeline to reach the menu.
+   user.tweets == 0 && user.media == 0 && user.pinned_tweet == 0
 }
 
 enum HintedOutcome<T> {
@@ -433,6 +463,7 @@ enum HintedOutcome<T> {
 fn resolve_hinted_user(user_res: Result<User>, known_full: Option<&User>) -> Result<User> {
    match user_res {
       Ok(user) => Ok(user),
+      Err(err @ Error::UpstreamForbidden) => Err(err),
       Err(err) => known_full.cloned().ok_or(err),
    }
 }
@@ -455,7 +486,12 @@ where
    let mut tweets_fut = Box::pin(tweets_fut);
    let (user_res, landed_tweets) = tokio::select! {
       user_res = &mut user_fut => (user_res, None),
-      tweets_res = &mut tweets_fut => (user_fut.await, Some(tweets_res)),
+      tweets_res = &mut tweets_fut => {
+         if matches!(tweets_res, Err(Error::UpstreamForbidden)) {
+            return Err(Error::UpstreamForbidden);
+         }
+         (user_fut.await, Some(tweets_res))
+      },
    };
 
    let user = resolve_hinted_user(user_res, known_full)?;
@@ -634,7 +670,7 @@ impl ApiClient {
          .graphql_request::<UserResultData>(
             endpoints::GRAPH_USER_BY_ID,
             &endpoints::user_by_id_vars(user_id),
-            endpoints::GQL_FEATURES,
+            &endpoints::USER_PROFILE_FEATURES,
             Some(endpoints::USER_FIELD_TOGGLES),
          )
          .await?;
@@ -814,18 +850,18 @@ impl ApiClient {
          return;
       };
 
-      if !metadata.status.is_empty() {
-         metadata.status.clone_into(&mut card.title);
+      if let Some(title) = metadata.status.as_deref().filter(|s| !s.is_empty()) {
+         title.clone_into(&mut card.title);
       } else if !card.text.is_empty() {
          card.text.clone_into(&mut card.title);
       }
       card.text = broadcast_status(metadata);
       card.dest = hosted_by(&metadata.user_display_name, &metadata.twitter_username)
          .unwrap_or_else(|| "Live broadcast".to_owned());
-      if !metadata.image_url.is_empty() {
-         metadata.image_url.clone_into(&mut card.image);
+      if let Some(image) = metadata.image_url.as_deref().filter(|s| !s.is_empty()) {
+         image.clone_into(&mut card.image);
          if let Some(video) = card.video.as_mut() {
-            metadata.image_url.clone_into(&mut video.thumb);
+            image.clone_into(&mut video.thumb);
          }
       }
    }
@@ -909,9 +945,8 @@ impl ApiClient {
          Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
       );
       let guard = match self.join_or_lead(key) {
-         super::InflightTicket::Follower(mut rx) => {
-            if rx.changed().await.is_ok()
-               && let Some(bytes) = rx.borrow_and_update().clone()
+         super::InflightTicket::Follower(rx) => {
+            if let Some(bytes) = super::InflightAnswer::wait(rx).await?
                && let Ok(parsed) = Self::parse_coalesced::<UserTimelineData>(&bytes)
                && let Ok(timeline) = parser::parse_timeline(&parsed)
                && timeline.has_posts()
@@ -1011,7 +1046,7 @@ impl ApiClient {
       variables: &str,
       guard: Option<super::InflightGuard>,
    ) -> Result<Timeline> {
-      let (data, bytes) = self
+      let result = self
          .graphql_request_with_session::<UserTimelineData>(
             session,
             endpoints::GRAPH_USER_TWEETS,
@@ -1020,10 +1055,11 @@ impl ApiClient {
             Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
             None,
          )
-         .await?;
+         .await;
       if let Some(guard) = guard {
-         guard.complete(bytes);
+         guard.complete(&result);
       }
+      let (data, _) = result?;
       parser::parse_timeline(&data)
    }
 
@@ -1061,37 +1097,59 @@ impl ApiClient {
       filter: &str,
       popular: bool,
    ) -> Result<Timeline> {
-      let (endpoint, variables, features, toggles) = match filter {
-         "posts" => {
-            (
-               endpoints::GRAPH_USER_ORIGINALS,
-               endpoints::user_originals_vars(user_id, cursor, popular),
-               endpoints::USER_REPOSTS_FEATURES,
-               endpoints::USER_REPOSTS_FIELD_TOGGLES,
-            )
-         },
-         "highlights" => {
-            (
+      if filter == "highlights" {
+         return self
+            .profile_feed(
                endpoints::GRAPH_USER_HIGHLIGHTS,
-               endpoints::user_highlights_vars(user_id, cursor, popular),
-               endpoints::USER_REPOSTS_FEATURES,
-               endpoints::USER_REPOSTS_FIELD_TOGGLES,
+               &endpoints::user_highlights_vars(user_id, cursor, popular),
+               cursor,
             )
-         },
-         _ if popular => {
-            (
-               endpoints::GRAPH_USER_TWEETS,
-               endpoints::user_tweets_sorted_vars(user_id, cursor, true),
-               endpoints::GQL_FEATURES,
-               endpoints::USER_TWEETS_FIELD_TOGGLES,
-            )
-         },
-         _ => return self.get_user_tweets(user_id, cursor).await,
-      };
+            .await;
+      }
+      if filter != "posts" && !popular {
+         return self.get_user_tweets(user_id, cursor).await;
+      }
       let data = self
-         .graphql_request::<UserTimelineData>(endpoint, &variables, features, Some(toggles))
+         .graphql_request::<UserTimelineData>(
+            endpoints::GRAPH_USER_ORIGINALS,
+            &endpoints::user_originals_vars(user_id, cursor, popular),
+            endpoints::USER_REPOSTS_FEATURES,
+            Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
+         )
          .await?;
       parser::parse_timeline(&data)
+   }
+
+   /// A profile's Livestreams filter, including past broadcasts.
+   pub async fn get_user_livestreams(
+      &self,
+      user_id: &str,
+      cursor: Option<&str>,
+   ) -> Result<Timeline> {
+      self
+         .profile_feed(
+            endpoints::GRAPH_USER_LIVE,
+            &endpoints::user_media_vars(user_id, cursor),
+            cursor,
+         )
+         .await
+   }
+
+   async fn profile_feed(
+      &self,
+      endpoint: &str,
+      variables: &str,
+      cursor: Option<&str>,
+   ) -> Result<Timeline> {
+      let data = self
+         .graphql_request::<UserTimelineData>(
+            endpoint,
+            variables,
+            &endpoints::PROFILE_FEED_FEATURES,
+            Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
+         )
+         .await?;
+      parser::parse_profile_feed(&data, cursor)
    }
 
    /// Profile Articles tab (`UserArticlesTweets`).
@@ -1107,17 +1165,25 @@ impl ApiClient {
       parser::parse_timeline(&data)
    }
 
-   /// Profile Reposts tab (`UserRepostsTimeline`).
-   pub async fn get_user_reposts(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
-      let data = self
-         .graphql_request::<UserTimelineData>(
+   /// The Reposts tab, plus explicit proof of a completed empty first page.
+   pub async fn get_user_reposts(
+      &self,
+      user_id: &str,
+      cursor: Option<&str>,
+   ) -> Result<(Timeline, bool)> {
+      let (data, bytes) = self
+         .graphql_answer::<UserTimelineData>(
             endpoints::GRAPH_USER_REPOSTS,
             &endpoints::user_reposts_vars(user_id, cursor),
             endpoints::USER_REPOSTS_FEATURES,
             Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
          )
          .await?;
-      parser::parse_timeline(&data)
+      let timeline = parser::parse_timeline(&data)?;
+      let empty = cursor.is_none()
+         && timeline.content.is_empty()
+         && parser::confirmed_empty_reposts(&bytes, user_id);
+      Ok((timeline, empty))
    }
 
    /// The replies timeline with replies removed. A page may come back empty
@@ -1140,9 +1206,8 @@ impl ApiClient {
          None,
       );
       let guard = match self.join_or_lead(key) {
-         super::InflightTicket::Follower(mut rx) => {
-            if rx.changed().await.is_ok()
-               && let Some(bytes) = rx.borrow_and_update().clone()
+         super::InflightTicket::Follower(rx) => {
+            if let Some(bytes) = super::InflightAnswer::wait(rx).await?
                && let Ok(parsed) = Self::parse_coalesced::<UserTimelineData>(&bytes)
             {
                return parser::parse_timeline(&parsed);
@@ -1172,7 +1237,7 @@ impl ApiClient {
       };
 
       let retry_kind = session.kind;
-      let (data, bytes) = self
+      let result = self
          .graphql_request_with_session::<UserTimelineData>(
             session,
             endpoint,
@@ -1181,11 +1246,11 @@ impl ApiClient {
             None,
             Some(retry_kind),
          )
-         .await?;
+         .await;
       if let Some(guard) = guard {
-         guard.complete(bytes);
+         guard.complete(&result);
       }
-
+      let (data, _) = result?;
       parser::parse_timeline(&data)
    }
 
@@ -1232,38 +1297,50 @@ impl ApiClient {
       }
 
       let user = self.get_user(screen_name).await?;
+      let Some(cursor) = cursor else {
+         return Box::pin(self.get_first_page(user, rail)).await;
+      };
       if user.protected || user.suspended {
          return Ok(OpenProfile::ready(Profile {
             user,
             ..Profile::default()
          }));
       }
-      if cursor.is_none() && user_has_no_timeline_posts(&user) {
+      let tweets = self.get_user_tweets(&user.id, Some(cursor)).await?;
+      Ok(OpenProfile::ready(profile_from_parts(
+         user,
+         tweets,
+         Rail::None,
+      )))
+   }
+
+   /// The first page of a profile whose account record is already in hand:
+   /// its posts, and its photo rail unless `rail` gives one.
+   ///
+   /// `UserByScreenName` is not asked. The page store comes here once X's
+   /// account record has shown that the page it holds is out of date.
+   pub async fn get_first_page(&self, user: User, rail: Option<PhotoRail>) -> Result<OpenProfile> {
+      if user.protected || user.suspended {
+         return Ok(OpenProfile::ready(Profile {
+            user,
+            ..Profile::default()
+         }));
+      }
+      if user_has_no_timeline_posts(&user) {
          return Ok(OpenProfile::ready(profile_from_parts(
             user,
             Timeline::default(),
             Rail::Given(Vec::new()),
          )));
       }
-
-      let (tweets, resolved_rail, pending_media) = if cursor.is_none() {
-         let rail = if rail.is_none() && user.media == 0 {
-            Some(Vec::new())
-         } else {
-            rail
-         };
-         let media = MediaFetch::start(self, &user.id, rail);
-         let tweets = self.get_user_tweets(&user.id, None).await?;
-         let (resolved_rail, pending_media) = media.take_ready();
-         (tweets, resolved_rail, pending_media)
+      let rail = if rail.is_none() && user.media == 0 {
+         Some(Vec::new())
       } else {
-         (
-            self.get_user_tweets(&user.id, cursor).await?,
-            Rail::None,
-            None,
-         )
+         rail
       };
-
+      let media = MediaFetch::start(self, &user.id, rail);
+      let tweets = self.get_user_tweets(&user.id, None).await?;
+      let (resolved_rail, pending_media) = media.take_ready();
       Ok(OpenProfile {
          profile: profile_from_parts(user, tweets, resolved_rail),
          media:   pending_media,
@@ -1798,9 +1875,8 @@ impl ApiClient {
          Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
       );
       let guard = match self.join_or_lead(key) {
-         super::InflightTicket::Follower(mut rx) => {
-            if rx.changed().await.is_ok()
-               && let Some(bytes) = rx.borrow_and_update().clone()
+         super::InflightTicket::Follower(rx) => {
+            if let Some(bytes) = super::InflightAnswer::wait(rx).await?
                && let Ok(parsed) = Self::parse_coalesced::<UserTimelineData>(&bytes)
             {
                return parser::parse_timeline(&parsed);
@@ -1833,7 +1909,7 @@ impl ApiClient {
          },
       };
       let retry_kind = session.kind;
-      let (data, bytes) = self
+      let result = self
          .graphql_request_with_session::<UserTimelineData>(
             session,
             endpoint,
@@ -1842,10 +1918,11 @@ impl ApiClient {
             field_toggles,
             Some(retry_kind),
          )
-         .await?;
+         .await;
       if let Some(guard) = guard {
-         guard.complete(bytes);
+         guard.complete(&result);
       }
+      let (data, _) = result?;
       parser::parse_timeline(&data)
    }
 
@@ -2152,54 +2229,34 @@ impl ApiClient {
       self.sessions.get_debug().await
    }
 
-   /// Broadcast metadata plus its HLS playlist, when X still has one.
+   /// The watch page needs `BroadcastQuery`'s media key. A REST card
+   /// preview can have a title and thumbnail without identifying a stream.
    pub async fn get_broadcast(&self, id: &str) -> Result<WatchedBroadcast> {
-      if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+      if id.is_empty() || id.len() > 32 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
          return Err(Error::InvalidUrl("Invalid broadcast id".into()));
       }
-      let url = endpoints::broadcast_show_url(id);
       let data = self
-         .cookie_json_request::<BroadcastsData>(
-            endpoints::BROADCAST_SHOW_PATH,
-            endpoints::BROADCAST_SHOW_PATH,
-            &url,
+         .graphql_request::<BroadcastQueryData>(
+            endpoints::GRAPH_BROADCAST,
+            &endpoints::broadcast_vars(id),
+            &endpoints::BROADCAST_FEATURES,
+            None,
          )
          .await?;
-      let Some(metadata) = data.broadcasts.get(id) else {
-         return Err(Error::NotFound("Broadcast not found".into()));
-      };
-      let m3u8 = self.stream_playlist(&metadata.media_key).await;
-      Ok(WatchedBroadcast {
-         id: id.to_owned(),
-         title: if metadata.status.is_empty() {
-            "Live broadcast".to_owned()
-         } else {
-            metadata.status.clone()
-         },
-         state: metadata.state.clone(),
-         thumb: metadata.image_url.clone(),
-         username: metadata.twitter_username.clone(),
-         display_name: metadata.user_display_name.clone(),
-         watched: metadata.total_watched.unwrap_or(0),
-         watching: metadata.total_watching.unwrap_or(0),
-         replay: metadata.available_for_replay,
-         status_line: broadcast_status(metadata),
-         m3u8,
+      watched_broadcast(id, data, async |key| {
+         self
+            .stream_status(key, endpoints::StreamKind::Broadcast)
+            .await
       })
+      .await
    }
 
-   /// The HLS playlist behind a media key, for a broadcast or a Space. Empty
-   /// when there is no key or X has no stream for it.
-   async fn stream_playlist(&self, media_key: &str) -> String {
-      // The key goes into the path of the call, so it has to look like one.
-      if media_key.is_empty()
-         || !media_key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-      {
-         return String::new();
-      }
-      let stream_url = endpoints::live_stream_url(media_key);
+   async fn stream_status(
+      &self,
+      media_key: &str,
+      kind: endpoints::StreamKind,
+   ) -> Result<LiveStreamStatus> {
+      let stream_url = endpoints::live_stream_url(media_key, kind);
       let path = format!("{}{media_key}", endpoints::LIVE_VIDEO_STREAM_PATH);
       // Budgeted per endpoint, as X limits it. Keyed by the full path,
       // every stream got its own fresh, unknown budget and its own entry
@@ -2211,15 +2268,6 @@ impl ApiClient {
             &stream_url,
          )
          .await
-         .ok()
-         .and_then(|status| status.source)
-         .and_then(|source| {
-            source
-               .no_redirect_playback_url
-               .filter(|url| !url.is_empty())
-               .or(source.location)
-         })
-         .unwrap_or_default()
    }
 
    /// A Space: its title, state and speakers, and its audio playlist when X
@@ -2242,13 +2290,14 @@ impl ApiClient {
          return Err(Error::NotFound("Space not found".into()));
       };
       let mut watched = watched_space(id, &space);
-      if watched.has_audio() {
-         let media_key = space
+      if watched.has_audio()
+         && let Some(key) = space
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.media_key.as_deref())
-            .unwrap_or_default();
-         watched.m3u8 = self.stream_playlist(media_key).await;
+            .and_then(|m| stream_key(m.media_key.as_deref()))
+         && let Ok(status) = self.stream_status(key, endpoints::StreamKind::Space).await
+      {
+         watched.m3u8 = stream_playlist(status).unwrap_or_default();
       }
       Ok(watched)
    }
@@ -2559,6 +2608,8 @@ fn v1_user(raw: V1User) -> Option<User> {
    })
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct WatchedBroadcast {
    pub id:           String,
    pub title:        String,
@@ -2571,6 +2622,100 @@ pub struct WatchedBroadcast {
    pub replay:       bool,
    pub status_line:  String,
    pub m3u8:         String,
+}
+
+impl WatchedBroadcast {
+   pub fn is_live(&self) -> bool {
+      self.state.eq_ignore_ascii_case("running")
+   }
+
+   pub fn is_scheduled(&self) -> bool {
+      self.state.eq_ignore_ascii_case("NotStarted") || self.state.eq_ignore_ascii_case("Scheduled")
+   }
+
+   /// A real broadcast whose video hasn't resolved, not an unrecorded event.
+   pub fn needs_playlist(&self) -> bool {
+      self.m3u8.is_empty() && !self.is_scheduled() && (self.is_live() || self.replay)
+   }
+}
+
+/// A media key is one path component, never a URL or a query string.
+fn stream_key(key: Option<&str>) -> Option<&str> {
+   key.filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+fn stream_playlist(status: LiveStreamStatus) -> Option<String> {
+   let source = status.source?;
+   [source.no_redirect_playback_url, source.location]
+      .into_iter()
+      .flatten()
+      .find(|url| is_playlist_url(url) && validate_media_url(url, MediaKind::Video).is_ok())
+}
+
+/// Keep a valid title, host and preview when the playlist is temporarily
+/// missing. Such a page can be displayed but must not be cached.
+async fn watched_broadcast(
+   id: &str,
+   data: BroadcastQueryData,
+   status: impl AsyncFnOnce(&str) -> Result<LiveStreamStatus>,
+) -> Result<WatchedBroadcast> {
+   let metadata = data
+      .broadcast
+      .ok_or_else(|| Error::NotFound("Broadcast not found".into()))?;
+   if metadata.broadcast_id != id || metadata.state.is_empty() {
+      log_events::note(Event::BroadcastInvalidMetadata);
+      return Err(Error::TransientUpstream);
+   }
+   let status_line = broadcast_status(&metadata);
+   let key = stream_key(metadata.media_key.as_deref())
+      .or_else(|| stream_key(metadata.card_media_key()))
+      .map(str::to_owned);
+   let host = metadata
+      .user_results
+      .and_then(|user| user.result)
+      .and_then(|user| user.core)
+      .unwrap_or_default();
+   let mut watched = WatchedBroadcast {
+      id: metadata.broadcast_id,
+      title: metadata
+         .status
+         .filter(|s| !s.trim().is_empty())
+         .unwrap_or_else(|| "Broadcast".to_owned()),
+      state: metadata.state,
+      thumb: metadata.image_url.unwrap_or_default(),
+      username: host.screen_name.unwrap_or(metadata.twitter_username),
+      display_name: host.name.unwrap_or(metadata.user_display_name),
+      watched: metadata.total_watched.unwrap_or(0),
+      watching: metadata.total_watching.unwrap_or(0),
+      replay: metadata.available_for_replay,
+      status_line,
+      m3u8: String::new(),
+   };
+   if !watched.needs_playlist() {
+      return Ok(watched);
+   }
+   let Some(key) = key else {
+      log_events::note(Event::BroadcastMissingKey);
+      return Ok(watched);
+   };
+   let source = match status(&key).await {
+      Ok(source) => source,
+      Err(err) => {
+         log_events::note(Event::BroadcastStatusFailed);
+         // Only the stream lookup failed. Propagate denials and limits.
+         return match err {
+            Error::NotFound(_) | Error::TransientUpstream => Ok(watched),
+            _ => Err(err),
+         };
+      },
+   };
+   if let Some(playlist) = stream_playlist(source) {
+      log_events::note(Event::BroadcastReady);
+      watched.m3u8 = playlist;
+   } else {
+      log_events::note(Event::BroadcastMissingPlaylist);
+   }
+   Ok(watched)
 }
 
 /// Someone holding the microphone in a Space.
@@ -2852,6 +2997,17 @@ mod first_page_tests {
    }
 
    #[tokio::test]
+   async fn a_denial_stops_alternate_routes_even_when_confirming_an_empty_page() {
+      let mut first = FirstPage::default();
+      assert!(matches!(
+         first.hear(Err(Error::UpstreamForbidden)),
+         Some(Err(Error::UpstreamForbidden))
+      ));
+      let checked = recheck_empty(Ok(page(&[])), || async { Err(Error::UpstreamForbidden) }).await;
+      assert!(matches!(checked, Err(Error::UpstreamForbidden)));
+   }
+
+   #[tokio::test]
    async fn a_tab_with_posts_is_not_asked_again() {
       let shown = recheck_empty(Ok(page(&[false])), || {
          async { panic!("asked X again for a page that had posts") }
@@ -2899,7 +3055,7 @@ mod first_page_tests {
    }
 
    #[test]
-   fn zero_count_user_without_pin_or_highlights_has_no_timeline_posts() {
+   fn highlights_do_not_change_whether_the_regular_timeline_is_empty() {
       let empty_user = User {
          followers: 120,
          following: 45,
@@ -2920,7 +3076,7 @@ mod first_page_tests {
          pinned_tweet: 12_345,
          ..User::default()
       }));
-      assert!(!user_has_no_timeline_posts(&User {
+      assert!(user_has_no_timeline_posts(&User {
          has_highlights: true,
          ..User::default()
       }));
@@ -3008,6 +3164,35 @@ mod hinted_profile_tests {
       .await;
       assert!(matches!(result, Err(Error::UserNotFound(_))));
       assert!(started.elapsed() < Duration::from_secs(1));
+   }
+
+   #[tokio::test]
+   async fn neither_a_known_profile_nor_a_reassigned_handle_can_replace_a_denial() {
+      let known = sample_user("100", 5, 2);
+      let refused_user = race_hinted_user(
+         "100",
+         Some(&known),
+         true,
+         async { Err(Error::UpstreamForbidden) },
+         async { Ok(()) },
+         || {},
+      )
+      .await;
+      assert!(matches!(refused_user, Err(Error::UpstreamForbidden)));
+
+      let refused_posts = race_hinted_user(
+         "100",
+         None,
+         true,
+         async {
+            tokio::task::yield_now().await;
+            Ok(sample_user("200", 5, 2))
+         },
+         async { Err::<(), _>(Error::UpstreamForbidden) },
+         || {},
+      )
+      .await;
+      assert!(matches!(refused_posts, Err(Error::UpstreamForbidden)));
    }
 
    #[tokio::test]
@@ -3122,6 +3307,178 @@ mod hinted_profile_tests {
          HintedOutcome::UserOnly(_) | HintedOutcome::Reassigned(_) => {
             unreachable!("expected matched outcome");
          },
+      }
+   }
+}
+
+#[cfg(test)]
+mod broadcast_tests {
+   use serde_json::json;
+
+   use super::{
+      BroadcastQueryData,
+      Error,
+      LiveStreamStatus,
+      stream_playlist,
+      watched_broadcast,
+   };
+   use crate::api::schema::GqlResponse;
+
+   const ID: &str = "2rJRYjqaenZgAn";
+   const MASTER: &str =
+      "https://prod-fastly-p.video.pscp.tv/Transcoding/v1/hls/test/master.m3u8?type=replay";
+
+   fn metadata(state: &str, replay: bool, key: Option<&str>) -> BroadcastQueryData {
+      let envelope: GqlResponse<BroadcastQueryData> = serde_json::from_value(json!({
+         "data":{"broadcast":{
+            "id":"opaque", "broadcast_id":ID, "state":state, "status":"NROL-53 Mission",
+            "available_for_replay":replay, "media_key":key, "image_url":"https://video.pscp.tv/poster.jpg",
+            "total_watching":"26", "total_watched":276417,
+            "user_results":{"result":{"core":{"screen_name":"host","name":"Example Host"}}}
+         }}
+      }))
+      .unwrap();
+      envelope.data.unwrap()
+   }
+
+   fn source(direct: &str, location: &str) -> LiveStreamStatus {
+      serde_json::from_value(json!({"source":{
+         "noRedirectPlaybackUrl":direct, "location":location, "streamType":"HLS"
+      }}))
+      .unwrap()
+   }
+
+   fn with_card(mut data: BroadcastQueryData, id: &str, key: &str) -> BroadcastQueryData {
+      data.broadcast.as_mut().unwrap().tweet_results = Some(
+         serde_json::from_value(json!({
+            "result":{"card":{"legacy":{"binding_values":[
+               {"key":"broadcast_id","value":{"string_value":id}},
+               {"key":"broadcast_media_key","value":{"string_value":key}}
+            ]}}}
+         }))
+         .unwrap(),
+      );
+      data
+   }
+
+   #[tokio::test]
+   async fn broadcast_query_supplies_the_replay_key_and_host() {
+      let data = with_card(metadata("Ended", true, Some("13_42")), ID, "13_99");
+      let replay = watched_broadcast(ID, data, async |key| {
+         assert_eq!(key, "13_42");
+         Ok(source(MASTER, "https://video.pscp.tv/other.m3u8"))
+      })
+      .await
+      .unwrap();
+      assert_eq!(replay.id, ID);
+      assert_eq!(replay.title, "NROL-53 Mission");
+      assert_eq!(replay.username, "host");
+      assert_eq!(replay.display_name, "Example Host");
+      assert_eq!(replay.watched, 276_417);
+      assert!(replay.status_line.starts_with("Replay available"));
+      assert_eq!(replay.m3u8, MASTER);
+      assert!(!replay.is_live());
+      assert!(!replay.needs_playlist());
+   }
+
+   #[tokio::test]
+   async fn a_matching_broadcast_card_can_restore_playback() {
+      for missing in [None, Some(""), Some("invalid/key")] {
+         let data = with_card(metadata("Ended", true, missing), ID, "13_42");
+         let replay = watched_broadcast(ID, data, async |key| {
+            assert_eq!(key, "13_42");
+            Ok(source("", MASTER))
+         })
+         .await
+         .unwrap();
+         assert_eq!(replay.m3u8, MASTER);
+      }
+   }
+
+   #[tokio::test]
+   async fn a_live_broadcast_does_not_require_a_replay() {
+      let data = metadata("Running", false, Some("13_1"));
+      let live = watched_broadcast(ID, data, async |_| {
+         Ok(source("", "https://video.pscp.tv/live.m3u8"))
+      })
+      .await
+      .unwrap();
+      assert!(live.is_live());
+      assert_eq!(live.status_line, "Live now · 26 watching");
+      assert_eq!(live.m3u8, "https://video.pscp.tv/live.m3u8");
+   }
+
+   #[tokio::test]
+   async fn inactive_broadcasts_do_not_request_a_stream() {
+      for data in [
+         metadata("ENDED", false, None),
+         metadata("Scheduled", true, None),
+      ] {
+         let page = watched_broadcast(ID, data, async |_| unreachable!())
+            .await
+            .unwrap();
+         assert!(page.m3u8.is_empty());
+         assert!(!page.needs_playlist());
+      }
+   }
+
+   #[tokio::test]
+   async fn missing_or_unrelated_keys_leave_a_retryable_preview() {
+      for data in [
+         metadata("Ended", true, None),
+         metadata("Running", false, Some("")),
+         metadata("Ended", true, Some("13_1?other")),
+         with_card(metadata("Ended", true, None), "other", "13_42"),
+         with_card(metadata("Ended", true, None), ID, "invalid/key"),
+      ] {
+         let page = watched_broadcast(ID, data, async |_| unreachable!())
+            .await
+            .unwrap();
+         assert!(page.needs_playlist());
+         assert_eq!(page.title, "NROL-53 Mission");
+         assert_eq!(page.thumb, "https://video.pscp.tv/poster.jpg");
+      }
+   }
+
+   #[tokio::test]
+   async fn playlist_failure_keeps_metadata_but_denials_and_limits_propagate() {
+      let replay = || metadata("Ended", true, Some("13_42"));
+      for failure in [
+         Ok(LiveStreamStatus::default()),
+         Ok(source("https://example.org/not-allowed.m3u8", "")),
+         Err(Error::NotFound("stream".into())),
+         Err(Error::TransientUpstream),
+      ] {
+         let page = watched_broadcast(ID, replay(), async |_| failure)
+            .await
+            .unwrap();
+         assert!(page.needs_playlist());
+         assert_eq!(page.username, "host");
+         assert_eq!(page.watched, 276_417);
+      }
+      let denied = watched_broadcast(ID, replay(), async |_| Err(Error::UpstreamForbidden)).await;
+      assert!(matches!(denied, Err(Error::UpstreamForbidden)));
+      let limited = watched_broadcast(ID, replay(), async |_| Err(Error::RateLimited)).await;
+      assert!(matches!(limited, Err(Error::RateLimited)));
+      let other = watched_broadcast("other", replay(), async |_| unreachable!()).await;
+      assert!(matches!(other, Err(Error::TransientUpstream)));
+      let absent =
+         watched_broadcast(ID, BroadcastQueryData::default(), async |_| unreachable!()).await;
+      assert!(matches!(absent, Err(Error::NotFound(_))));
+   }
+
+   #[test]
+   fn only_a_playlist_the_relay_accepts_can_be_selected() {
+      for bad in [
+         "https://example.org/a.m3u8",
+         "http://video.pscp.tv/a.m3u8",
+         "https://video.pscp.tv/a.ts",
+      ] {
+         assert_eq!(
+            stream_playlist(source(bad, MASTER)).as_deref(),
+            Some(MASTER)
+         );
+         assert!(stream_playlist(source(bad, "")).is_none());
       }
    }
 }

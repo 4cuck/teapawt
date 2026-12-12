@@ -28,6 +28,10 @@
 
   // Persistent & live interactive chart state.
   let smoothWindow = 1;
+  let chartGroup = 'all';
+  let inspectorExpanded = false;
+  let refreshPausedByUser = false;
+  let routeSort = { column: 1, descending: true };
   let pointerOverCharts = false;
   let pinnedMinute = null;
   let hoverMinute = null;
@@ -84,6 +88,7 @@
 
   function isRefreshPaused() {
     return Boolean(
+      refreshPausedByUser ||
       pointerOverCharts ||
       pinnedMinute !== null ||
       (chartState && chartState.isZoomed) ||
@@ -136,6 +141,48 @@
     setHidden(element, false);
   }
 
+  // Reuse formatters across table rows, refreshes and pointer movements.
+  const timeFormats = new Map();
+  function localTimeLabel(date, mode = 'full') {
+    try {
+      if (!timeFormats.has(mode)) {
+        timeFormats.set(mode, new Intl.DateTimeFormat(undefined, {
+          year: mode === 'full' ? 'numeric' : undefined,
+          month: mode === 'clock' ? undefined : '2-digit',
+          day: mode === 'clock' ? undefined : '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: mode === 'minute' ? undefined : '2-digit',
+          hour12: true,
+          timeZoneName: 'short'
+        }));
+      }
+      return timeFormats.get(mode).format(date);
+    } catch (error) {
+      return date.toLocaleString();
+    }
+  }
+
+  // Rewrite every <time datetime="…Z"> to the viewer's local time, keeping the
+  // original UTC string as a hover title. The datetime attribute (machine UTC)
+  // is left untouched, so this is idempotent across auto-refreshes.
+  function localizeTimes(root) {
+    const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    const nodes = scope.querySelectorAll('time[datetime]');
+    for (const node of nodes) {
+      const iso = node.getAttribute('datetime');
+      if (!iso) continue;
+      const date = new Date(iso);
+      if (Number.isNaN(date.getTime())) continue;
+      const original = node.dataset.utc || node.textContent.trim();
+      node.dataset.utc = original;
+      const mode = node.closest('.stats-header') ? 'clock'
+        : node.closest('.admin-verdict-main, #stats-rows') ? 'minute' : 'full';
+      node.textContent = localTimeLabel(date, mode);
+      if (original) node.title = original;
+    }
+  }
+
   function getErrorBanner() {
     return (
       document.getElementById('stats-status') ||
@@ -166,9 +213,23 @@
 
   function syncCountdownText() {
     const countdown = document.getElementById('stats-countdown');
-    if (countdown) {
-      countdown.textContent = isRefreshPaused() ? 'Paused' : `${remaining}s`;
+    if (!countdown) return;
+    const toggle = document.getElementById('stats-refresh-toggle');
+    const paused = isRefreshPaused();
+    if (!toggle) {
+      countdown.textContent = paused ? 'Paused' : `${remaining}s`;
+      return;
     }
+    const stale = document.querySelector('#stats-status.admin-notice--error:not([hidden])');
+    setHidden(toggle, false);
+    toggle.setAttribute('aria-pressed', String(!refreshPausedByUser));
+    toggle.title = refreshPausedByUser ? 'Resume automatic refresh'
+      : paused ? 'Waiting while you inspect or edit. Click to pause automatic refresh.'
+        : 'Pause automatic refresh';
+    toggle.dataset.state = paused ? 'paused' : stale ? 'retry' : 'live';
+    countdown.textContent = dashboardRefreshing ? 'Updating…'
+      : refreshPausedByUser ? 'Paused'
+        : paused ? 'On hold' : `${stale ? 'Retry' : 'Auto'} · ${remaining}s`;
   }
 
   // ── Formatting & Time-Series Math (matching src/views/admin_stats.rs) ──────
@@ -178,87 +239,47 @@
   }
 
   function formatPanelVal(value, unit) {
-    const safe = Number.isFinite(value) ? value : 0;
-    if (unit === '%') {
-      return `${safe.toFixed(1)}%`;
-    }
+    if (!Number.isFinite(value)) return '—';
     if (unit === 'ms') {
-      return `${Math.round(safe)} ms`;
+      return `${Math.round(value)} ms`;
     }
-    if (safe >= 100 || Math.abs(safe - Math.round(safe)) < 0.05) {
-      return `${Math.round(safe)}`;
+    if (unit === '%' || (value > 0 && value < 0.1)) {
+      const label = value > 0 && value < 0.01 ? '<0.01' : (Math.round(value * 100) / 100).toFixed(2);
+      return unit === '%' ? `${label}%` : label;
     }
-    return safe.toFixed(1);
+    if (value >= 100 || Math.abs(value - Math.round(value)) < 0.05) {
+      return `${Math.round(value)}`;
+    }
+    return (Math.round(value * 10) / 10).toFixed(1);
   }
 
-  function formatHoverBadge(value, unit) {
-    const formatted = formatPanelVal(value, unit);
-    if (!unit || unit === '%' || unit === 'ms') {
-      return formatted;
-    }
-    return `${formatted} ${unit}`;
+  function formatLatency(value, samples) {
+    const mean = formatPanelVal(value, 'ms');
+    return samples > 0 ? `${mean} (n=${samples})` : mean;
   }
 
-  function formatMetricCount(value) {
-    const safe = Number.isFinite(value) ? value : 0;
-    if (Math.abs(safe - Math.round(safe)) < 0.05) {
-      return `${Math.round(safe)}`;
-    }
-    return safe.toFixed(1);
-  }
-
+  // Compact chart-axis label in the viewer's local time, with an a/p marker.
   function axisTimeLabel(unixSeconds, includeDate) {
     if (!Number.isFinite(unixSeconds)) return '';
     const date = new Date(Math.trunc(unixSeconds) * 1000);
     if (Number.isNaN(date.getTime())) return '';
-    const hours = pad2(date.getUTCHours());
-    const minutes = pad2(date.getUTCMinutes());
+    const rawHours = date.getHours();
+    const marker = rawHours >= 12 ? 'p' : 'a';
+    const hour12 = ((rawHours + 11) % 12) + 1;
+    const hours = pad2(hour12);
+    const minutes = pad2(date.getMinutes());
     if (includeDate) {
-      const month = pad2(date.getUTCMonth() + 1);
-      const day = pad2(date.getUTCDate());
-      return `${month}-${day} ${hours}:${minutes}`;
+      const month = pad2(date.getMonth() + 1);
+      const day = pad2(date.getDate());
+      return `${month}-${day} ${hours}:${minutes}${marker}`;
     }
-    return `${hours}:${minutes} UTC`;
+    return `${hours}:${minutes} ${marker === 'p' ? 'PM' : 'AM'}`;
   }
 
-  function formatInspectorUtc(unixSeconds) {
-    if (!Number.isFinite(unixSeconds)) return '—';
-    const date = new Date(Math.trunc(unixSeconds) * 1000);
-    if (Number.isNaN(date.getTime())) return '—';
-    const year = date.getUTCFullYear();
-    const month = pad2(date.getUTCMonth() + 1);
-    const day = pad2(date.getUTCDate());
-    const hours = pad2(date.getUTCHours());
-    const minutes = pad2(date.getUTCMinutes());
-    return `${year}-${month}-${day} ${hours}:${minutes} UTC`;
-  }
-
-  function getSampleMetric(sample, key) {
-    switch (key) {
-      case 'incoming':
-        return sample.incoming;
-      case 'answered':
-        return sample.answered;
-      case 'empty':
-        return sample.empty;
-      case 'rejected':
-        return sample.rejected;
-      case 'rate_limited':
-        return sample.rate_limited;
-      case 'failed':
-        return sample.failed;
-      case 'other':
-        return sample.other;
-      case 'challenged':
-        return sample.challenged;
-      case 'error_rate':
-        return sample.error_rate;
-      case 'latency':
-        return sample.latency;
-      default:
-        return 0;
-    }
-  }
+  const METRICS = [
+    'incoming', 'answered', 'empty', 'rejected', 'rate_limited', 'failed',
+    'other', 'challenged', 'error_rate', 'answered_latency', 'latency'
+  ];
 
   function parseSeriesRows(rawJson) {
     if (!rawJson) return [];
@@ -272,6 +293,11 @@
     const samples = [];
     for (const row of parsed) {
       if (!Array.isArray(row) || row.length < 11) continue;
+      // Older pages have only the all-completed mean at index 10. Never
+      // infer measured answers from the outcome rate or coerce null to zero.
+      const completedSamples = row[12] ?? null;
+      const answeredSamples = row[13] ?? 0;
+      const admitted = row[15] ?? (row[2] + row[5] + row[6]);
       samples.push({
         minute: Number(row[0]) || 0,
         incoming: Number(row[1]) || 0,
@@ -282,12 +308,46 @@
         failed: Number(row[6]) || 0,
         other: Number(row[7]) || 0,
         challenged: Number(row[8]) || 0,
-        error_rate: Number(row[9]) || 0,
-        latency: Number(row[10]) || 0
+        error_rate: admitted > 0 && Number.isFinite(row[9]) ? row[9] : null,
+        latency: Number.isFinite(row[10]) && completedSamples !== 0 ? row[10] : null,
+        answered_latency: Number.isFinite(row[11]) && answeredSamples > 0 ? row[11] : null,
+        latency_samples: completedSamples,
+        answered_latency_samples: answeredSamples,
+        recorded_minutes: row[14] ?? null,
+        admitted
       });
     }
     samples.sort((a, b) => a.minute - b.minute);
     return samples;
+  }
+
+  // Match the server's denominators, including partial hours. Never take the
+  // arithmetic mean of fault percentages from differently sized samples.
+  function metricStats(samples, key, start = 0, end = samples.length) {
+    const timing = key === 'latency' || key === 'answered_latency';
+    const countKey = timing ? `${key}_samples` : key === 'error_rate' ? 'admitted' : 'recorded_minutes';
+    let sum = 0;
+    let count = 0;
+    let knownCount = true;
+    for (let i = start; i < end; i += 1) {
+      const item = samples[i];
+      if (!Number.isFinite(item[key])) continue;
+      const weight = item[countKey];
+      if (weight === null) {
+        // Legacy chart rows can only be averaged by point. Don't report a
+        // number of points as the number of requests in the inspector.
+        knownCount = false;
+        sum += item[key];
+        count += 1;
+      } else {
+        const total = item[key] * weight;
+        // The raw means come from integer counts or milliseconds. Older
+        // hourly rows lack the number of recorded minutes for their rates.
+        sum += timing || item.recorded_minutes !== null ? Math.round(total) : total;
+        count += weight;
+      }
+    }
+    return { mean: count > 0 ? sum / count : null, count: knownCount ? count : null };
   }
 
   function computeSmoothedSamples(rawSamples, windowSize, maxGap) {
@@ -295,72 +355,24 @@
       return rawSamples.slice();
     }
 
-    // Split into contiguous maxGap runs so missing intervals are never averaged across gaps.
-    const runs = [];
-    for (const sample of rawSamples) {
-      const currentRun = runs.length > 0 ? runs[runs.length - 1] : null;
-      if (
-        currentRun &&
-        sample.minute - currentRun[currentRun.length - 1].minute <= maxGap
-      ) {
-        currentRun.push(sample);
-      } else {
-        runs.push([sample]);
-      }
-    }
-
-    const half = Math.floor(windowSize / 2);
-    const out = [];
-
-    for (const run of runs) {
-      const len = run.length;
-      for (let i = 0; i < len; i += 1) {
-        const lo = Math.max(0, i - half);
-        const hi = Math.min(len - 1, i + half);
-        const count = hi - lo + 1;
-        if (count <= 1) {
-          out.push({ ...run[i] });
-          continue;
+    // Three-point moving average. Missing neighbors, missing measurements
+    // and the edges of a zoom selection are all hard boundaries.
+    return rawSamples.map((sample, index) => {
+      const before = rawSamples[index - 1];
+      const after = rawSamples[index + 1];
+      const lo = before && sample.minute - before.minute <= maxGap ? index - 1 : index;
+      const hi = after && after.minute - sample.minute <= maxGap ? index + 2 : index + 1;
+      const smoothed = { ...sample };
+      for (const key of METRICS) {
+        if (sample[key] === null) continue;
+        const stats = metricStats(rawSamples, key, lo, hi);
+        smoothed[key] = stats.mean;
+        if (key === 'latency' || key === 'answered_latency') {
+          smoothed[`${key}_samples`] = stats.count;
         }
-        let incoming = 0;
-        let answered = 0;
-        let empty = 0;
-        let rejected = 0;
-        let rateLimited = 0;
-        let failed = 0;
-        let other = 0;
-        let challenged = 0;
-        let errorRate = 0;
-        let latency = 0;
-        for (let j = lo; j <= hi; j += 1) {
-          const item = run[j];
-          incoming += item.incoming;
-          answered += item.answered;
-          empty += item.empty;
-          rejected += item.rejected;
-          rateLimited += item.rate_limited;
-          failed += item.failed;
-          other += item.other;
-          challenged += item.challenged;
-          errorRate += item.error_rate;
-          latency += item.latency;
-        }
-        out.push({
-          minute: run[i].minute,
-          incoming: incoming / count,
-          answered: answered / count,
-          empty: empty / count,
-          rejected: rejected / count,
-          rate_limited: rateLimited / count,
-          failed: failed / count,
-          other: other / count,
-          challenged: challenged / count,
-          error_rate: errorRate / count,
-          latency: latency / count
-        });
       }
-    }
-    return out;
+      return smoothed;
+    });
   }
 
   function lowerBoundMinute(samples, targetMinute) {
@@ -400,37 +412,14 @@
     return null;
   }
 
-  function getVisibleIndexBounds(state) {
-    if (!state || state.displaySamples.length === 0) {
-      return [0, 0];
-    }
-    if (!state.isZoomed) {
-      return [0, state.displaySamples.length];
-    }
-    const startIdx = lowerBoundMinute(state.displaySamples, state.zoomStart);
-    const endIdx = upperBoundMinute(state.displaySamples, state.zoomEnd);
-    return [startIdx, Math.max(startIdx, endIdx)];
-  }
-
   function findNearestVisibleSample(state, targetUnix) {
-    const [startIdx, endIdx] = getVisibleIndexBounds(state);
-    if (startIdx >= endIdx) return null;
     const samples = state.displaySamples;
-    let lo = startIdx;
-    let hi = endIdx;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (samples[mid].minute < targetUnix) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    if (lo <= startIdx) return samples[startIdx];
-    if (lo >= endIdx) return samples[endIdx - 1];
-    const prev = samples[lo - 1];
-    const curr = samples[lo];
-    return targetUnix - prev.minute <= curr.minute - targetUnix ? prev : curr;
+    const index = lowerBoundMinute(samples, targetUnix);
+    const prev = samples[index - 1];
+    const next = samples[index];
+    const nearest = !prev || (next && next.minute - targetUnix < targetUnix - prev.minute) ? next : prev;
+    // Don't snap to a distant reading when the pointer is in a data gap.
+    return nearest && Math.abs(targetUnix - nearest.minute) <= state.maxGap / 2 ? nearest : null;
   }
 
   function xAtMinute(state, minute) {
@@ -485,98 +474,77 @@
 
   function renderInspector(sample, locked) {
     if (!chartState) return;
-    const { inspectorHint, inspectorValues } = chartState;
-    if (!inspectorValues) return;
-
-    if (!sample) {
-      inspectorValues.replaceChildren();
-      setHidden(inspectorValues, true);
-      if (inspectorHint) {
-        setHidden(inspectorHint, false);
-      }
-      return;
-    }
-
-    const nodes = [];
-    if (locked) {
-      const badge = document.createElement('span');
-      badge.className = 'admin-badge admin-badge--search';
-      badge.textContent = 'Pinned';
-      nodes.push(badge);
-    }
-
-    nodes.push(
-      buildInspectorItem('Time UTC', formatInspectorUtc(sample.minute)),
-      buildInspectorItem('Incoming', formatMetricCount(sample.incoming)),
-      buildInspectorItem(
-        'Answered (+Empty)',
-        `${formatMetricCount(sample.answered)} (+${formatMetricCount(sample.empty)})`
-      ),
-      // The two faults sit beside the rate they add up to. Callers turned
-      // away or challenged are counted after it, and are no part of it.
-      buildInspectorItem(
-        '429 / Failed',
-        `${formatMetricCount(sample.rate_limited)} / ${formatMetricCount(sample.failed)}`
-      ),
-      buildInspectorItem('Fault %', `${sample.error_rate.toFixed(1)}%`),
-      buildInspectorItem(
-        'Denied / Challenged',
-        `${formatMetricCount(sample.rejected)} / ${formatMetricCount(sample.challenged)}`
-      ),
-      buildInspectorItem('Latency', `${Math.round(sample.latency)} ms`)
+    const { displaySamples, scrubber, inspectorTime, inspectorValues } = chartState;
+    const point = sample || displaySamples.at(-1);
+    if (!point || !scrubber || !inspectorTime) return;
+    const date = new Date(point.minute * 1000);
+    const time = localTimeLabel(date, 'minute');
+    const mode = locked ? 'Pinned' : sample ? 'Inspect' : 'Latest';
+    const rate = key => formatPanelVal(point[key], 'req/min');
+    const faults = formatPanelVal(point.error_rate, '%');
+    inspectorTime.textContent = `${mode} · ${time}`;
+    inspectorTime.title = date.toISOString();
+    scrubber.value = String(lowerBoundMinute(displaySamples, point.minute));
+    scrubber.setAttribute('aria-valuetext',
+      `${time}, ${rate('incoming')} incoming, ${rate('answered')} answered per minute, ` +
+      `${faults} faults, ${formatPanelVal(point.answered_latency, 'ms')} answered latency`
     );
 
-    if (inspectorHint) {
-      setHidden(inspectorHint, true);
-    }
-    inspectorValues.replaceChildren(...nodes);
-    setHidden(inspectorValues, false);
+    if (!inspectorExpanded || !inspectorValues) return;
+    inspectorValues.replaceChildren(
+      buildInspectorItem('Incoming/min', rate('incoming')),
+      buildInspectorItem('Answered/min', `${rate('answered')} (${rate('empty')} empty)`),
+      buildInspectorItem('Fault share', faults),
+      buildInspectorItem('429 / failed per min', `${rate('rate_limited')} / ${rate('failed')}`),
+      buildInspectorItem('Answered latency', formatLatency(point.answered_latency, point.answered_latency_samples)),
+      buildInspectorItem('All latency', formatLatency(point.latency, point.latency_samples)),
+      buildInspectorItem('Denied / challenged per min', `${rate('rejected')} / ${rate('challenged')}`),
+      buildInspectorItem('Other/min', rate('other'))
+    );
   }
 
   function syncPinnedRowHighlight() {
     const tbody = document.getElementById('stats-rows');
     if (!tbody) return;
-    for (const row of tbody.querySelectorAll('tr.is-highlighted')) {
-      row.classList.remove('is-highlighted');
-    }
-    if (pinnedMinute === null) return;
-    const targetKey = String(pinnedMinute);
-    let matchedExact = false;
-    const rows = tbody.querySelectorAll('tr[data-minute]');
-    for (const row of rows) {
-      if (row.dataset.minute === targetKey) {
-        row.classList.add('is-highlighted');
-        matchedExact = true;
-      }
-    }
-    if (!matchedExact && chartState && chartState.hourly) {
-      for (const row of rows) {
-        const rowMin = Number.parseInt(row.dataset.minute || '', 10);
-        if (Number.isFinite(rowMin) && rowMin >= pinnedMinute && rowMin < pinnedMinute + 3600) {
-          row.classList.add('is-highlighted');
-        }
-      }
+    const step = chartState?.hourly ? 3600 : 60;
+    for (const row of tbody.querySelectorAll('tr[data-minute]')) {
+      const minute = Number(row.dataset.minute);
+      row.classList.toggle('is-highlighted',
+        pinnedMinute !== null && minute >= pinnedMinute && minute < pinnedMinute + step
+      );
     }
   }
 
-  function syncToolbarButtons() {
-    const rawBtn = document.getElementById('chart-mode-raw');
-    const smoothBtn = document.getElementById('chart-mode-smooth');
-    const unpinBtn = document.getElementById('chart-unpin');
-    const resetZoomBtn = document.getElementById('chart-reset-zoom');
+  function syncChartGroup() {
+    if (!chartState) return;
+    const { content, panels } = chartState;
+    content.dataset.chartView = chartGroup;
+    for (const button of content.querySelectorAll('[data-chart-group]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.chartGroup === chartGroup));
+    }
+    for (const { figure } of panels) {
+      setHidden(figure, chartGroup !== 'all' && figure.dataset.category !== chartGroup);
+    }
+    setHidden(content.querySelector('#stats-outcomes'), chartGroup !== 'all' && chartGroup !== 'outcomes');
+  }
 
-    if (rawBtn) {
-      rawBtn.classList.toggle('is-active', smoothWindow === 1);
+  function syncToolbarButtons() {
+    if (!chartState) return;
+    const { content, scrubber, displaySamples, isZoomed } = chartState;
+    for (const button of content.querySelectorAll('[data-smooth]')) {
+      button.setAttribute('aria-pressed', String(Number(button.dataset.smooth) === smoothWindow));
     }
-    if (smoothBtn) {
-      smoothBtn.classList.toggle('is-active', smoothWindow === 3);
+    if (scrubber) {
+      scrubber.max = String(Math.max(0, displaySamples.length - 1));
+      scrubber.disabled = displaySamples.length < 2;
     }
-    if (unpinBtn) {
-      setHidden(unpinBtn, pinnedMinute === null);
-    }
-    if (resetZoomBtn) {
-      setHidden(resetZoomBtn, !(chartState && chartState.isZoomed));
-    }
+    // Keep the slider width stable while dragging it to pin a point.
+    const unpin = content.querySelector('#chart-unpin');
+    const reset = content.querySelector('#chart-reset-zoom');
+    if (unpin) unpin.disabled = pinnedMinute === null;
+    if (reset) reset.disabled = !isZoomed;
+    document.getElementById('chart-values-toggle')?.setAttribute('aria-expanded', String(inspectorExpanded));
+    setHidden(chartState.inspectorValues, !inspectorExpanded);
   }
 
   function hideCrosshairAndHover() {
@@ -585,10 +553,9 @@
       setHidden(panel.crosshair, true);
       setHidden(panel.hoverRing, true);
       setHidden(panel.hoverDot, true);
-      if (panel.hoverVal) {
-        panel.hoverVal.textContent = '';
-        setHidden(panel.hoverVal, true);
-      }
+      setHidden(panel.hoverVal, true);
+      setHidden(panel.statLast, false);
+      if (panel.lastLabel) panel.lastLabel.textContent = 'Last';
     }
     renderInspector(null, false);
   }
@@ -610,18 +577,29 @@
 
     const cx = xAtMinute(chartState, sample.minute);
     const cxStr = cx.toFixed(2);
+    const label = axisTimeLabel(sample.minute, chartState.includeDate);
 
     for (const panel of chartState.panels) {
       if (!isPanelVisible(panel)) continue;
-      const value = getSampleMetric(sample, panel.key);
-      const cy = yAtValue(value, panel.maximum);
-      const cyStr = cy.toFixed(2);
+      const value = sample[panel.key];
 
       if (panel.crosshair) {
         panel.crosshair.setAttribute('x1', cxStr);
         panel.crosshair.setAttribute('x2', cxStr);
         setHidden(panel.crosshair, false);
       }
+      if (panel.hoverVal) {
+        panel.hoverVal.textContent = formatPanelVal(value, panel.unit);
+        if (panel.lastLabel) panel.lastLabel.textContent = label;
+        setHidden(panel.statLast, true);
+        setHidden(panel.hoverVal, false);
+      }
+      if (!Number.isFinite(value)) {
+        setHidden(panel.hoverRing, true);
+        setHidden(panel.hoverDot, true);
+        continue;
+      }
+      const cyStr = yAtValue(value, panel.maximum).toFixed(2);
       if (panel.hoverRing) {
         panel.hoverRing.setAttribute('cx', cxStr);
         panel.hoverRing.setAttribute('cy', cyStr);
@@ -631,10 +609,6 @@
         panel.hoverDot.setAttribute('cx', cxStr);
         panel.hoverDot.setAttribute('cy', cyStr);
         setHidden(panel.hoverDot, false);
-      }
-      if (panel.hoverVal) {
-        panel.hoverVal.textContent = formatHoverBadge(value, panel.unit);
-        setHidden(panel.hoverVal, false);
       }
     }
 
@@ -688,38 +662,52 @@
   function computePanelMaximum(panel, visibleSamples) {
     let peak = 0;
     for (const sample of visibleSamples) {
-      const val = getSampleMetric(sample, panel.key);
-      if (val > peak) peak = val;
+      const val = sample[panel.key];
+      if (Number.isFinite(val) && val > peak) peak = val;
     }
     const thresholdFloor = panel.threshold !== null ? panel.threshold : 0;
     return Math.max(peak, thresholdFloor, 1);
   }
 
-  function redrawPanel(panel, state, visibleSamples) {
+  function updateTimeAxis(panel, state) {
+    const midUnix = Math.floor((state.zoomStart + state.zoomEnd) / 2);
+    panel.xaxisStart.textContent = axisTimeLabel(state.zoomStart, state.includeDate);
+    panel.xaxisMid.textContent = axisTimeLabel(midUnix, state.includeDate);
+    panel.xaxisEnd.textContent = axisTimeLabel(state.zoomEnd, state.includeDate);
+  }
+
+  function redrawPanel(panel, state, visibleSamples, rawSamples) {
     const unit = panel.unit;
-    let peak = 0;
-    let sum = 0;
+    let peak = null;
     const count = visibleSamples.length;
-    const latest = count > 0 ? getSampleMetric(visibleSamples[count - 1], panel.key) : 0;
+    const latest = count > 0 ? visibleSamples[count - 1][panel.key] : null;
 
     for (let i = 0; i < count; i += 1) {
-      const val = getSampleMetric(visibleSamples[i], panel.key);
-      if (val > peak) peak = val;
-      sum += val;
+      const val = visibleSamples[i][panel.key];
+      if (!Number.isFinite(val)) continue;
+      if (peak === null || val > peak) peak = val;
     }
 
-    const mean = count > 0 ? sum / count : 0;
+    // Use each request once in the selected range, even when the displayed
+    // points are overlapping three-point averages.
+    const mean = metricStats(rawSamples, panel.key).mean;
     const thresholdFloor = panel.threshold !== null ? panel.threshold : 0;
-    const maximum = Math.max(peak, thresholdFloor, 1);
+    const maximum = Math.max(peak ?? 0, thresholdFloor, 1);
     panel.maximum = maximum;
 
-    if (!isPanelVisible(panel)) return;
+    setHidden(panel.empty, peak !== null);
+    setHidden(panel.chart, peak === null);
+    setHidden(panel.xaxis, peak === null);
 
     const segments = [];
     let prevMinute = null;
     for (let i = 0; i < count; i += 1) {
       const sample = visibleSamples[i];
-      const val = getSampleMetric(sample, panel.key);
+      const val = sample[panel.key];
+      if (!Number.isFinite(val)) {
+        prevMinute = null;
+        continue;
+      }
       const pt = {
         x: xAtMinute(state, sample.minute),
         y: yAtValue(val, maximum)
@@ -746,7 +734,7 @@
         circle.setAttribute('class', 'stats-dot');
         circle.setAttribute('cx', seg[0].x.toFixed(2));
         circle.setAttribute('cy', seg[0].y.toFixed(2));
-        circle.setAttribute('r', '3.5');
+        circle.setAttribute('r', '4');
         dotNodes.push(circle);
         continue;
       }
@@ -785,18 +773,7 @@
       panel.axisMid.textContent = formatPanelVal(maximum / 2, unit);
     }
 
-    const span = Math.max(0, state.zoomEnd - state.zoomStart);
-    const midUnix = state.zoomStart + Math.trunc(span / 2);
-    if (panel.xaxisStart) {
-      panel.xaxisStart.textContent = axisTimeLabel(state.zoomStart, state.includeDate);
-    }
-    if (panel.xaxisMid) {
-      panel.xaxisMid.textContent = axisTimeLabel(midUnix, state.includeDate);
-    }
-    if (panel.xaxisEnd) {
-      panel.xaxisEnd.textContent = axisTimeLabel(state.zoomEnd, state.includeDate);
-    }
-
+    updateTimeAxis(panel, state);
     if (panel.statLast) {
       panel.statLast.textContent = formatPanelVal(latest, unit);
     }
@@ -810,10 +787,13 @@
 
   function redrawAllPanels() {
     if (!chartState) return;
-    const [startIdx, endIdx] = getVisibleIndexBounds(chartState);
-    const visibleSamples = chartState.displaySamples.slice(startIdx, endIdx);
+    const { rawSamples, zoomStart, zoomEnd, maxGap } = chartState;
+    const selected = rawSamples.slice(
+      lowerBoundMinute(rawSamples, zoomStart), upperBoundMinute(rawSamples, zoomEnd)
+    );
+    chartState.displaySamples = computeSmoothedSamples(selected, smoothWindow, maxGap);
     for (const panel of chartState.panels) {
-      redrawPanel(panel, chartState, visibleSamples);
+      redrawPanel(panel, chartState, chartState.displaySamples, selected);
     }
     syncToolbarButtons();
     syncActiveInspection();
@@ -835,7 +815,9 @@
 
     const targetUnix = viewXToUnix(chartState, viewX);
     const nearest = findNearestVisibleSample(chartState, targetUnix);
-    hoverMinute = nearest ? nearest.minute : null;
+    const minute = nearest?.minute ?? null;
+    if (minute === hoverMinute) return;
+    hoverMinute = minute;
 
     if (pinnedMinute === null) {
       renderSynchronizedSample(nearest, false);
@@ -900,6 +882,9 @@
       nextStart = Math.max(chartState.windowStart, nextEnd - minStep);
     }
 
+    if (lowerBoundMinute(chartState.rawSamples, nextStart) >= upperBoundMinute(chartState.rawSamples, nextEnd)) {
+      return;
+    }
     chartState.zoomStart = nextStart;
     chartState.zoomEnd = nextEnd;
     chartState.isZoomed =
@@ -928,17 +913,7 @@
   }
 
   function setSmoothMode(nextWindow) {
-    const normalized = nextWindow === 3 ? 3 : 1;
-    smoothWindow = normalized;
-    if (!chartState) {
-      syncToolbarButtons();
-      return;
-    }
-    chartState.displaySamples = computeSmoothedSamples(
-      chartState.rawSamples,
-      smoothWindow,
-      chartState.maxGap
-    );
+    smoothWindow = nextWindow === 3 ? 3 : 1;
     redrawAllPanels();
   }
 
@@ -1082,11 +1057,11 @@
     dragState = null;
     pointerOverCharts = false;
     hoverMinute = null;
-    pinnedMinute = null;
 
     const main = getMain(document);
     const content = main ? main.querySelector('.admin-stats-content[data-series]') : null;
     if (!content) {
+      pinnedMinute = null;
       chartState = null;
       return;
     }
@@ -1094,7 +1069,7 @@
     const rawSamples = parseSeriesRows(content.dataset.series);
     const hourly = content.dataset.hourly === 'true';
     const includeDate = content.dataset.includeDate === 'true';
-    const maxGap = hourly ? 7200 : 180;
+    const maxGap = hourly ? 3600 : 60;
 
     let windowStart = Number.parseInt(content.dataset.windowStart || '', 10);
     let windowEnd = Number.parseInt(content.dataset.windowEnd || '', 10);
@@ -1103,7 +1078,12 @@
       windowEnd = rawSamples.length > 0 ? rawSamples[rawSamples.length - 1].minute : 0;
     }
 
-    const displaySamples = computeSmoothedSamples(rawSamples, smoothWindow, maxGap);
+    // A manual refresh can move the window. Retain a selection only while
+    // its timestamps are still in the new dataset.
+    const keepZoom = chartState?.isZoomed && chartState.hourly === hourly &&
+      chartState.zoomStart >= windowStart && chartState.zoomEnd <= windowEnd &&
+      lowerBoundMinute(rawSamples, chartState.zoomStart) < upperBoundMinute(rawSamples, chartState.zoomEnd);
+    if (!findSampleByMinute(rawSamples, pinnedMinute)) pinnedMinute = null;
     const panels = [];
 
     for (const figure of content.querySelectorAll('figure.admin-panel')) {
@@ -1124,7 +1104,11 @@
         unit,
         threshold,
         maximum: 1,
+        empty: figure.querySelector('[data-panel-empty]'),
+        chart: figure.querySelector('.admin-chart'),
+        xaxis: figure.querySelector('.admin-panel-xaxis'),
         hoverVal: figure.querySelector('[data-hover-val]'),
+        lastLabel: figure.querySelector('[data-last-label]'),
         statLast: figure.querySelector('dd[data-stat="last"]'),
         statAvg: figure.querySelector('dd[data-stat="avg"]'),
         statPeak: figure.querySelector('dd[data-stat="peak"]'),
@@ -1144,7 +1128,7 @@
         hitArea
       };
 
-      panelObj.maximum = computePanelMaximum(panelObj, displaySamples);
+      panelObj.maximum = computePanelMaximum(panelObj, rawSamples);
       panels.push(panelObj);
 
       if (hitArea) {
@@ -1155,27 +1139,75 @@
     chartState = {
       content,
       rawSamples,
-      displaySamples,
+      displaySamples: rawSamples,
       windowStart,
       windowEnd,
-      zoomStart: windowStart,
-      zoomEnd: windowEnd,
-      isZoomed: false,
+      zoomStart: keepZoom ? chartState.zoomStart : windowStart,
+      zoomEnd: keepZoom ? chartState.zoomEnd : windowEnd,
+      isZoomed: Boolean(keepZoom),
       hourly,
       includeDate,
       maxGap,
       panels,
-      inspector: content.querySelector('#stats-inspector'),
-      inspectorHint: content.querySelector('#inspector-hint'),
+      scrubber: content.querySelector('#chart-scrub'),
+      inspectorTime: content.querySelector('#inspector-time'),
       inspectorValues: content.querySelector('#inspector-values')
     };
 
-    syncToolbarButtons();
+    chartState.scrubber?.addEventListener('input', event => {
+      const point = chartState.displaySamples[event.target.valueAsNumber];
+      if (point) setPinnedMinute(point.minute);
+    });
+    const timezone = content.querySelector('#chart-timezone');
+    if (timezone) timezone.textContent = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local time';
+    syncChartGroup();
     syncPinnedRowHighlight();
-
-    if (smoothWindow > 1 && rawSamples.length > 0) {
+    if (keepZoom || smoothWindow > 1) {
       redrawAllPanels();
+    } else {
+      // Keep the server-rendered paths, but localize even the initial axes.
+      for (const panel of panels) updateTimeAxis(panel, chartState);
+      syncToolbarButtons();
+      syncActiveInspection();
     }
+    initRouteTable(content);
+    content.classList.add('stats-ready');
+  }
+
+  function initRouteTable(content) {
+    const table = content.querySelector('#origin-timings table');
+    if (!table) return;
+    const headings = [...table.tHead.rows[0].cells];
+    const body = table.tBodies[0];
+    const sort = () => {
+      const { column, descending } = routeSort;
+      for (const th of headings) th.removeAttribute('aria-sort');
+      headings[column].setAttribute('aria-sort', descending ? 'descending' : 'ascending');
+      const value = row => {
+        const cell = row.cells[column];
+        return column === 0 ? cell.textContent : Number(cell.dataset.sort ?? cell.textContent);
+      };
+      const rows = [...body.rows].sort((a, b) => {
+        const diff = column === 0 ? value(a).localeCompare(value(b)) : value(a) - value(b);
+        return descending ? -diff : diff;
+      });
+      body.replaceChildren(...rows);
+    };
+    headings.forEach((th, column) => {
+      const button = document.createElement('button');
+      const byTime = body.rows[0]?.cells[column].hasAttribute('data-sort');
+      button.type = 'button';
+      button.id = `stats-sort-${column}`;
+      button.textContent = th.textContent;
+      button.setAttribute('aria-label', `Sort by ${th.textContent}${byTime ? ' p95' : ''}`);
+      button.addEventListener('click', () => {
+        const descending = routeSort.column === column ? !routeSort.descending : column !== 0;
+        routeSort = { column, descending };
+        sort();
+      });
+      th.replaceChildren(button);
+    });
+    sort();
   }
 
   // ── Live Refresh & Existing Account / Probe / Cookie Handlers ──────────────
@@ -1204,7 +1236,25 @@
     }
   }
 
-  async function refreshMain(url) {
+  function rememberStatsPosition(main) {
+    if (!chartState) return () => {};
+    const active = document.activeElement;
+    const focusId = main.contains(active) ? active.id : '';
+    const scroll = [...main.querySelectorAll('.admin-details[id] > .admin-stats-table-scroll')]
+      .map(node => [node.parentElement.id, node.scrollLeft, node.scrollTop]);
+    return () => {
+      for (const [id, left, top] of scroll) {
+        const node = document.getElementById(id)?.querySelector('.admin-stats-table-scroll');
+        if (node) {
+          node.scrollLeft = left;
+          node.scrollTop = top;
+        }
+      }
+      if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
+    };
+  }
+
+  async function refreshMain(url, automatic = false) {
     const targetUrl = url || window.location.href;
     const seq = ++refreshSequence;
 
@@ -1240,6 +1290,9 @@
 
       const html = await response.text();
       if (seq !== refreshSequence) return false;
+      // The user may have started inspecting a point or paused after the
+      // request began. Do not replace their view underneath them.
+      if (automatic && (document.hidden || isRefreshPaused())) return false;
 
       const parsed = new DOMParser().parseFromString(html, 'text/html');
       const currentMain = getMain(document);
@@ -1249,6 +1302,7 @@
         throw new Error('Could not locate main content container in refreshed response.');
       }
 
+      const restorePosition = rememberStatsPosition(currentMain);
       preserveOpenDetails(currentMain, incomingMain);
       syncDataset(currentMain, incomingMain);
       currentMain.replaceChildren(...incomingMain.childNodes);
@@ -1267,6 +1321,8 @@
       }
 
       initCharts();
+      localizeTimes(currentMain);
+      restorePosition();
 
       if (isDashboardPage()) {
         syncCountdownText();
@@ -1291,7 +1347,7 @@
     }
   }
 
-  async function runDashboardRefresh() {
+  async function runDashboardRefresh(automatic = false) {
     if (dashboardRefreshing) return;
     dashboardRefreshing = true;
     remaining = REFRESH_INTERVAL_SECONDS;
@@ -1303,7 +1359,7 @@
     }
 
     try {
-      await refreshMain(window.location.href);
+      await refreshMain(window.location.href, automatic);
     } finally {
       dashboardRefreshing = false;
       const latestBtn = document.getElementById('stats-refresh-now');
@@ -2226,7 +2282,7 @@
     if (searchGateBusy) return;
     searchGateBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '#search-gate-card button[data-search-gate-mode], #search-gate-reset, #search-gate-card button[data-pool-move-to]'
+      '#search-gate-card button[data-search-gate-mode], #search-gate-reset, #search-gate-card button[data-pool-move-to], #search-gate-card button[data-api-maintenance]'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
@@ -2280,6 +2336,19 @@
       '/admin/stats/pools/move',
       { to, count },
       'Accounts moved.'
+    );
+  }
+
+  function handleApiMaintenance(button) {
+    const enabled = button.dataset.apiMaintenance === 'true';
+    const pending = enabled
+      ? 'Putting all JSON API endpoints into maintenance mode...'
+      : 'Re-opening JSON API endpoints...';
+    void runSearchGateAction(
+      pending,
+      '/admin/stats/api-maintenance',
+      { enabled },
+      enabled ? 'Global API maintenance mode enabled.' : 'Global API maintenance mode disabled.'
     );
   }
 
@@ -2360,6 +2429,10 @@
       unpinSample();
       return;
     }
+    if (event.key === 'Escape' && chartState?.isZoomed) {
+      resetZoom();
+      return;
+    }
     if (
       event.key === 'Enter' &&
       event.target instanceof Element &&
@@ -2407,6 +2480,34 @@
   document.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+
+    const jump = target.closest('.stats-jumps a');
+    if (jump) {
+      const destination = document.getElementById(jump.hash.slice(1));
+      if (destination?.matches('details')) destination.open = true;
+      return;
+    }
+
+    if (target.closest('#stats-refresh-toggle')) {
+      refreshPausedByUser = !refreshPausedByUser;
+      syncCountdownText();
+      return;
+    }
+
+    const groupButton = target.closest('[data-chart-group]');
+    if (groupButton) {
+      chartGroup = groupButton.dataset.chartGroup;
+      syncChartGroup();
+      syncActiveInspection();
+      return;
+    }
+
+    if (target.closest('#chart-values-toggle')) {
+      inspectorExpanded = !inspectorExpanded;
+      syncToolbarButtons();
+      syncActiveInspection();
+      return;
+    }
 
     const smoothBtn = target.closest('#chart-mode-raw, #chart-mode-smooth');
     if (smoothBtn) {
@@ -2571,6 +2672,12 @@
       return;
     }
 
+    const apiMaintBtn = target.closest('#search-gate-card button[data-api-maintenance]');
+    if (apiMaintBtn) {
+      event.preventDefault();
+      handleApiMaintenance(apiMaintBtn);
+      return;
+    }
     const poolMoveBtn = target.closest('#search-gate-card button[data-pool-move-to]');
     if (poolMoveBtn) {
       event.preventDefault();
@@ -2680,7 +2787,7 @@
     }
     remaining -= 1;
     if (remaining <= 0) {
-      void runDashboardRefresh();
+      void runDashboardRefresh(true);
     } else {
       syncCountdownText();
     }
@@ -2693,13 +2800,17 @@
       return;
     }
     if (remaining <= 5) {
-      void runDashboardRefresh();
+      void runDashboardRefresh(true);
     } else {
       syncCountdownText();
     }
   });
 
   initCharts();
+  if (chartState && window.location.hash === '#stats-traffic-table') {
+    document.getElementById('stats-traffic-table')?.setAttribute('open', '');
+  }
+  localizeTimes(document);
 
   if (isDashboardPage()) {
     syncCountdownText();

@@ -1,4 +1,7 @@
-use std::cmp;
+use std::{
+   cmp,
+   time::Duration,
+};
 
 use axum::{
    Extension,
@@ -22,6 +25,10 @@ use maud::{
    html,
 };
 use serde::Deserialize;
+use tokio::time::{
+   Instant,
+   timeout_at,
+};
 
 use super::{
    admin_stats,
@@ -39,17 +46,24 @@ use crate::{
       budget,
       recheck_empty,
    },
-   cache::{
-      Hit,
-      keys as cache_keys,
-      ttl,
-   },
    error::{
       Error,
       Result,
    },
+   store::{
+      FIRST_PAGE_FOR,
+      FirstPage,
+      GoodFor,
+      KeptAnswer,
+      LATER_PAGE_FOR,
+      LIVE_EVENT_FOR,
+      Page,
+      StoredPage,
+      keys as store_keys,
+   },
    types::{
       PaginatedResult,
+      PhotoRail,
       Prefs,
       Profile,
       Timeline,
@@ -68,10 +82,6 @@ use crate::{
       user_list,
    },
 };
-
-/// Below this many accounts with `UserTweets` left, a stale profile is shown
-/// as-is. The background refresh would spend the quota the visitor needs.
-const TIMELINE_REFRESH_FLOOR: usize = 8;
 
 fn profile_description(user: &crate::types::User, host: &str) -> String {
    let who = if user.fullname.trim().is_empty() {
@@ -136,94 +146,181 @@ fn profile_json_ld(user: &crate::types::User, page_url: &str, image: &str) -> ma
    }
 }
 
-async fn load_first_profile(state: &AppState, username: &str, skip_rail: bool) -> Result<Profile> {
-   let cache_key = cache_keys::profile(username);
-   match state.cache.lookup::<Profile>(&cache_key) {
-      Some(Hit::Fresh(profile)) => {
-         tracing::debug!("Cache hit for profile: {username}");
-         return Ok(profile);
-      },
-      Some(Hit::Stale(profile)) => {
-         if state.api.user_timeline_accounts().await >= TIMELINE_REFRESH_FLOOR
-            && let Some(guard) = state.cache.start_refresh(&cache_key)
-         {
-            let state = state.clone();
-            let username = username.to_owned();
-            tokio::spawn(async move {
-               let _guard = guard;
-               refresh_profile(&state, &username).await;
-            });
+/// An already usable profile only waits briefly for optional local metadata.
+/// Both lookups share the same window; a slow one does not discard a fast one.
+const PROFILE_EXTRAS_WAIT: Duration = Duration::from_millis(20);
+
+async fn profile_extras(
+   context: impl Future<Output = ()>,
+   rail: impl Future<Output = Option<PhotoRail>>,
+) -> Option<PhotoRail> {
+   let until = Instant::now() + PROFILE_EXTRAS_WAIT;
+   let (_, ready) = tokio::join!(timeout_at(until, context), timeout_at(until, rail),);
+   ready.ok().flatten()
+}
+
+/// First page of a profile, returning `(profile, quiet)` where `quiet` is true
+/// when served unasked from the page store for an account silent for a week or
+/// more.
+async fn fetch_profile(
+   state: &AppState,
+   username: &str,
+   skip_rail: bool,
+) -> Result<(Profile, bool)> {
+   match helpers::first_page_from_store(state, username).await? {
+      FirstPage::Stored(stored) => {
+         let StoredPage {
+            mut user,
+            mut page,
+            read,
+            quiet,
+            audit,
+         } = *stored;
+         if let Some(chosen) = audit {
+            helpers::audit_first_page(state, chosen, &user, &page);
          }
-         tracing::debug!("Stale profile for {username}");
-         return Ok(profile);
+         // We already have first_pages. Never read it again or wait on an
+         // upstream media request just to fill a missing strip of thumbnails.
+         let missing = !skip_rail && page.rail.is_none() && user.media > 0;
+         let media_id = missing.then(|| user.id.clone());
+         let cached_rail = async {
+            let id = media_id.as_deref()?;
+            let key = store_keys::tab(id, "media", None);
+            let cached = state
+               .store
+               .answer::<Timeline>(
+                  &key,
+                  helpers::numeric_owner(id),
+                  GoodFor::Seconds(FIRST_PAGE_FOR),
+               )
+               .await?;
+            let KeptAnswer::Good(media) = cached else {
+               return None;
+            };
+            let rail = media.photo_rail();
+            (!rail.is_empty()).then_some(rail)
+         };
+         if let Some(rail) = profile_extras(
+            helpers::apply_cached_account_context(state, &mut user),
+            cached_rail,
+         )
+         .await
+         {
+            page.rail = Some(rail);
+            state.store.keep_with_rail(read, &page);
+         }
+         let mut profile = page.into_profile(user, !skip_rail);
+         if missing && profile.photo_rail.is_empty() {
+            // Never persist a partial rail in place of the actual media tab.
+            profile.photo_rail = profile.tweets.profile_rail(&profile.user.id);
+         }
+         return Ok((profile, quiet));
       },
-      None => {},
+      FirstPage::Stale { user, rail, last } => {
+         let known_rail = if skip_rail { Some(Vec::new()) } else { rail };
+         let read = Box::pin(state.api.get_first_page((*user).clone(), known_rail)).await;
+         return match read {
+            Ok(mut open) => {
+               helpers::apply_cached_account_context(state, &mut open.profile.user).await;
+               Ok((helpers::publish_profile(state, open), false))
+            },
+            // X has a newer page and did not send it. The stored one is a
+            // post or two behind, and is a page.
+            Err(err) => {
+               let Some(page) = state.store.instead(last, &err) else {
+                  return Err(err);
+               };
+               let mut header = *user;
+               helpers::apply_cached_account_context(state, &mut header).await;
+               Ok((page.into_profile(header, !skip_rail), false))
+            },
+         };
+      },
+      FirstPage::Unknown => {},
    }
 
-   match fetch_profile(state, username, skip_rail).await {
-      Ok(profile) => Ok(profile),
-      Err(err) if err.is_upstream_limit() => state.cache.recall(&cache_key).ok_or(err),
-      Err(err) => Err(err),
+   let neg_key = store_keys::neg_user(username);
+   if let Some(err) = state.store.negative_get(&neg_key) {
+      return Err(err);
    }
-}
-
-async fn refresh_profile(state: &AppState, username: &str) {
-   let hint = helpers::user_hint(state, username);
-   let rail = helpers::cached_photo_rail(state, username);
-   if let Ok(open) = state
-      .api
-      .get_profile_hinted(username, None, hint.as_ref(), rail)
+   let flight_key = store_keys::flight_profile(username, skip_rail);
+   let page = match state
+      .store
+      .coalesce(&flight_key, || {
+         async {
+            let hint = helpers::user_hint_resolved(username).await;
+            let rail = skip_rail.then(Vec::new);
+            let open = Box::pin(
+               state
+                  .api
+                  .get_profile_hinted(username, None, hint.as_ref(), rail),
+            )
+            .await?;
+            let profile = helpers::publish_profile(state, open);
+            Ok(Page {
+               user:   profile.user,
+               groups: profile.tweets.content,
+               bottom: profile.tweets.bottom,
+               rail:   (!profile.photo_rail.is_empty()).then_some(profile.photo_rail),
+            })
+         }
+      })
       .await
    {
-      helpers::publish_profile(state, open);
-   }
-}
-
-async fn fetch_profile(state: &AppState, username: &str, skip_rail: bool) -> Result<Profile> {
-   let hint = helpers::user_hint_resolved(state, username).await;
-   let rail = if skip_rail {
-      Some(Vec::new())
-   } else {
-      helpers::cached_photo_rail(state, username)
+      Ok(page) => {
+         state.store.negative_clear(&neg_key);
+         page
+      },
+      Err(err) => {
+         state.store.negative_put(&neg_key, &err);
+         return Err(err);
+      },
    };
-   let mut open = state
-      .api
-      .get_profile_hinted(username, None, hint.as_ref(), rail)
-      .await?;
-   // About Account is a separate X call and is the one that sits on a dead
-   // connection. The timeline does not need it; a cached copy is applied and
-   // a miss is filled in the background.
-   helpers::apply_cached_account_context(state, &mut open.profile.user);
-   Ok(helpers::publish_profile(state, open))
+   let mut user = page.user.clone();
+   helpers::apply_cached_account_context(state, &mut user).await;
+   Ok((page.into_profile(user, !skip_rail), false))
 }
 
-/// A cursor page is reused for a few minutes, and the last copy is served
-/// when `UserTweets` is exhausted.
-async fn load_profile_cursor(state: &AppState, username: &str, cursor: &str) -> Result<Profile> {
-   let cache_key = cache_keys::profile_cursor(username, cursor);
-   if let Some(Hit::Fresh(profile) | Hit::Stale(profile)) = state.cache.lookup(&cache_key) {
-      return Ok(profile);
-   }
-
-   let hint = helpers::user_hint_resolved(state, username).await;
-   match state
-      .api
-      .get_profile_hinted(username, Some(cursor), hint.as_ref(), None)
+/// Fetch a paginated cursor page of a profile timeline through Postgres
+/// `answers` (good for up to `answerHours`, since cursor positions do not
+/// move).
+async fn fetch_profile_cursor_timeline(
+   state: &AppState,
+   user_id: &str,
+   cursor: &str,
+) -> Result<Timeline> {
+   let key = store_keys::profile_cursor(user_id, cursor);
+   let owner = helpers::numeric_owner(user_id);
+   state
+      .store
+      .fetch_answer(&key, owner, GoodFor::Seconds(LATER_PAGE_FOR), || {
+         state.api.get_user_tweets(user_id, Some(cursor))
+      })
       .await
-   {
-      Ok(open) => {
-         let profile = open.into_profile();
-         state.cache.set_swr(
-            &cache_key,
-            &profile,
-            ttl::PROFILE_CURSOR,
-            ttl::PROFILE_CURSOR_STALE,
-         );
-         Ok(profile)
-      },
-      Err(err) if err.is_upstream_limit() => state.cache.recall(&cache_key).ok_or(err),
-      Err(err) => Err(err),
+}
+
+/// A cursor page of a profile: header from `first_pages` when fresh/quiet or X,
+/// and posts from Postgres `answers` (good for up to a day).
+async fn load_profile_cursor(state: &AppState, username: &str, cursor: &str) -> Result<Profile> {
+   let (mut user, tweets_res) = helpers::with_user(state, username, |user_id| {
+      async move { fetch_profile_cursor_timeline(state, &user_id, cursor).await }
+   })
+   .await?;
+   if user.protected || user.suspended {
+      return Ok(Profile {
+         user,
+         ..Profile::default()
+      });
    }
+   let tweets = tweets_res?;
+   helpers::apply_cached_account_context(state, &mut user).await;
+   Ok(Profile {
+      user,
+      photo_rail: Vec::new(),
+      pinned: None,
+      tweets,
+      media: None,
+   })
 }
 
 /// Reserved path names that cannot be usernames.
@@ -294,7 +391,7 @@ pub struct TimelineQuery {
    pub view:   Option<String>,
    /// For AJAX infinite scroll requests - returns only tweet HTML.
    pub scroll: Option<String>,
-   /// Posts menu: `all`, `posts`, or `highlights`.
+   /// Posts menu: `all`, `posts`, or `highlights`. On Media: `live`.
    pub filter: Option<String>,
    /// Posts menu sort: `recent` or `popular`.
    pub sort:   Option<String>,
@@ -319,6 +416,7 @@ pub fn router() -> Router<AppState> {
    Router::new()
       .route("/{username}", get(user_timeline))
       .route("/{username}/", get(user_timeline))
+      .route("/{username}/highlights", get(user_highlights))
       .route("/{username}/with_replies", get(user_replies))
       .route("/{username}/reposts", get(user_reposts))
       .route("/{username}/articles", get(user_articles))
@@ -331,25 +429,49 @@ pub fn router() -> Router<AppState> {
       )
 }
 
-#[expect(
-   clippy::too_many_arguments,
-   reason = "filtered posts coordinates route identity, cursor, sort, scroll mode, and photo rail"
-)]
+/// X links to this path. Older `?filter=highlights` links use the same feed,
+/// including its sort, cursors and cache entries.
+async fn user_highlights(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   wants_markdown: Option<Extension<WantsMarkdown>>,
+   Path(username): Path<String>,
+   Query(query): Query<TimelineQuery>,
+) -> Result<Response> {
+   if username.contains(',') || !is_valid_username(&username) || is_reserved_path(&username) {
+      return Err(Error::InvalidUrl("Invalid username format".into()));
+   }
+   let prefs = Prefs::from_cookies(&jar, &state.config);
+   filtered_posts(
+      &state,
+      &prefs,
+      &username,
+      &query,
+      "highlights",
+      posts_sort(query.sort.as_deref()),
+      wants_markdown.is_none(),
+   )
+   .await
+}
+
 async fn filtered_posts(
    state: &AppState,
    prefs: &Prefs,
    username: &str,
-   cursor: Option<&str>,
+   query: &TimelineQuery,
    filter: &'static str,
    sort: &'static str,
-   is_scroll: bool,
    include_photo_rail: bool,
 ) -> Result<Response> {
-   if is_scroll {
+   let cursor = query.cursor.as_deref().filter(|value| !value.is_empty());
+   if query.scroll.as_deref() == Some("true") {
       let user_id = helpers::user_id(state, username).await?;
       return match filtered_timeline(state, username, &user_id, cursor, filter, sort).await {
          Ok(data) => {
             let (mut tweets, next_cursor) = extract_timeline(data);
+            if cursor.is_some() && tweets.is_empty() && next_cursor.is_none() {
+               return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+            }
             helpers::enrich_tweet_groups(state, &mut tweets).await;
             for group in &tweets {
                helpers::remember_tweets(state, group);
@@ -398,33 +520,26 @@ async fn filtered_posts(
             helpers::remember_tweets(state, group);
          }
          let base_url = timeline::posts_href(&user.username, filter, sort);
-         if is_scroll {
-            let content = timeline::render_timeline_with_prefs(
-               &tweets,
-               &state.config,
-               next_cursor.as_deref(),
-               Some(&base_url),
-               prefs,
-               None,
-            );
-            return Ok(Html(content.into_string()).into_response());
-         }
-         let show_articles = helpers::user_has_articles(state, &user.id).await;
+         let show_articles = helpers::user_has_articles(&user.id);
          let newer = cursor.is_some().then_some(base_url.as_str());
-         let timeline_content = html! {
-             (timeline::render_timeline_with_prefs(
-                &tweets,
-                &state.config,
-                next_cursor.as_deref(),
-                Some(&base_url),
-                prefs,
-                newer,
-             ))
+         let empty = match (cursor, filter) {
+            (Some(_), _) => "No more items",
+            (_, "highlights") => "No highlights found",
+            _ => "No items found",
          };
+         let timeline_content = timeline::render_timeline_with_view(
+            &tweets,
+            &state.config,
+            next_cursor.as_deref(),
+            Some(&base_url),
+            prefs,
+            newer,
+            "",
+            empty,
+         );
          let menu = timeline::PostsMenu {
             filter,
             sort,
-            show_highlights: user.has_highlights || filter == "highlights",
             show_articles,
          };
          let content = profile::render_profile_page(
@@ -444,34 +559,49 @@ async fn filtered_posts(
          };
          let markup = layout::PageLayout::new(&state.config, &title, content)
             .prefs(prefs)
+            .canonical(&format!("https://x.com{base_url}"))
             .referer(&base_url)
             .render();
-         Ok(Html(markup.into_string()).into_response())
+         let mut response = Html(markup.into_string()).into_response();
+         if cursor.is_some() {
+            helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+         }
+         Ok(response)
       },
       Err(err) => Ok(helpers::api_error(&state.config, &err)),
    }
 }
 
-/// One page of the posts menu, from cache when it has one.
+/// One page of the posts menu, from Postgres `answers` when available.
 async fn filtered_timeline(
    state: &AppState,
-   username: &str,
+   _username: &str,
    user_id: &str,
    cursor: Option<&str>,
    filter: &'static str,
    sort: &'static str,
 ) -> Result<Timeline> {
-   let cache_key = cache_keys::filtered_posts(username, filter, sort, cursor);
-   if let Some(Hit::Fresh(hit) | Hit::Stale(hit)) = state.cache.lookup::<Timeline>(&cache_key) {
-      return Ok(hit);
-   }
-   fetch_filtered(state, username, user_id, cursor, filter, sort).await
+   let key = store_keys::filtered(user_id, filter, sort, cursor);
+   let owner = helpers::numeric_owner(user_id);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   state
+      .store
+      .fetch_answer(&key, owner, good, || {
+         state
+            .api
+            .get_filtered_posts(user_id, cursor, filter, sort == "popular")
+      })
+      .await
 }
 
 /// One page of the posts menu from X, stored for the next view.
 async fn fetch_filtered(
    state: &AppState,
-   username: &str,
+   _username: &str,
    user_id: &str,
    cursor: Option<&str>,
    filter: &'static str,
@@ -482,28 +612,29 @@ async fn fetch_filtered(
       .get_filtered_posts(user_id, cursor, filter, sort == "popular")
       .await;
    if let Ok(ref data) = result {
-      state.cache.set_swr(
-         &cache_keys::filtered_posts(username, filter, sort, cursor),
-         data,
-         ttl::DEFAULT,
-         ttl::DEFAULT_STALE,
-      );
+      let key = store_keys::filtered(user_id, filter, sort, cursor);
+      state
+         .store
+         .keep_answer(&key, helpers::numeric_owner(user_id), data);
    }
    result
 }
 
 /// Whether the profile's counts say this first page holds posts, so an
-/// empty one is X's miss rather than the answer. Highlights, reposts and
-/// articles have no count to go on, and an empty one is common.
+/// empty one is X's miss rather than the answer. The ordinary post count
+/// says nothing about Highlights, nor the media count about Livestreams.
 fn counts_promise_posts(user: &User, tab: TimelineKind, filter: &str) -> bool {
    if user.protected || user.suspended {
       return false;
    }
    match tab {
-      TimelineKind::Tweets => filter != "highlights" && user.tweets > 0,
-      TimelineKind::Replies => user.tweets > 0,
+      TimelineKind::Tweets if filter == "highlights" => user.has_highlights,
+      TimelineKind::Tweets | TimelineKind::Replies => user.tweets > 0,
       TimelineKind::Media => user.media > 0,
-      TimelineKind::Reposts | TimelineKind::Articles | TimelineKind::Search => false,
+      TimelineKind::Reposts
+      | TimelineKind::Articles
+      | TimelineKind::Livestreams
+      | TimelineKind::Search => false,
    }
 }
 
@@ -548,10 +679,9 @@ async fn user_timeline(
          &state,
          &prefs,
          &username,
-         query.cursor.as_deref(),
+         &query,
          filter,
          sort,
-         is_scroll,
          wants_markdown.is_none(),
       )
       .await;
@@ -559,7 +689,7 @@ async fn user_timeline(
 
    if is_scroll && let Some(cursor) = query.cursor.as_deref() {
       let user_id = helpers::user_id(&state, &username).await?;
-      return match state.api.get_user_tweets(&user_id, Some(cursor)).await {
+      return match fetch_profile_cursor_timeline(&state, &user_id, cursor).await {
          Ok(data) => {
             let (mut tweets, next_cursor) = extract_timeline(data);
             helpers::enrich_tweet_groups(&state, &mut tweets).await;
@@ -575,7 +705,9 @@ async fn user_timeline(
                &prefs,
                None,
             );
-            Ok(Html(content.into_string()).into_response())
+            let mut response = Html(content.into_string()).into_response();
+            helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+            Ok(response)
          },
          Err(err) => Ok(helpers::api_error_titled(&state.config, &err, "Error")),
       };
@@ -583,14 +715,15 @@ async fn user_timeline(
 
    let skip_rail = is_scroll || wants_markdown.is_some();
    let profile_result = if let Some(cursor) = query.cursor.as_deref() {
-      load_profile_cursor(&state, &username, cursor).await
+      load_profile_cursor(&state, &username, cursor)
+         .await
+         .map(|profile| (profile, false))
    } else {
-      load_first_profile(&state, &username, skip_rail).await
+      fetch_profile(&state, &username, skip_rail).await
    };
 
    match profile_result {
-      Ok(mut profile_data) => {
-         helpers::apply_cached_account_context(&state, &mut profile_data.user);
+      Ok((profile_data, quiet)) => {
          // For AJAX scroll requests, return only the tweets HTML
          if is_scroll {
             let (mut tweets, cursor) = extract_timeline(profile_data.tweets);
@@ -645,15 +778,11 @@ async fn user_timeline(
          for group in &profile_data.tweets.content {
             helpers::remember_tweets(&state, group);
          }
-         if let Some(first) = profile_data.tweets.content.first() {
-            helpers::prefetch_profiles(&state, first);
-         }
 
-         let show_articles = helpers::user_has_articles(&state, &profile_data.user.id).await;
+         let show_articles = helpers::user_has_articles(&profile_data.user.id);
          let menu = timeline::PostsMenu {
             filter: "all",
             sort: "recent",
-            show_highlights: profile_data.user.has_highlights,
             show_articles,
          };
          let content = profile::render_profile_with_prefs(
@@ -675,7 +804,13 @@ async fn user_timeline(
             .head_extra(&head)
             .render();
 
-         Ok(Html(markup.into_string()).into_response())
+         let mut response = Html(markup.into_string()).into_response();
+         if query.cursor.is_some() {
+            helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+         } else if quiet {
+            helpers::set_edge_ttl(&mut response, helpers::QUIET_PROFILE_EDGE_TTL);
+         }
+         Ok(response)
       },
       Err(err) => Ok(helpers::api_error_titled(&state.config, &err, "Error")),
    }
@@ -696,17 +831,35 @@ async fn user_tab_handler(
    view: &str,
    is_scroll: bool,
 ) -> Result<Response> {
-   let (cache_kind, tab_str, title_prefix) = match tab {
-      TimelineKind::Replies => ("replies", "with_replies", "Tweets & replies from"),
-      TimelineKind::Reposts => ("reposts", "reposts", "Reposts from"),
-      TimelineKind::Articles => ("articles", "articles", "Articles from"),
-      TimelineKind::Media => ("media", "media", "Media from"),
+   let (cache_kind, tab_url, title_prefix) = match tab {
+      TimelineKind::Replies => {
+         (
+            "replies",
+            format!("/{username}/with_replies"),
+            "Tweets & replies from",
+         )
+      },
+      TimelineKind::Reposts => ("reposts", format!("/{username}/reposts"), "Reposts from"),
+      TimelineKind::Articles => ("articles", format!("/{username}/articles"), "Articles from"),
+      TimelineKind::Media => ("media", format!("/{username}/media"), "Media from"),
+      TimelineKind::Livestreams => {
+         (
+            "live",
+            timeline::livestreams_href(username),
+            "Livestreams from",
+         )
+      },
       _ => unreachable!(),
    };
-   let base_url = if tab == TimelineKind::Media && view != "timeline" && !view.is_empty() {
-      format!("/{username}/{tab_str}?view={view}")
+   let base_url = if tab.is_media() {
+      timeline::media_view_href(&tab_url, view)
    } else {
-      format!("/{username}/{tab_str}")
+      tab_url.clone()
+   };
+   let empty = match (tab, cursor) {
+      (TimelineKind::Livestreams, None) => "No livestreams found",
+      (TimelineKind::Livestreams, Some(_)) => "No more livestreams",
+      _ => "No items found",
    };
 
    if is_scroll {
@@ -714,6 +867,13 @@ async fn user_tab_handler(
       return match tab_timeline(state, username, &user_id, cursor, tab, cache_kind).await {
          Ok(data) => {
             let (mut tweets, next_cursor) = extract_timeline(data);
+            if tab == TimelineKind::Livestreams
+               && cursor.is_some()
+               && tweets.is_empty()
+               && next_cursor.is_none()
+            {
+               return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+            }
             helpers::enrich_tweet_groups(state, &mut tweets).await;
             for group in &tweets {
                helpers::remember_tweets(state, group);
@@ -725,10 +885,17 @@ async fn user_tab_handler(
                Some(&base_url),
                prefs,
                None,
-               if tab == TimelineKind::Media { view } else { "" },
-               "No items found",
+               view,
+               empty,
             );
-            Ok(Html(content.into_string()).into_response())
+            let mut response = Html(content.into_string()).into_response();
+            helpers::set_tab_cache(
+               &mut response,
+               cache_kind,
+               tweets.iter().all(Vec::is_empty),
+               None,
+            );
+            Ok(response)
          },
          Err(err) => Ok(helpers::api_error(&state.config, &err)),
       };
@@ -763,15 +930,11 @@ async fn user_tab_handler(
          for group in &tweets {
             helpers::remember_tweets(state, group);
          }
-         if let Some(first) = tweets.first() {
-            helpers::prefetch_profiles(state, first);
-         }
          let newer = has_request_cursor.then_some(base_url.as_str());
-         let media_base = format!("/{username}/{tab_str}");
 
          let timeline_content = html! {
-             @if tab == TimelineKind::Media {
-                 (timeline::render_media_view_tabs(&media_base, view))
+             @if tab.is_media() {
+                 (timeline::render_profile_media_tabs(username, tab, view))
              }
              (timeline::render_timeline_with_view(
                  &tweets,
@@ -780,26 +943,20 @@ async fn user_tab_handler(
                  Some(&base_url),
                  prefs,
                  newer,
-                 if tab == TimelineKind::Media { view } else { "" },
-                 "No items found",
+                 view,
+                 empty,
              ))
          };
          let show_articles = if tab == TimelineKind::Articles {
             let has = tweets.iter().flatten().next().is_some();
-            state.cache.set_swr(
-               &cache_keys::articles_flag(&user.id),
-               &has,
-               ttl::ARTICLES_FLAG,
-               ttl::ARTICLES_FLAG_STALE,
-            );
+            helpers::note_has_articles(&user.id, has);
             has
          } else {
-            helpers::user_has_articles(state, &user.id).await
+            helpers::user_has_articles(&user.id)
          };
          let menu = timeline::PostsMenu {
             filter: "all",
             sort: "recent",
-            show_highlights: user.has_highlights,
             show_articles,
          };
          let content = profile::render_profile_page(
@@ -814,22 +971,33 @@ async fn user_tab_handler(
          );
 
          let title = format!("{title_prefix} @{}", user.username);
-         let canonical = format!("https://x.com/{username}/{tab_str}");
-         let rss_url = format!("/{username}/{tab_str}/rss");
-         let referer = format!("/{username}/{tab_str}");
+         let canonical = format!("https://x.com{tab_url}");
+         let rss_url = if tab == TimelineKind::Livestreams {
+            String::new()
+         } else {
+            format!("{tab_url}/rss")
+         };
          let markup = layout::PageLayout::new(&state.config, &title, content)
             .prefs(prefs)
             .rss(&rss_url)
             .canonical(&canonical)
-            .referer(&referer)
+            .referer(&tab_url)
             .render();
-         Ok(Html(markup.into_string()).into_response())
+         let mut response = Html(markup.into_string()).into_response();
+         helpers::set_tab_cache(
+            &mut response,
+            cache_kind,
+            tweets.iter().all(Vec::is_empty),
+            has_request_cursor.then_some(helpers::CURSOR_EDGE_TTL),
+         );
+         Ok(response)
       },
       Err(err) => Ok(helpers::api_error(&state.config, &err)),
    }
 }
 
-/// A profile tab's timeline, with the cache for its first page.
+/// A profile tab's timeline, backed by Postgres `answers`. The first page of
+/// Livestreams has the same short lifetime as the broadcast player.
 async fn tab_timeline(
    state: &AppState,
    username: &str,
@@ -838,41 +1006,38 @@ async fn tab_timeline(
    tab: TimelineKind,
    cache_kind: &str,
 ) -> Result<Timeline> {
-   if cursor.is_some() {
-      return fetch_tab(state, user_id, cursor, tab).await;
+   if tab == TimelineKind::Reposts {
+      return helpers::cached_reposts(state, username, user_id, cursor).await;
    }
-   let cache_key = cache_keys::timeline(username, cache_kind);
-   if let Some(cached) = helpers::swr_take::<Timeline, _, _>(state, &cache_key, {
-      let user_id = user_id.to_owned();
-      let username = username.to_owned();
-      let cache_kind = cache_kind.to_owned();
-      move |state| {
-         async move {
-            let _ = refresh_tab(&state, &username, &user_id, tab, &cache_kind).await;
-         }
-      }
-   }) {
-      return Ok(cached);
-   }
-   refresh_tab(state, username, user_id, tab, cache_kind).await
+   let key = store_keys::tab(user_id, cache_kind, cursor);
+   let owner = helpers::numeric_owner(user_id);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else if tab == TimelineKind::Livestreams {
+      LIVE_EVENT_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   state
+      .store
+      .fetch_answer(&key, owner, good, || fetch_tab(state, user_id, cursor, tab))
+      .await
 }
 
 /// A tab's first page from X, stored for the next view.
 async fn refresh_tab(
    state: &AppState,
-   username: &str,
+   _username: &str,
    user_id: &str,
    tab: TimelineKind,
    cache_kind: &str,
 ) -> Result<Timeline> {
    let result = fetch_tab(state, user_id, None, tab).await;
    if let Ok(ref data) = result {
-      state.cache.set_swr(
-         &cache_keys::timeline(username, cache_kind),
-         data,
-         ttl::DEFAULT,
-         ttl::DEFAULT_STALE,
-      );
+      let key = store_keys::tab(user_id, cache_kind, None);
+      state
+         .store
+         .keep_answer(&key, helpers::numeric_owner(user_id), data);
    }
    result
 }
@@ -885,9 +1050,9 @@ async fn fetch_tab(
 ) -> Result<Timeline> {
    match tab {
       TimelineKind::Replies => state.api.get_user_tweets_and_replies(user_id, cursor).await,
-      TimelineKind::Reposts => state.api.get_user_reposts(user_id, cursor).await,
       TimelineKind::Articles => state.api.get_user_articles(user_id, cursor).await,
       TimelineKind::Media => state.api.get_user_media(user_id, cursor).await,
+      TimelineKind::Livestreams => state.api.get_user_livestreams(user_id, cursor).await,
       _ => Err(Error::InvalidUrl("Invalid tab parameter".into())),
    }
 }
@@ -964,15 +1129,22 @@ async fn user_media(
    Path(username): Path<String>,
    Query(query): Query<TimelineQuery>,
 ) -> Result<Response> {
+   if username.contains(',') || !is_valid_username(&username) || is_reserved_path(&username) {
+      return Err(Error::InvalidUrl("Invalid username format".into()));
+   }
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let view = prefs.resolved_media_view(query.view.as_deref());
    let is_scroll = query.scroll.as_deref() == Some("true");
+   let tab = match query.filter.as_deref() {
+      Some("live") => TimelineKind::Livestreams,
+      _ => TimelineKind::Media,
+   };
    user_tab_handler(
       &state,
       &prefs,
       &username,
-      query.cursor.as_deref(),
-      TimelineKind::Media,
+      query.cursor.as_deref().filter(|value| !value.is_empty()),
+      tab,
       false,
       view,
       is_scroll,
@@ -1032,7 +1204,7 @@ async fn follow_list(
       Ok(user) => user,
       Err(err) => return Ok(helpers::api_error(&state.config, &err)),
    };
-   helpers::apply_cached_account_context(state, &mut user);
+   helpers::apply_cached_account_context(state, &mut user).await;
    let list = if user.suspended {
       html! {
           div class="timeline-header" {
@@ -1062,23 +1234,55 @@ async fn follow_list(
       .canonical(&canonical)
       .referer(&base_url)
       .render();
-   Ok(Html(markup.into_string()).into_response())
+   let mut response = Html(markup.into_string()).into_response();
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
-/// One page of the list, charged to the caller's list-page budget.
+/// One page of the list, served from Postgres `answers` when fresh (without
+/// charging list-page budget) or fetched from X.
 async fn follow_page(
    state: &AppState,
    user_id: &str,
    cursor: Option<&str>,
    kind: FollowList,
 ) -> Result<PaginatedResult<User>> {
-   helpers::list_page(state, async {
+   let label = match kind {
+      FollowList::Followers => "followers",
+      FollowList::Following => "following",
+   };
+   let key = store_keys::follow(label, user_id, 20, cursor);
+   let owner = helpers::numeric_owner(user_id);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let old = match state
+      .store
+      .answer::<PaginatedResult<User>>(&key, owner, good)
+      .await
+   {
+      Some(KeptAnswer::Good(page)) => return Ok(page),
+      Some(KeptAnswer::Old(page)) => Some(page),
+      None => None,
+   };
+   let fetched = helpers::list_page(state, async {
       match kind {
          FollowList::Followers => state.api.get_followers(user_id, cursor).await,
          FollowList::Following => state.api.get_following(user_id, cursor).await,
       }
    })
-   .await
+   .await;
+   match fetched {
+      Ok(page) => {
+         state.store.keep_answer(&key, owner, &page);
+         Ok(page)
+      },
+      Err(err) => state.store.answer_instead(old, &err).ok_or(err),
+   }
 }
 
 fn follow_markup(
@@ -1168,9 +1372,7 @@ async fn user_search(
    let base_url = search::path_with(&search_action, &page_fields);
 
    if query.scroll.as_deref() == Some("true") {
-      return match state
-         .api
-         .search(&api_query, query.cursor.as_deref(), "Latest")
+      return match helpers::get_cached_search(&state, &api_query, query.cursor.as_deref(), "Latest")
          .await
       {
          Ok(results) => {
@@ -1206,36 +1408,33 @@ async fn user_search(
    // The photo rail runs beside the search so a slow `UserMedia` call never
    // holds up the search results.
    let (state_ref, name) = (&state, username.as_str());
-   let ((user_res, search_result), photo_rail) =
-      if query.cursor.is_some() || wants_markdown.is_some() {
-         (
+   let ((user_res, search_result), photo_rail) = if query.cursor.is_some()
+      || wants_markdown.is_some()
+   {
+      (
+         tokio::join!(
+            helpers::get_cached_user(state_ref, name),
+            helpers::get_cached_search(state_ref, &api_query, query.cursor.as_deref(), "Latest"),
+         ),
+         Vec::new(),
+      )
+   } else {
+      helpers::beside_rail(
+         async {
             tokio::join!(
                helpers::get_cached_user(state_ref, name),
-               state
-                  .api
-                  .search(&api_query, query.cursor.as_deref(), "Latest"),
-            ),
-            Vec::new(),
-         )
-      } else {
-         helpers::beside_rail(
-            async {
-               tokio::join!(
-                  helpers::get_cached_user(state_ref, name),
-                  state
-                     .api
-                     .search(&api_query, query.cursor.as_deref(), "Latest"),
-               )
-            },
-            async {
-               match helpers::user_id(state_ref, name).await {
-                  Ok(user_id) => helpers::photo_rail(state_ref, name, &user_id).await,
-                  Err(_) => Vec::new(),
-               }
-            },
-         )
-         .await
-      };
+               helpers::get_cached_search(state_ref, &api_query, query.cursor.as_deref(), "Latest"),
+            )
+         },
+         async {
+            match helpers::user_id(state_ref, name).await {
+               Ok(user_id) => helpers::photo_rail(state_ref, name, &user_id).await,
+               Err(_) => Vec::new(),
+            }
+         },
+      )
+      .await
+   };
    let user = user_res?;
 
    match search_result {
@@ -1253,11 +1452,10 @@ async fn user_search(
              }
              (timeline::render_timeline_with_prefs(&tweets, &state.config, cursor.as_deref(), Some(&base_url), &prefs, newer))
          };
-         let show_articles = helpers::user_has_articles(&state, &user.id).await;
+         let show_articles = helpers::user_has_articles(&user.id);
          let menu = timeline::PostsMenu {
             filter: "all",
             sort: "recent",
-            show_highlights: user.has_highlights,
             show_articles,
          };
          let content = profile::render_profile_page(
@@ -1400,6 +1598,76 @@ async fn multi_user_timeline(
 }
 
 #[cfg(test)]
+mod profile_tests {
+   use std::future::{
+      pending,
+      ready,
+   };
+
+   use super::*;
+   use crate::types::{
+      GalleryPhoto,
+      Photo,
+      Tweet,
+   };
+
+   #[tokio::test(start_paused = true)]
+   async fn a_cached_profile_gives_optional_data_one_shared_window() {
+      let start = Instant::now();
+      assert!(profile_extras(pending(), pending()).await.is_none());
+      assert_eq!(start.elapsed(), PROFILE_EXTRAS_WAIT);
+
+      let rail = vec![GalleryPhoto::default()];
+      assert_eq!(
+         profile_extras(pending(), ready(Some(rail)))
+            .await
+            .unwrap()
+            .len(),
+         1
+      );
+      assert!(profile_extras(ready(()), pending()).await.is_none());
+   }
+
+   #[test]
+   fn a_partial_rail_shows_only_the_owners_visible_media() {
+      let post = |id, author: &str| {
+         Tweet {
+            id,
+            available: true,
+            user: User {
+               id: author.into(),
+               ..User::default()
+            },
+            photos: vec![Photo {
+               url: format!("photo-{id}"),
+               ..Photo::default()
+            }],
+            ..Tweet::default()
+         }
+      };
+      let timeline = Timeline {
+         content: vec![vec![
+            post(1, "other"),
+            Tweet {
+               available: false,
+               ..post(2, "owner")
+            },
+            Tweet {
+               retweet: Some(Box::new(post(1, "other"))),
+               ..post(3, "owner")
+            },
+            post(4, "owner"),
+         ]],
+         ..Timeline::default()
+      };
+      let rail = timeline.profile_rail("owner");
+      assert_eq!(rail.len(), 1);
+      assert_eq!(rail[0].url, "photo-4");
+      assert!(timeline.profile_rail("").is_empty());
+   }
+}
+
+#[cfg(test)]
 mod counts_tests {
    use super::{
       TimelineKind,
@@ -1448,6 +1716,22 @@ mod counts_tests {
       ));
       assert!(!counts_promise_posts(&busy, TimelineKind::Reposts, ""));
       assert!(!counts_promise_posts(&busy, TimelineKind::Articles, ""));
+      assert!(!counts_promise_posts(&busy, TimelineKind::Livestreams, ""));
+   }
+
+   #[test]
+   fn a_profile_can_have_only_highlights() {
+      let apple = User {
+         has_highlights: true,
+         ..user(0, 0)
+      };
+      assert!(counts_promise_posts(
+         &apple,
+         TimelineKind::Tweets,
+         "highlights"
+      ));
+      assert!(!counts_promise_posts(&apple, TimelineKind::Tweets, "all"));
+      assert!(!counts_promise_posts(&apple, TimelineKind::Livestreams, ""));
    }
 
    #[test]

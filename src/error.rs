@@ -122,6 +122,10 @@ pub enum Error {
    #[error("Twitter API error: {0}")]
    TwitterApi(String),
 
+   /// An HTTP 403 with no more specific verdict. Never carry the upstream body.
+   #[error("Upstream denied access")]
+   UpstreamForbidden,
+
    #[error("Rate limited")]
    RateLimited,
 
@@ -220,6 +224,26 @@ impl Error {
       }
    }
 
+   /// Keep shared caches and retry advice consistent for full pages, frames
+   /// and fragments. A denial is not an invitation to try again later.
+   pub(crate) fn set_response_headers(&self, response: &mut Response) {
+      let status = response.status();
+      if matches!(self, Self::UpstreamForbidden)
+         || status == StatusCode::TOO_MANY_REQUESTS
+         || status.is_server_error()
+      {
+         response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+         );
+      }
+      if let Some(seconds) = self.retry_after() {
+         response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+      }
+   }
+
    /// Status, heading and reader-facing text for this failure.
    #[must_use]
    pub fn presentation(&self) -> (StatusCode, &'static str, &str) {
@@ -251,6 +275,13 @@ impl Error {
                StatusCode::FORBIDDEN,
                "Protected account",
                "This account's posts are only visible to followers it has approved.",
+            )
+         },
+         Self::UpstreamForbidden => {
+            (
+               StatusCode::FORBIDDEN,
+               "Access denied",
+               "X denied access to this resource.",
             )
          },
          Self::InvalidUrl(ref message) => (StatusCode::BAD_REQUEST, "Bad request", message),
@@ -363,20 +394,7 @@ impl IntoResponse for Error {
       );
 
       let mut response = (status, Html(html)).into_response();
-      // A refusal or a failure is about this caller and this moment. Cloudflare
-      // once kept the 429 page for a minute and served it to readers who had
-      // not hit the limit, so neither is left for a shared cache to store.
-      if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-         response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-         );
-      }
-      if let Some(seconds) = self.retry_after() {
-         response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-      }
+      self.set_response_headers(&mut response);
       response
    }
 }
@@ -440,6 +458,32 @@ mod tests {
             "private, no-store"
          );
       }
+   }
+
+   #[tokio::test]
+   async fn upstream_denial_is_a_non_cacheable_403_without_retry_advice() {
+      let err = Error::UpstreamForbidden;
+      let message = "X denied access to this resource.";
+      assert_eq!(
+         err.presentation(),
+         (StatusCode::FORBIDDEN, "Access denied", message)
+      );
+      assert!(!err.is_upstream_limit());
+      assert_eq!(err.retry_after(), None);
+
+      let response = err.into_response();
+      assert_eq!(response.status(), StatusCode::FORBIDDEN);
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+      assert!(!response.headers().contains_key(header::RETRY_AFTER));
+      let body = axum::body::to_bytes(response.into_body(), 4096)
+         .await
+         .unwrap();
+      let html = std::str::from_utf8(&body).unwrap();
+      assert!(html.contains(message));
+      assert!(!html.contains("UpstreamForbidden"));
    }
 
    #[test]

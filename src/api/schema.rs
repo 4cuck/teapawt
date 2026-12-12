@@ -144,7 +144,7 @@ pub struct Instruction {
       clippy::struct_field_names,
       reason = "serde rename maps to API field name"
    )]
-   #[serde(rename = "type")]
+   #[serde(rename = "type", alias = "__typename")]
    pub instruction_type:    Option<InstructionType>,
    pub entries:             Option<Vec<Entry>>,
    #[serde(rename = "moduleItems")]
@@ -162,7 +162,7 @@ pub struct Entry {
 
 #[derive(Deserialize, Default)]
 pub struct EntryContent {
-   #[serde(rename = "itemContent")]
+   #[serde(rename = "itemContent", alias = "content")]
    pub item_content: Option<ItemContent>,
    pub items:        Option<Vec<Item>>,
    pub value:        Option<String>,
@@ -184,7 +184,9 @@ pub struct ItemInner {
 
 #[derive(Deserialize, Default)]
 pub struct ItemContent {
+   #[serde(alias = "tweetResult")]
    pub tweet_results:      Option<NestedResult<TweetData>>,
+   #[serde(alias = "userResult")]
    pub user_results:       Option<NestedResult<UserData>>,
    /// Present on a search Lists hit (`TimelineTwitterList`).
    #[serde(default)]
@@ -612,13 +614,21 @@ pub struct UserData {
    pub action_counts:       Option<ActionCounts>,
    pub pinned_items:        Option<PinnedItems>,
    pub highlights_info:     Option<HighlightsInfo>,
+   pub website:             Option<UserWebsite>,
 }
 
-/// Whether this account has a Highlights filter on its posts.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct UserWebsite {
+   pub url: Option<String>,
+}
+
+/// The number of posts already highlighted, independent of whether the
+/// account can add more.
 #[derive(Deserialize, Default)]
 pub struct HighlightsInfo {
-   pub can_highlight_tweets: Option<bool>,
-   pub highlighted_tweets:   Option<String>,
+   #[serde(default, deserialize_with = "endpoint_types::deser_optional_i64")]
+   pub highlighted_tweets: Option<i64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -731,7 +741,7 @@ pub struct Privacy {
 pub struct UnifiedCard {
    pub component_objects:   Option<HashMap<String, CardComponent>>,
    pub destination_objects: Option<HashMap<String, Destination>>,
-   pub media_entities:      Option<HashMap<String, CardMediaEntity>>,
+   pub media_entities:      Option<HashMap<String, MediaItem>>,
    #[serde(rename = "appStoreData")]
    pub app_store_data:      Option<HashMap<String, Vec<AppStoreEntry>>>,
 }
@@ -747,6 +757,7 @@ pub struct CardComponent {
 #[serde(default)]
 pub struct ComponentData {
    pub destination:            Option<String>,
+   #[serde(default, deserialize_with = "deser_card_title")]
    pub title:                  Option<String>,
    pub name:                   Option<String>,
    pub member_count:           i32,
@@ -789,13 +800,6 @@ pub struct DestinationData {
 pub struct UrlDataInner {
    pub url:    Option<String>,
    pub vanity: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-pub struct CardMediaEntity {
-   #[serde(rename = "type")]
-   pub media_type:      Option<MediaType>,
-   pub media_url_https: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -851,6 +855,26 @@ impl BirdwatchPivot {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
+
+/// Highlight cards use `{content, is_rtl}` where other components send
+/// plain text. Rejecting the title would also drop the media and destination.
+fn deser_card_title<'de, D>(de: D) -> result::Result<Option<String>, D::Error>
+where
+   D: Deserializer<'de>,
+{
+   #[derive(Deserialize)]
+   #[serde(untagged)]
+   enum Title {
+      Plain(String),
+      Rich { content: Option<String> },
+   }
+   Ok(Option::<Title>::deserialize(de)?.and_then(|title| {
+      match title {
+         Title::Plain(value) => Some(value),
+         Title::Rich { content } => content,
+      }
+   }))
+}
 
 /// Deserializes any JSON value as `true`. Used with `#[serde(default)]`
 /// so absent fields get `false`.

@@ -16,12 +16,18 @@ mod antiddos;
 mod autobuy;
 mod fingerprints;
 mod investigation;
+mod maintenance;
 mod out;
 pub(crate) use account::account;
 pub(crate) use antiddos::antiddos;
 pub(crate) use autobuy::autobuy;
 pub(crate) use fingerprints::fingerprints;
 pub(crate) use investigation::restrictions;
+pub(crate) use maintenance::{
+   MAINTENANCE_PATH,
+   MaintenancePage,
+   maintenance,
+};
 pub(crate) use out::out_accounts;
 
 use crate::{
@@ -36,13 +42,24 @@ use crate::{
       Cause,
       Status as PressureStatus,
    },
-   routes::anti_ddos::GateStatus,
+   routes::{
+      anti_ddos::GateStatus,
+      timing::{
+         RouteTiming,
+         SAMPLES,
+      },
+   },
    search_gate::SearchGateStatus,
+   stats::LatencySummary,
+   utils::formatters::format_with_commas,
 };
 
 #[derive(Serialize)]
 pub(crate) struct Dashboard {
    pub minutes:         i32,
+   /// The store's exact half-open interval, including the minute in progress.
+   pub start_unix:      i64,
+   pub end_unix:        i64,
    pub pool:            Option<(i64, i64)>,
    pub capacity:        Option<f64>,
    pub census:          PoolCensus,
@@ -50,6 +67,7 @@ pub(crate) struct Dashboard {
    pub search_gate:     SearchGateStatus,
    pub clearance:       ClearanceStatus,
    pub dropped_events:  u64,
+   pub origin_timings:  Vec<RouteTiming>,
    pub buckets:         Vec<Bucket>,
    pub restrictions:    Vec<RestrictionCount>,
    pub search_accounts: Vec<SearchAccountRow>,
@@ -77,22 +95,25 @@ pub(crate) struct SearchAccountRow {
 
 #[derive(Serialize)]
 pub(crate) struct Bucket {
-   pub minute:       i64,
-   pub incoming:     i64,
-   pub success:      i64,
-   pub empty:        i64,
+   pub minute:           i64,
+   pub incoming:         i64,
+   pub success:          i64,
+   pub empty:            i64,
    /// Callers turned away with 401, 402 or 403: a search feed or an API call
    /// without a pass, or an account X keeps closed. Not a fault.
-   pub rejected:     i64,
-   pub rate_limited: i64,
-   pub failed:       i64,
-   pub other:        i64,
+   pub rejected:         i64,
+   pub rate_limited:     i64,
+   pub failed:           i64,
+   pub other:            i64,
    /// Turnstile and Anti-DDoS challenges served. Not a fault: the gate
    /// working as designed.
-   pub challenged:   i64,
-   /// Mean latency for completed requests in this minute, in milliseconds.
-   pub latency_ms:   i64,
-   pub finished:     i64,
+   pub challenged:       i64,
+   /// Legacy /data fields: rounded all-completed mean and its denominator.
+   pub latency_ms:       i64,
+   pub finished:         i64,
+   /// Keep the exact sums for window and hourly rollups.
+   pub latency:          LatencySummary,
+   pub answered_latency: LatencySummary,
 }
 
 #[derive(Serialize)]
@@ -125,7 +146,7 @@ enum Health {
 impl Health {
    const fn label(self) -> &'static str {
       match self {
-         Self::Unknown => "Idle / No samples",
+         Self::Unknown => "No admitted requests",
          Self::Healthy => "Healthy",
          Self::Degraded => "Degraded",
          Self::Failing => "Failing",
@@ -145,26 +166,28 @@ impl Health {
       match self {
          Self::Unknown => "No admitted search or quote request was recorded in this window.",
          Self::Healthy => "Under 1% of admitted requests were rate limited or failed.",
-         Self::Degraded => "Between 1% and 5% of admitted requests were rate limited or failed.",
-         Self::Failing => "More than 5% of admitted requests were rate limited or failed.",
+         Self::Degraded => {
+            "At least 1% but less than 5% of admitted requests were rate limited or failed."
+         },
+         Self::Failing => "At least 5% of admitted requests were rate limited or failed.",
       }
    }
 }
 
 #[derive(Default)]
 struct TrafficSummary {
-   incoming:     i128,
-   successful:   i128,
-   empty:        i128,
-   rejected:     i128,
-   rate_limited: i128,
-   failed:       i128,
-   other:        i128,
-   challenged:   i128,
-   completed:    i128,
-   peak:         Option<i64>,
-   observed:     Option<f64>,
-   latency:      Option<f64>,
+   recorded_minutes: i128,
+   incoming:         i128,
+   successful:       i128,
+   empty:            i128,
+   rejected:         i128,
+   rate_limited:     i128,
+   failed:           i128,
+   other:            i128,
+   challenged:       i128,
+   peak:             Option<i64>,
+   latency:          LatencySummary,
+   answered_latency: LatencySummary,
 }
 
 impl TrafficSummary {
@@ -184,8 +207,18 @@ impl TrafficSummary {
       self.rate_limited + self.failed
    }
 
+   const fn admitted(&self) -> i128 {
+      self.answered() + self.bad()
+   }
+
+   /// Starts and completions are recorded independently. Responses that
+   /// crossed a window boundary need not have a start in this window.
+   const fn completed(&self) -> i128 {
+      self.admitted() + self.rejected + self.challenged + self.other
+   }
+
    fn error_rate(&self) -> Option<f64> {
-      let total = self.answered() + self.bad();
+      let total = self.admitted();
       (total > 0).then(|| 100.0 * self.bad() as f64 / total as f64)
    }
 
@@ -198,11 +231,11 @@ impl TrafficSummary {
       }
    }
 
-   fn from_buckets(buckets: &[&Bucket], current_minute: i64) -> Self {
-      let mut summary = Self::default();
-      let mut weighted_latency = 0.0;
-      let mut closed_answered = 0_i128;
-      let mut closed_minutes = 0;
+   fn from_buckets(buckets: &[&Bucket]) -> Self {
+      let mut summary = Self {
+         recorded_minutes: buckets.len() as i128,
+         ..Self::default()
+      };
       for bucket in buckets {
          summary.incoming += i128::from(bucket.incoming);
          summary.successful += i128::from(bucket.success);
@@ -212,164 +245,69 @@ impl TrafficSummary {
          summary.failed += i128::from(bucket.failed);
          summary.other += i128::from(bucket.other);
          summary.challenged += i128::from(bucket.challenged);
-         summary.completed += i128::from(bucket.finished);
+         summary.latency.merge(bucket.latency);
+         summary.answered_latency.merge(bucket.answered_latency);
          summary.peak = Some(
             summary
                .peak
                .map_or(bucket.incoming, |peak| peak.max(bucket.incoming)),
          );
-         weighted_latency += bucket.latency_ms as f64 * bucket.finished as f64;
-         if bucket.minute < current_minute {
-            closed_answered += i128::from(bucket.success + bucket.empty);
-            closed_minutes += 1;
-         }
       }
-      summary.observed =
-         (closed_minutes > 0).then(|| closed_answered as f64 / f64::from(closed_minutes));
-      summary.latency =
-         (summary.completed > 0).then(|| weighted_latency / summary.completed as f64);
       summary
    }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Keep the exact numerators and denominators until a point is drawn. In
+/// particular, a partial hour is not as heavy as a full one, and a minute
+/// with only challenges has no fault percentage.
 struct Sample {
-   minute:       i64,
-   incoming:     f64,
-   answered:     f64,
-   empty:        f64,
-   rejected:     f64,
-   rate_limited: f64,
-   failed:       f64,
-   other:        f64,
-   challenged:   f64,
-   latency:      f64,
-   error_rate:   f64,
-}
-
-impl Sample {
-   fn of(bucket: &Bucket) -> Self {
-      let answered = (bucket.success + bucket.empty) as f64;
-      // The faults of `TrafficSummary::bad`: a caller turned away is not one.
-      let bad = (bucket.rate_limited + bucket.failed) as f64;
-      let total = answered + bad;
-      Self {
-         minute: bucket.minute,
-         incoming: bucket.incoming as f64,
-         answered,
-         empty: bucket.empty as f64,
-         rejected: bucket.rejected as f64,
-         rate_limited: bucket.rate_limited as f64,
-         failed: bucket.failed as f64,
-         other: bucket.other as f64,
-         challenged: bucket.challenged as f64,
-         // `bucket.latency_ms` is already the per-request average in ms.
-         latency: if bucket.finished > 0 {
-            bucket.latency_ms as f64
-         } else {
-            0.0
-         },
-         error_rate: if total > 0.0 {
-            100.0 * bad / total
-         } else {
-            0.0
-         },
-      }
-   }
-}
-
-#[derive(Default)]
-struct HourAccumulator {
-   hour_unix:        i64,
-   count:            usize,
-   incoming:         f64,
-   answered:         f64,
-   empty:            f64,
-   rejected:         f64,
-   rate_limited:     f64,
-   failed:           f64,
-   other:            f64,
-   challenged:       f64,
-   weighted_latency: f64,
-   finished:         i64,
-}
-
-impl HourAccumulator {
-   fn new(hour_unix: i64) -> Self {
-      Self {
-         hour_unix,
-         ..Self::default()
-      }
-   }
-
-   fn push(&mut self, bucket: &Bucket) {
-      let sample = Sample::of(bucket);
-      self.count += 1;
-      self.incoming += sample.incoming;
-      self.answered += sample.answered;
-      self.empty += sample.empty;
-      self.rejected += sample.rejected;
-      self.rate_limited += sample.rate_limited;
-      self.failed += sample.failed;
-      self.other += sample.other;
-      self.challenged += sample.challenged;
-      self.weighted_latency += bucket.latency_ms as f64 * bucket.finished as f64;
-      self.finished += bucket.finished;
-   }
-
-   fn finish(self) -> Sample {
-      let denom = (self.count.max(1)) as f64;
-      // The faults of `TrafficSummary::bad`: a caller turned away is not one.
-      let bad = self.rate_limited + self.failed;
-      let total = self.answered + bad;
-      Sample {
-         minute:       self.hour_unix,
-         incoming:     self.incoming / denom,
-         answered:     self.answered / denom,
-         empty:        self.empty / denom,
-         rejected:     self.rejected / denom,
-         rate_limited: self.rate_limited / denom,
-         failed:       self.failed / denom,
-         other:        self.other / denom,
-         challenged:   self.challenged / denom,
-         latency:      if self.finished > 0 {
-            self.weighted_latency / self.finished as f64
-         } else {
-            0.0
-         },
-         error_rate:   if total > 0.0 {
-            100.0 * bad / total
-         } else {
-            0.0
-         },
-      }
-   }
+   minute:  i64,
+   traffic: TrafficSummary,
 }
 
 fn samples(buckets: &[&Bucket], hourly: bool) -> Vec<Sample> {
-   if !hourly {
-      return buckets.iter().map(|bucket| Sample::of(bucket)).collect();
-   }
-   let mut out = Vec::new();
-   let mut current: Option<HourAccumulator> = None;
-   for bucket in buckets {
-      let hour_unix = bucket.minute.div_euclid(3600) * 3600;
-      match current.as_mut() {
-         Some(acc) if acc.hour_unix == hour_unix => acc.push(bucket),
-         _ => {
-            if let Some(done) = current.replace(HourAccumulator::new(hour_unix)) {
-               out.push(done.finish());
-            }
-            if let Some(acc) = current.as_mut() {
-               acc.push(bucket);
-            }
-         },
-      }
-   }
-   if let Some(done) = current {
-      out.push(done.finish());
-   }
-   out
+   let step = if hourly { 3600 } else { 60 };
+   let start = |bucket: &Bucket| bucket.minute.div_euclid(step) * step;
+   buckets
+      .chunk_by(|left, right| start(left) == start(right))
+      .map(|chunk| {
+         Sample {
+            minute:  start(chunk[0]),
+            traffic: TrafficSummary::from_buckets(chunk),
+         }
+      })
+      .collect()
+}
+
+fn series_json(series: &[Sample]) -> String {
+   let rows: Vec<_> = series
+      .iter()
+      .map(|sample| {
+         let t = &sample.traffic;
+         let rate = |count: i128| count as f64 / t.recorded_minutes as f64;
+         (
+            sample.minute,
+            rate(t.incoming),
+            rate(t.answered()),
+            rate(t.empty),
+            rate(t.rejected),
+            rate(t.rate_limited),
+            rate(t.failed),
+            rate(t.other),
+            rate(t.challenged),
+            t.error_rate(),
+            // Keep the existing mean and sample indices for older clients.
+            t.latency.avg_ms,
+            t.answered_latency.avg_ms,
+            t.latency.samples,
+            t.answered_latency.samples,
+            // Weights for per-minute rates and fault share, respectively.
+            t.recorded_minutes,
+            t.admitted(),
+         )
+      })
+      .collect();
+   serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned())
 }
 
 pub(crate) fn timestamp(instant: OffsetDateTime) -> Markup {
@@ -429,6 +367,7 @@ pub(crate) fn frame(
    let nav_overview = active == "dashboard" || active == "overview";
    let nav_autobuy = active == "autobuy";
    let nav_antiddos = active == "antiddos";
+   let nav_maintenance = active == "maintenance";
    let nav_out = active == "out";
    let nav_restrictions = active == "restrictions" || active == "account";
    let nav_fingerprints = active == "fingerprints";
@@ -440,14 +379,15 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=14";
-            script src="/js/admin-stats.js?v=17" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=22";
+            script src="/js/admin-stats.js?v=35" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
-               script src="/js/admin-captures.js?v=2" defer="" {}
+               script src="/js/admin-captures.js?v=3" defer="" {}
             }
          }
          body data-theme=(mode) {
+            a class="admin-skip-link" href="#admin-stats-main" { "Skip to content" }
             div class="admin-layout admin-workspace" {
                nav class="admin-sidebar" aria-label="Administration workspace" {
                   a class="admin-brand" href="/admin/stats" {
@@ -457,6 +397,7 @@ pub(crate) fn frame(
                   a href="/admin/stats" aria-current=[nav_overview.then_some("page")] { "Overview & pools" }
                   a href="/admin/stats/autobuy" aria-current=[nav_autobuy.then_some("page")] { "Account auto-buy" }
                   a href="/admin/stats/antiddos" aria-current=[nav_antiddos.then_some("page")] { "Anti-DDoS" }
+                  a href=(MAINTENANCE_PATH) aria-current=[nav_maintenance.then_some("page")] { "Search maintenance" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
                   a href="/admin/stats/restrictions" aria-current=[nav_restrictions.then_some("page")] { "Restrictions" }
                   a href="/admin/stats/fingerprints" aria-current=[nav_fingerprints.then_some("page")] { "Fingerprints" }
@@ -507,14 +448,200 @@ pub(crate) fn kind_label(kind: crate::stats::Restriction) -> &'static str {
 }
 
 pub(crate) fn page(theme: &str, data: Option<&Dashboard>, minutes: i32) -> Markup {
-   frame(theme, "Operations overview", "dashboard", None, html! {
-      header class="admin-page-header" {
-         p class="admin-eyebrow" { "Operations / overview" }
-         h1 { "Operations & pool telemetry" }
-         p { "Live account-pool capacity, Anti-DDoS pressure state, and origin search/quote request health." }
+   frame(
+      theme,
+      "Statistics",
+      "dashboard",
+      None,
+      overview_content(data, minutes),
+   )
+}
+
+fn overview_header(data: Option<&Dashboard>, minutes: i32, now: OffsetDateTime) -> Markup {
+   html! {
+      header class="admin-page-header stats-header" {
+         div class="admin-page-header-row" {
+            div {
+               h1 { "Statistics" }
+               p class="admin-muted" { "Search, hashtag and quote requests across web, API and RSS." }
+            }
+            form class="admin-stats-toolbar-meta" action="/admin/stats" method="get" {
+               input type="hidden" name="minutes" value=(minutes);
+               p class="admin-stats-updated" id="stats-updated" {
+                  @if data.is_some() { "Updated " (timestamp(now)) }
+                  @else { "Telemetry unavailable" }
+               }
+               button id="stats-refresh-toggle" class="admin-stats-refresh-badge" type="button"
+                  aria-label="Automatic refresh" aria-pressed="true" hidden {
+                  span class="admin-stats-live-dot" {}
+                  span id="stats-countdown" { "Auto · 30s" }
+               }
+               button id="stats-refresh-now" class="admin-btn" type="submit" {
+                  svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" {
+                     path d="M16.5 8a7 7 0 1 0 0 4M16.5 3v5h-5"
+                        fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" {}
+                  }
+                  "Refresh"
+               }
+            }
+         }
+         div class="stats-navigation" {
+            nav class="admin-range-tabs" aria-label="Time window" {
+               @for (value, label) in RANGES {
+                  @let active = value == minutes;
+                  a class="admin-range-tab" href=(format!("/admin/stats?minutes={value}"))
+                     aria-current=[active.then_some("page")] { (label) }
+               }
+            }
+            @if let Some(dashboard) = data {
+               nav class="stats-jumps" aria-label="Jump to section" {
+                  @if !dashboard.buckets.is_empty() {
+                     a href="#stats-trends" { "Trends" }
+                     a href="#stats-traffic-table" { "Minute data" }
+                  }
+                  a href="#origin-timings" { "Live routes" }
+                  a href="#stats-operations" { "Operations" }
+                  a href="#stats-pools" { "Pools" }
+               }
+            }
+         }
       }
-      (overview_content(data, minutes))
-   })
+   }
+}
+
+fn traffic_count(count: i128) -> String {
+   i64::try_from(count).map_or_else(|_| count.to_string(), format_with_commas)
+}
+
+fn response_mix(summary: &TrafficSummary) -> Markup {
+   let total = summary.completed();
+   if total == 0 {
+      return html! { p class="admin-muted" { "No completed responses in this window." } };
+   }
+   let outcomes = [
+      ("answered", "Success", summary.successful),
+      ("empty", "Empty", summary.empty),
+      ("challenged", "Challenged", summary.challenged),
+      ("rejected", "Denied", summary.rejected),
+      ("rate-limited", "Rate limited", summary.rate_limited),
+      ("failed", "Failed", summary.failed),
+      ("other", "Other", summary.other),
+   ];
+   let share = |value: i128| 100.0 * value as f64 / total as f64;
+   let mut offset = 0;
+   let segments = outcomes.map(|(tone, _, count)| {
+      let start = share(offset);
+      offset += count;
+      (tone, start, share(count))
+   });
+   html! {
+      div class="stats-mix" {
+         div class="stats-mix-heading" {
+            h3 { "Response mix" }
+            span { (traffic_count(total)) " completed" }
+         }
+         svg class="stats-mix-bar" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true" {
+            @for (tone, start, width) in segments {
+               @if width > 0.0 {
+                  rect data-tone=(tone) x=(start) y="0" width=(width) height="1" {}
+               }
+            }
+         }
+         dl class="stats-mix-legend" {
+            @for (tone, label, count) in outcomes {
+               div data-tone=(tone) {
+                  dt { (label) }
+                  dd { (traffic_count(count)) }
+                  dd class="stats-share" { (format_panel_val(Some(share(count)), "%")) }
+               }
+            }
+         }
+      }
+   }
+}
+
+fn traffic_summary(t: &TrafficSummary, minutes: i32, latest: i64) -> Markup {
+   let health = t.health();
+   html! {
+      section class=(format!("admin-verdict admin-verdict--{}", health.modifier())) aria-labelledby="stats-health" {
+         div class="admin-verdict-main" {
+            h2 id="stats-health" {
+               span class="admin-verdict-dot" {}
+               "Origin search health: " (health.label())
+            }
+            p class="admin-muted" {
+               (traffic_count(t.recorded_minutes)) " of " (format_with_commas(i64::from(minutes))) " minutes recorded"
+               " · Latest " (minute_label(latest))
+            }
+         }
+         dl class="admin-verdict-facts" {
+            div {
+               dt { "Incoming" }
+               dd { (traffic_count(t.incoming)) }
+               dd class="stats-detail" { @if let Some(peak) = t.peak { "Peak " (format_with_commas(peak)) "/min" } }
+            }
+            div {
+               dt { "Answered" }
+               dd { (traffic_count(t.answered())) }
+               dd class="stats-detail" {
+                  @if t.answered() > 0 {
+                     (format_panel_val(Some(100.0 * t.empty as f64 / t.answered() as f64), "%")) " empty"
+                  } @else { "No answers" }
+               }
+            }
+            div {
+               dt { "Faults" }
+               dd { (traffic_count(t.bad())) }
+               dd class="stats-detail" {
+                  @if let Some(rate) = t.error_rate() {
+                     (format_panel_val(Some(rate), "%")) " fault share"
+                  } @else { "No admissions" }
+               }
+            }
+            div {
+               dt { "Answered latency (mean)" }
+               dd { (format_panel_val(t.answered_latency.avg_ms, "ms")) }
+               dd class="stats-detail" {
+                  @if let Some(max) = t.answered_latency.max_ms { "Max " (max) " ms" }
+                  @else { "No timed answers" }
+               }
+            }
+         }
+         (response_mix(t))
+         details id="stats-definitions" class="stats-definitions" {
+            summary { "How to read these numbers" }
+            p {
+               (health.detail()) " Fault share is measured across " (traffic_count(t.admitted())) " admitted responses. "
+               "Callers turned away or challenged are not counted."
+            }
+            p {
+               "Incoming counts requests when they start. The mix shows each outcome as a share of completed responses. "
+               "Answers include successes, redirects and empty results. Only recorded minutes contribute to rates, "
+               "including the minute in progress."
+            }
+            p {
+               (format_with_commas(t.answered_latency.samples)) " of " (traffic_count(t.answered())) " answers timed. "
+               "Latency includes queue time and ends at the response headers. Timed answers exclude redirects "
+               "and older responses without separate timings. "
+               "All completed latency (mean): " (format_panel_val(t.latency.avg_ms, "ms"))
+               @if let Some(max) = t.latency.max_ms {
+                  " · n=" (t.latency.samples) " · max " (max) " ms"
+               }
+            }
+         }
+      }
+   }
+}
+
+fn latency_cell(latency: LatencySummary) -> Markup {
+   html! {
+      td {
+         (format_panel_val(latency.avg_ms, "ms"))
+         @if let Some(max) = latency.max_ms {
+            small { "n=" (latency.samples) " · max " (max) " ms" }
+         }
+      }
+   }
 }
 
 fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
@@ -525,39 +652,15 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
    });
    let now = OffsetDateTime::now_utc();
    let now_unix = now.unix_timestamp();
-   let current_minute = now_unix.div_euclid(60) * 60;
-   let summary = TrafficSummary::from_buckets(&buckets, current_minute);
-   let health = summary.health();
+   let summary = TrafficSummary::from_buckets(&buckets);
    let hourly = minutes == WEEK_MINUTES;
    let include_date = minutes >= DAY_MINUTES;
    let series = samples(&buckets, hourly);
-   let window_end = series.last().map_or(current_minute, |last| {
-      if (current_minute - last.minute).abs() > i64::from(minutes) * 120 {
-         last.minute
-      } else {
-         current_minute.max(last.minute)
-      }
-   });
-   let window_start = window_end - i64::from(minutes) * 60;
-   let series_rows: Vec<_> = series
-      .iter()
-      .map(|sample| {
-         (
-            sample.minute,
-            sample.incoming,
-            sample.answered,
-            sample.empty,
-            sample.rejected,
-            sample.rate_limited,
-            sample.failed,
-            sample.other,
-            sample.challenged,
-            sample.error_rate,
-            sample.latency,
-         )
-      })
-      .collect();
-   let series_json = serde_json::to_string(&series_rows).unwrap_or_else(|_| "[]".to_owned());
+   // Plot bucket starts, including the first partial hour of a week. Do not
+   // shift the axis to the last nonempty bucket when traffic stops.
+   let step = if hourly { 3600 } else { 60 };
+   let window_start = data.map_or(0, |d| d.start_unix.div_euclid(step) * step);
+   let window_end = data.map_or(0, |d| (d.end_unix - 1).div_euclid(step) * step);
    let estimate = data
       .and_then(|dashboard| dashboard.capacity)
       .filter(|value| value.is_finite());
@@ -568,214 +671,130 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
       .collect();
    restrictions.sort_unstable_by_key(|row| std::cmp::Reverse(row.minute));
 
-   let error_rate = summary
-      .error_rate()
-      .map_or_else(|| "—".to_string(), |rate| format!("{rate:.2}%"));
-
    html! {
       div
          class="admin-stats-content"
          data-minutes=(minutes)
          data-refresh-interval="30"
-         data-series=(series_json)
+         data-series=(series_json(&series))
          data-window-start=(window_start)
          data-window-end=(window_end)
          data-hourly=(hourly)
          data-include-date=(include_date)
       {
-         div class="admin-stats-toolbar" {
-            nav class="admin-range-tabs" aria-label="Time window" {
-               @for (value, label) in RANGES {
-                  @let active = value == minutes;
-                  a
-                     class=(if active { "admin-range-tab is-active" } else { "admin-range-tab" })
-                     href=(format!("/admin/stats?minutes={value}"))
-                     aria-current=[active.then_some("page")]
-                  {
-                     (label)
-                  }
-               }
-            }
-            div class="admin-stats-toolbar-meta" {
-               p class="admin-stats-updated" {
-                  span id="stats-updated" {
-                     @if data.is_some() { (timestamp(now)) }
-                     @else { "Telemetry unavailable" }
-                  }
-               }
-               span class="admin-stats-refresh-badge" title="Auto-refreshes every 30 seconds" {
-                  span class="admin-stats-live-dot" {}
-                  span { "Auto " }
-                  span id="stats-countdown" { "30s" }
-               }
-               button id="stats-refresh-now" class="admin-btn" type="button" { "Refresh" }
-            }
-         }
-
+         (overview_header(data, minutes, now))
          p id="stats-status" class="admin-notice admin-notice--error" role="status" hidden[data.is_some()] {
             @if data.is_none() {
                "Statistics are temporarily unavailable. Use Refresh to retry."
             }
          }
-
-         div class="admin-hero-grid" {
-            div class=(format!("admin-verdict admin-verdict--{}", health.modifier())) {
-               div class="admin-verdict-main" {
-                  span class="admin-verdict-dot" {}
-                  strong { "Origin search health: " (health.label()) }
-                  span class="admin-verdict-rate" { (error_rate) " fault share" }
-               }
-               p class="admin-verdict-detail" {
-                  (health.detail())
-                  " Callers turned away or challenged are not counted."
-               }
-               dl class="admin-verdict-facts" {
-                  div { dt { "Incoming" } dd { (summary.incoming) } }
-                  div { dt { "Answered" } dd { (summary.answered()) } }
-                  div { dt { "Faults" } dd { (summary.bad()) } }
-                  div { dt { "Denied" } dd { (summary.rejected) } }
-                  div { dt { "Challenged" } dd { (summary.challenged) } }
-                  div {
-                     dt { "Mean latency" }
-                     dd {
-                        (summary.latency.map_or_else(|| "—".to_string(), |value| format!("{value:.0} ms")))
-                     }
-                  }
-                  div {
-                     dt { "Peak rate" }
-                     dd {
-                        (summary.peak.map_or_else(|| "—".to_string(), |peak| format!("{peak}/m")))
-                     }
-                  }
-               }
-            }
-
-            @if let Some(dashboard) = data {
-               (gate_card(&dashboard.gate, now_unix))
-               (search_gate_card(&dashboard.search_gate, dashboard.census.search, dashboard.census.search_pass))
-               (clearance_card(&dashboard.clearance))
+         @if let Some(dashboard) = data && dashboard.dropped_events > 0 {
+            p class="admin-notice admin-notice--warn" {
+               "Some statistics may be incomplete. This server dropped " (dashboard.dropped_events)
+               " telemetry events since startup, across all time windows."
             }
          }
-
-         @if let Some(dashboard) = data {
-            (pools_section(&dashboard.census, dashboard.pool, estimate, dashboard.dropped_events))
+         @if let Some(latest) = buckets.last() {
+            (traffic_summary(&summary, minutes, latest.minute))
          }
 
-         section class="admin-section" aria-labelledby="stats-red-title" {
+         section id="stats-trends" class="admin-section" aria-labelledby="stats-red-title" hidden[data.is_none()] {
             div class="admin-section-heading" {
                div {
-                  h2 id="stats-red-title" { "Search & quote origin traffic" }
-                  p {
-                     "Tracks /search, /hashtag/*, /*/search, and /*/status/*/quotes reaching origin. "
-                     @if hourly {
-                        "For 7d, each point is the hourly mean rate and weighted latency (UTC)."
-                     } @else {
-                        "Each point is one recorded minute (UTC); unrecorded gaps are left unbridged."
-                     }
+                  h2 id="stats-red-title" { "Traffic trends" }
+                  p id="inspector-hint" hidden[series.is_empty()] {
+                     @if hourly { "Hourly averages" } @else { "Minute by minute" }
+                     " · " span id="chart-timezone" { "UTC" }
+                     span class="stats-interactive" { " · Click to pin, drag to zoom, Esc to clear." }
                   }
                }
                div class="admin-chart-controls" hidden[series.is_empty()] {
-                  button id="chart-mode-raw" class="admin-range-tab is-active" type="button" data-smooth="1" { "Raw" }
-                  button id="chart-mode-smooth" class="admin-range-tab" type="button" data-smooth="3" { "3-pt smooth" }
-                  button id="chart-unpin" class="admin-btn" type="button" hidden { "Unpin" }
-                  button id="chart-reset-zoom" class="admin-btn" type="button" hidden { "Reset zoom" }
+                  div class="admin-range-tabs" role="group" aria-label="Charts to show" {
+                     @for (group, label) in [("all", "All"), ("volume", "Volume"), ("latency", "Latency"), ("outcomes", "Outcomes")] {
+                        button type="button" id=(format!("chart-group-{group}")) class="admin-range-tab" data-chart-group=(group)
+                           aria-pressed=(group == "all") { (label) }
+                     }
+                  }
+                  div class="admin-range-tabs" role="group" aria-label="Smoothing" {
+                     button id="chart-mode-raw" class="admin-range-tab" type="button" data-smooth="1" aria-pressed="true" { "Raw" }
+                     button id="chart-mode-smooth" class="admin-range-tab" type="button" data-smooth="3" aria-pressed="false"
+                        title="Average neighboring points. The range average always uses the original measurements." { "3-point avg" }
+                  }
                }
             }
             div id="stats-inspector" class="admin-inspector" hidden[series.is_empty()] {
-               span id="inspector-hint" class="admin-muted" {
-                  "Hover any chart to inspect synchronized metrics · Click to pin · Drag horizontally to zoom"
+               div class="stats-inspector-tools" {
+                  span id="inspector-time" {}
+                  input id="chart-scrub" type="range" min="0" max=(series.len().saturating_sub(1))
+                     aria-label="Inspect a recorded interval" aria-describedby="inspector-hint";
+                  div class="stats-inspector-actions" {
+                     button id="chart-unpin" class="admin-btn" type="button" disabled { "Unpin" }
+                     button id="chart-reset-zoom" class="admin-btn" type="button" disabled { "Reset zoom" }
+                     button id="chart-values-toggle" class="admin-btn" type="button" aria-expanded="false" aria-controls="inspector-values" { "All values" }
+                  }
                }
                div id="inspector-values" class="admin-inspector-grid" hidden {}
             }
             p id="stats-traffic-empty" class="admin-empty" hidden[!series.is_empty()] {
-               @if data.is_some() { "No origin search/quote samples were recorded in this window." }
-               @else { "Traffic samples are unavailable." }
+               @if data.is_some() { "No search or quote requests recorded. Try a longer time window." }
             }
             div id="stats-red" class="admin-panel-grid" hidden[series.is_empty()] {
-               @for spec in &PANELS {
-                  (panel(&series, spec, (window_start, window_end), hourly, include_date))
-               }
-            }
-         }
-
-         section class="admin-section" aria-labelledby="stats-breakdown-title" hidden[series.is_empty()] {
-            div class="admin-section-heading" {
-               div {
-                  h2 id="stats-breakdown-title" { "Fault & non-answer breakdown" }
-                  p { "Separated per HTTP/pool failure class so small 429 bursts remain visible." }
-               }
-            }
-            @if summary.bad() == 0 && summary.rejected == 0 && summary.other == 0 {
-               p class="admin-zero-faults" {
-                  "0 origin faults, rate-limits, denials, or unclassified errors recorded in this window."
-               }
-            } @else {
-               div id="stats-breakdown" class="admin-panel-grid admin-panel-grid--compact" {
-                  @for spec in &BREAKDOWN {
+               @if !series.is_empty() {
+                  @for spec in &PANELS {
                      (panel(&series, spec, (window_start, window_end), hourly, include_date))
                   }
                }
             }
-         }
-
-         section class="admin-section" aria-labelledby="stats-table-title" hidden[buckets.is_empty()] {
-            details id="stats-traffic-table" class="admin-details" {
-               summary {
-                  "Raw minute buckets ("
-                  (buckets.len().min(TABLE_LIMIT))
-                  @if buckets.len() > TABLE_LIMIT { " of " (buckets.len()) }
-                  " rows)"
-               }
-               div class="admin-table-wrap admin-stats-table-scroll" role="region" aria-label="Traffic data table" tabindex="0" {
-                  table class="admin-table" {
-                     caption {
-                        "Origin outcomes by minute (UTC). "
-                        span id="stats-table-limit" hidden[buckets.len() <= TABLE_LIMIT] {
-                           "Showing the latest " (TABLE_LIMIT) " recorded minutes."
-                        }
+            @if !series.is_empty() {
+               section id="stats-outcomes" class="admin-section" aria-labelledby="stats-breakdown-title" {
+                  div class="admin-section-heading" {
+                     h2 id="stats-breakdown-title" { "Faults & other responses" }
+                  }
+                  @if summary.bad() == 0 && summary.rejected == 0 && summary.other == 0 {
+                     p class="admin-zero-faults" {
+                        "No failures, rate limits, denials or other errors recorded."
                      }
-                     thead {
-                        tr {
-                           @for label in ["Minute (UTC)", "Incoming", "Answered", "Empty", "Denied", "429", "Failed", "Other", "Challenged", "Fault %", "Latency"] {
-                              th scope="col" { (label) }
-                           }
-                        }
-                     }
-                     tbody id="stats-rows" {
-                        @for bucket in buckets.iter().rev().take(TABLE_LIMIT) {
-                           @let sample = Sample::of(bucket);
-                           tr data-minute=(bucket.minute) {
-                              th scope="row" class="admin-col-time" { (minute_label(bucket.minute)) }
-                              td { (bucket.incoming) }
-                              td { (bucket.success + bucket.empty) }
-                              td { (bucket.empty) }
-                              td { (bucket.rejected) }
-                              td { (bucket.rate_limited) }
-                              td { (bucket.failed) }
-                              td { (bucket.other) }
-                              td { (bucket.challenged) }
-                              td { (format!("{:.1}%", sample.error_rate)) }
-                              td {
-                                 @if bucket.finished > 0 { (format!("{:.0} ms", sample.latency)) }
-                                 @else { "—" }
-                              }
-                           }
+                  } @else {
+                     div id="stats-breakdown" class="admin-panel-grid admin-panel-grid--compact" {
+                        @for spec in &BREAKDOWN {
+                           (panel(&series, spec, (window_start, window_end), hourly, include_date))
                         }
                      }
                   }
                }
             }
          }
+         @if !buckets.is_empty() {
+            (minute_table(&buckets))
+         }
 
          @if let Some(dashboard) = data {
+            (origin_timings(&dashboard.origin_timings))
+
+            section id="stats-operations" class="admin-section" aria-labelledby="stats-operations-title" {
+               div class="admin-section-heading" {
+                  h2 id="stats-operations-title" { "Live operations" }
+                  a class="admin-text-link" href="#admin-stats-main" { "Back to statistics ↑" }
+               }
+               div class="admin-hero-grid" {
+                  (gate_card(&dashboard.gate, now_unix))
+                  (search_gate_card(
+                     &dashboard.search_gate,
+                     dashboard.census.search,
+                     dashboard.census.search_pass,
+                  ))
+                  (clearance_card(&dashboard.clearance))
+               }
+            }
+            (pools_section(&dashboard.census, dashboard.pool, estimate, dashboard.dropped_events))
             (search_empty_accounts_section(&dashboard.search_accounts))
          }
 
-         section class="admin-section" aria-labelledby="stats-restrictions-title" {
+         section class="admin-section" aria-labelledby="stats-restrictions-title" hidden[data.is_none()] {
             div class="admin-section-heading" {
                div {
-                  h2 id="stats-restrictions-title" { "Restriction activity in selected window" }
-                  p { "Per-minute restriction events logged during this range. Full 30-day history is available under Restrictions." }
+                  h2 id="stats-restrictions-title" { "Recent restrictions" }
+                  p { "Latest observation per account and restriction type in this window. Showing up to 12 minutes." }
                }
                a class="admin-btn" href="/admin/stats/restrictions" { "Investigate restrictions →" }
             }
@@ -796,6 +815,106 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
                            a class="stats-restriction-badge stats-restriction-badge--suspended" href="/admin/stats/restrictions?kind=2" {
                               (row.suspended) " suspended"
                            }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+fn minute_table(buckets: &[&Bucket]) -> Markup {
+   html! {
+      details id="stats-traffic-table" class="admin-details" {
+         summary {
+            "Minute data"
+            span class="admin-muted" {
+               (buckets.len().min(TABLE_LIMIT))
+               @if buckets.len() > TABLE_LIMIT { " of " (buckets.len()) }
+               " recorded minutes"
+            }
+         }
+         div id="stats-minute-scroll" class="admin-table-wrap admin-stats-table-scroll" role="region" aria-label="Traffic data table" tabindex="0" {
+            table class="admin-table" {
+               caption {
+                  "Latency is the mean of n timed requests. A dash means no samples. "
+                  @if buckets.len() > TABLE_LIMIT {
+                     "Showing the latest " (TABLE_LIMIT) " recorded minutes."
+                  }
+               }
+               thead {
+                  tr {
+                     @for label in ["Minute", "Incoming", "Answered", "Empty", "Denied", "429", "Failed", "Other", "Challenged", "Fault %", "Answered latency", "All completed latency"] {
+                        th scope="col" { (label) }
+                     }
+                  }
+               }
+               tbody id="stats-rows" {
+                  @for bucket in buckets.iter().rev().take(TABLE_LIMIT) {
+                     @let row = TrafficSummary::from_buckets(&[bucket]);
+                     tr data-minute=(bucket.minute) {
+                        th scope="row" class="admin-col-time" { (minute_label(bucket.minute)) }
+                        td { (bucket.incoming) }
+                        td { (row.answered()) }
+                        td { (bucket.empty) }
+                        td { (bucket.rejected) }
+                        td { (bucket.rate_limited) }
+                        td { (bucket.failed) }
+                        td { (bucket.other) }
+                        td { (bucket.challenged) }
+                        td class=(format!("stats-fault--{}", row.health().modifier())) { (format_panel_val(row.error_rate(), "%")) }
+                        (latency_cell(bucket.answered_latency))
+                        (latency_cell(bucket.latency))
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+fn origin_timings(rows: &[RouteTiming]) -> Markup {
+   let samples: usize = rows.iter().map(|row| row.samples).sum();
+   let timeouts: usize = rows.iter().map(|row| row.timeouts).sum();
+   let incomplete: usize = rows.iter().map(|row| row.incomplete).sum();
+   html! {
+      details id="origin-timings" class="admin-details" open {
+         summary {
+            "Live routes · last 60 seconds"
+            @if !rows.is_empty() {
+               span class="admin-muted" { (samples) " samples · " (timeouts) " timeouts · " (incomplete) " incomplete" }
+            }
+         }
+         @if rows.is_empty() {
+            p class="admin-empty" { "No route samples on this server in the last minute." }
+         } @else {
+            div id="stats-route-scroll" class="admin-table-wrap admin-stats-table-scroll" role="region" aria-label="Response times by route" tabindex="0" {
+               table class="admin-table" {
+                  caption {
+                     "p50 / " strong { "p95" } " / p99 in ms · up to " (SAMPLES) " samples per route on this server. "
+                     span class="stats-interactive" { "Sort time columns by p95. " }
+                     "Queue measures admission. Body includes compression and streaming. Incomplete includes cancellations and body errors."
+                  }
+                  thead {
+                     tr {
+                        @for label in ["Route", "Samples", "Queue", "Handler", "Body", "Total", "Timeouts", "Incomplete"] {
+                           th scope="col" aria-sort=[(label == "Samples").then_some("descending")] { (label) }
+                        }
+                     }
+                  }
+                  tbody {
+                     @for row in rows {
+                        tr {
+                           th scope="row" { (row.route) }
+                           td { (row.samples) }
+                           @for [p50, p95, p99] in [row.queue_ms, row.handler_ms, row.body_ms, row.total_ms] {
+                              td data-sort=(p95) { (p50) " / " strong { (p95) } " / " (p99) }
+                           }
+                           td class=[(row.timeouts > 0).then_some("stats-fault--bad")] { (row.timeouts) }
+                           td class=[(row.incomplete > 0).then_some("stats-fault--warn")] { (row.incomplete) }
                         }
                      }
                   }
@@ -962,7 +1081,8 @@ fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
    }
 }
 
-/// Live Search Gate control card on `/admin/stats`.
+/// Live Search Gate, API Maintenance, and Pool Transfer control card on
+/// `/admin/stats`.
 fn search_gate_card(
    status: &SearchGateStatus,
    public_search_accounts: usize,
@@ -1006,6 +1126,25 @@ fn search_gate_card(
             )
          }
       },
+      SearchGateMode::AdminOnly => {
+         (
+            "bad",
+            "bad",
+            "Maintenance (admin only)",
+            "Search maintenance mode is active. Only authenticated administrators (admin session \
+             or admin API key) can search; all other web, RSS, agent, and /api/search callers \
+             receive HTTP 503. Non-search /api endpoints stay open for all active Search Pass \
+             holders.",
+         )
+      },
+      SearchGateMode::BrowserMaintenance => {
+         (
+            "warn",
+            "warn",
+            status.mode.label(),
+            status.browser_maintenance_detail(),
+         )
+      },
    };
    let btn_class = |mode: SearchGateMode| {
       if status.mode == mode {
@@ -1019,12 +1158,22 @@ fn search_gate_card(
    html! {
       div id="search-gate-card" class=(format!("admin-gate-card admin-gate-card--{tone}")) {
          div class="admin-gate-header" {
-            strong { "Search gate" }
-            span class=(format!("admin-badge admin-badge--{badge}")) { (label) }
+            strong { "Search gate & API maintenance" }
+            div class="admin-badge-row" {
+               @if status.api_maintenance {
+                  span class="admin-badge admin-badge--bad" { "All APIs: Maintenance" }
+               } @else {
+                  span class="admin-badge admin-badge--ok" { "API: Active" }
+               }
+               span class=(format!("admin-badge admin-badge--{badge}")) { (label) }
+            }
          }
          p class="admin-gate-detail" {
+            @if status.api_maintenance {
+               strong { "All JSON API (/api/*, /mcp, /a2a) access is in maintenance mode (administrators only). " }
+            }
             (detail)
-            @if status.mode != SearchGateMode::PassOnly && public_search_accounts == 0 {
+            @if status.public_search_enabled() && public_search_accounts == 0 {
                " Note: the public search pool currently has 0 accounts — move accounts below to \
                 let public searches run."
             }
@@ -1036,6 +1185,10 @@ fn search_gate_card(
             div {
                dt { "Active mode" }
                dd { (status.mode.label()) }
+            }
+            div {
+               dt { "All API access" }
+               dd { (if status.api_maintenance { "Maintenance (503)" } else { "Open (per pass)" }) }
             }
             div {
                dt { "Public / search-pass" }
@@ -1054,6 +1207,12 @@ fn search_gate_card(
             div {
                dt { "Turnstile keys" }
                dd { (if status.keys { "Configured" } else { "Not configured" }) }
+            }
+            @if status.mode == SearchGateMode::BrowserMaintenance {
+               div {
+                  dt { "Approved /api/search accounts" }
+                  dd { (status.maintenance_api_accounts.len()) }
+               }
             }
          }
          div class="admin-action-buttons" {
@@ -1079,6 +1238,41 @@ fn search_gate_card(
             {
                "Off (open)"
             }
+            button
+               class=(btn_class(SearchGateMode::AdminOnly))
+               type="button"
+               data-search-gate-mode="admin_only"
+            {
+               "Maintenance (admin only)"
+            }
+            button
+               class=(btn_class(SearchGateMode::BrowserMaintenance))
+               type="button"
+               data-search-gate-mode=(SearchGateMode::BrowserMaintenance.as_str())
+               disabled[!status.keys]
+            {
+               (SearchGateMode::BrowserMaintenance.label())
+            }
+            a class="admin-btn" href=(MAINTENANCE_PATH) { "Configure maintenance →" }
+            @if status.api_maintenance {
+               button
+                  class="admin-btn admin-btn--primary"
+                  type="button"
+                  data-api-maintenance="false"
+                  title="Turn global API maintenance off so /api/* resumes for active Search Pass holders"
+               {
+                  "Re-open all APIs"
+               }
+            } @else {
+               button
+                  class="admin-btn"
+                  type="button"
+                  data-api-maintenance="true"
+                  title="Put all /api/*, /mcp, and /a2a endpoints into maintenance mode (503 for non-admins)"
+               {
+                  "Put all APIs in maintenance"
+               }
+            }
             @if status.saved_at.is_some() {
                button id="search-gate-reset" class="admin-btn" type="button" {
                   "Use config file"
@@ -1086,7 +1280,7 @@ fn search_gate_card(
             }
          }
          div class="admin-pool-transfer" {
-            label for="pool-move-count" { "Move accounts" }
+            label for="pool-move-count" { "Search pools" }
             input
                id="pool-move-count"
                type="number"
@@ -1542,7 +1736,7 @@ fn search_empty_accounts_section(rows: &[SearchAccountRow]) -> Markup {
                         th scope="col" { "Live streak" }
                         th scope="col" { "RL switches" }
                         th scope="col" { "Quota" }
-                        th scope="col" { "Last empty (UTC)" }
+                        th scope="col" { "Last empty (local)" }
                      }
                   }
                   tbody {
@@ -1645,37 +1839,60 @@ struct Panel {
    unit:      &'static str,
    note:      &'static str,
    tone:      &'static str,
-   value:     fn(&Sample) -> f64,
+   /// Numerator and weight. A zero weight is a gap, not a zero reading.
+   reading:   fn(&TrafficSummary) -> (i128, i128),
    threshold: Option<f64>,
 }
 
-const PANELS: [Panel; 4] = [
+const PANELS: [Panel; 6] = [
    Panel {
       key:       "incoming",
       title:     "Request rate",
       unit:      "req/min",
       note:      "Origin search & quote requests per recorded minute.",
       tone:      "rate",
-      value:     |sample| sample.incoming,
+      reading:   |t| (t.incoming, t.recorded_minutes),
       threshold: None,
    },
    Panel {
       key:       "error_rate",
       title:     "Fault rate",
       unit:      "%",
-      note:      "Rate limits and upstream failures as a share of admitted requests (dashed line \
-                  at 5%). Denied and challenged callers are left out.",
+      note:      "Failed or rate limited, per admitted request. Dashed line: 5%.",
       tone:      "errors",
-      value:     |sample| sample.error_rate,
+      reading:   |t| (100 * t.bad(), t.admitted()),
       threshold: Some(5.0),
    },
    Panel {
-      key:       "latency",
-      title:     "Mean response time",
+      key:       "answered_latency",
+      title:     "Answered latency",
       unit:      "ms",
-      note:      "Average origin latency weighted by completed requests.",
+      note:      "Mean for successful and empty responses only. Gaps have no timed answers.",
       tone:      "latency",
-      value:     |sample| sample.latency,
+      reading:   |t| {
+         (
+            i128::from(t.answered_latency.sum_ms),
+            i128::from(t.answered_latency.samples),
+         )
+      },
+      threshold: None,
+   },
+   Panel {
+      key:       "latency",
+      title:     "All completed latency",
+      unit:      "ms",
+      note:      "Mean for every completion, including challenges, denials and faults.",
+      tone:      "other",
+      reading:   |t| (i128::from(t.latency.sum_ms), i128::from(t.latency.samples)),
+      threshold: None,
+   },
+   Panel {
+      key:       "answered",
+      title:     "Answers served",
+      unit:      "resp/min",
+      note:      "Successful and empty responses per recorded minute.",
+      tone:      "answered",
+      reading:   |t| (t.answered(), t.recorded_minutes),
       threshold: None,
    },
    Panel {
@@ -1684,7 +1901,7 @@ const PANELS: [Panel; 4] = [
       unit:      "resp/min",
       note:      "Turnstile checks served to visitors (excluded from fault rate).",
       tone:      "challenged",
-      value:     |sample| sample.challenged,
+      reading:   |t| (t.challenged, t.recorded_minutes),
       threshold: None,
    },
 ];
@@ -1694,10 +1911,10 @@ const BREAKDOWN: [Panel; 4] = [
       key:       "rejected",
       title:     "Access denied",
       unit:      "resp/min",
-      note:      "HTTP 401/402/403: a feed or API call without a search pass, or a protected or \
-                  suspended account. Not a fault.",
+      note:      "Intentional refusals, including maintenance 503s, missing passes, and protected \
+                  or suspended accounts. Not a fault.",
       tone:      "rejected",
-      value:     |sample| sample.rejected,
+      reading:   |t| (t.rejected, t.recorded_minutes),
       threshold: None,
    },
    Panel {
@@ -1706,16 +1923,17 @@ const BREAKDOWN: [Panel; 4] = [
       unit:      "resp/min",
       note:      "HTTP 429s returned when search budget was exhausted.",
       tone:      "rate-limited",
-      value:     |sample| sample.rate_limited,
+      reading:   |t| (t.rate_limited, t.recorded_minutes),
       threshold: None,
    },
    Panel {
       key:       "failed",
-      title:     "Upstream failed",
+      title:     "Search failed",
       unit:      "resp/min",
-      note:      "Requests that failed upstream after retry.",
+      note:      "Search timeouts and origin or upstream errors. Maintenance blocks are tracked \
+                  under Access denied.",
       tone:      "failed",
-      value:     |sample| sample.failed,
+      reading:   |t| (t.failed, t.recorded_minutes),
       threshold: None,
    },
    Panel {
@@ -1724,20 +1942,30 @@ const BREAKDOWN: [Panel; 4] = [
       unit:      "resp/min",
       note:      "Other non-fault status codes (such as 404).",
       tone:      "other",
-      value:     |sample| sample.other,
+      reading:   |t| (t.other, t.recorded_minutes),
       threshold: None,
    },
 ];
 
-fn format_panel_val(value: f64, unit: &str) -> String {
-   if unit == "%" {
-      format!("{value:.1}%")
-   } else if unit == "ms" {
-      format!("{value:.0} ms")
+fn format_panel_val(value: Option<f64>, unit: &str) -> String {
+   let Some(value) = value else {
+      return "—".to_owned();
+   };
+   // Match Math.round in admin-stats.js on decimal ties. Toggling smoothing
+   // must not change the range average (e.g. 14.25 requests/min).
+   if unit == "ms" {
+      format!("{:.0} ms", value.round())
+   } else if unit == "%" || (value > 0.0 && value < 0.1) {
+      let suffix = if unit == "%" { "%" } else { "" };
+      if value > 0.0 && value < 0.01 {
+         format!("<0.01{suffix}")
+      } else {
+         format!("{:.2}{suffix}", (value * 100.0).round() / 100.0)
+      }
    } else if value >= 100.0 || (value - value.round()).abs() < 0.05 {
-      format!("{value:.0}")
+      format!("{:.0}", value.round())
    } else {
-      format!("{value:.1}")
+      format!("{:.1}", (value * 10.0).round() / 10.0)
    }
 }
 
@@ -1748,21 +1976,30 @@ fn panel(
    hourly: bool,
    include_date: bool,
 ) -> Markup {
-   let values: Vec<(i64, f64)> = samples
+   let mut sum = 0_i128;
+   let mut weight = 0_i128;
+   let values: Vec<_> = samples
       .iter()
-      .map(|sample| (sample.minute, (panel.value)(sample)))
+      .map(|sample| {
+         let (total, count) = (panel.reading)(&sample.traffic);
+         let value = (count > 0).then(|| {
+            sum += total;
+            weight += count;
+            total as f64 / count as f64
+         });
+         (sample.minute, value)
+      })
       .collect();
-   let peak = values.iter().map(|(_, val)| *val).fold(0.0_f64, f64::max);
-   let latest = values.last().map_or(0.0, |(_, val)| *val);
-   let mean = if values.is_empty() {
-      0.0
-   } else {
-      values.iter().map(|(_, val)| *val).sum::<f64>() / values.len() as f64
-   };
-   let maximum = peak.max(panel.threshold.unwrap_or(0.0)).max(1.0);
+   let peak = values.iter().filter_map(|(_, val)| *val).reduce(f64::max);
+   let latest = values.last().and_then(|(_, val)| *val);
+   let mean = (weight > 0).then(|| sum as f64 / weight as f64);
+   let maximum = peak
+      .unwrap_or(0.0)
+      .max(panel.threshold.unwrap_or(0.0))
+      .max(1.0);
    let span = (window_end - window_start).max(0);
    let span_denom = span.max(60) as f64;
-   let max_gap = if hourly { 7200_i64 } else { 180_i64 };
+   let max_gap = if hourly { 3600 } else { 60 };
 
    let x_at = |minute: i64| -> f64 {
       16.0 + 728.0 * ((minute - window_start).clamp(0, span) as f64 / span_denom)
@@ -1774,6 +2011,10 @@ fn panel(
    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
    let mut prev_minute: Option<i64> = None;
    for &(minute, value) in &values {
+      let Some(value) = value else {
+         prev_minute = None;
+         continue;
+      };
       let point = (x_at(minute), y_at(value));
       if let Some(prev) = prev_minute
          && minute.saturating_sub(prev) <= max_gap
@@ -1820,45 +2061,58 @@ fn panel(
    });
 
    let mid_unix = window_start + span / 2;
+   let category = match panel.key {
+      "incoming" | "answered" => "volume",
+      "answered_latency" | "latency" => "latency",
+      _ => "outcomes",
+   };
 
    html! {
       figure
-         class=(format!("admin-panel admin-panel--{}", panel.tone))
+         class="admin-panel"
+         data-tone=(panel.tone)
+         data-category=(category)
          data-panel-key=(panel.key)
          data-unit=(panel.unit)
          data-threshold=[panel.threshold.map(|val| val.to_string())]
       {
-         figcaption class="admin-panel-head admin-panel-header" {
-            div {
+         figcaption class="admin-panel-header" {
+            div class="admin-panel-head" {
                h3 { (panel.title) }
-               p class="admin-panel-note" { (panel.note) }
+               span { (panel.unit) }
             }
-            span class="admin-badge admin-badge--neutral admin-panel-hover-val" data-hover-val="" hidden {}
             dl class="admin-panel-stats" {
                div {
-                  dt { "last" }
+                  dt data-last-label="" { "Last" }
                   dd data-stat="last" { (format_panel_val(latest, panel.unit)) }
+                  dd class="admin-panel-hover-val" data-hover-val="" hidden {}
                }
                div {
-                  dt { "avg" }
+                  dt { "Average" }
                   dd data-stat="avg" { (format_panel_val(mean, panel.unit)) }
                }
                div {
-                  dt { "peak" }
+                  dt { @if panel.unit == "ms" { "peak mean" } @else { "peak" } }
                   dd data-stat="peak" { (format_panel_val(peak, panel.unit)) }
                }
             }
          }
-         div class="admin-chart" {
+         p class="admin-empty" data-panel-empty="" hidden[peak.is_some()] {
+            @if panel.key == "answered_latency" { "No timed answers in this range." }
+            @else if panel.key == "error_rate" { "No admitted requests in this range." }
+            @else { "No samples in this range." }
+         }
+         div class="admin-chart" hidden[peak.is_none()] {
             div class="admin-panel-axis" aria-hidden="true" {
-               span data-axis="max" { (format_panel_val(maximum, panel.unit)) }
-               span data-axis="mid" { (format_panel_val(maximum / 2.0, panel.unit)) }
+               span data-axis="max" { (format_panel_val(Some(maximum), panel.unit)) }
+               span data-axis="mid" { (format_panel_val(Some(maximum / 2.0), panel.unit)) }
                span { "0" }
             }
             svg
                class="admin-panel-svg"
                viewBox="0 0 760 260"
                role="img"
+               preserveAspectRatio="none"
                aria-label=(format!("{} over selected window", panel.title))
             {
                path
@@ -1883,11 +2137,12 @@ fn panel(
                rect class="stats-hit-area" x="16" y="12" width="728" height="236" {}
             }
          }
-         div class="admin-panel-xaxis" aria-hidden="true" {
+         div class="admin-panel-xaxis" aria-hidden="true" hidden[peak.is_none()] {
             span data-xaxis="start" { (axis_time_label(window_start, include_date)) }
             span data-xaxis="mid" { (axis_time_label(mid_unix, include_date)) }
             span data-xaxis="end" { (axis_time_label(window_end, include_date)) }
          }
+         p class="admin-panel-note" { (panel.note) }
       }
    }
 }
@@ -1945,64 +2200,74 @@ mod tests {
       }
    }
 
-   fn bucket(minute: i64, incoming: i64, success: i64, finished: i64, latency_ms: i64) -> Bucket {
+   fn bucket(minute: i64, incoming: i64, success: i64, empty: i64, latency_ms: i64) -> Bucket {
+      let finished = success + empty;
+      let latency = LatencySummary::new(finished, finished * latency_ms, latency_ms);
       Bucket {
          minute,
          incoming,
          success,
-         empty: 1,
+         empty,
          rejected: 0,
          rate_limited: 0,
-         failed: (finished - success).max(0),
+         failed: 0,
          other: 0,
          challenged: 0,
          latency_ms,
          finished,
+         latency,
+         answered_latency: latency,
       }
    }
 
    #[test]
    fn summary_weights_latency_and_counts_answered_without_double_counting_empty() {
       let first = bucket(0, 2, 1, 1, 20);
-      let next = bucket(60, 4, 2, 3, 100);
-      let current = bucket(120, 5, 4, 4, 120);
-      let summary = TrafficSummary::from_buckets(&[&first, &next, &current], 120);
+      let next = bucket(60, 4, 2, 2, 100);
+      let current = bucket(120, 5, 4, 0, 140);
+      let summary = TrafficSummary::from_buckets(&[&first, &next, &current]);
       assert_eq!(summary.incoming, 11);
       assert_eq!(summary.successful, 7);
       assert_eq!(summary.empty, 3);
       assert_eq!(summary.answered(), 10);
-      assert_eq!(summary.completed, 8);
+      assert_eq!(summary.completed(), 10);
       assert_eq!(summary.peak, Some(5));
-      assert_eq!(summary.latency, Some(100.0));
+      assert_eq!(summary.latency, LatencySummary::new(10, 1000, 140));
+      assert_eq!(summary.answered_latency, summary.latency);
    }
 
    #[test]
    fn sample_preserves_already_averaged_latency_without_redividing() {
       let row = Bucket {
-         minute:       0,
-         incoming:     21,
-         success:      9,
-         empty:        1,
-         rejected:     3,
-         rate_limited: 5,
-         failed:       2,
-         other:        1,
-         challenged:   7,
-         latency_ms:   245,
-         finished:     10,
+         minute:           0,
+         incoming:         28,
+         success:          9,
+         empty:            1,
+         rejected:         3,
+         rate_limited:     5,
+         failed:           2,
+         other:            1,
+         challenged:       7,
+         latency_ms:       245,
+         finished:         28,
+         latency:          LatencySummary::new(28, 6860, 600),
+         answered_latency: LatencySummary::new(10, 4512, 550),
       };
-      let sample = Sample::of(&row);
-      assert_eq!(sample.answered, 10.0);
-      assert_eq!(sample.empty, 1.0);
+      let series = samples(&[&row], false);
+      let sample = &series[0].traffic;
+      assert_eq!(sample.answered(), 10);
+      assert_eq!(sample.empty, 1);
       // 5 rate limited and 2 failed, of the 10 answered and those 7. The 3
       // turned away are on neither side.
-      assert!((sample.error_rate - 100.0 * 7.0 / 17.0).abs() < 0.01);
-      assert_eq!(sample.latency, 245.0);
+      assert!((sample.error_rate().unwrap() - 100.0 * 7.0 / 17.0).abs() < 0.01);
+      assert_eq!(sample.latency.avg_ms, Some(245.0));
+      assert_eq!(sample.answered_latency.avg_ms, Some(451.2));
    }
 
    /// A minute that answered ten requests and challenged five hundred, with
    /// `denied` callers turned away and this many faults beside them.
    fn minute_with(denied: i64, rate_limited: i64, failed: i64) -> Bucket {
+      let finished = 510 + denied + rate_limited + failed;
       Bucket {
          minute: 0,
          incoming: 600,
@@ -2014,7 +2279,20 @@ mod tests {
          other: 0,
          challenged: 500,
          latency_ms: 20,
-         finished: 510 + denied + rate_limited + failed,
+         finished,
+         latency: LatencySummary::new(finished, finished * 20, 800),
+         answered_latency: LatencySummary::new(10, 5000, 800),
+      }
+   }
+
+   fn refusal_only(minute: i64, rejected: i64, challenged: i64) -> Bucket {
+      let finished = rejected + challenged;
+      Bucket {
+         rejected,
+         challenged,
+         finished,
+         latency: LatencySummary::new(finished, finished * 20, 40),
+         ..bucket(minute, finished, 0, 0, 20)
       }
    }
 
@@ -2023,12 +2301,12 @@ mod tests {
       // Ninety feeds refused for want of a pass, and nothing wrong: a healthy
       // minute. It used to read as 90% failed.
       let refused = minute_with(90, 0, 0);
-      let quiet = TrafficSummary::from_buckets(&[&refused], 60);
+      let quiet = TrafficSummary::from_buckets(&[&refused]);
       assert_eq!(quiet.rejected, 90);
       assert_eq!(quiet.bad(), 0);
       assert!(quiet.error_rate().unwrap().abs() < 0.01);
       assert_eq!(quiet.health(), Health::Healthy);
-      assert!(Sample::of(&refused).error_rate.abs() < 0.01);
+      assert_eq!(quiet.admitted(), 10);
 
       // Five rate limited and five failed, of ten answered and those ten: half,
       // however many were refused in the same minute.
@@ -2036,90 +2314,270 @@ mod tests {
          minute: 60,
          ..minute_with(90, 5, 5)
       };
-      let broken = TrafficSummary::from_buckets(&[&failing], 120);
+      let broken = TrafficSummary::from_buckets(&[&failing]);
       assert_eq!(broken.bad(), 10);
       assert!((broken.error_rate().unwrap() - 50.0).abs() < 0.01);
       assert_eq!(broken.health(), Health::Failing);
-      assert!((Sample::of(&failing).error_rate - 50.0).abs() < 0.01);
+      assert_eq!(broken.admitted(), 20);
 
       // The hour the 7d chart draws agrees with its minutes: those ten faults,
       // of the twenty answered in both and themselves.
       let hour = samples(&[&refused, &failing], true);
       assert_eq!(hour.len(), 1);
-      assert!((hour[0].error_rate - 100.0 * 10.0 / 30.0).abs() < 0.01);
-      assert!((hour[0].rejected - 90.0).abs() < 0.01);
+      let rows: serde_json::Value = serde_json::from_str(&series_json(&hour)).unwrap();
+      assert!((rows[0][9].as_f64().unwrap() - 100.0 * 10.0 / 30.0).abs() < 0.01);
+      assert_eq!(rows[0][4], 90.0);
+      assert_eq!(rows[0][14], 2);
+      assert_eq!(rows[0][15], 30);
 
       // Nothing but refusals and challenges is no sample at all, not a failure.
-      let only_refused = Bucket {
-         success: 0,
-         empty: 0,
-         ..minute_with(90, 0, 0)
-      };
-      let idle = TrafficSummary::from_buckets(&[&only_refused], 60);
+      let only_refused = refusal_only(0, 90, 500);
+      let idle = TrafficSummary::from_buckets(&[&only_refused]);
       assert_eq!(idle.error_rate(), None);
       assert_eq!(idle.health(), Health::Unknown);
+      assert_eq!(idle.answered_latency.avg_ms, None);
+      assert_eq!(idle.latency.avg_ms, Some(20.0));
    }
 
    fn sample_search_gate() -> SearchGateStatus {
       SearchGateStatus {
-         mode:            crate::config::SearchGateMode::PassOnly,
-         configured_mode: crate::config::SearchGateMode::PassOnly,
-         file_mode:       crate::config::SearchGateMode::PassOnly,
-         saved_at:        None,
-         store_error:     None,
-         keys:            true,
+         mode:                      crate::config::SearchGateMode::PassOnly,
+         configured_mode:           crate::config::SearchGateMode::PassOnly,
+         file_mode:                 crate::config::SearchGateMode::PassOnly,
+         saved_at:                  None,
+         store_error:               None,
+         keys:                      true,
+         maintenance_public_search: true,
+         api_maintenance:           false,
+         maintenance_api_accounts:  Default::default(),
+      }
+   }
+
+   fn traffic_dashboard(buckets: Vec<Bucket>) -> Dashboard {
+      let end_unix = buckets.iter().map(|row| row.minute).max().unwrap_or(0) + 60;
+      Dashboard {
+         minutes: 15,
+         start_unix: end_unix - 15 * 60,
+         end_unix,
+         pool: Some((10, 20)),
+         capacity: Some(33.3),
+         census: PoolCensus::default(),
+         gate: sample_gate(),
+         search_gate: sample_search_gate(),
+         clearance: sample_clearance(),
+         dropped_events: 0,
+         origin_timings: Vec::new(),
+         buckets,
+         restrictions: Vec::new(),
+         search_accounts: Vec::new(),
       }
    }
 
    #[test]
    fn a_window_of_refusals_reads_healthy_and_still_shows_how_many() {
-      let refused = Dashboard {
-         minutes:         15,
-         pool:            Some((10, 20)),
-         capacity:        Some(33.3),
-         census:          PoolCensus::default(),
-         gate:            sample_gate(),
-         search_gate:     sample_search_gate(),
-         clearance:       sample_clearance(),
-         dropped_events:  0,
-         buckets:         vec![Bucket {
-            minute: 3600,
-            ..minute_with(90, 0, 0)
-         }],
-         restrictions:    Vec::new(),
-         search_accounts: Vec::new(),
-      };
+      let refused = traffic_dashboard(vec![Bucket {
+         minute: 3600,
+         ..minute_with(90, 0, 0)
+      }]);
       let markup = page("dark", Some(&refused), 15).into_string();
       assert!(markup.contains("Origin search health: Healthy"));
       assert!(markup.contains("0.00% fault share"));
       assert!(markup.contains("Callers turned away or challenged are not counted."));
       assert!(markup.contains("<dt>Faults</dt><dd>0</dd>"));
       assert!(markup.contains("<dt>Denied</dt><dd>90</dd>"));
+      assert!(markup.contains("<dt>Answered latency (mean)</dt><dd>500 ms</dd>"));
+      assert!(markup.contains("10 of 10 answers timed"));
+      assert!(markup.contains("All completed latency (mean): 20 ms · n=600"));
+      assert!(markup.contains("<td>500 ms<small>n=10 · max 800 ms</small></td>"));
       // Nothing failed, and the breakdown is still drawn: the refusals are in
       // it, under a note that says they are not a fault.
       assert!(!markup.contains("admin-zero-faults"));
       assert!(markup.contains("id=\"stats-breakdown\""));
       assert!(markup.contains("data-panel-key=\"rejected\""));
-      assert!(markup.contains("suspended account. Not a fault."));
+      assert!(markup.contains("or suspended accounts. Not a fault."));
+   }
+
+   fn chart<'a>(markup: &'a str, key: &str) -> &'a str {
+      let (_, panel) = markup
+         .split_once(&format!("data-panel-key=\"{key}\""))
+         .unwrap();
+      panel.split_once("</figure>").unwrap().0
+   }
+
+   #[test]
+   fn chart_labels_round_ties_consistently_and_keep_small_nonzero_readings() {
+      assert_eq!(format_panel_val(Some(14.25), "req/min"), "14.3");
+      assert_eq!(format_panel_val(Some(100.5), "resp/min"), "101");
+      assert_eq!(format_panel_val(Some(1.125), "%"), "1.13%");
+      assert_eq!(format_panel_val(Some(0.001), "%"), "<0.01%");
+      assert_eq!(format_panel_val(Some(1.0 / 60.0), "resp/min"), "0.02");
+      assert_eq!(format_panel_val(Some(0.0), "ms"), "0 ms");
+      assert_eq!(format_panel_val(None, "%"), "—");
+   }
+
+   #[test]
+   fn fault_chart_uses_admissions_and_mix_uses_completions_not_starts() {
+      let dashboard = traffic_dashboard(vec![
+         refusal_only(3840, 0, 100),
+         bucket(3600, 1200, 95, 4, 80),
+         Bucket {
+            failed: 1,
+            finished: 1,
+            latency: LatencySummary::new(1, 2000, 2000),
+            ..bucket(3660, 1, 0, 0, 2000)
+         },
+         refusal_only(3720, 50, 50),
+      ]);
+      let markup = page("dark", Some(&dashboard), 15).into_string();
+      assert!(markup.contains("4 of 15 minutes recorded"));
+      assert!(markup.contains("<dt>Incoming</dt><dd>1,401</dd>"));
+      assert!(markup.contains("300 completed"));
+      assert!(markup.contains("4.04% empty"));
+      assert!(markup.contains("<dt>Empty</dt><dd>4</dd><dd class=\"stats-share\">1.33%</dd>"));
+      // 99 answers and one failure in two different minutes. The other
+      // 200 completions have no bearing on health or the chart average.
+      assert!(markup.contains("Origin search health: Degraded"));
+      assert!(markup.contains("1.00% fault share"));
+      let faults = chart(&markup, "error_rate");
+      assert!(faults.contains("data-stat=\"avg\">1.00%</dd>"));
+      assert!(faults.contains("data-stat=\"peak\">100.00%</dd>"));
+      assert!(faults.contains("data-stat=\"last\">—</dd>"));
+      assert_eq!(markup.matches("class=\"stats-fault--idle\">—").count(), 2);
+      // Missing minute 3780 separates the last point from the first three.
+      assert_eq!(
+         chart(&markup, "incoming")
+            .matches("class=\"stats-dot\"")
+            .count(),
+         1
+      );
+   }
+
+   #[test]
+   fn idle_intervals_have_no_fault_percentage_and_do_not_shift_the_window() {
+      let mut dashboard = traffic_dashboard(vec![refusal_only(3600, 10, 5)]);
+      dashboard.start_unix = 3300;
+      dashboard.end_unix = 4200;
+      dashboard.dropped_events = 42;
+      let markup = page("light", Some(&dashboard), 15).into_string();
+      assert!(markup.contains("data-window-start=\"3300\""));
+      assert!(markup.contains("data-window-end=\"4140\""));
+      assert!(markup.contains("dropped 42 telemetry events since startup"));
+      let faults = chart(&markup, "error_rate");
+      assert!(faults.contains("No admitted requests in this range."));
+      assert!(faults.contains("class=\"admin-chart\" hidden"));
+      assert!(faults.contains("data-stat=\"avg\">—</dd>"));
+      let (_, data) = markup.split_once("data-series=\"").unwrap();
+      let rows: serde_json::Value = serde_json::from_str(data.split_once('"').unwrap().0).unwrap();
+      assert!(rows[0][9].is_null());
+      assert_eq!(rows[0][15], 0);
+   }
+
+   #[test]
+   fn empty_traffic_does_not_hide_route_data_or_imply_zero_latency() {
+      let empty = traffic_dashboard(Vec::new());
+      let markup = page("dark", Some(&empty), 15).into_string();
+      assert!(markup.contains("No search or quote requests recorded."));
+      assert!(markup.contains("No route samples on this server"));
+      assert!(!markup.contains("id=\"stats-health\""));
+      assert!(!markup.contains("data-panel-key="));
+      let pending = traffic_dashboard(vec![bucket(3600, 7, 0, 0, 0)]);
+      let markup = page("dark", Some(&pending), 15).into_string();
+      assert!(markup.contains("No completed responses in this window."));
+      assert!(!markup.contains("class=\"stats-mix-bar\""));
+      assert!(chart(&markup, "latency").contains("data-stat=\"avg\">—</dd>"));
+   }
+
+   #[test]
+   fn historical_answers_and_refusals_have_no_answered_latency_points() {
+      let old = Bucket {
+         answered_latency: LatencySummary::default(),
+         ..bucket(3600, 2, 1, 1, 450)
+      };
+      for row in [old, refusal_only(3600, 90, 0), refusal_only(3600, 0, 500)] {
+         let all = row.latency;
+         let dashboard = traffic_dashboard(vec![row]);
+         let markup = page("dark", Some(&dashboard), 15).into_string();
+         assert!(markup.contains("<dt>Answered latency (mean)</dt><dd>—</dd>"));
+         assert!(markup.contains("<td>—</td><td>"));
+         assert!(!markup.contains("class=\"admin-chart-controls\" hidden"));
+         let panel = chart(&markup, "answered_latency");
+         assert!(panel.contains("No timed answers in this range."));
+         assert!(panel.contains("class=\"admin-chart\" hidden"));
+         assert!(!panel.contains("class=\"stats-dot\""));
+         for stat in ["last", "avg", "peak"] {
+            assert!(panel.contains(&format!("data-stat=\"{stat}\">—</dd>")));
+         }
+
+         // The inspector receives the legacy mean, a missing answered mean
+         // and two independent denominators, even when there were successes.
+         let (_, series) = markup.split_once("data-series=\"").unwrap();
+         let rows: serde_json::Value =
+            serde_json::from_str(series.split_once('"').unwrap().0).unwrap();
+         assert_eq!(rows[0][10].as_f64(), all.avg_ms);
+         assert!(rows[0][11].is_null());
+         assert_eq!(rows[0][12], all.samples);
+         assert_eq!(rows[0][13], 0);
+      }
+   }
+
+   #[test]
+   fn answered_trend_leaves_gaps_and_weights_real_zero_ms_samples() {
+      let dashboard = traffic_dashboard(vec![
+         bucket(3600, 1, 0, 1, 0),
+         refusal_only(3660, 90, 0),
+         bucket(3720, 3, 3, 0, 300),
+         refusal_only(3780, 0, 500),
+      ]);
+      let markup = page("dark", Some(&dashboard), 15).into_string();
+      assert!(markup.contains("<dt>Answered latency (mean)</dt><dd>225 ms</dd>"));
+      assert!(markup.contains("<td>0 ms<small>n=1 · max 0 ms</small></td>"));
+      let panel = chart(&markup, "answered_latency");
+      assert_eq!(panel.matches("class=\"stats-dot\"").count(), 2);
+      assert!(panel.contains("data-stat=\"last\">—</dd>"));
+      assert!(panel.contains("data-stat=\"avg\">225 ms</dd>"));
+      assert!(panel.contains("data-stat=\"peak\">300 ms</dd>"));
    }
 
    #[test]
    fn hourly_rollup_computes_true_hourly_averages_and_weighted_latency() {
-      let first = bucket(0, 10, 4, 4, 100);
-      let mut second = bucket(60, 20, 8, 6, 200);
-      second.empty = 3;
-      let later = bucket(7200, 6, 5, 5, 150);
+      let first = bucket(0, 10, 3, 1, 100);
+      // A rolling upgrade: only two of the twelve answers were timed separately.
+      let second = Bucket {
+         latency: LatencySummary::new(12, 2160, 301),
+         answered_latency: LatencySummary::new(2, 501, 301),
+         ..bucket(60, 20, 9, 3, 180)
+      };
+      let later = Bucket {
+         answered_latency: LatencySummary::default(),
+         ..bucket(7200, 6, 5, 1, 150)
+      };
       let buckets = [&first, &second, &later];
 
       let hourly = samples(&buckets, true);
       assert_eq!(hourly.len(), 2);
       assert_eq!(hourly[0].minute, 0);
-      assert!((hourly[0].incoming - 15.0).abs() < 0.01);
-      assert!((hourly[0].answered - 8.0).abs() < 0.01);
-      assert!((hourly[0].empty - 2.0).abs() < 0.01);
-      // (4 * 100 + 6 * 200) / 10 = 160 ms
-      assert!((hourly[0].latency - 160.0).abs() < 0.01);
+      let rows: serde_json::Value = serde_json::from_str(&series_json(&hourly)).unwrap();
+      assert_eq!(rows[0][1], 15.0);
+      assert_eq!(rows[0][2], 8.0);
+      assert_eq!(rows[0][3], 2.0);
+      assert_eq!(hourly[0].traffic.latency.avg_ms, Some(160.0));
+      assert_eq!(
+         hourly[0].traffic.answered_latency,
+         LatencySummary::new(6, 901, 301)
+      );
       assert_eq!(hourly[1].minute, 7200);
+      assert_eq!(
+         hourly[1].traffic.answered_latency,
+         LatencySummary::default()
+      );
+      let summary = TrafficSummary::from_buckets(&buckets);
+      assert_eq!(summary.answered(), 22);
+      assert_eq!(summary.answered_latency, hourly[0].traffic.answered_latency);
+      assert_eq!(summary.latency, LatencySummary::new(22, 3460, 301));
+      // 36 requests in 3 recorded minutes, not the mean of 15 and 6.
+      let rate = panel(&hourly, &PANELS[0], (0, 7200), true, true).into_string();
+      assert!(rate.contains("data-stat=\"avg\">12</dd>"));
+      assert_eq!(rate.matches("class=\"stats-dot\"").count(), 2);
    }
 
    #[test]
@@ -2149,6 +2607,8 @@ mod tests {
 
       let dashboard = Dashboard {
          minutes: WEEK_MINUTES,
+         start_unix: 7260 - i64::from(WEEK_MINUTES) * 60,
+         end_unix: 7260,
          pool: Some((536, 4904)),
          capacity: Some(1786.6),
          census,
@@ -2156,8 +2616,18 @@ mod tests {
          search_gate: sample_search_gate(),
          clearance: sample_clearance(),
          dropped_events: 0,
+         origin_timings: vec![RouteTiming {
+            route:      "/{username}".into(),
+            samples:    10,
+            timeouts:   1,
+            incomplete: 0,
+            queue_ms:   [0, 20, 50],
+            handler_ms: [50, 200, 500],
+            body_ms:    [1, 2, 3],
+            total_ms:   [51, 222, 553],
+         }],
          buckets: (0..=120)
-            .map(|index| bucket(index * 60, 12, 10, 10, 240))
+            .map(|index| bucket(index * 60, 12, 10, 1, 240))
             .collect(),
          restrictions: Vec::new(),
          search_accounts: vec![SearchAccountRow {
@@ -2182,8 +2652,8 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=14"));
-      assert!(markup.contains("/js/admin-stats.js?v=17"));
+      assert!(markup.contains("/css/admin-stats.css?v=22"));
+      assert!(markup.contains("/js/admin-stats.js?v=35"));
       assert!(markup.contains("id=\"search-gate-card\""));
       assert!(markup.contains("data-search-gate-mode=\"pass_only\""));
       assert!(markup.contains("data-search-gate-mode=\"off\""));
@@ -2205,6 +2675,9 @@ mod tests {
       assert!(markup.contains("Anti-DDoS &amp; timeline pressure"));
       assert!(markup.contains("UserTweets"));
       assert!(markup.contains("id=\"stats-search-empty-accounts\""));
+      assert!(markup.contains("id=\"origin-timings\""));
+      assert!(markup.contains("<td data-sort=\"20\">0 / <strong>20</strong> / 50</td>"));
+      assert!(markup.contains("<td data-sort=\"222\">51 / <strong>222</strong> / 553</td>"));
       assert!(markup.contains("@amy82si6"));
       assert!(markup.contains("100.0%"));
       assert!(markup.contains("1 verified account ≥50% empty"));
@@ -2223,8 +2696,16 @@ mod tests {
       assert!(markup.contains("id=\"chart-unpin\""));
       assert!(markup.contains("id=\"chart-reset-zoom\""));
       assert!(markup.contains("id=\"stats-inspector\""));
+      assert!(markup.contains("id=\"chart-scrub\" type=\"range\""));
+      assert!(markup.contains("id=\"stats-refresh-toggle\""));
+      assert!(markup.contains("aria-sort=\"descending\">Samples</th>"));
+      assert!(
+         markup.find("id=\"stats-trends\"").unwrap() < markup.find("id=\"stats-pools\"").unwrap()
+      );
       assert!(markup.contains("data-panel-key=\"incoming\""));
       assert!(markup.contains("data-panel-key=\"error_rate\""));
+      assert!(markup.contains("data-panel-key=\"answered_latency\""));
+      assert!(markup.contains("data-panel-key=\"latency\""));
       assert!(markup.contains("data-threshold=\"5\""));
       assert!(markup.contains("data-hover-val=\"\""));
       assert!(markup.contains("data-stat=\"last\""));
@@ -2255,23 +2736,11 @@ mod tests {
 
    #[test]
    fn single_sample_anchors_to_window_end_and_empty_hides_chart_controls() {
-      let single = Dashboard {
-         minutes:         15,
-         pool:            Some((10, 20)),
-         capacity:        Some(33.3),
-         census:          PoolCensus::default(),
-         gate:            sample_gate(),
-         search_gate:     sample_search_gate(),
-         clearance:       sample_clearance(),
-         dropped_events:  0,
-         buckets:         vec![bucket(3600, 10, 10, 10, 120)],
-         restrictions:    Vec::new(),
-         search_accounts: Vec::new(),
-      };
+      let single = traffic_dashboard(vec![bucket(3600, 10, 9, 1, 120)]);
       let markup = page("dark", Some(&single), 15).into_string();
       assert!(!markup.contains("style=\""));
       assert!(!markup.contains("<script>"));
-      assert!(markup.contains("data-window-start=\"2700\""));
+      assert!(markup.contains("data-window-start=\"2760\""));
       assert!(markup.contains("data-window-end=\"3600\""));
       assert!(markup.contains("data-hourly=\"false\""));
       assert!(markup.contains("data-include-date=\"false\""));
@@ -2281,6 +2750,8 @@ mod tests {
       assert!(empty_markup.contains("class=\"admin-chart-controls\" hidden"));
       assert!(empty_markup.contains("id=\"stats-inspector\" class=\"admin-inspector\" hidden"));
       assert!(empty_markup.contains("data-series=\"[]\""));
+      assert!(empty_markup.contains("Statistics are temporarily unavailable."));
+      assert!(!empty_markup.contains("id=\"stats-health\""));
    }
 
    #[test]
@@ -2382,12 +2853,15 @@ mod tests {
       assert!(!html.contains("Move all → search-pass"));
 
       let open = SearchGateStatus {
-         mode:            SearchGateMode::Off,
-         configured_mode: SearchGateMode::Off,
-         file_mode:       SearchGateMode::PassOnly,
-         saved_at:        Some(1_700_000_000),
-         store_error:     None,
-         keys:            false,
+         mode:                      SearchGateMode::Off,
+         configured_mode:           SearchGateMode::Off,
+         file_mode:                 SearchGateMode::PassOnly,
+         saved_at:                  Some(1_700_000_000),
+         store_error:               None,
+         keys:                      false,
+         maintenance_public_search: true,
+         api_maintenance:           false,
+         maintenance_api_accounts:  Default::default(),
       };
       let html = search_gate_card(&open, 0, 12).into_string();
       assert!(html.contains("Off — Open"));

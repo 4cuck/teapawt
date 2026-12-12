@@ -22,14 +22,15 @@ use serde::Deserialize;
 use super::helpers;
 use crate::{
    AppState,
-   cache::{
-      Hit,
-      keys as cache_keys,
-      ttl,
-   },
    error::{
       Error,
       Result,
+   },
+   store::{
+      GoodFor,
+      KeptAnswer,
+      LATER_PAGE_FOR,
+      keys as store_keys,
    },
    types::{
       ExploreFeed,
@@ -46,6 +47,10 @@ use crate::{
       layout,
    },
 };
+
+const EXPLORE_FIRST_FOR: i64 = 10 * 60;
+const EXPLORE_CURSOR_FOR: i64 = LATER_PAGE_FOR;
+const EXPLORE_EDGE_TTL: u64 = 300;
 
 #[derive(Debug, Deserialize)]
 struct ExploreQuery {
@@ -132,8 +137,8 @@ async fn render(
    if feed.items.is_empty() {
       feed.bottom = None;
    }
-   remember_posts(state, &feed, cursor.is_none() && !is_scroll);
-   let tabs = tabs_for(state, &feed);
+   remember_posts(state, &feed);
+   let tabs = tabs_for(state, &feed).await;
    let label = if let Some(tab) = tabs.iter().find(|tab| tab.slug == slug) {
       tab.label.as_str()
    } else {
@@ -149,7 +154,16 @@ async fn render(
          feed.bottom.as_deref(),
          continuation,
       );
-      return Ok(Html(fragment.into_string()).into_response());
+      let mut response = Html(fragment.into_string()).into_response();
+      helpers::set_edge_ttl(
+         &mut response,
+         if continuation {
+            helpers::CURSOR_EDGE_TTL
+         } else {
+            EXPLORE_EDGE_TTL
+         },
+      );
+      return Ok(response);
    }
 
    let content = explore_view::render_explore_page(
@@ -179,35 +193,40 @@ async fn render(
       .canonical(&canonical)
       .referer(&referer)
       .render();
-   Ok(Html(markup.into_string()).into_response())
+   let mut response = Html(markup.into_string()).into_response();
+   helpers::set_edge_ttl(
+      &mut response,
+      if continuation {
+         helpers::CURSOR_EDGE_TTL
+      } else {
+         EXPLORE_EDGE_TTL
+      },
+   );
+   Ok(response)
 }
 
 async fn load_explore(state: &AppState, slug: &str, cursor: Option<&str>) -> Result<ExploreFeed> {
-   let key = cache_keys::explore(slug, cursor);
-   if cursor.is_none()
-      && let Some(feed) = helpers::swr_take::<ExploreFeed, _, _>(state, &key, {
-         let slug = slug.to_owned();
-         let key = key.clone();
-         move |app| {
-            async move {
-               if let Ok(feed) = fetch_explore(&app, &slug, None).await {
-                  store_explore(&app, &key, &feed, false);
-               }
+   let key = store_keys::explore(slug, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      EXPLORE_CURSOR_FOR
+   } else {
+      EXPLORE_FIRST_FOR
+   });
+   state
+      .store
+      .fetch_answer(&key, None, good, || {
+         async {
+            let feed = fetch_explore(state, slug, cursor).await?;
+            // A cached feed must not renew the age of the tab directory.
+            if cursor.is_none() && !feed.tabs.is_empty() {
+               state
+                  .store
+                  .keep_answer(store_keys::explore_tabs(), None, &feed.tabs);
             }
+            Ok(feed)
          }
       })
-   {
-      return Ok(feed);
-   }
-   if cursor.is_some()
-      && let Some(Hit::Fresh(feed) | Hit::Stale(feed)) = state.cache.lookup(&key)
-   {
-      return Ok(feed);
-   }
-
-   let feed = fetch_explore(state, slug, cursor).await?;
-   store_explore(state, &key, &feed, cursor.is_some());
-   Ok(feed)
+      .await
 }
 
 async fn fetch_explore(state: &AppState, slug: &str, cursor: Option<&str>) -> Result<ExploreFeed> {
@@ -221,7 +240,9 @@ async fn fetch_explore(state: &AppState, slug: &str, cursor: Option<&str>) -> Re
    // The highlights timeline id is accepted, but this account's copy comes
    // back with no rows. The curated headlines live on For you as Today's News.
    if slug == "highlights" && feed.items.is_empty() && cursor.is_none() {
-      if let Ok(home) = fetch_for_you(state).await {
+      // Reuse the cached "for-you" Explore feed instead of firing an extra
+      // uncached `ExplorePage` call to X.
+      if let Ok(home) = Box::pin(load_explore(state, "for-you", None)).await {
          let news = section_named(&home, "news");
          if !news.is_empty() {
             feed.items = news;
@@ -322,31 +343,19 @@ fn curated(mut feed: ExploreFeed) -> ExploreFeed {
    feed
 }
 
-fn store_explore(state: &AppState, key: &str, feed: &ExploreFeed, later_page: bool) {
-   let (fresh_secs, stale_secs) = if later_page {
-      (ttl::EXPLORE_CURSOR, ttl::EXPLORE_CURSOR_STALE)
-   } else {
-      (ttl::EXPLORE, ttl::EXPLORE_STALE)
-   };
-   state.cache.set_swr(key, feed, fresh_secs, stale_secs);
-   if !later_page && !feed.tabs.is_empty() {
-      state.cache.set_swr(
-         &cache_keys::explore_tabs(),
-         &feed.tabs,
-         fresh_secs,
-         stale_secs,
-      );
-   }
-}
-
-fn tabs_for(state: &AppState, feed: &ExploreFeed) -> Vec<ExploreTab> {
+async fn tabs_for(state: &AppState, feed: &ExploreFeed) -> Vec<ExploreTab> {
    let discovered = if feed.tabs.is_empty() {
       match state
-         .cache
-         .lookup::<Vec<ExploreTab>>(&cache_keys::explore_tabs())
+         .store
+         .answer::<Vec<ExploreTab>>(
+            store_keys::explore_tabs(),
+            None,
+            GoodFor::Seconds(EXPLORE_CURSOR_FOR),
+         )
+         .await
       {
-         Some(Hit::Fresh(tabs) | Hit::Stale(tabs)) => tabs,
-         None => Vec::new(),
+         Some(KeptAnswer::Good(tabs)) => tabs,
+         Some(KeptAnswer::Old(_)) | None => Vec::new(),
       }
    } else {
       feed.tabs.clone()
@@ -354,7 +363,7 @@ fn tabs_for(state: &AppState, feed: &ExploreFeed) -> Vec<ExploreTab> {
    merge_tabs(&discovered)
 }
 
-fn remember_posts(state: &AppState, feed: &ExploreFeed, warm: bool) {
+fn remember_posts(state: &AppState, feed: &ExploreFeed) {
    let tweets: Vec<_> = feed
       .items
       .iter()
@@ -369,9 +378,6 @@ fn remember_posts(state: &AppState, feed: &ExploreFeed, warm: bool) {
       return;
    }
    helpers::remember_tweets(state, &tweets);
-   if warm {
-      helpers::prefetch_profiles(state, &tweets);
-   }
 }
 
 fn cleaned_cursor(cursor: Option<String>) -> Option<String> {

@@ -31,6 +31,13 @@ use crate::{
       Error,
       Result,
    },
+   store::{
+      FIRST_PAGE_FOR,
+      GoodFor,
+      KeptAnswer,
+      LATER_PAGE_FOR,
+      keys as store_keys,
+   },
    types::{
       PaginatedResult,
       Prefs,
@@ -121,6 +128,17 @@ async fn community_latest(
    .await
 }
 
+async fn fetch_community_meta(state: &AppState, id: &str) -> Result<CommunityInfo> {
+   let key = store_keys::community_meta(id);
+   let ttl = i64::try_from(state.config.cache.list_minutes * 60).unwrap_or(LATER_PAGE_FOR);
+   state
+      .store
+      .fetch_answer(&key, None, GoodFor::Seconds(ttl), || {
+         state.api.get_community(id)
+      })
+      .await
+}
+
 async fn community_media(
    State(state): State<AppState>,
    jar: CookieJar,
@@ -130,10 +148,19 @@ async fn community_media(
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let view = prefs.resolved_media_view(None);
    let base = format!("/i/communities/{id}/media");
+   let cursor = query.cursor.as_deref();
+   let key = store_keys::community_media(&id, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    if query.is_scroll() {
       let timeline = state
-         .api
-         .get_community_media(&id, query.cursor.as_deref())
+         .store
+         .fetch_answer(&key, None, good, || {
+            state.api.get_community_media(&id, cursor)
+         })
          .await?;
       for group in &timeline.content {
          helpers::remember_tweets(&state, group);
@@ -148,16 +175,22 @@ async fn community_media(
          view,
          "No items found",
       );
-      return Ok(Html(fragment.into_string()).into_response());
+      let mut response = Html(fragment.into_string()).into_response();
+      if cursor.is_some() {
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+      }
+      return Ok(response);
    }
    let (info, timeline) = tokio::try_join!(
-      state.api.get_community(&id),
-      state.api.get_community_media(&id, query.cursor.as_deref()),
+      fetch_community_meta(&state, &id),
+      state.store.fetch_answer(&key, None, good, || {
+         state.api.get_community_media(&id, cursor)
+      }),
    )?;
    for group in &timeline.content {
       helpers::remember_tweets(&state, group);
    }
-   Ok(render_community(
+   let mut response = render_community(
       &state,
       &prefs,
       &info,
@@ -172,7 +205,11 @@ async fn community_media(
          view,
          "No items found",
       )),
-   ))
+   );
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
 async fn community_about(
@@ -181,7 +218,7 @@ async fn community_about(
    Path(id): Path<String>,
 ) -> Result<Response> {
    let prefs = Prefs::from_cookies(&jar, &state.config);
-   let info = state.api.get_community(&id).await?;
+   let info = fetch_community_meta(&state, &id).await?;
    Ok(render_community(
       &state,
       &prefs,
@@ -222,8 +259,19 @@ async fn community_hashtag(
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let cursor = query.cursor.as_deref();
    let base = hashtag_path(&id, tag);
+   let key = store_keys::community_hashtag(&id, tag, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    if query.is_scroll() {
-      let timeline = state.api.get_community_hashtag(&id, tag, cursor).await?;
+      let timeline = state
+         .store
+         .fetch_answer(&key, None, good, || {
+            state.api.get_community_hashtag(&id, tag, cursor)
+         })
+         .await?;
       for group in &timeline.content {
          helpers::remember_tweets(&state, group);
       }
@@ -235,16 +283,22 @@ async fn community_hashtag(
          &prefs,
          None,
       );
-      return Ok(Html(fragment.into_string()).into_response());
+      let mut response = Html(fragment.into_string()).into_response();
+      if cursor.is_some() {
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+      }
+      return Ok(response);
    }
    let (info, timeline) = tokio::try_join!(
-      state.api.get_community(&id),
-      state.api.get_community_hashtag(&id, tag, cursor),
+      fetch_community_meta(&state, &id),
+      state.store.fetch_answer(&key, None, good, || {
+         state.api.get_community_hashtag(&id, tag, cursor)
+      }),
    )?;
    for group in &timeline.content {
       helpers::remember_tweets(&state, group);
    }
-   Ok(render_community(
+   let mut response = render_community(
       &state,
       &prefs,
       &info,
@@ -257,7 +311,11 @@ async fn community_hashtag(
          &prefs,
          None,
       )),
-   ))
+   );
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
 /// A hashtag from a path segment, without its `#`. `None` for anything X
@@ -294,8 +352,19 @@ async fn render_posts(
    } else {
       format!("/i/communities/{id}")
    };
+   let key = store_keys::community_tweets(id, ranking, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    if is_scroll {
-      let timeline = state.api.get_community_tweets(id, cursor, ranking).await?;
+      let timeline = state
+         .store
+         .fetch_answer(&key, None, good, || {
+            state.api.get_community_tweets(id, cursor, ranking)
+         })
+         .await?;
       for group in &timeline.content {
          helpers::remember_tweets(state, group);
       }
@@ -307,16 +376,22 @@ async fn render_posts(
          &prefs,
          None,
       );
-      return Ok(Html(fragment.into_string()).into_response());
+      let mut response = Html(fragment.into_string()).into_response();
+      if cursor.is_some() {
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+      }
+      return Ok(response);
    }
    let (info, timeline) = tokio::try_join!(
-      state.api.get_community(id),
-      state.api.get_community_tweets(id, cursor, ranking),
+      fetch_community_meta(state, id),
+      state.store.fetch_answer(&key, None, good, || {
+         state.api.get_community_tweets(id, cursor, ranking)
+      }),
    )?;
    for group in &timeline.content {
       helpers::remember_tweets(state, group);
    }
-   Ok(render_community(
+   let mut response = render_community(
       state,
       &prefs,
       &info,
@@ -329,7 +404,11 @@ async fn render_posts(
          &prefs,
          None,
       )),
-   ))
+   );
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
 /// A community's members, or its moderators, a page at a time.
@@ -347,28 +426,59 @@ async fn render_users(
    } else {
       format!("/i/communities/{id}/members")
    };
+   let key = store_keys::community_users(id, moderators, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    let page = async {
-      helpers::list_page(state, async {
+      let old = match state
+         .store
+         .answer::<PaginatedResult<User>>(&key, None, good)
+         .await
+      {
+         Some(KeptAnswer::Good(users)) => return Ok(users),
+         Some(KeptAnswer::Old(users)) => Some(users),
+         None => None,
+      };
+      let fetched = helpers::list_page(state, async {
          if moderators {
             state.api.get_community_moderators(id, cursor).await
          } else {
             state.api.get_community_members(id, cursor).await
          }
       })
-      .await
+      .await;
+      match fetched {
+         Ok(users) => {
+            state.store.keep_answer(&key, None, &users);
+            Ok(users)
+         },
+         Err(err) => state.store.answer_instead(old, &err).ok_or(err),
+      }
    };
    if query.is_scroll() {
       let users = page.await?;
-      return Ok(Html(users_markup(state, &prefs, &users, &base).into_string()).into_response());
+      let mut response =
+         Html(users_markup(state, &prefs, &users, &base).into_string()).into_response();
+      if cursor.is_some() {
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+      }
+      return Ok(response);
    }
-   let (info, users) = tokio::try_join!(state.api.get_community(id), page)?;
-   Ok(render_community(
+   let (info, users) = tokio::try_join!(fetch_community_meta(state, id), page)?;
+   let mut response = render_community(
       state,
       &prefs,
       &info,
       Nav::Members { moderators },
       Some(users_markup(state, &prefs, &users, &base)),
-   ))
+   );
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
 fn users_markup(

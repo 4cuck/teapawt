@@ -21,6 +21,7 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::admin_stats::router())
       .merge(super::admin_autobuy::router())
       .merge(super::admin_antiddos::router())
+      .merge(super::admin_maintenance::router())
       .merge(super::unsupported::router())
       .merge(super::debug::router())
       .merge(super::anti_ddos::router())

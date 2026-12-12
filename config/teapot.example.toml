@@ -4,6 +4,8 @@
 # Domain for generating links - change this to your own domain/ip
 address            = "0.0.0.0"
 hostname           = "localhost"
+# Shared across all routes. A request has 45s to queue and produce headers;
+# streaming the response body does not hold a handler slot.
 httpMaxConnections = 100
 https              = false       # Set to true when using HTTPS
 port               = 8080
@@ -124,32 +126,38 @@ merchantId = 0
 secretKey = ""
 currency = "usd"
 
-# Checkbox shown before a search is sent upstream when [searchGate] mode is
-# "turnstile" (or omitted with search = true). Create a Managed widget so the
-# visitor has to press it. A pass lasts 5 minutes. Anti-DDoS uses these keys
-# even when search is false.
+# Checkbox shown before a search is sent upstream in "turnstile" or
+# "browser_maintenance" mode. Create a Managed widget so the visitor has
+# to press it. Anti-DDoS uses these keys even when search is false.
 [turnstile]
 search = false
 siteKey = ""
 secretKey = ""
 
 # Search gate: controls who may run searches (/search, /hashtag/*, /*/search,
-# quote search, search RSS, and agent search).
+# quote search, search RSS, /api/search, and agent search).
 # Modes:
-#   "pass_only" — only active search-pass holders may search (free users blocked)
-#   "turnstile" — free visitors solve a 5-minute Cloudflare Turnstile checkbox
-#   "off"       — search is open to everyone
-# When omitted, falls back to [turnstile] search. Can be changed live without a
-# restart in the admin panel (/admin/stats and /search-pass); saved changes are
-# stored in Postgres over this section until reset.
+#   "pass_only"  — only active search-pass holders may search (free users blocked)
+#   "turnstile"  — free visitors solve a 5-minute Cloudflare Turnstile checkbox
+#   "off"        — search is open to everyone
+#   "admin_only" — maintenance mode: only authenticated administrators may search
+#   "browser_maintenance" — browser search requires Turnstile (10 minutes
+#      with an active Search Pass, 5 minutes for public users if allowed).
+#      Search RSS and agent search are disabled. The search API only accepts
+#      keys from accounts approved in the admin panel.
+# When mode is omitted, falls back to [turnstile] search. Live changes and API
+# approvals are saved in Postgres over this file until reset. See
+# /admin/stats/search-gate/maintenance.
 [searchGate]
 mode = "pass_only"
+# Set to false to block public browser search during configurable maintenance.
+maintenancePublicSearch = true
 
 # Paid search pass at /search-pass: skips the checkbox for signed-in browsers and
 # whitelisted IP addresses. Paid through the [donations] providers and stored in
 # the Postgres database from TEAPOT_LIMITS_DATABASE_URL.
 [pass]
-priceCents = 1500
+priceCents = 670
 # Node module that mails a buyer their login. Its export is called as
 # send(mailAccounts, { to, subject, text }, log). An empty mailer turns email off.
 mailer = ""
@@ -211,6 +219,37 @@ passMinutes = 60
 [autobuy]
 apiKey  = "" # tsa_live_...
 baseUrl = "" # the seller's address without a path, e.g. "http://203.0.113.7:5000"
+
+# The page store: each profile's first page of posts, kept in a Postgres
+# database of its own (TEAPOT_STORE_DATABASE_URL, by default the `teapot_cache`
+# database of a cluster on port 5433) and served from it: the profile again
+# when X's account record shows it has not changed or X is not answering, the
+# page of a post that was stored without replies, and its retweeters when it
+# had none. With serve = false it keeps pages and serves none. It grows by about a hundred
+# gigabytes a day on a busy instance, so put its cluster on a volume it may
+# fill. Past maxGb (GiB) the oldest day of pages is dropped. The user_ids
+# directory is kept in the same database while this is enabled.
+#
+# quietHours is the longest a profile's stored page is served without asking X
+# anything about the account. Only an account whose newest post is a week old
+# or more is served that way, for a fiftieth of the time it had been silent
+# when X last vouched for the page: at 24, an account silent for a week is
+# asked about again after 3.4 hours and one silent for fifty days after a day.
+# 0 leaves only the ordinary three-minute freshness window.
+# answerHours is the longest any other answer of X's (post pages, retweeters,
+# tabs, cursor pages, lists, communities, translations, Explore) is served
+# again, including on refresh failure (capped at 24). Post pages are fresh
+# for a tenth of the post's age within that (15 minutes minimum), first pages
+# of tabs for 15 minutes, and most cursor pages for the full window. 0 keeps none.
+[pageStore]
+enabled = false
+serve = true
+maxGb = 100
+# Per process; only when enabled and serving. Set to 1024 for 1 GiB.
+memoryMb = 0
+quietHours = 0
+answerHours = 0
+audit = false
 
 # Shown on /contact. Anything left empty is left off the page.
 [contact]

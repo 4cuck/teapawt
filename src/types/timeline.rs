@@ -19,7 +19,14 @@ pub enum TimelineKind {
    Reposts,
    Articles,
    Media,
+   Livestreams,
    Search,
+}
+
+impl TimelineKind {
+   pub const fn is_media(self) -> bool {
+      matches!(self, Self::Media | Self::Livestreams)
+   }
 }
 
 /// Generic paginated result.
@@ -83,8 +90,27 @@ impl Timeline {
    /// GIF or card image.
    #[must_use]
    pub fn photo_rail(&self) -> PhotoRail {
+      Self::rail_from(self.content.iter().flatten())
+   }
+
+   /// A partial rail for a profile kept without its media tab. A timeline
+   /// can contain other people's posts, unlike the owner's media tab.
+   #[must_use]
+   pub fn profile_rail(&self, owner: &str) -> PhotoRail {
+      if owner.is_empty() {
+         return Vec::new();
+      }
+      Self::rail_from(self.content.iter().flatten().filter(|tweet| {
+         tweet.available
+            && tweet.user.id == owner
+            && tweet.retweet.is_none()
+            && (!tweet.photos.is_empty() || tweet.video.is_some() || !tweet.gifs.is_empty())
+      }))
+   }
+
+   fn rail_from<'a>(posts: impl Iterator<Item = &'a Tweet>) -> PhotoRail {
       let mut photos = Vec::new();
-      for tweet in self.content.iter().flatten() {
+      for tweet in posts {
          let url = tweet
             .photos
             .first()
@@ -122,7 +148,8 @@ pub struct Profile {
 }
 
 /// Edit history for a tweet.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct EditHistory {
    pub latest:  Tweet,
    pub history: Tweets,
@@ -164,7 +191,8 @@ mod tests {
 }
 
 /// Twitter list.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct List {
    pub id:           String,
    pub name:         String,

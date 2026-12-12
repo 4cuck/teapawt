@@ -6,6 +6,8 @@ use maud::{
    html,
 };
 
+use crate::config::SearchGateMode;
+
 /// Payment methods this instance has keys for.
 pub struct Methods {
    pub card:   bool,
@@ -44,32 +46,34 @@ pub struct Notice {
 }
 
 pub struct BuyPage<'a> {
-   pub price:            &'a str,
-   pub methods:          &'a Methods,
-   pub mail:             bool,
-   pub max_addresses:    usize,
-   pub paid_search_only: bool,
-   pub notice:           Option<Notice>,
-}
-
-pub struct AccountPage<'a> {
-   pub username:      &'a str,
-   pub email:         &'a str,
-   pub paid_until:    &'a str,
-   pub active:        bool,
-   pub renews:        bool,
-   pub card:          bool,
-   pub addresses:     &'a [String],
-   pub current:       Option<&'a str>,
-   pub max_addresses: usize,
-   pub keys:          &'a [String],
-   pub max_keys:      usize,
    pub price:         &'a str,
    pub methods:       &'a Methods,
    pub mail:          bool,
+   pub max_addresses: usize,
+   pub search_gate:   SearchGateMode,
    pub notice:        Option<Notice>,
+}
+
+pub struct AccountPage<'a> {
+   pub username:                &'a str,
+   pub email:                   &'a str,
+   pub paid_until:              &'a str,
+   pub active:                  bool,
+   pub renews:                  bool,
+   pub card:                    bool,
+   pub addresses:               &'a [String],
+   pub current:                 Option<&'a str>,
+   pub max_addresses:           usize,
+   pub keys:                    &'a [String],
+   pub max_keys:                usize,
+   pub price:                   &'a str,
+   pub methods:                 &'a Methods,
+   pub search_gate:             SearchGateMode,
+   pub maintenance_api_allowed: bool,
+   pub mail:                    bool,
+   pub notice:                  Option<Notice>,
    /// Set only for the admin account.
-   pub admin:         Option<Admin<'a>>,
+   pub admin:                   Option<Admin<'a>>,
 }
 
 pub struct Admin<'a> {
@@ -241,24 +245,52 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
        }
    });
 
-   let (hero_title, hero_lede, perk_title, perk_desc) = if page.paid_search_only {
-      (
-         "Unlock full X search",
-         "Get full access to web search, profile search, quote search, search RSS, and the JSON \
-          API on our consolidated search-pass account pool.",
-         "Full search access",
-         "Search posts, media, users, lists, profiles, quotes, and search RSS directly in this \
-          browser.",
-      )
-   } else {
-      (
-         "Search without the checkbox",
-         "Skip the Cloudflare check on search, search RSS, and the JSON API, with a dedicated \
-          search-pass account pool for better response times and fewer rate limits.",
-         "No checkbox",
-         "Search and search RSS open straight away in this browser.",
-      )
+   let (hero_title, hero_lede, perk_title, perk_desc) = match page.search_gate {
+      SearchGateMode::PassOnly => {
+         (
+            "Unlock full X search",
+            "Get full access to web search, profile search, quote search, search RSS, and the \
+             JSON API on our consolidated search-pass account pool.",
+            "Full search access",
+            "Search posts, media, users, lists, profiles, quotes, and search RSS directly in this \
+             browser.",
+         )
+      },
+      SearchGateMode::BrowserMaintenance => {
+         (
+            "Search Pass during maintenance",
+            "Use the dedicated Search Pass pool for browser search after Turnstile, plus full \
+             access to non-search JSON API endpoints. Search RSS and agent search are paused.",
+            "10-minute verification",
+            "Signed-in Search Pass holders can search for 10 minutes after completing Turnstile.",
+         )
+      },
+      SearchGateMode::AdminOnly => {
+         (
+            "Search Pass during maintenance",
+            "Search is temporarily paused during maintenance. Your Search Pass still unlocks all \
+             non-search JSON API endpoints (profiles, posts, lists, communities, and follows) and \
+             ad-free browsing.",
+            "Non-search API active",
+            "Profile, post, list, community, and follow API endpoints work normally during search \
+             maintenance.",
+         )
+      },
+      _ => {
+         (
+            "Search without the checkbox",
+            "Skip the Cloudflare check on search, search RSS, and the JSON API, with a dedicated \
+             search-pass account pool for better response times and fewer rate limits.",
+            "No checkbox",
+            "Search and search RSS open straight away in this browser.",
+         )
+      },
    };
+
+   let search_maintenance = matches!(
+      page.search_gate,
+      SearchGateMode::BrowserMaintenance | SearchGateMode::AdminOnly
+   );
 
    shell(false, html! {
        section class="pass-hero" {
@@ -272,15 +304,23 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
                strong { (perk_title) }
                span { (perk_desc) }
            }
-           li {
-               strong { "Feed readers" }
-               span { "Whitelist up to " (page.max_addresses) " IP addresses so search RSS works without cookies." }
+           @if !search_maintenance {
+               li {
+                   strong { "Feed readers" }
+                   span { "Whitelist up to " (page.max_addresses) " IP addresses so search RSS works without cookies." }
+               }
            }
            li {
                strong { "JSON API" }
                span {
                    a href="/api" { "/api" }
-                   " returns search, profiles, and posts as compact JSON. Same pass, far less to download than the HTML pages."
+                   @if page.search_gate == SearchGateMode::BrowserMaintenance {
+                       " still works for profiles, posts, lists, communities, and follows. Only /api/search requires individual approval during maintenance."
+                   } @else if page.search_gate == SearchGateMode::AdminOnly {
+                       " still works for profiles, posts, lists, communities, and follows. Only /api/search is paused during maintenance."
+                   } @else {
+                       " returns search, profiles, and posts as compact JSON. Same pass, far less to download than the HTML pages."
+                   }
                }
            }
            li {
@@ -344,8 +384,20 @@ fn status(page: &AccountPage<'_>) -> Markup {
            p class="pass-lede" { "Signed in as " strong { (page.username) } "." }
            @if page.active {
                p class="pass-hint" {
-                   a href="/api" { "JSON API" }
-                   " for search, profiles, and posts."
+                   @if page.search_gate == SearchGateMode::BrowserMaintenance {
+                       "While search maintenance is active, "
+                       a href="/search" { "browser search" }
+                       " requires Turnstile every 10 minutes and search RSS is paused. Non-search "
+                       a href="/api" { "JSON API" }
+                       " endpoints (profiles, posts, lists, communities, follows) work normally."
+                   } @else if page.search_gate == SearchGateMode::AdminOnly {
+                       "While search maintenance is active, search and search RSS are paused (administrators only). Non-search "
+                       a href="/api" { "JSON API" }
+                       " endpoints (profiles, posts, lists, communities, follows) work normally."
+                   } @else {
+                       a href="/api" { "JSON API" }
+                       " for search, profiles, and posts."
+                   }
                }
            } @else {
                p class="pass-lede" { "Add time below to use it again." }
@@ -360,7 +412,6 @@ fn status(page: &AccountPage<'_>) -> Markup {
 }
 
 fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
-   use crate::config::SearchGateMode;
    let gate = admin.search_gate;
    let mode_desc = match gate.mode {
       SearchGateMode::PassOnly => {
@@ -370,6 +421,12 @@ fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
          "Turnstile checkbox — free visitors solve a 5-minute checkbox; pass holders skip it."
       },
       SearchGateMode::Off => "Off — search is open to everyone without a pass or checkbox.",
+      SearchGateMode::AdminOnly => {
+         "Maintenance (admin only) — all web, RSS, agent, and /api/search requests are blocked \
+          except authenticated administrators. Non-search /api endpoints stay open for all Search \
+          Pass holders."
+      },
+      SearchGateMode::BrowserMaintenance => gate.browser_maintenance_detail(),
    };
    let source = if gate.saved_at.is_some() {
       "Saved in Postgres (overrides config file)."
@@ -394,6 +451,9 @@ fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
    .wrap(html! {
        @if let Some(err) = &gate.store_error {
            p class="pass-notice is-bad" { "Could not read saved search-gate setting: " (err) }
+       }
+       p class="pass-hint" {
+           a class="pass-btn is-ghost is-small" href=(super::admin_stats::MAINTENANCE_PATH) { "Configure public search and customer /api/search access" }
        }
        form class="pass-inline" method="post" action="/search-pass/gate" {
            button
@@ -420,6 +480,23 @@ fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
                class=(if gate.mode == SearchGateMode::Off { "pass-btn" } else { "pass-btn is-ghost" })
            {
                "Off (open)"
+           }
+           button
+               type="submit"
+               name="mode"
+               value="admin_only"
+               class=(if gate.mode == SearchGateMode::AdminOnly { "pass-btn" } else { "pass-btn is-ghost" })
+           {
+               "Maintenance (admin only)"
+           }
+           button
+               type="submit"
+               name="mode"
+               value=(SearchGateMode::BrowserMaintenance.as_str())
+               class=(if gate.mode == SearchGateMode::BrowserMaintenance { "pass-btn" } else { "pass-btn is-ghost" })
+               disabled[!gate.keys]
+           {
+               (SearchGateMode::BrowserMaintenance.label())
            }
            @if gate.saved_at.is_some() {
                button type="submit" name="mode" value="reset" class="pass-btn is-ghost is-small" {
@@ -547,8 +624,15 @@ fn addresses(page: &AccountPage<'_>) -> Markup {
    Card {
       title: "Whitelisted IP addresses",
       hint: Some(html! {
-          "Requests from these addresses unlock search and skip checks while the pass is paid up, with no cookies. "
-          "Use one for a feed reader, a script, or the JSON API. An IPv6 address covers its whole /64."
+          @if page.search_gate == SearchGateMode::BrowserMaintenance {
+              "These addresses still authenticate all non-search JSON API endpoints (profiles, posts, lists, communities, follows) with no cookies, and qualify for the paid browser search pool after Turnstile. Search RSS is paused."
+          } @else if page.search_gate == SearchGateMode::AdminOnly {
+              "These addresses still authenticate all non-search JSON API endpoints (profiles, posts, lists, communities, follows) with no cookies. Search and search RSS are paused during maintenance."
+          } @else {
+              "Requests from these addresses unlock search and skip checks while the pass is paid up, with no cookies. "
+              "Use one for a feed reader, a script, or the JSON API."
+          }
+          " An IPv6 address covers its whole /64."
       }),
       aside: Some(html! {
           span class="pass-count" { (page.addresses.len()) " / " (page.max_addresses) }
@@ -599,7 +683,17 @@ fn api_keys(page: &AccountPage<'_>) -> Markup {
    Card {
       title: "API keys",
       hint: Some(html! {
-          "A key unlocks search and calls the "
+          @if page.search_gate == SearchGateMode::BrowserMaintenance {
+              @if page.maintenance_api_allowed {
+                  "Your account is approved for /api/search during maintenance. Use one of your keys on /api/search and every other endpoint of the "
+              } @else {
+                  "Only /api/search requires approval during maintenance. Your keys still work on all other endpoints (profiles, posts, lists, communities, follows) of the "
+              }
+          } @else if page.search_gate == SearchGateMode::AdminOnly {
+              "Only /api/search is restricted to administrators during maintenance. Your keys still work on all other endpoints (profiles, posts, lists, communities, follows) of the "
+          } @else {
+              "A key unlocks search and calls the "
+          }
           a href="/api" { "JSON API" }
           ". Send it as "
           code { "Authorization: Bearer" }
@@ -672,6 +766,20 @@ fn password_card() -> Markup {
 
 // ---------------------------------------------------------------------------
 // Checkout return, login and recovery
+
+/// Landing page between the buy form and the provider. The form posts to
+/// this site and this page navigates on, so CSP `form-action` never sees the
+/// provider's redirect chain (Chromium/Brave block cross-origin form
+/// redirects to unlisted hosts). Same handoff as `/donate`.
+pub fn render_checkout_handoff(checkout_url: &str) -> Markup {
+   shell(true, html! {
+       section class="pass-card pass-center" {
+           h1 { "Opening checkout" }
+           p class="pass-hint" { "You are being sent to the payment page." }
+           p { a class="pass-btn" href=(checkout_url) rel="noreferrer" { "Continue to checkout" } }
+       }
+   })
+}
 
 pub fn render_return(view: &Return<'_>) -> Markup {
    let manage = html! { a class="pass-link" href="/search-pass" { "Manage the pass and its IP addresses →" } };
@@ -763,7 +871,12 @@ pub fn render_return(view: &Return<'_>) -> Markup {
 ///
 /// The key is in the two boxes and nowhere in the sentence between them: a
 /// 68-character token cannot wrap, and three copies of it ran past the card.
-pub fn render_new_key(key: &str, origin: &str) -> Markup {
+pub fn render_new_key(key: &str, origin: &str, search_restricted: bool) -> Markup {
+   let example = if search_restricted {
+      "/api/users/nasa"
+   } else {
+      "/api/search?q=rust"
+   };
    shell(true, html! {
        section class="pass-card" {
            h1 { "New API key" }
@@ -774,12 +887,21 @@ pub fn render_new_key(key: &str, origin: &str) -> Markup {
                code { "Authorization: Bearer" }
                " or "
                code { "X-Api-Key" }
-               " on every call. It skips the search checkbox and calls "
-               a href="/api" { "/api" }
-               " while this pass is paid up. To try it:"
+               " on every call. "
+               @if search_restricted {
+                   "It calls all non-search "
+                   a href="/api" { "/api" }
+                   " endpoints (profiles, posts, lists, communities, follows) while this pass is paid up; "
+                   code { "/api/search" }
+                   " is restricted during search maintenance. To try it:"
+               } @else {
+                   "It skips the search checkbox and calls "
+                   a href="/api" { "/api" }
+                   " while this pass is paid up. To try it:"
+               }
            }
            pre class="pass-copy" {
-               "curl -H 'Authorization: Bearer " (key) "' '" (origin) "/api/search?q=rust'"
+               "curl -H 'Authorization: Bearer " (key) "' '" (origin) (example) "'"
            }
            a class="pass-link" href="/search-pass" { "Back to the pass →" }
        }
@@ -860,14 +982,30 @@ pub fn render_forgot(mail: bool, sent: bool) -> Markup {
 
 #[cfg(test)]
 mod tests {
-   use super::render_new_key;
+   use super::{
+      render_checkout_handoff,
+      render_new_key,
+   };
+
+   #[test]
+   fn checkout_handoff_links_to_the_provider_instead_of_posting_to_it() {
+      // Brave/Chromium run a form post's redirect chain through CSP
+      // `form-action`, so the buy handler must answer with this page and let
+      // a plain link (not a form, not a redirect) carry the buyer on.
+      let html = render_checkout_handoff("https://checkout.example.test/pay/order").into_string();
+      assert!(html.contains(
+         "<a class=\"pass-btn\" href=\"https://checkout.example.test/pay/order\" \
+          rel=\"noreferrer\">Continue to checkout</a>"
+      ));
+      assert!(!html.contains("<form"));
+   }
 
    #[test]
    fn a_new_key_is_shown_whole_only_in_the_boxes_that_wrap() {
       let key = format!("tpk_{}", "ab".repeat(32));
-      let html = render_new_key(&key, "https://xitter.cf").into_string();
+      let html = render_new_key(&key, "https://teapot.test", false).into_string();
       assert!(html.contains(&format!("<pre class=\"pass-copy\">{key}</pre>")));
-      assert!(html.contains("https://xitter.cf/api/search?q=rust"));
+      assert!(html.contains("https://teapot.test/api/search?q=rust"));
       // Once alone and once in the call to paste.
       assert_eq!(html.matches(&key).count(), 2);
       let hint = html
@@ -877,5 +1015,11 @@ mod tests {
          .unwrap();
       assert!(hint.contains("<code>Authorization: Bearer</code>"));
       assert!(!hint.contains(&key));
+
+      // During search maintenance, the test curl uses a non-search endpoint.
+      let maint = render_new_key(&key, "https://teapot.test", true).into_string();
+      assert!(maint.contains("https://teapot.test/api/users/nasa"));
+      assert!(!maint.contains("https://teapot.test/api/search?q=rust"));
+      assert_eq!(maint.matches(&key).count(), 2);
    }
 }

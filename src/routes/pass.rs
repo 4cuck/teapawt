@@ -211,10 +211,18 @@ fn note(key: &str) -> Option<Notice> {
             "Search gate set to Turnstile checkbox. Free visitors must solve a checkbox.",
          )
       },
-      "gate-off" => {
+      "gate-off" => (Good, "Search gate turned off. Search is open to everyone."),
+      "gate-admin-only" => {
          (
             Good,
-            "Search gate turned off. Search is open to everyone.",
+            "Search maintenance mode is ON. Only authenticated administrators may run searches.",
+         )
+      },
+      "gate-browser-maintenance" => {
+         (
+            Good,
+            "Configurable search maintenance is ON. Manage public search and customer /api/search \
+             access in Search maintenance settings.",
          )
       },
       "gate-reset" => {
@@ -226,8 +234,7 @@ fn note(key: &str) -> Option<Notice> {
       "gate-no-keys" => {
          (
             Bad,
-            "Turnstile checkbox mode requires [turnstile] siteKey and secretKey in the \
-             configuration file.",
+            "This mode requires [turnstile] siteKey and secretKey in the configuration file.",
          )
       },
       "pool-moved-public" => {
@@ -242,7 +249,12 @@ fn note(key: &str) -> Option<Notice> {
             "Moved active accounts from the public search pool into search-pass.",
          )
       },
-      "pool-move-empty" => (Info, "No active accounts were available in that pool to move."),
+      "pool-move-empty" => {
+         (
+            Info,
+            "No active accounts were available in that pool to move.",
+         )
+      },
       "pool-move-bad" => (Bad, "Enter a whole number of at least 1 account to move."),
       _ => return None,
    };
@@ -344,14 +356,12 @@ async fn page(
 fn buy_page(state: &AppState, jar: CookieJar, notice: Option<Notice>) -> Response {
    let price = donations::format_usd(state.passes.price_cents());
    let methods = methods(state);
-   let paid_search_only =
-      state.search_gate.effective_mode() == crate::config::SearchGateMode::PassOnly;
    let content = view::render_buy(&view::BuyPage {
       price: &price,
       methods: &methods,
       mail: state.passes.mail_enabled(),
       max_addresses: passes::MAX_ADDRESSES,
-      paid_search_only,
+      search_gate: state.search_gate.effective_mode(),
       notice,
    });
    let jar = jar.add(cookie(
@@ -378,6 +388,12 @@ fn account_page(
    let paid_until = passes::date(account.paid_until);
    let current = passes::current_address();
    let search_gate = state.search_gate.status();
+   let active = account.paid_until > now();
+   let maintenance_api_allowed = active
+      && state
+         .passes
+         .signed_in(jar)
+         .is_some_and(|id| search_gate.maintenance_api_accounts.contains(&id));
    let (public_search_count, pass_search_count) = state.api.sessions.search_pool_counts();
    let admin = account.is_admin().then_some(view::Admin {
       default_days: passes::PASS_DAYS,
@@ -391,7 +407,7 @@ fn account_page(
       username: &account.username,
       email: &account.email,
       paid_until: &paid_until,
-      active: account.paid_until > now(),
+      active,
       renews: account.renews,
       card: account.card,
       addresses: &account.addresses,
@@ -401,6 +417,8 @@ fn account_page(
       max_keys: passes::MAX_KEYS,
       price: &price,
       methods: &methods,
+      search_gate: search_gate.mode,
+      maintenance_api_allowed,
       mail: state.passes.mail_enabled(),
       notice,
       admin,
@@ -473,13 +491,38 @@ async fn buy(State(state): State<AppState>, jar: CookieJar, Form(form): Form<Buy
             "/search-pass",
             Duration::days(7),
          ));
-         private((jar, Redirect::to(&url)).into_response())
+         checkout_handoff(&state, jar, &url)
       },
       Err(err) => {
          tracing::warn!(provider, "search pass checkout failed: {err}");
          refuse(&state, jar, signed_in, "checkout")
       },
    }
+}
+
+/// Page on this site between the buy form and the provider's checkout.
+///
+/// Answering the form post with a redirect straight to Stripe/NOWPayments/LZT
+/// makes Chromium/Brave run that cross-origin hop through CSP `form-action`
+/// (it checks form redirect chains), which does not — and should not — list
+/// the payment hosts, so Brave blocked `/search-pass/buy` outright. A normal
+/// page that navigates on is not a form submission, so it is not checked.
+/// Mirrors `checkout_handoff` in `routes::donate`.
+fn checkout_handoff(state: &AppState, jar: CookieJar, url: &str) -> Response {
+   let prefs = Prefs::from_cookies(&jar, &state.config);
+   let markup = PageLayout::new(
+      &state.config,
+      "Checkout",
+      view::render_checkout_handoff(url),
+   )
+   .description("Search pass checkout")
+   .prefs(&prefs)
+   .render();
+   let mut response = Html(markup.into_string()).into_response();
+   if let Ok(refresh) = HeaderValue::from_str(&format!("0; url={url}")) {
+      response.headers_mut().insert(header::REFRESH, refresh);
+   }
+   private((jar, response).into_response())
 }
 
 #[derive(Deserialize)]
@@ -762,11 +805,17 @@ async fn keys(
    match state.passes.create_key(account_id).await {
       Ok(passes::Minted::Created(key)) => {
          let origin = current_origin(state.config.url_prefix());
+         let access = state.search_gate.access(Some(account_id));
+         let search_restricted = match access.mode {
+            crate::config::SearchGateMode::BrowserMaintenance => !access.maintenance_api_allowed,
+            crate::config::SearchGateMode::AdminOnly => !state.passes.is_admin_request(&jar),
+            _ => false,
+         };
          render(
             &state,
             &jar,
             "New API key",
-            view::render_new_key(&key, &origin),
+            view::render_new_key(&key, &origin, search_restricted),
          )
       },
       Ok(passes::Minted::Full) => see_note("key-full"),
@@ -923,7 +972,8 @@ struct SearchGateForm {
    mode: String,
 }
 
-/// Switches the live search gate mode. Only the admin account's session may use it.
+/// Switches the live search gate mode. Only the admin account's session may use
+/// it.
 async fn set_search_gate(
    State(state): State<AppState>,
    jar: CookieJar,
@@ -954,7 +1004,7 @@ async fn set_search_gate(
    let Some(mode) = crate::config::SearchGateMode::parse(requested) else {
       return see_note("unavailable");
    };
-   if mode == crate::config::SearchGateMode::Turnstile && !state.config.turnstile.configured() {
+   if mode.requires_turnstile() && !state.config.turnstile.configured() {
       return see_note("gate-no-keys");
    }
    match state.search_gate.save(mode).await {
@@ -963,6 +1013,8 @@ async fn set_search_gate(
             crate::config::SearchGateMode::PassOnly => "gate-pass-only",
             crate::config::SearchGateMode::Turnstile => "gate-turnstile",
             crate::config::SearchGateMode::Off => "gate-off",
+            crate::config::SearchGateMode::AdminOnly => "gate-admin-only",
+            crate::config::SearchGateMode::BrowserMaintenance => "gate-browser-maintenance",
          };
          see_note(key)
       },

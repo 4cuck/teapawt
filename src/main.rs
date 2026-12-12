@@ -12,6 +12,7 @@ mod pressure;
 mod routes;
 mod search_gate;
 mod stats;
+mod store;
 mod transcode;
 mod translation;
 mod types;
@@ -48,10 +49,7 @@ use tokio::net::{
    TcpListener,
    TcpSocket,
 };
-use tower::{
-   Layer as _,
-   limit::ConcurrencyLimitLayer,
-};
+use tower::Layer as _;
 use tower_http::{
    CompressionLevel,
    compression::{
@@ -67,7 +65,6 @@ use tower_http::{
       ServeFile,
    },
    set_header::SetResponseHeaderLayer,
-   timeout::TimeoutLayer,
 };
 use tracing_appender::non_blocking::NonBlockingBuilder;
 use tracing_subscriber::{
@@ -84,7 +81,6 @@ use crate::{
       ProxyPool,
       SessionPool,
    },
-   cache::Cache,
    config::{
       Config,
       GifTranscodingMode,
@@ -99,10 +95,10 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[derive(Clone)]
 pub struct AppState {
    pub config:              Arc<Config>,
-   pub cache:               Cache,
    pub api:                 ApiClient,
    pub accounts:            AccountStore,
    pub stats:               Option<stats::StatsStore>,
+   pub(crate) admission:    Arc<routes::timing::Admission>,
    pub http_client:         HttpClient,
    pub gif_transcoder:      Option<Arc<GifTranscoder>>,
    pub translation_limiter: Arc<translation::TranslationLimiter>,
@@ -121,6 +117,11 @@ pub struct AppState {
    /// or `off`): `[searchGate]` with what was saved in the admin panel laid
    /// over it.
    pub search_gate:         search_gate::SearchGate,
+   /// PostgreSQL page store: profile first pages (`first_pages`, checked
+   /// against X's account record or served unasked when fresh/quiet) and
+   /// short-lived answers (`answers`: post threads, retweeters, tabs, cursor
+   /// pages, lists, communities, translations, account context, and Explore).
+   pub store:               store::PageStore,
 }
 
 /// Log lines held for stdout before new ones are dropped.
@@ -231,14 +232,12 @@ async fn main() -> eyre::Result<()> {
    let sessions =
       SessionPool::from_store(accounts.clone(), config.config.max_concurrent_reqs).await?;
 
-   // Cloudflare caches the HTML (`s-maxage`). This process does not keep a
-   // second copy: that map served timelines after new posts and, full, made
-   // every request wait on the cache lock. Numeric ids are not pages; they
-   // live in Postgres so the next view can ask for the header and the posts
-   // at the same time. Reading them takes longer than the rest of startup, so
-   // the server answers meanwhile.
-   let cache = Cache::disabled();
-   tokio::spawn(cache::ids::load());
+   // With a page store, the ids are kept in its database: both are copies of
+   // what X says, on the volume set aside for them.
+   let ids_database = env::var("TEAPOT_IDS_DATABASE_URL")
+      .ok()
+      .or_else(|| config.page_store.enabled.then(store::database_url));
+   tokio::spawn(cache::ids::load(ids_database));
 
    let proxies = ProxyPool::load(&config).await?;
 
@@ -338,17 +337,26 @@ async fn main() -> eyre::Result<()> {
 
    let search_gate = search_gate::SearchGate::open(
       config.search_gate.resolve(&config.turnstile),
+      config.search_gate.maintenance_public_search.unwrap_or(true),
+      config.search_gate.api_maintenance.unwrap_or(false),
       config.turnstile.configured(),
    )
    .await;
 
+   // First pages of profiles, in a Postgres cluster of their own. It is not
+   // waited for: no page depends on it, and it connects when that cluster
+   // is there.
+   let store = store::PageStore::open(&config.page_store);
+
    // Create application state
    let state = AppState {
       config: Arc::clone(&config),
-      cache,
       api,
       accounts,
       stats,
+      admission: Arc::new(routes::timing::Admission::new(
+         usize::try_from(config.server.http_max_connections).unwrap_or(usize::MAX),
+      )),
       http_client,
       gif_transcoder,
       translation_limiter: Arc::new(translation::TranslationLimiter::new()),
@@ -358,6 +366,7 @@ async fn main() -> eyre::Result<()> {
       autobuy,
       gate,
       search_gate,
+      store,
    };
 
    // Build the router with specific routes before static files
@@ -423,15 +432,14 @@ async fn main() -> eyre::Result<()> {
                 .quality(CompressionLevel::Fastest)
                 .compress_when(SizeAbove::new(1024).and(compressible)),
         )
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(45),
+        // Axum applies a layer to each endpoint. Share the permit pool across
+        // them, and start both the timeout and the search clock before waiting.
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.admission),
+            routes::timing::admit,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), routes::record_search))
+        .layer(middleware::from_fn_with_state(state.stats.clone(), routes::record_search))
         .layer(middleware::from_fn(routes::admin_no_store))
-        .layer(ConcurrencyLimitLayer::new(
-            usize::try_from(config.server.http_max_connections).unwrap_or(usize::MAX),
-        ))
         .with_state(state);
 
    // Start server

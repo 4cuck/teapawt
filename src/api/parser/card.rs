@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use time::format_description::well_known::Rfc3339;
 
+use super::media::parse_video;
 use crate::{
    api::schema::{
       BindingValues,
@@ -63,7 +64,7 @@ impl TryFrom<&CardData> for Card {
 
       let url = card.url().to_owned();
 
-      let title = bv.string("title").to_owned();
+      let mut title = bv.string("title").to_owned();
       let text = bv.string("description").to_owned();
       let dest = {
          let vanity = bv.string("vanity_url");
@@ -76,6 +77,9 @@ impl TryFrom<&CardData> for Card {
 
       // Try multiple image keys in order of preference (with _large suffix)
       let image = [
+         "broadcast_thumbnail_large",
+         "broadcast_thumbnail",
+         "broadcast_thumbnail_small",
          "summary_photo_image_large",
          "player_image_large",
          "promo_image_large",
@@ -114,22 +118,24 @@ impl TryFrom<&CardData> for Card {
                }
             }
          },
-         CardKind::Broadcast => {
-            let broadcast_image = bv.image("broadcast_thumbnail_large").to_owned();
-            return Ok(Self {
-               kind,
-               url: bv.string("broadcast_url").to_owned(),
-               title: bv.string("broadcaster_display_name").to_owned(),
-               dest,
-               text: bv.string("broadcast_title").to_owned(),
-               image: broadcast_image.clone(),
-               member_count: 0,
-               video: Some(Video {
-                  thumb: broadcast_image,
-                  available: true,
-                  ..Default::default()
-               }),
-            });
+         CardKind::Broadcast | CardKind::Periscope => {
+            // The card is a link to the player, not an inline video. Only
+            // the broadcast page has a playlist. Keep the card URL for
+            // expansion through the tweet's entities if no binding names it.
+            let id = bv.string("broadcast_id");
+            if !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+               card_url = format!("https://x.com/i/broadcasts/{id}");
+            } else if !bv.string("broadcast_url").is_empty() {
+               bv.string("broadcast_url").clone_into(&mut card_url);
+            }
+            if !bv.string("broadcaster_display_name").is_empty() {
+               bv.string("broadcaster_display_name").clone_into(&mut title);
+            } else if title.is_empty() {
+               "Watch broadcast".clone_into(&mut title);
+            }
+            if !bv.string("broadcast_title").is_empty() {
+               bv.string("broadcast_title").clone_into(&mut card_text);
+            }
          },
          CardKind::LiveEvent => {
             bv.string("event_title").clone_into(&mut card_text);
@@ -298,6 +304,8 @@ fn parse_unified_card(bv: &BindingValues) -> Card {
                      },
                      MediaType::Video => {
                         result.kind = CardKind::PromoVideo;
+                        let video = parse_video(media);
+                        result.video = (!video.variants.is_empty()).then_some(video);
                      },
                      MediaType::Model3d => {
                         "Unsupported 3D model".clone_into(&mut result.title);
@@ -486,5 +494,42 @@ impl TryFrom<&CardData> for Poll {
          image,
          choice_images,
       })
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use serde_json::json;
+
+   use super::*;
+
+   #[test]
+   fn highlights_keep_the_title_destination_and_video_of_a_unified_card() {
+      for title in [json!({"content":"Event", "is_rtl":false}), json!("Event")] {
+         let unified = json!({
+            "component_objects":{
+               "details":{"type":"details","data":{"title":title,"destination":"link"}},
+               "media":{"type":"media","data":{"id":"clip"}}
+            },
+            "destination_objects":{"link":{"data":{"url_data":{"url":"https://example.org/event"}}}},
+            "media_entities":{"clip":{
+               "type":"video", "media_url_https":"https://pbs.twimg.com/cover.jpg",
+               "video_info":{"variants":[{"content_type":"video/mp4","url":"https://video.twimg.com/clip.mp4"}]}
+            }}
+         });
+         let raw: CardData = serde_json::from_value(json!({
+            "name":"unified_card",
+            "binding_values":[{"key":"unified_card","value":{"string_value":unified.to_string()}}]
+         }))
+         .unwrap();
+         let card = Card::try_from(&raw).unwrap();
+         assert_eq!(card.title, "Event");
+         assert_eq!(card.url, "https://example.org/event");
+         assert_eq!(card.image, "https://pbs.twimg.com/cover.jpg");
+         assert_eq!(
+            card.video.as_ref().and_then(Video::best_mp4_url),
+            Some("https://video.twimg.com/clip.mp4")
+         );
+      }
    }
 }

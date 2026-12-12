@@ -24,6 +24,7 @@ use maud::{
 use super::import::no_store;
 use crate::{
    AppState,
+   config::SearchGateMode,
    types::Prefs,
    views::{
       donate as donate_view,
@@ -207,8 +208,11 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    let warning_hidden = jar
       .get("hideFirefoxWarning")
       .is_some_and(|cookie| cookie.value() == "on");
-   let paid_search_only =
-      state.search_gate.effective_mode() == crate::config::SearchGateMode::PassOnly;
+   let search_access = state.search_gate.access(None);
+   let browser_maintenance = search_access.mode == SearchGateMode::BrowserMaintenance;
+   let admin_maintenance = search_access.mode == SearchGateMode::AdminOnly;
+   let paid_search_only = search_access.mode == SearchGateMode::PassOnly
+      || (browser_maintenance && !search_access.maintenance_public_search);
    let pool_counts = state.accounts.stats().await.ok();
    let hub = html! {
        @if let Some(stats) = pool_counts {
@@ -282,15 +286,22 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
       crate::views::anti_ddos::gate_notice(check_minutes)
    });
    let price = crate::donations::format_usd(state.passes.price_cents());
-   let api_note = api_announcement(&price);
-   let search_pass_note = if paid_search_only {
-      search_paid_only_announcement(&price)
-   } else {
-      search_pass_pool_announcement(&price)
-   };
    let notice = Some(html! {
-       (search_pass_note)
-       (api_note)
+       @if browser_maintenance {
+           (search_browser_maintenance_announcement(
+               state.config.turnstile.configured(),
+               search_access.maintenance_public_search,
+           ))
+       } @else if admin_maintenance {
+           (search_admin_maintenance_announcement())
+       } @else {
+           @if paid_search_only {
+               (search_paid_only_announcement(&price))
+           } @else {
+               (search_pass_pool_announcement(&price))
+           }
+           (api_announcement(&price))
+       }
        @if let Some(gate_note) = gate_note { (gate_note) }
        @if let Some(drive) = drive { (drive) }
        @if let Some(firefox_note) = firefox_note { (firefox_note) }
@@ -298,7 +309,7 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    let content = search_view::render_search_page(notice, Some(below), paid_search_only);
    let title = format!("{host} — Nitter replacement");
    let description = home_description(&host);
-   let json_ld = home_json_ld(&origin, &host, !paid_search_only);
+   let json_ld = home_json_ld(&origin, &host, !paid_search_only && !admin_maintenance);
    let head = html! {
        meta property="og:type" content="website";
        script type="application/ld+json" {
@@ -317,6 +328,54 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    // shared or CDN cache must not store one visitor's copy for everyone else.
    no_store(response.headers_mut());
    response
+}
+
+fn search_browser_maintenance_announcement(keys: bool, allow_public: bool) -> maud::Markup {
+   html! {
+       aside class="home-announce" {
+           strong { "Search maintenance" }
+           @if keys {
+               @if allow_public {
+                   p {
+                       a href="/search" { "Search in your browser" }
+                       " after completing Turnstile. The check lasts 5 minutes for public users or 10 minutes with an active "
+                       a href="/search-pass" { "Search Pass" }
+                       "."
+                   }
+               } @else {
+                   p {
+                       "Public search is paused. "
+                       a href="/search-pass/login" { "Log in with an active Search Pass" }
+                       " to search in your browser after completing Turnstile. The check lasts 10 minutes."
+                   }
+               }
+           } @else {
+               p { "Browser search is paused while verification is unavailable. Browsing profiles and posts still works." }
+           }
+           p {
+               "Only approved Search Pass accounts can use "
+               code { "/api/search" }
+               ", and search RSS and agent search are paused. All other "
+               a href="/api" { "JSON API" }
+               " endpoints (profiles, posts, lists, communities, follows) still work normally for every Search Pass."
+           }
+       }
+   }
+}
+
+fn search_admin_maintenance_announcement() -> maud::Markup {
+   html! {
+       aside class="home-announce" {
+           strong { "Search maintenance" }
+           p {
+               "Search (web, search RSS, agent search, and "
+               code { "/api/search" }
+               ") is temporarily paused during maintenance. Browsing public profiles, timelines, lists, and posts — plus all non-search "
+               a href="/api" { "JSON API" }
+               " endpoints for Search Pass holders — remains available."
+           }
+       }
+   }
 }
 
 fn api_announcement(price: &str) -> maud::Markup {

@@ -18,6 +18,11 @@ use axum_extra::extract::CookieJar;
 use crate::{
    AppState,
    error::Result,
+   store::{
+      GoodFor,
+      LIVE_EVENT_FOR,
+      keys as store_keys,
+   },
    types::Prefs,
    views::{
       layout,
@@ -40,7 +45,13 @@ async fn space(
    Path(space_id): Path<String>,
 ) -> Result<Response> {
    let prefs = Prefs::from_cookies(&jar, &state.config);
-   let space = state.api.get_space(&space_id).await?;
+   let key = store_keys::space(&space_id);
+   let space = state
+      .store
+      .fetch_answer(&key, None, GoodFor::Seconds(LIVE_EVENT_FOR), || {
+         state.api.get_space(&space_id)
+      })
+      .await?;
    let content = space_view::render_space(&space, &state.config, &prefs);
    let description = space_view::describe(&space);
    let canonical = format!("https://x.com/i/spaces/{}", space.id);
@@ -51,5 +62,7 @@ async fn space(
       .canonical(&canonical)
       .referer(&referer)
       .render();
-   Ok(Html(markup.into_string()).into_response())
+   let mut response = Html(markup.into_string()).into_response();
+   super::helpers::set_edge_ttl(&mut response, 300);
+   Ok(response)
 }

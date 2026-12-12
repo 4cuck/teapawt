@@ -72,10 +72,15 @@ use koon_core::{
    Phase as KoonPhase,
    RequestOptions,
    StreamingResponse,
+   client::Http1Limits,
 };
 use time::{
    OffsetDateTime,
    format_description::well_known::Rfc3339,
+};
+use tokio::time::{
+   Instant as Deadline,
+   timeout_at,
 };
 
 use super::{
@@ -99,10 +104,18 @@ const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024; // 32 MiB
 /// Initial buffer capacity when a response carries no `content-length` header.
 /// GraphQL answers are chunked/compressed and typically land in 50–500 KiB.
 const DEFAULT_BODY_CAPACITY: usize = 64 * 1024;
-/// Whole API call, connect to last byte.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// A media stream may run long; this is the cap on the whole transfer.
+/// Buffered API call, including header attempts and the last byte. Leaves
+/// two seconds for the body even after two full 1.5s header waits.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total for buffered media/scripts; idle time only for a streaming relay.
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
+/// The CDN client serves many visitors, not a single browser tab. Keep a
+/// finite per-origin limit and shed overload separately from network stalls.
+const MEDIA_HTTP1: Http1Limits = Http1Limits {
+   max_per_origin: 24,
+   queue_timeout:  Duration::from_millis(250),
+   on_wait:        Some(log_events::media_wait),
+};
 /// Shards for per-session browser clients, eliminating global lock contention.
 const SESSION_CLIENT_SHARDS: usize = 64;
 /// CDN media normally answers in tens of milliseconds. A pooled connection the
@@ -750,6 +763,17 @@ struct RequestSpec<'a> {
    uri:           &'a str,
    extra_headers: &'a HeaderMap,
    body:          &'a Bytes,
+   header_wait:   Duration,
+   headers_by:    Deadline,
+   body_deadline: Deadline,
+}
+
+impl RequestSpec<'_> {
+   /// Use the same absolute cutoff as the enclosing send, so a later
+   /// attempt can finish its timeout handling before the outer timer fires.
+   fn next_window(self) -> Deadline {
+      (Deadline::now() + self.header_wait).min(self.headers_by)
+   }
 }
 
 /// Browser-impersonating client with one connection pool per account.
@@ -787,9 +811,10 @@ pub struct HttpClient {
 
 /// Response wrapper providing convenience methods.
 pub struct Response {
-   status:  StatusCode,
-   headers: HeaderMap,
-   inner:   StreamingResponse,
+   status:        StatusCode,
+   headers:       HeaderMap,
+   inner:         StreamingResponse,
+   body_deadline: Deadline,
 }
 
 impl HttpClient {
@@ -808,8 +833,12 @@ impl HttpClient {
       )
       .unwrap_or_else(|err| {
          tracing::error!("browser client for the default identity failed to build: {err}");
+         let mut builder = KoonClient::builder(Chrome::latest());
+         if purpose == Purpose::Media {
+            builder = builder.http1_limits(MEDIA_HTTP1);
+         }
          Arc::new(
-            KoonClient::builder(Chrome::latest())
+            builder
                .follow_redirects(false)
                .cookie_jar(false)
                .timeout(purpose.timeout())
@@ -1216,6 +1245,7 @@ impl HttpClient {
             Bytes::new(),
             None,
             None,
+            true,
          )
          .await
    }
@@ -1223,7 +1253,15 @@ impl HttpClient {
    /// Send a GET request with additional headers.
    pub async fn get_with_headers(&self, uri: &str, extra_headers: &HeaderMap) -> Result<Response> {
       self
-         .send_on(Method::GET, uri, extra_headers, Bytes::new(), None, None)
+         .send_on(
+            Method::GET,
+            uri,
+            extra_headers,
+            Bytes::new(),
+            None,
+            None,
+            true,
+         )
          .await
    }
 
@@ -1235,7 +1273,15 @@ impl HttpClient {
       via: Option<&Egress>,
    ) -> Result<Response> {
       self
-         .send_on(Method::GET, uri, extra_headers, Bytes::new(), via, None)
+         .send_on(
+            Method::GET,
+            uri,
+            extra_headers,
+            Bytes::new(),
+            via,
+            None,
+            true,
+         )
          .await
    }
 
@@ -1256,6 +1302,31 @@ impl HttpClient {
             Bytes::new(),
             via,
             header_deadline,
+            true,
+         )
+         .await
+   }
+
+   /// Single-attempt GET as an account, with zero same-account retries: never
+   /// opens a second connection on header stall, never retries on transport or
+   /// connect errors, and never replays on another exit after an edge block.
+   /// Used for `SearchTimeline` so a failed search account is never reused.
+   pub async fn get_once_on_with_deadline(
+      &self,
+      uri: &str,
+      extra_headers: &HeaderMap,
+      via: Option<&Egress>,
+      header_deadline: Option<Duration>,
+   ) -> Result<Response> {
+      self
+         .send_on(
+            Method::GET,
+            uri,
+            extra_headers,
+            Bytes::new(),
+            via,
+            header_deadline,
+            false,
          )
          .await
    }
@@ -1267,9 +1338,7 @@ impl HttpClient {
       extra_headers: &HeaderMap,
       body: Bytes,
    ) -> Result<Response> {
-      self
-         .send_on(Method::POST, uri, extra_headers, body, None, None)
-         .await
+      self.post_once_on(uri, extra_headers, body, None).await
    }
 
    /// POST as an account, through its pinned proxy.
@@ -1280,8 +1349,40 @@ impl HttpClient {
       body: Bytes,
       via: Option<&Egress>,
    ) -> Result<Response> {
+      self.post_once_on(uri, extra_headers, body, via).await
+   }
+
+   /// A POST that timed out may still have taken effect. Never replay it.
+   pub async fn post_once_on(
+      &self,
+      uri: &str,
+      extra_headers: &HeaderMap,
+      body: Bytes,
+      via: Option<&Egress>,
+   ) -> Result<Response> {
       self
-         .send_on(Method::POST, uri, extra_headers, body, via, None)
+         .post_once_on_with_deadline(uri, extra_headers, body, via, None)
+         .await
+   }
+
+   pub async fn post_once_on_with_deadline(
+      &self,
+      uri: &str,
+      extra_headers: &HeaderMap,
+      body: Bytes,
+      via: Option<&Egress>,
+      header_deadline: Option<Duration>,
+   ) -> Result<Response> {
+      self
+         .send_on(
+            Method::POST,
+            uri,
+            extra_headers,
+            body,
+            via,
+            header_deadline,
+            false,
+         )
          .await
    }
 
@@ -1295,10 +1396,16 @@ impl HttpClient {
             Bytes::new(),
             None,
             None,
+            true,
          )
          .await
    }
 
+   #[expect(
+      clippy::too_many_arguments,
+      reason = "internal single-entry transport dispatcher carries method, target, headers, body, \
+                egress, deadline, and retry policy"
+   )]
    async fn send_on(
       &self,
       method: Method,
@@ -1307,6 +1414,44 @@ impl HttpClient {
       body: Bytes,
       via: Option<&Egress>,
       header_deadline: Option<Duration>,
+      allow_retry: bool,
+   ) -> Result<Response> {
+      let start = Deadline::now();
+      let total = self.purpose.timeout();
+      let header_wait = header_deadline
+         .unwrap_or(match self.purpose {
+            Purpose::Api => API_HEADER_DEADLINE,
+            Purpose::Media => MEDIA_HEADER_DEADLINE,
+            Purpose::Script => total,
+         })
+         .min(total);
+      let allow_retry = allow_retry && is_idempotent(&method);
+      // A retry can use one more header window. Re-entering dispatch (or
+      // waiting locally for a connection) must never reset the whole budget.
+      let budget = if allow_retry {
+         header_wait * 2
+      } else {
+         header_wait
+      };
+      let spec = RequestSpec {
+         method: &method,
+         uri,
+         extra_headers,
+         body: &body,
+         header_wait,
+         headers_by: start + budget.min(total),
+         body_deadline: start + total,
+      };
+      timeout_at(spec.headers_by, self.send_routed(spec, via, allow_retry))
+         .await
+         .unwrap_or_else(|_| Err(header_stall(self.purpose)))
+   }
+
+   async fn send_routed(
+      &self,
+      spec: RequestSpec<'_>,
+      via: Option<&Egress>,
+      allow_retry: bool,
    ) -> Result<Response> {
       let direct = via.is_some_and(|egress| egress.proxy.is_none());
       let skip_direct = direct && self.has_fallback() && self.direct_is_blocked();
@@ -1323,20 +1468,13 @@ impl HttpClient {
          None
       };
       let first_via = routed.as_ref().or(via);
-      let spec = RequestSpec {
-         method: &method,
-         uri,
-         extra_headers,
-         body: &body,
-      };
-
-      let first = self.dispatch(spec, first_via, header_deadline).await;
+      let first = self.dispatch(spec, first_via, allow_retry).await;
       self.note_answer(first_via, &first);
 
       // An HTML 429 is a per-IP Cloudflare block. Park this exact proxy port
       // for every account and retry safe calls once through another healthy
-      // primary exit. Future POSTs also avoid the parked exit, but this first
-      // POST is not repeated because X may have applied it before answering.
+      // primary exit (unless single-attempt mode is requested, e.g. for
+      // `SearchTimeline`, where the same account must never be reused).
       let edge_block =
          matches!(&first, Ok(response) if is_edge_block(response.status(), response.headers()));
       if edge_block
@@ -1362,9 +1500,7 @@ impl HttpClient {
             );
          }
          self.retire(Some(blocked_via));
-         if is_idempotent(&method)
-            && let Some(alternate) = self.alternate_primary(blocked_via)
-         {
+         if allow_retry && let Some(alternate) = self.alternate_primary(blocked_via) {
             let alternate_port = alternate
                .proxy
                .as_ref()
@@ -1375,7 +1511,7 @@ impl HttpClient {
                alternate_port,
                "retrying through a healthy proxy exit"
             );
-            let retry = self.dispatch(spec, Some(&alternate), header_deadline).await;
+            let retry = self.dispatch(spec, Some(&alternate), true).await;
             self.note_answer(Some(&alternate), &retry);
             if matches!(&retry, Ok(response) if is_edge_block(response.status(), response.headers()))
             {
@@ -1400,7 +1536,7 @@ impl HttpClient {
       }
       let blocked = match &first {
          Ok(response) if is_edge_block(response.status(), response.headers()) => true,
-         Err(err) if is_idempotent(&method) && is_direct_failure(err) => true,
+         Err(err) if is_idempotent(spec.method) && is_direct_failure(err) => true,
          _ => false,
       };
       if !blocked {
@@ -1409,22 +1545,25 @@ impl HttpClient {
       if matches!(&first, Ok(response) if is_edge_block(response.status(), response.headers())) {
          self.block_direct();
       }
+      if !allow_retry {
+         return first;
+      }
       tracing::warn!(
-         uri,
+         uri = loggable(spec.uri),
          "direct exit blocked, retrying through a fallback proxy"
       );
       let proxied = Egress {
          session: via.expect("direct egress").session,
          proxy:   self.take_fallback(),
       };
-      self.dispatch(spec, Some(&proxied), header_deadline).await
+      self.dispatch(spec, Some(&proxied), true).await
    }
 
    async fn dispatch(
       &self,
       spec: RequestSpec<'_>,
       via: Option<&Egress>,
-      header_deadline: Option<Duration>,
+      allow_retry: bool,
    ) -> Result<Response> {
       let client = self.client_for(via)?;
       let mut headers = spec.extra_headers.clone();
@@ -1435,42 +1574,64 @@ impl HttpClient {
          async {
             let result = send_koon(&client, spec, &headers)
                .await
-               .map(Response::from_streaming);
+               .map(|inner| Response::from_streaming(inner, spec.body_deadline));
             if let (Some(jar), Some(egress), Ok(response)) = (self.cookies.as_ref(), via, &result) {
                jar.absorb(egress.session, response.headers()).await;
             }
             result
          }
       };
-      if self.purpose == Purpose::Media && is_idempotent(spec.method) {
-         let response = match tokio::time::timeout(MEDIA_HEADER_DEADLINE, send()).await {
-            Ok(Ok(response)) => response,
+
+      // Single-attempt includes POST. The method determines replay safety,
+      // not whether the header deadline applies.
+      if !allow_retry {
+         let probe = ExitProbe::start(self, via);
+         return match timeout_at(spec.headers_by, send()).await {
+            Ok(Ok(response)) => {
+               probe.answered();
+               Ok(response)
+            },
+            Ok(Err(err)) => {
+               probe.failed();
+               self.retire(via);
+               Err(describe(err))
+            },
+            Err(_) => {
+               probe.failed();
+               self.retire(via);
+               Err(header_stall(self.purpose))
+            },
+         };
+      }
+      if self.purpose == Purpose::Media {
+         match timeout_at(spec.next_window(), send()).await {
+            Ok(Ok(response)) => return Ok(response),
             Ok(Err(err)) if is_transport_blip(&err) || is_connect_error(&err) => {
                tracing::warn!(
                   uri = loggable(spec.uri),
                   error = %describe(err),
                   "media fetch failed, retrying"
                );
-               send().await.map_err(describe)?
             },
-            Err(_elapsed) => {
+            Err(_) => {
                log_events::note(Event::MediaStall);
                tracing::debug!(
                   uri = loggable(spec.uri),
                   "media headers stalled, opening a new connection"
                );
-               send().await.map_err(describe)?
             },
             Ok(Err(err)) => return Err(describe(err)),
-         };
-         return Ok(response);
+         }
+         return timeout_at(spec.next_window(), send())
+            .await
+            .map_err(|_| header_stall(self.purpose))?
+            .map_err(describe);
       }
 
-      if self.purpose == Purpose::Api && is_idempotent(spec.method) {
-         let deadline = header_deadline.unwrap_or(API_HEADER_DEADLINE);
+      if self.purpose == Purpose::Api {
          let probe = ExitProbe::start(self, via);
          let mut first = pin!(send());
-         let response = match tokio::time::timeout(deadline, first.as_mut()).await {
+         let response = match timeout_at(spec.next_window(), first.as_mut()).await {
             Ok(Ok(response)) => {
                probe.answered();
                response
@@ -1493,7 +1654,7 @@ impl HttpClient {
                );
                // Boxed: the race holds a second request future, and only a
                // stall pays for it instead of every caller's future.
-               Box::pin(self.race_stalled(first, spec, via, deadline)).await?
+               Box::pin(self.race_stalled(first, spec, via)).await?
             },
             Ok(Err(err)) => {
                probe.failed();
@@ -1529,7 +1690,13 @@ impl HttpClient {
    async fn fresh_headers(&self, spec: RequestSpec<'_>, via: Option<&Egress>) -> Result<Response> {
       self.retire(via);
       let alternate = via.and_then(|egress| self.alternate_primary(egress));
-      self.send_fresh(spec, alternate.as_ref().or(via)).await
+      let retry_via = alternate.as_ref().or(via);
+      timeout_at(spec.next_window(), self.send_fresh(spec, retry_via))
+         .await
+         .unwrap_or_else(|_| {
+            self.retire(retry_via);
+            Err(header_stall(self.purpose))
+         })
    }
 
    /// Headers are late on the first connection. Another connection gets one
@@ -1541,7 +1708,6 @@ impl HttpClient {
       mut first: Pin<&mut F>,
       spec: RequestSpec<'_>,
       via: Option<&Egress>,
-      header_deadline: Duration,
    ) -> Result<Response>
    where
       F: Future<Output = StdResult<Response, koon_core::Error>>,
@@ -1601,7 +1767,7 @@ impl HttpClient {
          }
          fallback.unwrap_or_else(|| Err(Error::Internal("API headers stalled".into())))
       };
-      if let Ok(outcome) = tokio::time::timeout(header_deadline, race).await {
+      if let Ok(outcome) = timeout_at(spec.next_window(), race).await {
          return outcome;
       }
       self.retire(via);
@@ -1627,7 +1793,7 @@ impl HttpClient {
       let probe = ExitProbe::start(self, retry_via);
       match send_koon(&client, spec, &headers)
          .await
-         .map(Response::from_streaming)
+         .map(|inner| Response::from_streaming(inner, spec.body_deadline))
       {
          Ok(response) => {
             probe.answered();
@@ -1643,6 +1809,21 @@ impl HttpClient {
          },
       }
    }
+}
+
+fn header_stall(purpose: Purpose) -> Error {
+   let message = match purpose {
+      Purpose::Api => {
+         log_events::note(Event::HeaderStall);
+         "API headers stalled"
+      },
+      Purpose::Media => {
+         log_events::note(Event::MediaStall);
+         "media headers stalled"
+      },
+      Purpose::Script => "HTTP request timed out",
+   };
+   Error::Internal(message.to_owned())
 }
 
 /// Counts one API call against the exit that carried it: when headers
@@ -1766,6 +1947,8 @@ fn build_client(
       builder = builder
          .alt_svc_h3("x.com", 443, 443)
          .alt_svc_h3("api.x.com", 443, 443);
+   } else if purpose == Purpose::Media {
+      builder = builder.http1_limits(MEDIA_HTTP1);
    }
 
    if let Some(proxy) = proxy {
@@ -2073,6 +2256,13 @@ fn is_connect_error(err: &koon_core::Error) -> bool {
 /// underlying transport failure.
 fn describe(err: koon_core::Error) -> Error {
    if err.is_timeout() {
+      if err.phase() == Some(KoonPhase::Pool) {
+         log_events::note(Event::MediaQueueTimeout);
+         return Error::TransientUpstream;
+      }
+      if err.phase() == Some(KoonPhase::Body) {
+         log_events::note(Event::BodyTimeout);
+      }
       return Error::Internal("HTTP request timed out".into());
    }
    let mut text = if err.is_connection_error() {
@@ -2123,7 +2313,7 @@ fn parse_proxy(url: &str, auth: &str) -> ProxyConfig {
 }
 
 impl Response {
-   fn from_streaming(inner: StreamingResponse) -> Self {
+   fn from_streaming(inner: StreamingResponse, body_deadline: Deadline) -> Self {
       let status = StatusCode::from_u16(inner.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
       let mut headers = HeaderMap::with_capacity(inner.headers.len());
       for (name, value) in &inner.headers {
@@ -2138,6 +2328,7 @@ impl Response {
          status,
          headers,
          inner,
+         body_deadline,
       }
    }
 
@@ -2205,7 +2396,7 @@ impl Response {
       };
       let _ = self.inner.decode_content();
       let mut collected = Vec::with_capacity(initial_capacity);
-      while let Some(chunk) = self.inner.next_chunk().await {
+      while let Some(chunk) = self.inner.next_chunk_until(self.body_deadline).await {
          let chunk = chunk.map_err(describe)?;
          if collected.len().saturating_add(chunk.len()) > max_bytes {
             return Err(Error::Internal(format!(
@@ -2300,6 +2491,8 @@ fn proxy_on(port: u16) -> ProxyConfig {
 
 #[cfg(test)]
 mod tests {
+   use tokio::time::timeout;
+
    use super::*;
 
    #[test]
@@ -2977,6 +3170,301 @@ mod tests {
          started.elapsed() < API_HEADER_DEADLINE,
          "{:?}",
          started.elapsed()
+      );
+   }
+
+   #[tokio::test]
+   async fn an_early_disconnect_does_not_give_the_retry_a_full_client_timeout() {
+      use tokio::{
+         io::AsyncReadExt as _,
+         net::TcpListener,
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let uri = format!("http://{}/", listener.local_addr().unwrap());
+      let server = tokio::spawn(async move {
+         let (mut first, _) = listener.accept().await.unwrap();
+         first.read_u8().await.unwrap();
+         drop(first);
+         let (mut retry, _) = listener.accept().await.unwrap();
+         // Wait for the client to give up without ever sending a response.
+         let mut sent = Vec::new();
+         let _ = retry.read_to_end(&mut sent).await;
+         assert!(sent.starts_with(b"GET "));
+      });
+      let client = HttpClient::new("", "", Purpose::Api);
+      let window = Duration::from_millis(150);
+      let start = Instant::now();
+      let result = timeout(
+         Duration::from_secs(1),
+         client.get_on_with_deadline(&uri, &HeaderMap::new(), None, Some(window)),
+      )
+      .await
+      .expect("the retry lost its header deadline");
+      assert!(matches!(result, Err(Error::Internal(msg)) if msg == "API headers stalled"));
+      assert!(start.elapsed() >= window);
+      timeout(Duration::from_secs(1), server)
+         .await
+         .unwrap()
+         .unwrap();
+   }
+
+   #[tokio::test]
+   async fn post_without_an_override_still_has_a_header_deadline() {
+      let uri = delayed_server(vec![Duration::from_secs(10)]).await;
+      let client = HttpClient::new("", "", Purpose::Api);
+      let result = timeout(
+         API_HEADER_DEADLINE + Duration::from_secs(1),
+         client.post_once_on(&uri, &HeaderMap::new(), Bytes::from_static(b"{}"), None),
+      )
+      .await
+      .expect("POST must not wait for the whole transfer timeout");
+      assert!(matches!(result, Err(Error::Internal(msg)) if msg == "API headers stalled"));
+   }
+
+   #[tokio::test]
+   async fn buffered_body_keeps_the_deadline_but_a_relay_uses_idle_time() {
+      use http_body_util::BodyExt as _;
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let url = format!("http://{}/", listener.local_addr().unwrap());
+      let api = HttpClient::new("", "", Purpose::Api);
+      let media = HttpClient::new("", "", Purpose::Media);
+      let media_uri = delayed_server(vec![Duration::ZERO]).await;
+      let relay = media.get(&media_uri).await.unwrap();
+      let server = async {
+         let (mut socket, _) = listener.accept().await.unwrap();
+         socket.read_u8().await.unwrap();
+         socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na")
+            .await
+            .unwrap();
+         socket
+      };
+      let (response, _socket) = tokio::join!(api.get(&url), server);
+      let response = response.unwrap();
+      let deadline = response.body_deadline;
+      tokio::time::pause();
+      // The first byte is available; the next may only use the remaining budget.
+      tokio::time::advance(REQUEST_TIMEOUT / 2).await;
+      let result = response.bytes_limited(16).await;
+      assert!(matches!(result, Err(Error::Internal(msg)) if msg == "HTTP request timed out"));
+      assert!(Deadline::now() >= deadline);
+      assert!(Deadline::now() < deadline + Duration::from_millis(10));
+      tokio::time::advance(MEDIA_TIMEOUT).await;
+      assert_eq!(relay.into_body().collect().await.unwrap().to_bytes(), "0");
+   }
+
+   #[tokio::test]
+   async fn koon_collect_body_times_out_even_when_bytes_keep_arriving() {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let url = format!("http://{}/", listener.local_addr().unwrap());
+      tokio::spawn(async move {
+         let (mut socket, _) = listener.accept().await.unwrap();
+         socket.read_u8().await.unwrap();
+         socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+         for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if socket.write_all(b"a").await.is_err() {
+               break;
+            }
+         }
+      });
+      let client = HttpClient::new("", "", Purpose::Api);
+      let options = RequestOptions {
+         timeout: Some(Duration::from_millis(180)),
+         ..RequestOptions::default()
+      };
+      let mut response = client
+         .default
+         .send_streaming(Method::GET, &url, KoonBody::empty(), options)
+         .await
+         .unwrap();
+      let err = response.collect_body().await.unwrap_err();
+      assert!(err.is_timeout());
+      assert_eq!(err.phase(), Some(KoonPhase::Body));
+   }
+
+   #[tokio::test]
+   async fn media_has_room_for_multiple_visitors_and_sheds_a_full_local_queue() {
+      let uri = delayed_server(Vec::new()).await;
+      let client = HttpClient::new("", "", Purpose::Media);
+      let mut held = Vec::new();
+      // Unread HTTP/1 bodies hold their permits until consumed or dropped.
+      for _ in 0..MEDIA_HTTP1.max_per_origin {
+         held.push(
+            timeout(Duration::from_secs(1), client.get(&uri))
+               .await
+               .unwrap()
+               .unwrap(),
+         );
+      }
+      assert!(held.len() > 6);
+      let start = Instant::now();
+      let result = timeout(Duration::from_secs(1), client.get(&uri))
+         .await
+         .unwrap();
+      assert!(matches!(result, Err(Error::TransientUpstream)));
+      assert!(start.elapsed() >= MEDIA_HTTP1.queue_timeout);
+      drop(held.pop());
+      let next = client.get(&uri).await.unwrap();
+      assert_eq!(
+         next.text().await.unwrap(),
+         held.len().saturating_add(1).to_string()
+      );
+   }
+
+   #[tokio::test]
+   async fn a_media_retry_is_also_bounded() {
+      let uri = delayed_server(vec![Duration::from_secs(5); 2]).await;
+      let client = HttpClient::new("", "", Purpose::Media);
+      let result = timeout(
+         Duration::from_secs(1),
+         client.send_on(
+            Method::GET,
+            &uri,
+            &HeaderMap::new(),
+            Bytes::new(),
+            None,
+            Some(Duration::from_millis(100)),
+            true,
+         ),
+      )
+      .await
+      .unwrap();
+      assert!(matches!(result, Err(Error::Internal(msg)) if msg == "media headers stalled"));
+   }
+
+   #[tokio::test]
+   async fn get_once_never_races_or_retries_on_header_stall_or_connection_drop() {
+      use tokio::net::TcpListener;
+
+      // 1. Header stall: a server that never sends headers before deadline must only
+      //    ever see ONE connection (no `race_stalled` second attempt).
+      let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let stall_uri = format!("http://{}/", stall_listener.local_addr().unwrap());
+      let stall_hits = Arc::new(AtomicUsize::new(0));
+      let stall_hits_bg = Arc::clone(&stall_hits);
+      tokio::spawn(async move {
+         while let Ok((socket, _)) = stall_listener.accept().await {
+            stall_hits_bg.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+               let _hold = socket;
+               tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+         }
+      });
+
+      let client = HttpClient::new("", "", Purpose::Api);
+      let err = client
+         .get_once_on_with_deadline(
+            &stall_uri,
+            &HeaderMap::new(),
+            None,
+            Some(Duration::from_millis(120)),
+         )
+         .await
+         .err()
+         .expect("stalled single-attempt GET must fail");
+      assert!(
+         matches!(err, Error::Internal(ref msg) if msg == "API headers stalled"),
+         "unexpected error: {err:?}"
+      );
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      assert_eq!(
+         stall_hits.load(Ordering::Relaxed),
+         1,
+         "single-attempt GET must never open a second connection on header stall"
+      );
+
+      let stalled_post = timeout(
+         Duration::from_secs(1),
+         client.post_once_on_with_deadline(
+            &stall_uri,
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            None,
+            Some(Duration::from_millis(120)),
+         ),
+      )
+      .await
+      .unwrap();
+      assert!(matches!(stalled_post, Err(Error::Internal(msg)) if msg == "API headers stalled"));
+      assert_eq!(stall_hits.load(Ordering::Relaxed), 2, "POST was replayed");
+
+      // 2. Immediate TCP drop: server accepts and closes immediately; single- attempt
+      //    GET must NOT retry via `fresh_headers`.
+      let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let drop_uri = format!("http://{}/", drop_listener.local_addr().unwrap());
+      let drop_hits = Arc::new(AtomicUsize::new(0));
+      let drop_hits_bg = Arc::clone(&drop_hits);
+      tokio::spawn(async move {
+         while let Ok((socket, _)) = drop_listener.accept().await {
+            drop_hits_bg.fetch_add(1, Ordering::Relaxed);
+            drop(socket);
+         }
+      });
+
+      let err = client
+         .get_once_on_with_deadline(
+            &drop_uri,
+            &HeaderMap::new(),
+            None,
+            Some(Duration::from_secs(2)),
+         )
+         .await
+         .err()
+         .expect("dropped single-attempt GET must fail");
+      assert!(
+         matches!(err, Error::Internal(_)),
+         "unexpected error: {err:?}"
+      );
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      assert_eq!(
+         drop_hits.load(Ordering::Relaxed),
+         1,
+         "single-attempt GET must never retry after a connection error"
+      );
+
+      // 3. Single-attempt POST on dropped TCP socket also makes exactly 1 attempt.
+      let post_hits_before = drop_hits.load(Ordering::Relaxed);
+      let err = client
+         .post_once_on(
+            &drop_uri,
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            None,
+         )
+         .await
+         .err()
+         .expect("dropped single-attempt POST must fail");
+      assert!(
+         matches!(err, Error::Internal(_)),
+         "unexpected error: {err:?}"
+      );
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      assert_eq!(
+         drop_hits.load(Ordering::Relaxed) - post_hits_before,
+         1,
+         "single-attempt POST must never retry after a connection error"
       );
    }
 }

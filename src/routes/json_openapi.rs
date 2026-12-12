@@ -591,7 +591,7 @@ fn components() -> Value {
       },
       "responses": {
          "Error": {
-            "description": "The call did not return results. code is pass_required (401), invalid (400), blocked (400), not_found (404), suspended (403), protected (403), rate_limited (429), unavailable (503), or error (500).",
+            "description": "The call did not return results. code is pass_required (401), invalid (400), blocked (400), not_found (404), suspended (403), protected (403), upstream_forbidden (403), rate_limited (429), maintenance (503, /api/search only), unavailable (503), or error (500).",
             "headers": {
                "Retry-After": {
                   "description": "Seconds to wait before calling again. Sent with 429.",

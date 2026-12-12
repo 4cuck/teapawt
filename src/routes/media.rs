@@ -8,7 +8,6 @@ use axum::{
    http::{
       HeaderMap,
       StatusCode,
-      Uri,
       header,
    },
    response::{
@@ -33,6 +32,11 @@ use crate::{
    utils::{
       formatters,
       hmac,
+      media::{
+         MediaKind,
+         is_playlist_url,
+         validate_media_url,
+      },
    },
 };
 
@@ -43,12 +47,6 @@ const MAX_GIF_BYTES: u64 = 100 * 1024 * 1024;
 /// segments in a third of a megabyte.
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 const PLAYLIST_CONTENT_TYPE: &str = "application/vnd.apple.mpegurl";
-
-#[derive(Clone, Copy)]
-enum MediaKind {
-   Image,
-   Video,
-}
 
 pub fn router() -> Router<AppState> {
    Router::new()
@@ -206,14 +204,6 @@ async fn relay_playlist(state: &AppState, url: &str, sig: &str) -> Result<Respon
       .header(header::CACHE_CONTROL, cache)
       .body(Body::from(body))
       .map_err(|err| Error::Internal(format!("build playlist response: {err}")))
-}
-
-/// Whether `url` names an HLS playlist: its path ends in `.m3u8`.
-fn is_playlist_url(url: &str) -> bool {
-   url.split(['?', '#'])
-      .next()
-      .and_then(|path| path.rsplit_once('.'))
-      .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("m3u8"))
 }
 
 /// `playlist` with every address it names replaced by a signed link to this
@@ -483,38 +473,6 @@ async fn proxy_video(state: &AppState, url: &str, req_headers: &HeaderMap) -> Re
    builder
       .body(body)
       .map_err(|err| Error::Internal(format!("build video response: {err}")))
-}
-
-fn validate_media_url(url: &str, kind: MediaKind) -> Result<()> {
-   let uri = url
-      .parse::<Uri>()
-      .map_err(|err| Error::InvalidUrl(format!("invalid media URL: {err}")))?;
-   if uri.scheme_str() != Some("https") {
-      return Err(Error::InvalidUrl("media URL must use HTTPS".into()));
-   }
-   let host = uri
-      .host()
-      .ok_or_else(|| Error::InvalidUrl("media URL is missing host".into()))?
-      .to_ascii_lowercase();
-   let allowed = match kind {
-      MediaKind::Image => {
-         (is_twimg_host(&host) && host != "video.twimg.com") || is_pscp_image_host(&host)
-      },
-      MediaKind::Video => host == "video.twimg.com" || is_pscp_image_host(&host),
-   };
-   if allowed {
-      Ok(())
-   } else {
-      Err(Error::InvalidUrl("media URL host is not allowed".into()))
-   }
-}
-
-fn is_twimg_host(host: &str) -> bool {
-   host == "twimg.com" || host.ends_with(".twimg.com")
-}
-
-fn is_pscp_image_host(host: &str) -> bool {
-   host == "video.pscp.tv" || host.ends_with(".video.pscp.tv")
 }
 
 /// Full object size: the total from `Content-Range`, otherwise

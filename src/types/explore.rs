@@ -2,10 +2,16 @@
 
 use std::collections::HashSet;
 
+use serde::{
+   Deserialize,
+   Serialize,
+};
+
 use super::Tweet;
 
 /// One Explore destination. `slug` is the path segment (`news`, `highlights`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExploreTab {
    pub slug:  String,
    pub label: String,
@@ -13,7 +19,8 @@ pub struct ExploreTab {
 
 /// A trending topic or news card. `story_id` is X's `/i/trending/{id}`
 /// snowflake when the row is a story. Otherwise the row stays a search.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Trend {
    pub name:     String,
    pub category: String,
@@ -24,7 +31,8 @@ pub struct Trend {
 }
 
 /// One trending-story page: the writeup, the posts, and nearby stories.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrendStory {
    pub id:          String,
    pub title:       String,
@@ -39,7 +47,7 @@ pub struct TrendStory {
 }
 
 /// A row on an Explore timeline, in the order X returned it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExploreItem {
    Header(String),
    Trend(Trend),
@@ -48,7 +56,8 @@ pub enum ExploreItem {
 
 /// One page of Explore: the rows, any tabs that page advertised, and the
 /// cursor for the next page.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExploreFeed {
    pub items:  Vec<ExploreItem>,
    pub tabs:   Vec<ExploreTab>,

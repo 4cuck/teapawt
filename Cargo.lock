@@ -1229,7 +1229,7 @@ dependencies = [
 [[package]]
 name = "koon-core"
 version = "2.2.0"
-source = "git+https://github.com/4cuck/koon.git?branch=master#1a8ee9d555ec3f1a7feb7388c836270e531cea36"
+source = "git+https://github.com/4cuck/koon.git?rev=e11c10cd6dfb71809c976243d0986e5974038276#e11c10cd6dfb71809c976243d0986e5974038276"
 dependencies = [
  "base64",
  "brotli",
@@ -1676,7 +1676,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 [[package]]
 name = "quinn"
 version = "0.11.9"
-source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-1.0.0#7d3e4d735b73c1aa05d9957fe4491d91e4e2bf8e"
+source = "git+https://github.com/4cuck/quinn.git?rev=2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01#2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -1712,7 +1712,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.13"
-source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-1.0.0#7d3e4d735b73c1aa05d9957fe4491d91e4e2bf8e"
+source = "git+https://github.com/4cuck/quinn.git?rev=2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01#2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01"
 dependencies = [
  "bytes",
  "getrandom 0.3.4",
@@ -1732,7 +1732,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.14"
-source = "git+https://github.com/scrape-hub/quinn.git?tag=koon-1.0.0#7d3e4d735b73c1aa05d9957fe4491d91e4e2bf8e"
+source = "git+https://github.com/4cuck/quinn.git?rev=2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01#2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -2293,6 +2293,7 @@ dependencies = [
  "http-body-util",
  "indexmap",
  "koon-core",
+ "lru",
  "maud",
  "percent-encoding",
  "regex",
@@ -2314,6 +2315,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "xitter-txid",
+ "zstd",
 ]
 
 [[package]]

@@ -1,4 +1,7 @@
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use time::OffsetDateTime;
 
 use super::{
@@ -19,7 +22,8 @@ use crate::{
    },
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CommunityInfo {
    pub id:          String,
    pub name:        String,
@@ -31,6 +35,7 @@ pub struct CommunityInfo {
    pub rules:       Vec<(String, String)>,
    /// Hashtags X lists as trending in the community, without the `#`.
    pub hashtags:    Vec<String>,
+   #[serde(with = "time::serde::timestamp::option")]
    pub created:     Option<OffsetDateTime>,
    /// Handle of the account that created the community.
    pub creator:     String,

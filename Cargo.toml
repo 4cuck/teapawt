@@ -23,11 +23,12 @@ futures-core = "0.3.33"
 http-body = "1.1.0"
 http-body-util = "0.1.4"
 indexmap = "2.14.0"
+lru = "0.16.4"
 maud = { features = [ "axum" ], version = "0.27.0" }
 percent-encoding = "2.3.2"
 # Browser-impersonating client: each account presents a real browser's TLS,
 # HTTP/2, and HTTP/3 (QUIC) fingerprint, including HTTP/3 over SOCKS5 UDP ASSOCIATE.
-koon-core = { git = "https://github.com/4cuck/koon.git", branch = "master" }
+koon-core = { git = "https://github.com/4cuck/koon.git", rev = "e11c10cd6dfb71809c976243d0986e5974038276" }
 regex = "1.13.1"
 reqwest = { version = "0.12.23", default-features = false, features = [ "json", "rustls-tls" ] }
 ring = "0.17.14"
@@ -78,15 +79,17 @@ tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { features = [ "env-filter" ], version = "0.3.23" }
 xitter-txid = "0.2.0"
+# Packs the page store's rows. koon-core already builds it.
+zstd = "0.13.3"
 
 [dev-dependencies]
 tokio-test = "0.4.5"
 
 [patch.crates-io]
-# koon-core's browser-fingerprinting QUIC/HTTP/3 forks.
-quinn = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-1.0.0" }
-quinn-proto = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-1.0.0" }
-quinn-udp = { git = "https://github.com/scrape-hub/quinn.git", tag = "koon-1.0.0" }
+# Keep all three Quinn crates on the same revision of the transport fork.
+quinn = { git = "https://github.com/4cuck/quinn.git", rev = "2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01" }
+quinn-proto = { git = "https://github.com/4cuck/quinn.git", rev = "2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01" }
+quinn-udp = { git = "https://github.com/4cuck/quinn.git", rev = "2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01" }
 h3 = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-1.0.0" }
 h3-quinn = { git = "https://github.com/scrape-hub/h3.git", tag = "koon-1.0.0" }
 # xitter-txid 0.2.0 derives the animation key from the wrong key bytes, so the

@@ -27,21 +27,13 @@ use super::{
 };
 use crate::{
    AppState,
-   cache::{
-      Hit,
-      keys as cache_keys,
-      ttl,
-   },
    config::Config,
    error::Result,
    types::{
-      PaginatedResult,
       Prefs,
       Query,
       QueryKind,
-      Timeline,
       Tweet,
-      User,
    },
    views::{
       layout,
@@ -522,10 +514,22 @@ async fn search(
 
    // Handle empty query - show search UI without calling API
    if raw_q.is_empty() && params.from.is_none() {
-      if state.search_gate.effective_mode() == crate::config::SearchGateMode::PassOnly
-         && !state.passes.admits(&jar)
-      {
-         return Ok(super::search_gate::pass_required(&state, &prefs, "/search"));
+      let access = state.search_gate.access(None);
+      match access.mode {
+         crate::config::SearchGateMode::AdminOnly if !state.passes.is_admin_request(&jar) => {
+            return Ok(super::search_gate::maintenance(&state, &prefs, "/search"));
+         },
+         crate::config::SearchGateMode::PassOnly if !state.passes.admits(&jar) => {
+            return Ok(super::search_gate::pass_required(&state, &prefs, "/search"));
+         },
+         crate::config::SearchGateMode::BrowserMaintenance
+            if !access.maintenance_public_search && !crate::api::budget::has_search_pass() =>
+         {
+            return Ok(super::search_gate::paid_maintenance(
+               &state, &prefs, "/search",
+            ));
+         },
+         _ => {},
       }
       let filters = params.to_filters();
       let content = match active_tab {
@@ -591,39 +595,8 @@ async fn search(
    }
 
    if active_tab == "lists" {
-      let search_result = if params.cursor.is_none() {
-         let cache_key = cache_keys::search_lists(&raw_q, None);
-         if let Some(cached) =
-            helpers::swr_take::<PaginatedResult<crate::types::List>, _, _>(&state, &cache_key, {
-               let raw_q = raw_q.clone();
-               let cache_key = cache_key.clone();
-               move |state| {
-                  async move {
-                     if let Ok(data) = state.api.search_lists(&raw_q, None).await {
-                        state
-                           .cache
-                           .set_swr(&cache_key, &data, ttl::SEARCH, ttl::SEARCH_STALE);
-                     }
-                  }
-               }
-            })
-         {
-            Ok(cached)
-         } else {
-            let result = state.api.search_lists(&raw_q, None).await;
-            if let Ok(ref data) = result {
-               state
-                  .cache
-                  .set_swr(&cache_key, data, ttl::SEARCH, ttl::SEARCH_STALE);
-            }
-            result
-         }
-      } else {
-         state
-            .api
-            .search_lists(&raw_q, params.cursor.as_deref())
-            .await
-      };
+      let search_result =
+         helpers::get_cached_search_lists(&state, &raw_q, params.cursor.as_deref()).await;
 
       match search_result {
          Ok(result) => {
@@ -673,39 +646,8 @@ async fn search(
          Err(err) => Ok(search_error(&state.config, &err)),
       }
    } else if active_tab == "users" {
-      let search_result = if params.cursor.is_none() {
-         let cache_key = cache_keys::search_users(&raw_q, None);
-         if let Some(cached) =
-            helpers::swr_take::<PaginatedResult<User>, _, _>(&state, &cache_key, {
-               let raw_q = raw_q.clone();
-               let cache_key = cache_key.clone();
-               move |state| {
-                  async move {
-                     if let Ok(data) = state.api.search_users(&raw_q, None).await {
-                        state
-                           .cache
-                           .set_swr(&cache_key, &data, ttl::SEARCH, ttl::SEARCH_STALE);
-                     }
-                  }
-               }
-            })
-         {
-            Ok(cached)
-         } else {
-            let result = state.api.search_users(&raw_q, None).await;
-            if let Ok(ref data) = result {
-               state
-                  .cache
-                  .set_swr(&cache_key, data, ttl::SEARCH, ttl::SEARCH_STALE);
-            }
-            result
-         }
-      } else {
-         state
-            .api
-            .search_users(&raw_q, params.cursor.as_deref())
-            .await
-      };
+      let search_result =
+         helpers::get_cached_search_users(&state, &raw_q, params.cursor.as_deref()).await;
 
       match search_result {
          Ok(result) => {
@@ -768,53 +710,8 @@ async fn search(
          _ => "Latest",
       };
 
-      let search_result = if params.cursor.is_none() {
-         let cache_key = cache_keys::search_timeline(&api_query, product, None);
-         if let Some(cached) = helpers::swr_take::<Timeline, _, _>(&state, &cache_key, {
-            let api_query = api_query.clone();
-            let cache_key = cache_key.clone();
-            move |state| {
-               async move {
-                  if let Ok(data) = state.api.search(&api_query, None, product).await {
-                     state
-                        .cache
-                        .set_swr(&cache_key, &data, ttl::SEARCH, ttl::SEARCH_STALE);
-                  }
-               }
-            }
-         }) {
-            Ok(cached)
-         } else {
-            let result = state.api.search(&api_query, None, product).await;
-            if let Ok(ref data) = result {
-               state
-                  .cache
-                  .set_swr(&cache_key, data, ttl::SEARCH, ttl::SEARCH_STALE);
-            }
-            result
-         }
-      } else {
-         let cursor = params.cursor.as_deref().unwrap_or_default();
-         let cache_key = cache_keys::search_timeline(&api_query, product, Some(cursor));
-         match state.cache.lookup::<Timeline>(&cache_key) {
-            Some(Hit::Fresh(cached) | Hit::Stale(cached)) => Ok(cached),
-            None => {
-               let result = state.api.search(&api_query, Some(cursor), product).await;
-               if let Ok(ref data) = result {
-                  // Cache even pages that contain only text/duplicates. Their
-                  // next cursor lets later gallery visitors cross the gap
-                  // without spending another SearchTimeline call.
-                  state.cache.set_swr(
-                     &cache_key,
-                     data,
-                     ttl::SEARCH_CURSOR,
-                     ttl::SEARCH_CURSOR_STALE,
-                  );
-               }
-               result
-            },
-         }
-      };
+      let search_result =
+         helpers::get_cached_search(&state, &api_query, params.cursor.as_deref(), product).await;
 
       match search_result {
          Ok(timeline) => {
@@ -828,7 +725,6 @@ async fn search(
             let empty = tweets.is_empty();
             helpers::enrich_tweet_groups(&state, slice::from_mut(&mut tweets)).await;
             helpers::remember_tweets(&state, &tweets);
-            helpers::prefetch_profiles(&state, &tweets);
             let cursor = timeline.bottom.as_deref();
 
             // Display the original user query, not the API query

@@ -516,6 +516,41 @@ pub fn render_search_panel_with_action(
    }
 }
 
+/// Notice for visitors who do not meet the active maintenance policy.
+pub fn render_search_maintenance(paid_only: bool) -> Markup {
+   html! {
+       section class="turnstile-panel search-paywall" aria-labelledby="search-maint-title" {
+           span class="search-paywall-eyebrow" { "Maintenance mode" }
+           @if paid_only {
+               h1 id="search-maint-title" { "Public search is paused during maintenance" }
+               p {
+                   "An active "
+                   a href="/search-pass" { "Search Pass" }
+                   " is required for browser search. Pass holders still complete Turnstile every 10 minutes."
+               }
+           } @else {
+               h1 id="search-maint-title" { "Search is temporarily in maintenance mode" }
+               p {
+                   "Search (posts, users, lists, hashtags, profile search, quote search, search RSS, "
+                   "and /api/search) is temporarily paused for everyone except administrators while "
+                   "upstream issues are being investigated."
+               }
+           }
+           p {
+               "Browsing public profiles, timelines, lists, and individual posts — plus non-search "
+               a href="/api" { "/api" }
+               " endpoints for Search Pass holders — remains available."
+           }
+           div class="search-paywall-actions" {
+               a class="search-paywall-btn is-primary" href="/" { "Back to home" }
+               a class="search-paywall-btn" href="/search-pass/login" {
+                   (if paid_only { "Log in with Search Pass" } else { "Admin log in" })
+               }
+           }
+       }
+   }
+}
+
 /// Notice shown on search routes when free search is disabled and the visitor
 /// does not hold an active Search Pass.
 pub fn render_search_pass_required(price: &str) -> Markup {
@@ -569,6 +604,8 @@ pub fn render_turnstile_prompt(
    site_key: &str,
    action: &str,
    fields: &[(&str, &str)],
+   minutes: i64,
+   turnstile_action: Option<&str>,
    failed: bool,
 ) -> Markup {
    html! {
@@ -577,21 +614,30 @@ pub fn render_turnstile_prompt(
            @if failed {
                p class="turnstile-error" { "That check did not go through. Press the checkbox and try again." }
            } @else {
-               p { "Press the checkbox, then continue. It lasts 5 minutes." }
+               p { "Press the checkbox, then continue. It lasts " (minutes) " minutes." }
            }
            form method="post" action=(action) autocomplete="off" {
                @for (name, value) in fields {
                    input type="hidden" name=(name) value=(value);
                }
-               div class="cf-turnstile" data-sitekey=(site_key) data-appearance="always" data-theme="auto" {}
+               div class="cf-turnstile" data-sitekey=(site_key) data-action=[turnstile_action] data-appearance="always" data-theme="auto" {}
                button type="submit" { "Continue" }
            }
            noscript {
                p { "This search needs the checkbox. Turn JavaScript on for this page." }
            }
            p class="turnstile-pass" {
-               "A " a href="/search-pass" { "search pass" } " skips this check, on search, search RSS, and the API. An API key from the pass page does too. "
-               a href="/search-pass/login" { "Log in" } " if you have one."
+               @if turnstile_action.is_some() {
+                   "A Search Pass does not skip this check during maintenance."
+                   @if minutes == 5 {
+                       " "
+                       a href="/search-pass/login" { "Sign in with a Search Pass" }
+                       " for a 10-minute check instead of 5 minutes."
+                   }
+               } @else {
+                   "A " a href="/search-pass" { "search pass" } " skips this check, on search, search RSS, and the API. An API key from the pass page does too. "
+                   a href="/search-pass/login" { "Log in" } " if you have one."
+               }
            }
            script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer {}
        }

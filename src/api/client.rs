@@ -71,6 +71,7 @@ use crate::{
          AudioSpaceMetadata,
          AudioSpaceParticipant,
          BroadcastMetadata,
+         BroadcastQueryData,
          BroadcastsData,
          ConversationData,
          EditHistoryData,
@@ -165,6 +166,7 @@ const fn settles_the_call(err: &Error) -> bool {
          | Error::UserNotFound(_)
          | Error::UserSuspended(_)
          | Error::ProtectedUser(_)
+         | Error::UpstreamForbidden
          | Error::TweetNotFound(_)
          | Error::InvalidUrl(_)
          | Error::SearchDenylisted
@@ -849,50 +851,22 @@ fn broadcast_id_from_url(url: &str) -> Option<&str> {
 }
 
 fn broadcast_status(metadata: &BroadcastMetadata) -> String {
-   match metadata.state.as_str() {
-      "RUNNING" => {
-         metadata
-            .total_watching
-            .filter(|count| *count > 0)
-            .map_or_else(
-               || "Live now".to_owned(),
-               |count| {
-                  format!(
-                     "Live now · {} watching",
-                     formatters::abbreviate_number(count)
-                  )
-               },
-            )
-      },
-      "ENDED" if metadata.available_for_replay => {
-         metadata
-            .total_watched
-            .filter(|count| *count > 0)
-            .map_or_else(
-               || "Replay available".to_owned(),
-               |count| {
-                  format!(
-                     "Replay available · {} views",
-                     formatters::abbreviate_number(count)
-                  )
-               },
-            )
-      },
-      "ENDED" => {
-         metadata
-            .total_watched
-            .filter(|count| *count > 0)
-            .map_or_else(
-               || "Broadcast ended".to_owned(),
-               |count| {
-                  format!(
-                     "Broadcast ended · {} views",
-                     formatters::abbreviate_number(count)
-                  )
-               },
-            )
-      },
-      _ => String::new(),
+   // The player uses `Running` / `Ended`, the REST preview `RUNNING` / `ENDED`.
+   let (label, count, unit) = if metadata.state.eq_ignore_ascii_case("running") {
+      ("Live now", metadata.total_watching, "watching")
+   } else if metadata.state.eq_ignore_ascii_case("ended") {
+      let label = if metadata.available_for_replay {
+         "Replay available"
+      } else {
+         "Broadcast ended"
+      };
+      (label, metadata.total_watched, "views")
+   } else {
+      return String::new();
+   };
+   match count {
+      Some(n) if n > 0 => format!("{label} · {} {unit}", formatters::abbreviate_number(n)),
+      _ => label.to_owned(),
    }
 }
 
@@ -963,9 +937,22 @@ fn log_upstream(body: &str) -> String {
       return format!("HTML error page, {} bytes", body.len());
    }
    if body.len() > 240 {
-      return format!("{} bytes: {}", body.len(), &body[..240.min(body.len())]);
+      return format!(
+         "{} bytes: {}",
+         body.len(),
+         &body[..body.floor_char_boundary(240)]
+      );
    }
    body.to_owned()
+}
+
+/// Only for HTTP failures left after the specific response handlers. A
+/// refusal is terminal, before even preparing a diagnostic from the body.
+fn unclassified_http_detail(status: axum::http::StatusCode, body: &str) -> Result<String> {
+   if status == axum::http::StatusCode::FORBIDDEN {
+      return Err(Error::UpstreamForbidden);
+   }
+   Ok(log_upstream(body))
 }
 
 /// The `ct0` in one `set-cookie` line, when it is the one X just issued.
@@ -1172,7 +1159,27 @@ fn auxiliary_endpoints_use_settings_suspension_probe() {
 
 const INFLIGHT_SHARDS: usize = 64;
 
-type InflightShard = StdMutex<HashMap<String, watch::Sender<Option<bytes::Bytes>>>>;
+#[derive(Clone)]
+pub(super) enum InflightAnswer {
+   Pending,
+   Body(Bytes),
+   Forbidden,
+}
+
+impl InflightAnswer {
+   async fn wait(mut rx: watch::Receiver<Self>) -> Result<Option<Bytes>> {
+      if rx.changed().await.is_err() {
+         return Ok(None);
+      }
+      match &*rx.borrow_and_update() {
+         Self::Forbidden => Err(Error::UpstreamForbidden),
+         Self::Body(bytes) => Ok(Some(bytes.clone())),
+         Self::Pending => Ok(None),
+      }
+   }
+}
+
+type InflightShard = StdMutex<HashMap<String, watch::Sender<InflightAnswer>>>;
 
 fn inflight_shard_index(key: &str) -> usize {
    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
@@ -1207,7 +1214,7 @@ impl InflightCoalescer {
          drop(map);
          return InflightTicket::Follower(rx);
       }
-      let (tx, _rx) = watch::channel(None);
+      let (tx, _rx) = watch::channel(InflightAnswer::Pending);
       map.insert(key.clone(), tx.clone());
       drop(map);
       InflightTicket::Leader(InflightGuard {
@@ -1246,21 +1253,51 @@ impl InflightCoalescer {
 
 pub(super) enum InflightTicket {
    Leader(InflightGuard),
-   Follower(watch::Receiver<Option<bytes::Bytes>>),
+   Follower(watch::Receiver<InflightAnswer>),
+}
+
+impl InflightTicket {
+   /// Followers can fetch independently if the leader disappears without an
+   /// answer. A denial is an answer and must not poll the follower's request.
+   async fn resolve<T: DeserializeOwned>(
+      self,
+      request: impl Future<Output = Result<(T, Bytes)>>,
+   ) -> Result<(T, Bytes)> {
+      match self {
+         Self::Leader(guard) => {
+            let result = request.await;
+            guard.complete(&result);
+            result
+         },
+         Self::Follower(rx) => {
+            if let Some(bytes) = InflightAnswer::wait(rx).await?
+               && let Ok(parsed) = ApiClient::parse_coalesced(&bytes)
+            {
+               return Ok((parsed, bytes));
+            }
+            request.await
+         },
+      }
+   }
 }
 
 pub(super) struct InflightGuard {
    coalescer:   Arc<InflightCoalescer>,
    shard_index: usize,
    key:         String,
-   tx:          Option<watch::Sender<Option<bytes::Bytes>>>,
+   tx:          Option<watch::Sender<InflightAnswer>>,
 }
 
 impl InflightGuard {
-   pub(super) fn complete(mut self, bytes: bytes::Bytes) {
+   fn complete<T>(mut self, result: &Result<(T, Bytes)>) {
+      let answer = match result {
+         Ok((_, bytes)) => InflightAnswer::Body(bytes.clone()),
+         Err(Error::UpstreamForbidden) => InflightAnswer::Forbidden,
+         Err(_) => return,
+      };
       self.coalescer.remove_at(self.shard_index, &self.key);
       if let Some(tx) = self.tx.take() {
-         let _ = tx.send(Some(bytes));
+         let _ = tx.send(answer);
       }
    }
 }
@@ -1902,27 +1939,22 @@ impl ApiClient {
       } else {
          Self::inflight_key(endpoint, variables, field_toggles)
       };
-      let guard = match self.join_or_lead(key) {
-         InflightTicket::Follower(mut rx) => {
-            if rx.changed().await.is_ok()
-               && let Some(bytes) = rx.borrow_and_update().clone()
-               && let Ok(parsed) = Self::parse_coalesced::<T>(&bytes)
-            {
-               return Ok((parsed, bytes));
-            }
-            None
-         },
-         InflightTicket::Leader(guard) => Some(guard),
-      };
-
-      let session = self.charged_session(endpoint, None).await?;
-      let (data, bytes) = self
-         .graphql_request_with_session(session, endpoint, variables, features, field_toggles, None)
-         .await?;
-      if let Some(guard) = guard {
-         guard.complete(bytes.clone());
-      }
-      Ok((data, bytes))
+      self
+         .join_or_lead(key)
+         .resolve(async {
+            let session = self.charged_session(endpoint, None).await?;
+            self
+               .graphql_request_with_session(
+                  session,
+                  endpoint,
+                  variables,
+                  features,
+                  field_toggles,
+                  None,
+               )
+               .await
+         })
+         .await
    }
 
    /// `retry_kind` pins the replacement when the caller picked the endpoint and
@@ -2263,6 +2295,8 @@ impl ApiClient {
                if other.1.is_ok() {
                   self.latency.rescued(endpoint);
                   other
+               } else if matches!(other.1, Err(Error::UpstreamForbidden)) {
+                  other
                } else {
                   done
                }
@@ -2273,6 +2307,8 @@ impl ApiClient {
          done = &mut second => {
             if done.1.is_ok() {
                self.latency.rescued(endpoint);
+               done
+            } else if matches!(done.1, Err(Error::UpstreamForbidden)) {
                done
             } else {
                first.await
@@ -2917,7 +2953,11 @@ impl ApiClient {
             .ok()
             .and_then(|bytes| String::from_utf8(bytes.into()).ok())
             .unwrap_or_default();
-         let shown = log_upstream(&body);
+         let shown = if status == axum::http::StatusCode::FORBIDDEN {
+            "Upstream denied access".to_owned()
+         } else {
+            log_upstream(&body)
+         };
 
          if cloudflare_ip_ban(status, &body) {
             let ray = cloudflare_ray(&body);
@@ -3199,6 +3239,14 @@ impl ApiClient {
             return Err(Error::NotFound("Not found".into()));
          }
 
+         let shown = match unclassified_http_detail(status, &body) {
+            Ok(shown) => shown,
+            Err(err) => {
+               log_events::note(Event::UpstreamForbidden);
+               self.sessions.refund_if_metered(session, endpoint).await;
+               return Err(err);
+            },
+         };
          if matches!(status.as_u16(), 502 | 503 | 504) {
             tracing::warn!(
                session_id = session.id,
@@ -3388,7 +3436,9 @@ impl ApiClient {
 pub use endpoint_methods::{
    OpenProfile,
    SpaceSpeaker,
+   WatchedBroadcast,
    WatchedSpace,
+   from_user_tweets,
    recheck_empty,
 };
 #[cfg(test)]
@@ -3576,6 +3626,46 @@ mod tests {
       assert!(note.contains("a5267bf16cead69c"));
       assert!(!note.contains("<html"));
       assert!(note.len() < 80);
+   }
+
+   #[test]
+   fn only_an_unclassified_403_suppresses_the_http_diagnostic() {
+      use axum::http::StatusCode;
+
+      // The diagnostic's byte cutoff would split this character.
+      let long = format!("{}é", "x".repeat(239));
+      for body in [
+         "",
+         "<html>private detail</html>",
+         r#"{"errors":[{"code":999,"message":"private detail"}]}"#,
+         long.as_str(),
+      ] {
+         let err = unclassified_http_detail(StatusCode::FORBIDDEN, body).unwrap_err();
+         assert!(matches!(err, Error::UpstreamForbidden));
+         assert_eq!(err.to_string(), "Upstream denied access");
+         assert_eq!(format!("{err:?}"), "UpstreamForbidden");
+      }
+      assert_eq!(
+         unclassified_http_detail(StatusCode::BAD_GATEWAY, "gateway").unwrap(),
+         "gateway"
+      );
+   }
+
+   #[test]
+   fn upstream_denial_settles_the_call() {
+      assert!(settles_the_call(&Error::UpstreamForbidden));
+   }
+
+   #[test]
+   fn api_error_envelopes_still_name_protected_and_suspended_users() {
+      assert!(matches!(
+         ApiClient::check_api_errors(br#"{"errors":[{"code":22}]}"#),
+         Err(Error::ProtectedUser(_))
+      ));
+      assert!(matches!(
+         ApiClient::check_api_errors(br#"{"errors":[{"code":63}]}"#),
+         Err(Error::UserSuspended(_))
+      ));
    }
 
    #[test]
@@ -3895,27 +3985,53 @@ mod tests {
    async fn inflight_coalescing_shares_payload_and_leaves_nothing_stored() {
       let coalescer = Arc::new(InflightCoalescer::new());
       let key = ApiClient::inflight_key("x/TweetDetail", r#"{"focalTweetId":"1"}"#, None);
-
-      let guard = match coalescer.join_or_lead(key.clone()) {
-         InflightTicket::Leader(guard) => guard,
-         InflightTicket::Follower(_) => unreachable!("first caller should lead"),
-      };
-      let mut follower = match coalescer.join_or_lead(key) {
-         InflightTicket::Follower(rx) => rx,
-         InflightTicket::Leader(_) => unreachable!("second caller should follow"),
-      };
+      let leader = coalescer.join_or_lead(key.clone());
+      let follower = coalescer.join_or_lead(key);
       assert_eq!(coalescer.len(), 1);
 
-      guard.complete(bytes::Bytes::from_static(b"{\"data\":{\"ok\":true}}"));
+      let payload = Bytes::from_static(br#"{"data":{"ok":true}}"#);
+      leader
+         .resolve(async { Ok(((), payload.clone())) })
+         .await
+         .unwrap();
       assert!(
          coalescer.is_empty(),
          "completed request must not stay stored in memory"
       );
 
-      follower.changed().await.unwrap();
-      let payload = follower.borrow_and_update().clone().unwrap();
-      let parsed: serde_json::Value = ApiClient::parse_coalesced(&payload).unwrap();
+      let (parsed, body) = follower
+         .resolve::<serde_json::Value>(async { panic!("replayed a successful request") })
+         .await
+         .unwrap();
+      assert_eq!(body, payload);
       assert_eq!(parsed["ok"], true);
+   }
+
+   #[tokio::test]
+   async fn inflight_denial_reaches_all_followers_without_replay_or_caching() {
+      let coalescer = Arc::new(InflightCoalescer::new());
+      let key = ApiClient::inflight_key("x/SearchTimeline", "{}", None);
+      let leader = coalescer.join_or_lead(key.clone());
+      let waiting = coalescer.join_or_lead(key.clone());
+      let late = coalescer.join_or_lead(key.clone());
+
+      let (follower, result) = tokio::join!(
+         waiting.resolve::<serde_json::Value>(async { panic!("follower replayed a denial") }),
+         leader.resolve::<()>(async { Err(Error::UpstreamForbidden) }),
+      );
+      assert!(matches!(result, Err(Error::UpstreamForbidden)));
+      assert!(matches!(follower, Err(Error::UpstreamForbidden)));
+      assert!(coalescer.is_empty());
+
+      // Subscribed before the refusal but not polled until the sender closed.
+      let raw = late
+         .resolve::<serde::de::IgnoredAny>(async { panic!("raw reader replayed a denial") })
+         .await;
+      assert!(matches!(raw, Err(Error::UpstreamForbidden)));
+      assert!(matches!(
+         coalescer.join_or_lead(key),
+         InflightTicket::Leader(_)
+      ));
    }
 
    #[test]

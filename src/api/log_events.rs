@@ -1,6 +1,6 @@
-//! Upstream events that happen hundreds of times a minute. Each one is logged
-//! at debug and counted here, and the per-minute report prints the counts, so
-//! a warning or an error is not buried under them.
+//! Upstream events that happen hundreds of times a minute. The per-minute
+//! report prints counts so warnings and errors are not buried under them.
+//! Unclassified 403s are counted only, with no per-request log.
 
 use std::{
    fmt::Write as _,
@@ -8,11 +8,12 @@ use std::{
       AtomicU64,
       Ordering,
    },
+   time::Duration,
 };
 
 #[derive(Debug, Clone, Copy)]
 pub enum Event {
-   /// API headers missed their deadline and a second connection went out.
+   /// API headers missed their deadline.
    HeaderStall,
    /// The first connection answered after all.
    LateHeaders,
@@ -20,12 +21,19 @@ pub enum Event {
    StalledTwice,
    /// Media headers missed their deadline.
    MediaStall,
+   /// Local HTTP/1 stream capacity, separate from a slow media server.
+   MediaQueued,
+   MediaWaitMs,
+   MediaQueueTimeout,
+   BodyTimeout,
    /// X refused an account a call with a bare 429 and the account rests.
    Bare429,
    /// X's edge refused a proxy exit with a 429.
    Edge429,
    /// A 429 carrying the account's own window.
    Account429,
+   /// An upstream 403 with no more specific classification.
+   UpstreamForbidden,
    /// A call moved to another account.
    SessionRetry,
    /// X answered a search with an empty page or an empty 404.
@@ -36,22 +44,38 @@ pub enum Event {
    SearchFailed,
    /// X refused a search as a bad request: its cursor or its query.
    SearchRejected,
+   /// A successful metadata request does not imply successful playback.
+   BroadcastInvalidMetadata,
+   BroadcastMissingKey,
+   BroadcastStatusFailed,
+   BroadcastMissingPlaylist,
+   BroadcastReady,
 }
 
 impl Event {
-   const ALL: [Self; 12] = [
+   const ALL: [Self; 22] = [
       Self::HeaderStall,
       Self::LateHeaders,
       Self::StalledTwice,
       Self::MediaStall,
+      Self::MediaQueued,
+      Self::MediaWaitMs,
+      Self::MediaQueueTimeout,
+      Self::BodyTimeout,
       Self::Bare429,
       Self::Edge429,
       Self::Account429,
+      Self::UpstreamForbidden,
       Self::SessionRetry,
       Self::SearchEmpty,
       Self::SearchRested,
       Self::SearchFailed,
       Self::SearchRejected,
+      Self::BroadcastInvalidMetadata,
+      Self::BroadcastMissingKey,
+      Self::BroadcastStatusFailed,
+      Self::BroadcastMissingPlaylist,
+      Self::BroadcastReady,
    ];
 
    const fn label(self) -> &'static str {
@@ -60,14 +84,24 @@ impl Event {
          Self::LateHeaders => "late headers",
          Self::StalledTwice => "stalled twice",
          Self::MediaStall => "media stalls",
+         Self::MediaQueued => "media slot waits",
+         Self::MediaWaitMs => "ms queued for media slots",
+         Self::MediaQueueTimeout => "media slot timeouts",
+         Self::BodyTimeout => "body timeouts",
          Self::Bare429 => "bare 429s",
          Self::Edge429 => "edge 429s",
          Self::Account429 => "account 429s",
+         Self::UpstreamForbidden => "unclassified 403s",
          Self::SessionRetry => "session retries",
          Self::SearchEmpty => "empty searches",
          Self::SearchRested => "searches rested",
          Self::SearchFailed => "searches X failed",
          Self::SearchRejected => "searches X rejected",
+         Self::BroadcastInvalidMetadata => "invalid broadcast metadata responses",
+         Self::BroadcastMissingKey => "broadcasts missing a media key",
+         Self::BroadcastStatusFailed => "broadcast status requests failed",
+         Self::BroadcastMissingPlaylist => "broadcasts missing a usable playlist",
+         Self::BroadcastReady => "broadcast playlists resolved",
       }
    }
 }
@@ -107,6 +141,12 @@ pub fn note(event: Event) {
    EVENTS.note(event);
 }
 
+pub fn media_wait(wait: Duration) {
+   note(Event::MediaQueued);
+   let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+   EVENTS.0[Event::MediaWaitMs as usize].fetch_add(millis, Ordering::Relaxed);
+}
+
 pub fn report() -> Option<String> {
    EVENTS.report()
 }
@@ -132,6 +172,33 @@ mod tests {
       assert_eq!(
          events.report().as_deref(),
          Some("2 header stalls, 1 bare 429s")
+      );
+      assert_eq!(events.report(), None);
+   }
+
+   #[test]
+   fn upstream_denials_report_only_a_count_and_reset_each_minute() {
+      let events = LogEvents::new();
+      events.note(Event::UpstreamForbidden);
+      events.note(Event::UpstreamForbidden);
+      assert_eq!(events.report().as_deref(), Some("2 unclassified 403s"));
+      assert_eq!(events.report(), None);
+   }
+
+   #[test]
+   fn broadcast_reports_separate_status_failures_from_missing_playlists() {
+      let events = LogEvents::new();
+      events.note(Event::BroadcastMissingKey);
+      events.note(Event::BroadcastStatusFailed);
+      events.note(Event::BroadcastMissingPlaylist);
+      events.note(Event::BroadcastReady);
+      events.note(Event::BroadcastReady);
+      assert_eq!(
+         events.report().as_deref(),
+         Some(
+            "1 broadcasts missing a media key, 1 broadcast status requests failed, 1 broadcasts \
+             missing a usable playlist, 2 broadcast playlists resolved"
+         )
       );
       assert_eq!(events.report(), None);
    }

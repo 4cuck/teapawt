@@ -1,7 +1,4 @@
-use std::time::{
-   Duration,
-   Instant,
-};
+use std::time::Duration;
 
 use axum::{
    Json,
@@ -35,6 +32,7 @@ use serde::{
    Deserialize,
    Serialize,
 };
+use tokio::time::Instant;
 
 use super::{
    anti_ddos::status as gate_status,
@@ -64,9 +62,11 @@ use crate::{
    error::Error,
    stats::{
       AccountEvent,
+      MinuteBucket,
       Outcome,
       Restriction,
       SearchAccountSummary,
+      StatsStore,
    },
    types::{
       AccountPool,
@@ -485,6 +485,18 @@ struct SearchGateUpdateResponse {
 }
 
 #[derive(Deserialize)]
+struct ApiMaintenanceUpdateRequest {
+   enabled: bool,
+}
+
+#[derive(Serialize)]
+struct ApiMaintenanceUpdateResponse {
+   ok:              bool,
+   api_maintenance: bool,
+   message:         String,
+}
+
+#[derive(Deserialize)]
 struct PoolTransferRequest {
    to:    String,
    count: usize,
@@ -508,6 +520,7 @@ pub(super) fn router() -> Router<AppState> {
       .route("/admin/stats/data", get(data))
       .route("/admin/stats/search-gate", post(set_search_gate))
       .route("/admin/stats/search-gate/reset", post(reset_search_gate))
+      .route("/admin/stats/api-maintenance", post(set_api_maintenance))
       .route("/admin/stats/pools/move", post(move_search_pool))
       .route("/admin/stats/out", get(out_accounts_page))
       .route("/admin/stats/out/data", get(out_accounts_data))
@@ -594,6 +607,26 @@ pub(super) fn forbidden_html(theme: &str) -> Response {
       .into_response()
 }
 
+impl From<MinuteBucket> for Bucket {
+   fn from(row: MinuteBucket) -> Self {
+      Self {
+         minute:           row.minute_unix,
+         incoming:         row.counts.received,
+         success:          row.counts.success,
+         empty:            row.counts.empty,
+         rejected:         row.counts.rejected,
+         rate_limited:     row.counts.rate_limited,
+         failed:           row.counts.failed,
+         other:            row.counts.other,
+         challenged:       row.counts.challenged,
+         latency_ms:       row.latency.avg_ms.unwrap_or_default().round() as i64,
+         finished:         row.latency.samples,
+         latency:          row.latency,
+         answered_latency: row.answered_latency,
+      }
+   }
+}
+
 async fn snapshot(state: &AppState, minutes: i32) -> Option<Dashboard> {
    let store = state.stats.as_ref()?;
    tokio::time::timeout(Duration::from_secs(5), async {
@@ -626,6 +659,8 @@ async fn snapshot(state: &AppState, minutes: i32) -> Option<Dashboard> {
       .await;
       Some(Dashboard {
          minutes,
+         start_unix: data.start_unix,
+         end_unix: data.end_unix,
          pool,
          capacity: Some(capacity),
          census,
@@ -633,25 +668,8 @@ async fn snapshot(state: &AppState, minutes: i32) -> Option<Dashboard> {
          search_gate: state.search_gate.status(),
          clearance: state.api.clearance_status(),
          dropped_events: data.dropped_events,
-         buckets: data
-            .buckets
-            .into_iter()
-            .map(|row| {
-               Bucket {
-                  minute:       row.minute_unix,
-                  incoming:     row.counts.received,
-                  success:      row.counts.success,
-                  empty:        row.counts.empty,
-                  rejected:     row.counts.rejected,
-                  rate_limited: row.counts.rate_limited,
-                  failed:       row.counts.failed,
-                  other:        row.counts.other,
-                  challenged:   row.counts.challenged,
-                  latency_ms:   row.latency.avg_ms.unwrap_or_default().round() as i64,
-                  finished:     row.latency.samples,
-               }
-            })
-            .collect(),
+         origin_timings: state.admission.snapshot(),
+         buckets: data.buckets.into_iter().map(Bucket::from).collect(),
          restrictions: data
             .restrictions
             .into_iter()
@@ -1691,14 +1709,15 @@ async fn set_search_gate(
    let Ok(payload) = serde_json::from_slice::<SearchGateUpdateRequest>(&body) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Expected JSON {\"mode\": \"pass_only\" | \"turnstile\" | \"off\"}.",
+         "Expected JSON with a \"mode\" field: pass_only, turnstile, off, admin_only, or \
+          browser_maintenance.",
       )
          .into_response();
    };
    let Some(mode) = crate::config::SearchGateMode::parse(&payload.mode) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Mode must be \"pass_only\", \"turnstile\", or \"off\".",
+         "Mode must be pass_only, turnstile, off, admin_only, or browser_maintenance.",
       )
          .into_response();
    };
@@ -1713,6 +1732,14 @@ async fn set_search_gate(
             },
             crate::config::SearchGateMode::Off => {
                "Search gate turned off. Search is open to everyone."
+            },
+            crate::config::SearchGateMode::AdminOnly => {
+               "Search maintenance mode is ON. Only authenticated administrators may run searches \
+                (web, RSS, agents, and /api/search). Other /api endpoints stay open for Search \
+                Pass holders."
+            },
+            crate::config::SearchGateMode::BrowserMaintenance => {
+               state.search_gate.status().browser_maintenance_detail()
             },
          };
          Json(SearchGateUpdateResponse {
@@ -1752,6 +1779,52 @@ async fn reset_search_gate(
                "Search gate reset to configuration file ({}).",
                mode.label()
             ),
+         })
+         .into_response()
+      },
+      Err(err) => (StatusCode::SERVICE_UNAVAILABLE, err).into_response(),
+   }
+}
+
+async fn set_api_maintenance(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   let origin = current_origin(state.config.url_prefix());
+   if cross_origin(request.headers(), &origin) {
+      return (
+         StatusCode::FORBIDDEN,
+         "Cross-origin requests are not permitted.",
+      )
+         .into_response();
+   }
+   if !administrator(&state, &jar).await {
+      return StatusCode::FORBIDDEN.into_response();
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return (StatusCode::BAD_REQUEST, "Could not read request body.").into_response();
+   };
+   let Ok(payload) = serde_json::from_slice::<ApiMaintenanceUpdateRequest>(&body) else {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Expected JSON {\"enabled\": true | false}.",
+      )
+         .into_response();
+   };
+   match state.search_gate.set_api_maintenance(payload.enabled).await {
+      Ok(()) => {
+         let message = if payload.enabled {
+            "Global API maintenance mode is ON. All /api/*, /mcp, and /a2a requests return HTTP \
+             503 for non-administrators."
+         } else {
+            "Global API maintenance mode is OFF. JSON API access now follows normal Search Pass \
+             and search-maintenance rules."
+         };
+         Json(ApiMaintenanceUpdateResponse {
+            ok:              true,
+            api_maintenance: payload.enabled,
+            message:         message.to_owned(),
          })
          .into_response()
       },
@@ -1824,7 +1897,10 @@ async fn move_search_pool(
             "accounts"
          };
          let message = if summary.moved == 0 {
-            format!("No active accounts were available in {} to move.", summary.from)
+            format!(
+               "No active accounts were available in {} to move.",
+               summary.from
+            )
          } else {
             format!(
                "Moved {} {noun} from {} to {dest_label} (now {} public search · {} search-pass).",
@@ -1887,19 +1963,7 @@ fn now_unix() -> i64 {
 }
 
 fn search_route(path: &str) -> bool {
-   let mut segments = path.split('/').skip(1);
-   match (
-      segments.next(),
-      segments.next(),
-      segments.next(),
-      segments.next(),
-   ) {
-      (Some("search"), None | Some("rss"), None, None)
-      | (Some("hashtag"), Some(_), None, None)
-      | (Some(_), Some("search"), None | Some("rss"), None) => true,
-      (Some(_), Some("status" | "statuses"), Some(_), Some("quotes")) => segments.next().is_none(),
-      _ => false,
-   }
+   super::search_gate::SearchRoute::from_path(path).is_some()
 }
 
 pub(super) fn search_result(mut response: Response, empty: bool) -> Response {
@@ -1912,10 +1976,13 @@ pub(super) fn search_result(mut response: Response, empty: bool) -> Response {
 }
 
 fn outcome(response: &Response) -> Outcome {
+   let status = response.status();
    if let Some(recorded) = response.extensions().get::<Outcome>() {
+      if status.is_redirection() && matches!(recorded, Outcome::Success) {
+         return Outcome::Redirect;
+      }
       return *recorded;
    }
-   let status = response.status();
    match status {
       StatusCode::TOO_MANY_REQUESTS => Outcome::RateLimited,
       StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => {
@@ -1926,17 +1993,17 @@ fn outcome(response: &Response) -> Outcome {
       // A redirect finished the request: the canonical-query redirect and the
       // pass redirect after a solved challenge both land here. Counting them as
       // "other" made normal navigation look like unexplained failures.
-      _ if status.is_redirection() => Outcome::Success,
+      _ if status.is_redirection() => Outcome::Redirect,
       _ => Outcome::Other,
    }
 }
 
 pub(crate) async fn record_search(
-   State(state): State<AppState>,
+   State(stats): State<Option<StatsStore>>,
    request: Request,
    next: Next,
 ) -> Response {
-   let measured = state.stats.as_ref().filter(|_| {
+   let measured = stats.as_ref().filter(|_| {
       matches!(*request.method(), Method::GET | Method::POST) && search_route(request.uri().path())
    });
    let start = measured.map(|stats| {
@@ -1956,6 +2023,39 @@ mod tests {
 
    use super::*;
    use crate::types::SessionKind;
+
+   #[test]
+   fn dashboard_keeps_completed_latency_fields_and_exposes_only_measured_answers() {
+      use crate::stats::{
+         LatencySummary,
+         RequestCounts,
+      };
+
+      let bucket = |answered_latency| {
+         serde_json::to_value(Bucket::from(MinuteBucket {
+            minute_unix: 60,
+            counts: RequestCounts {
+               success: 2,
+               challenged: 8,
+               ..RequestCounts::default()
+            },
+            latency: LatencySummary::new(10, 156, 120),
+            answered_latency,
+         }))
+         .unwrap()
+      };
+      let old = bucket(LatencySummary::default());
+      assert_eq!(old["latency_ms"], 16);
+      assert_eq!(old["finished"], 10);
+      assert_eq!(old["latency"]["sum_ms"], 156);
+      assert_eq!(old["answered_latency"]["samples"], 0);
+      assert!(old["answered_latency"]["avg_ms"].is_null());
+      let mixed = bucket(LatencySummary::new(1, 120, 120));
+      assert_eq!(mixed["latency_ms"], old["latency_ms"]);
+      assert_eq!(mixed["answered_latency"]["samples"], 1);
+      assert_eq!(mixed["answered_latency"]["avg_ms"], 120.0);
+      assert_eq!(mixed["answered_latency"]["max_ms"], 120);
+   }
 
    #[test]
    fn scopes_admin_and_search_paths() {
@@ -1984,6 +2084,29 @@ mod tests {
       }
       assert!(!search_route("/admin/stats"));
       assert!(!search_route("/opensearch"));
+   }
+
+   #[test]
+   fn navigation_including_a_tagged_redirect_is_not_a_timed_answer() {
+      let mut redirect = StatusCode::SEE_OTHER.into_response();
+      assert!(matches!(outcome(&redirect), Outcome::Redirect));
+      redirect.extensions_mut().insert(Outcome::Success);
+      assert!(matches!(outcome(&redirect), Outcome::Redirect));
+      assert!(matches!(
+         outcome(&search_result(StatusCode::OK.into_response(), false)),
+         Outcome::Success
+      ));
+   }
+
+   #[test]
+   fn maintenance_refusals_do_not_mask_real_service_unavailability() {
+      let blocked =
+         super::super::search_gate::denied(StatusCode::SERVICE_UNAVAILABLE.into_response());
+      assert!(matches!(outcome(&blocked), Outcome::Rejected));
+      assert!(matches!(
+         outcome(&StatusCode::SERVICE_UNAVAILABLE.into_response()),
+         Outcome::Failed
+      ));
    }
 
    #[test]

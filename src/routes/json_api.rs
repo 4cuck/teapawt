@@ -10,9 +10,9 @@
 //! X's JSON. It has to be asked for by name. A call that does not name it
 //! gets the body it always got.
 //!
-//! A call is admitted by the same check as the search page: a paid pass
-//! cookie, a whitelisted address, or an API key. The key is what lets a
-//! script skip the checkbox.
+//! A call requires a paid pass cookie, a whitelisted address, or an API key.
+//! During configurable maintenance, search requires a key owned by an
+//! approved, active pass account.
 //!
 //! A script reads the body, not the page, so every refusal is JSON in one
 //! shape, [`Refusal`], including the ones raised before a handler runs. The
@@ -21,9 +21,7 @@
 //! they answer one of these paths with HTML.
 
 use std::{
-   any::Any,
    borrow::Cow,
-   future::Future,
    slice,
 };
 
@@ -36,6 +34,7 @@ use axum::{
       State,
    },
    http::{
+      HeaderMap,
       HeaderValue,
       StatusCode,
       header,
@@ -62,14 +61,14 @@ use super::{
 };
 use crate::{
    AppState,
-   cache::{
-      Hit,
-      keys as cache_keys,
-      ttl,
-   },
-   error::{
-      Error,
-      Result,
+   config::SearchGateMode,
+   error::Error,
+   store::{
+      FIRST_PAGE_FOR,
+      FirstPage,
+      GoodFor,
+      LATER_PAGE_FOR,
+      keys as store_keys,
    },
    types::{
       self,
@@ -98,8 +97,6 @@ const MAX_CURSOR: usize = 4096;
 const MAX_LIST: usize = 200;
 /// Posts one `/api/tweets?ids=` call may name.
 const MAX_BATCH: usize = 100;
-/// Fresh and stale seconds for a stored page that is not a search.
-const PAGE_TTL: (u64, u64) = (ttl::DEFAULT, ttl::DEFAULT_STALE);
 
 pub fn router() -> Router<AppState> {
    Router::new()
@@ -161,6 +158,17 @@ pub(super) fn invalid_id() -> Response {
    Refusal::invalid("id is not a numeric id.").into_response()
 }
 
+/// Admission can time out before an API handler has run.
+pub(super) fn request_timeout() -> Response {
+   Refusal {
+      status:      StatusCode::REQUEST_TIMEOUT,
+      code:        "timeout",
+      message:     Cow::Borrowed("The request timed out."),
+      retry_after: None,
+   }
+   .into_response()
+}
+
 /// A value, or the refusal that explains why there is none.
 type Checked<T> = std::result::Result<T, Refusal>;
 
@@ -204,6 +212,34 @@ impl Refusal {
          retry_after: None,
       }
    }
+
+   fn api_maintenance() -> Self {
+      Self {
+         status:      StatusCode::SERVICE_UNAVAILABLE,
+         code:        "maintenance",
+         message:     Cow::Borrowed(
+            "All JSON API endpoints are temporarily in maintenance mode while fresh X accounts \
+             are being provisioned. Please try again later.",
+         ),
+         retry_after: None,
+      }
+   }
+
+   fn search_maintenance(mode: SearchGateMode) -> Self {
+      Self {
+         status:      StatusCode::SERVICE_UNAVAILABLE,
+         code:        "maintenance",
+         message:     Cow::Borrowed(if mode == SearchGateMode::BrowserMaintenance {
+            "During maintenance, /api/search requires an API key from an approved Search Pass \
+             account. Other /api endpoints (profiles, posts, lists, communities, follows) are \
+             unaffected."
+         } else {
+            "/api/search is temporarily in maintenance mode (administrators only). Other /api \
+             endpoints (profiles, posts, lists, communities, follows) are unaffected."
+         }),
+         retry_after: None,
+      }
+   }
 }
 
 impl From<Error> for Refusal {
@@ -213,6 +249,7 @@ impl From<Error> for Refusal {
          Error::NotFound(_) | Error::UserNotFound(_) | Error::TweetNotFound(_) => "not_found",
          Error::UserSuspended(_) => "suspended",
          Error::ProtectedUser(_) => "protected",
+         Error::UpstreamForbidden => "upstream_forbidden",
          Error::SearchDenylisted => "blocked",
          Error::InvalidUrl(_) => "invalid",
          Error::RateLimited | Error::IpThrottled | Error::ClientBudgetExhausted => "rate_limited",
@@ -261,7 +298,11 @@ impl IntoResponse for Refusal {
       if let Some(seconds) = self.retry_after {
          headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
       }
-      response
+      if self.code == "maintenance" {
+         super::search_gate::denied(response)
+      } else {
+         response
+      }
    }
 }
 
@@ -279,22 +320,73 @@ struct FailureItem<'a> {
 /// The search pass, checked before anything else is read from the request.
 ///
 /// First in every handler that returns data, so a call without a pass is
-/// told that and nothing about its parameters.
+/// told that and nothing about its parameters. Non-search API endpoints only
+/// check this extractor and are never gated by search maintenance modes.
 struct Pass;
+
+fn check_pass(headers: &HeaderMap, passes: &crate::passes::PassStore) -> Checked<()> {
+   if passes.admits(&CookieJar::from_headers(headers)) {
+      return Ok(());
+   }
+   let sent_key = headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key");
+   Err(Refusal::pass_required(sent_key))
+}
+
+fn check_api_pass(
+   headers: &HeaderMap,
+   passes: &crate::passes::PassStore,
+   search_gate: &crate::search_gate::SearchGate,
+) -> Checked<()> {
+   if search_gate.api_maintenance() && !passes.is_admin_request(&CookieJar::from_headers(headers)) {
+      return Err(Refusal::api_maintenance());
+   }
+   check_pass(headers, passes)
+}
 
 impl FromRequestParts<AppState> for Pass {
    type Rejection = Refusal;
 
    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Checked<Self> {
-      if state
-         .passes
-         .admits(&CookieJar::from_headers(&parts.headers))
-      {
-         return Ok(Self);
-      }
-      let sent_key = parts.headers.contains_key(header::AUTHORIZATION)
-         || parts.headers.contains_key("x-api-key");
-      Err(Refusal::pass_required(sent_key))
+      check_api_pass(&parts.headers, &state.passes, &state.search_gate)?;
+      Ok(Self)
+   }
+}
+
+/// Check the search gate before parsing a query or consulting the cache.
+/// Used exclusively by `/api/search`.
+struct SearchPass;
+
+fn check_search_pass(
+   headers: &HeaderMap,
+   passes: &crate::passes::PassStore,
+   search_gate: &crate::search_gate::SearchGate,
+) -> Checked<()> {
+   if search_gate.api_maintenance() && !passes.is_admin_request(&CookieJar::from_headers(headers)) {
+      return Err(Refusal::api_maintenance());
+   }
+   let access = search_gate.access(crate::passes::presented_account_id());
+   if access.mode == SearchGateMode::BrowserMaintenance {
+      return if access.maintenance_api_allowed {
+         Ok(())
+      } else {
+         Err(Refusal::search_maintenance(access.mode))
+      };
+   }
+   check_pass(headers, passes)?;
+   if access.mode == SearchGateMode::AdminOnly
+      && !passes.is_admin_request(&CookieJar::from_headers(headers))
+   {
+      return Err(Refusal::search_maintenance(access.mode));
+   }
+   Ok(())
+}
+
+impl FromRequestParts<AppState> for SearchPass {
+   type Rejection = Refusal;
+
+   async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Checked<Self> {
+      check_search_pass(&parts.headers, &state.passes, &state.search_gate)?;
+      Ok(Self)
    }
 }
 
@@ -400,7 +492,14 @@ async fn openapi_doc(State(state): State<AppState>) -> Response {
 async fn docs(State(state): State<AppState>, jar: CookieJar) -> Response {
    let prefs = types::Prefs::from_cookies(&jar, &state.config);
    let origin = crate::utils::host::current_origin(state.config.url_prefix());
-   let content = views::json_api::render(&origin, state.passes.admits(&jar));
+   let search_gate = state.search_gate.effective_mode();
+   let api_maintenance = state.search_gate.api_maintenance();
+   let content = views::json_api::render_with_api_maintenance(
+      &origin,
+      state.passes.admits(&jar),
+      search_gate,
+      api_maintenance,
+   );
    let markup = PageLayout::new(&state.config, "API", content)
       .description("JSON API for search, profiles, and posts. A search pass is required.")
       .prefs(&prefs)
@@ -472,7 +571,7 @@ impl Format {
 }
 
 async fn search(
-   _: Pass,
+   _: SearchPass,
    State(state): State<AppState>,
    ApiQuery(params): ApiQuery<SearchParams>,
 ) -> Reply {
@@ -501,15 +600,7 @@ async fn search(
    match tab {
       Tab::Users => {
          let text = search_text(query)?;
-         let key = cache_keys::search_users(text, after);
-         let fetch = {
-            let (text, after) = (text.to_owned(), after.map(str::to_owned));
-            move |state: AppState| {
-               let (text, after) = (text.clone(), after.clone());
-               async move { state.api.search_users(&text, after.as_deref()).await }
-            }
-         };
-         let found = search_page(&state, &key, after.is_some(), fetch).await?;
+         let found = helpers::get_cached_search_users(&state, text, after).await?;
          let empty = found.content.is_empty();
          Ok(admin_stats::search_result(
             accounts_body(&state, found, &users, after),
@@ -518,15 +609,7 @@ async fn search(
       },
       Tab::Lists => {
          let text = search_text(query)?;
-         let key = cache_keys::search_lists(text, after);
-         let fetch = {
-            let (text, after) = (text.to_owned(), after.map(str::to_owned));
-            move |state: AppState| {
-               let (text, after) = (text.clone(), after.clone());
-               async move { state.api.search_lists(&text, after.as_deref()).await }
-            }
-         };
-         let found = search_page(&state, &key, after.is_some(), fetch).await?;
+         let found = helpers::get_cached_search_lists(&state, text, after).await?;
          let empty = found.content.is_empty();
          // As with accounts, a page of no lists is the end of them.
          let next = found.bottom.clone().filter(|_| !empty);
@@ -536,15 +619,7 @@ async fn search(
       Tab::Latest | Tab::Top | Tab::Media => {
          let built = post_search_text(query)?;
          let product = tab.product();
-         let key = cache_keys::search_timeline(&built, product, after);
-         let fetch = {
-            let (built, after) = (built.clone(), after.map(str::to_owned));
-            move |state: AppState| {
-               let (built, after) = (built.clone(), after.clone());
-               async move { state.api.search(&built, after.as_deref(), product).await }
-            }
-         };
-         let timeline = search_page(&state, &key, after.is_some(), fetch).await?;
+         let timeline = helpers::get_cached_search(&state, &built, after, product).await?;
          let next = timeline.bottom.clone();
          let mut posts =
             super::search::dedup_search_tweets(timeline.content.into_iter().flatten().collect());
@@ -613,8 +688,7 @@ async fn user(_: Pass, State(state): State<AppState>, Segment(username): Segment
 
 async fn user_by_id(_: Pass, State(state): State<AppState>, Segment(id): Segment) -> Reply {
    let id = numeric_id(&id, "a user")?;
-   let user = state.api.get_user_by_id(id).await?;
-   helpers::remember_user_id(&state, &user);
+   let user = helpers::get_cached_user_by_id(&state, id).await?;
    Ok(json_ok(&One {
       data: account(&user, &UserFields::full()),
    }))
@@ -628,15 +702,58 @@ async fn user_tweets(
 ) -> Reply {
    let (tweets, users) = params.post_fields()?;
    let after = params.cursor()?;
-   let (name, user_id) = timeline_owner(&state, &username, after.is_some()).await?;
-   let key = cache_keys::filtered_posts(name, "all", "recent", after);
-   let timeline = cached(
-      &state,
-      &key,
-      PAGE_TTL,
-      state.api.get_filtered_posts(&user_id, after, "all", false),
-   )
-   .await?;
+   if after.is_none() {
+      let name = handle(&username)?;
+      match helpers::first_page_from_store(&state, name).await? {
+         FirstPage::Stored(stored) => {
+            if let Some(chosen) = stored.audit {
+               helpers::audit_first_page(&state, chosen, &stored.user, &stored.page);
+            }
+            return Ok(posts_body(
+               &state,
+               stored.page.into_timeline(),
+               &tweets,
+               &users,
+               None,
+            ));
+         },
+         FirstPage::Stale { user, rail, last } => {
+            if user.suspended {
+               return Err(Error::UserSuspended(user.username).into());
+            }
+            if user.protected {
+               return Err(Error::ProtectedUser(user.username).into());
+            }
+            let timeline = match state.api.get_user_tweets(&user.id, None).await {
+               Ok(timeline) => {
+                  state.store.keep_first_page(&user, &timeline, rail.as_ref());
+                  timeline
+               },
+               Err(err) => {
+                  let Some(page) = state.store.instead(last, &err) else {
+                     return Err(err.into());
+                  };
+                  page.into_timeline()
+               },
+            };
+            return Ok(posts_body(&state, timeline, &tweets, &users, None));
+         },
+         FirstPage::Unknown => {},
+      }
+   }
+   let (_, user_id) = timeline_owner(&state, &username, after.is_some()).await?;
+   let timeline = if let Some(cur) = after {
+      let key = store_keys::profile_cursor(&user_id, cur);
+      let owner = helpers::numeric_owner(&user_id);
+      state
+         .store
+         .fetch_answer(&key, owner, GoodFor::Seconds(LATER_PAGE_FOR), || {
+            state.api.get_user_tweets(&user_id, Some(cur))
+         })
+         .await?
+   } else {
+      state.api.get_user_tweets(&user_id, None).await?
+   };
    Ok(posts_body(&state, timeline, &tweets, &users, after))
 }
 
@@ -649,27 +766,34 @@ async fn user_replies(
    let (tweets, users) = params.post_fields()?;
    let after = params.cursor()?;
    let (_, user_id) = timeline_owner(&state, &username, after.is_some()).await?;
-   let key = cache_keys::user_replies(&user_id, after);
-   let timeline = cached(
-      &state,
-      &key,
-      PAGE_TTL,
-      state.api.get_user_tweets_and_replies(&user_id, after),
-   )
-   .await?;
+   let key = store_keys::tab(&user_id, "replies", after);
+   let owner = helpers::numeric_owner(&user_id);
+   let good = GoodFor::Seconds(if after.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let timeline = state
+      .store
+      .fetch_answer(&key, owner, good, || {
+         state.api.get_user_tweets_and_replies(&user_id, after)
+      })
+      .await?;
    Ok(posts_body(&state, timeline, &tweets, &users, after))
 }
 
 async fn about(_: Pass, State(state): State<AppState>, Segment(username): Segment) -> Reply {
    let name = handle(&username)?;
-   let key = cache_keys::account_context(name);
-   let context = cached(
-      &state,
-      &key,
-      (ttl::ACCOUNT_CONTEXT, 0),
-      state.api.get_account_context(name),
-   )
-   .await?;
+   let key = store_keys::about(name);
+   let context = state
+      .store
+      .fetch_answer(&key, None, GoodFor::Seconds(LATER_PAGE_FOR), || {
+         state.api.get_account_context(name)
+      })
+      .await?;
+   if !context.is_empty() {
+      helpers::note_known_about(name);
+   }
    Ok(json_ok(&One {
       data: About {
          account_based_in:  &context.account_based_in,
@@ -711,9 +835,7 @@ async fn tweets(
 ) -> Reply {
    let (tweets, users) = params.post_fields()?;
    let ids = batch_ids(params.ids.as_deref())?;
-   let body = state.api.tweets_by_ids(&ids).await?;
-   let posts = crate::api::parse_tweets_by_ids(&body, &ids);
-   helpers::remember_tweets(&state, &posts);
+   let posts = helpers::get_cached_tweets_batch(&state, &ids).await?;
    Ok(json_ok(&Page::new(
       posts
          .iter()
@@ -733,8 +855,16 @@ async fn list_tweets(
    let id = numeric_id(&id, "a list")?;
    let (tweets, users) = params.post_fields()?;
    let after = params.cursor()?;
-   let key = cache_keys::list_tweets(id, after);
-   let timeline = cached(&state, &key, PAGE_TTL, state.api.get_list_tweets(id, after)).await?;
+   let key = store_keys::list_tweets(id, after);
+   let good = GoodFor::Seconds(if after.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let timeline = state
+      .store
+      .fetch_answer(&key, None, good, || state.api.get_list_tweets(id, after))
+      .await?;
    Ok(posts_body(&state, timeline, &tweets, &users, after))
 }
 
@@ -752,14 +882,18 @@ async fn community_tweets(
    };
    let (tweets, users) = params.post_fields()?;
    let after = params.cursor()?;
-   let key = cache_keys::community_tweets(id, ranking, after);
-   let timeline = cached(
-      &state,
-      &key,
-      PAGE_TTL,
-      state.api.get_community_tweets(id, after, ranking),
-   )
-   .await?;
+   let key = store_keys::community_tweets(id, ranking, after);
+   let good = GoodFor::Seconds(if after.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let timeline = state
+      .store
+      .fetch_answer(&key, None, good, || {
+         state.api.get_community_tweets(id, after, ranking)
+      })
+      .await?;
    Ok(posts_body(&state, timeline, &tweets, &users, after))
 }
 
@@ -772,8 +906,16 @@ async fn retweeters(
    let id = numeric_id(&id, "a post")?;
    let fields = params.account_fields()?;
    let after = params.cursor()?;
-   let key = cache_keys::retweeters(id, after);
-   let found = cached(&state, &key, PAGE_TTL, state.api.get_retweeters(id, after)).await?;
+   let key = store_keys::reposters(id, after);
+   let good = if after.is_some() {
+      GoodFor::Seconds(LATER_PAGE_FOR)
+   } else {
+      helpers::numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post)
+   };
+   let found = state
+      .store
+      .fetch_answer(&key, None, good, || state.api.get_retweeters(id, after))
+      .await?;
    Ok(accounts_body(&state, found, &fields, after))
 }
 
@@ -864,44 +1006,46 @@ async fn user_graph(state: &AppState, username: &str, params: &PageParams, kind:
    let count = kind.count(params.count)?;
    let later_page = after.is_some() && !kind.refuses_protected_with_401();
    let (_, user_id) = timeline_owner(state, username, later_page).await?;
-   let key = cache_keys::user_graph(kind.label(), &user_id, count, after);
+   let key = store_keys::follow(kind.label(), &user_id, count, after);
+   let owner = helpers::numeric_owner(&user_id);
+   let good = GoodFor::Seconds(if after.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    let found = match kind {
       Graph::Ids => {
-         let (ids, next) = cached(
-            state,
-            &key,
-            PAGE_TTL,
-            state.api.friend_ids(&user_id, after, count),
-         )
-         .await?;
+         let (ids, next) = state
+            .store
+            .fetch_answer(&key, owner, good, || {
+               state.api.friend_ids(&user_id, after, count)
+            })
+            .await?;
          return Ok(json_ok(&Page::new(ids, next, after)));
       },
       Graph::Following => {
-         cached(
-            state,
-            &key,
-            PAGE_TTL,
-            state.api.get_following(&user_id, after),
-         )
-         .await?
+         state
+            .store
+            .fetch_answer(&key, owner, good, || {
+               state.api.get_following(&user_id, after)
+            })
+            .await?
       },
       Graph::Followers => {
-         cached(
-            state,
-            &key,
-            PAGE_TTL,
-            state.api.followers_list(&user_id, after, count),
-         )
-         .await?
+         state
+            .store
+            .fetch_answer(&key, owner, good, || {
+               state.api.followers_list(&user_id, after, count)
+            })
+            .await?
       },
       Graph::Friends => {
-         cached(
-            state,
-            &key,
-            PAGE_TTL,
-            state.api.friends_list(&user_id, after, count),
-         )
-         .await?
+         state
+            .store
+            .fetch_answer(&key, owner, good, || {
+               state.api.friends_list(&user_id, after, count)
+            })
+            .await?
       },
    };
    Ok(accounts_body(state, found, &fields, after))
@@ -1039,67 +1183,6 @@ fn batch_ids(raw: Option<&str>) -> Checked<Vec<String>> {
       )));
    }
    Ok(ids)
-}
-
-/// A page stored under `key`, or the one `fetch` returns, stored for the
-/// next call. `ttl` is its fresh and stale seconds.
-async fn cached<T, Fut>(state: &AppState, key: &str, ttl: (u64, u64), fetch: Fut) -> Result<T>
-where
-   T: Any + Clone + Send + Sync,
-   Fut: Future<Output = Result<T>>,
-{
-   if let Some(Hit::Fresh(hit) | Hit::Stale(hit)) = state.cache.lookup(key) {
-      return Ok(hit);
-   }
-   let result = fetch.await;
-   if let Ok(ref data) = result {
-      state.cache.set_swr(key, data, ttl.0, ttl.1);
-   }
-   result
-}
-
-/// One page of a search, under the key the HTML search stores it by.
-///
-/// A first page past its fresh time is answered from the store while one
-/// refresh runs. A later page belongs to its cursor and is kept as it is.
-async fn search_page<T, F, Fut>(
-   state: &AppState,
-   key: &str,
-   later_page: bool,
-   fetch: F,
-) -> Result<T>
-where
-   T: Any + Clone + Send + Sync,
-   F: Fn(AppState) -> Fut + Clone + Send + 'static,
-   Fut: Future<Output = Result<T>> + Send + 'static,
-{
-   if later_page {
-      let ttl = (ttl::SEARCH_CURSOR, ttl::SEARCH_CURSOR_STALE);
-      return cached(state, key, ttl, fetch(state.clone())).await;
-   }
-   let refresh = {
-      let key = key.to_owned();
-      let fetch = fetch.clone();
-      move |state: AppState| {
-         async move {
-            if let Ok(data) = fetch(state.clone()).await {
-               state
-                  .cache
-                  .set_swr(&key, &data, ttl::SEARCH, ttl::SEARCH_STALE);
-            }
-         }
-      }
-   };
-   if let Some(hit) = helpers::swr_take(state, key, refresh) {
-      return Ok(hit);
-   }
-   let result = fetch(state.clone()).await;
-   if let Ok(ref data) = result {
-      state
-         .cache
-         .set_swr(key, data, ttl::SEARCH, ttl::SEARCH_STALE);
-   }
-   result
 }
 
 fn check_query(params: &SearchQuery) -> Checked<()> {
@@ -2523,6 +2606,7 @@ mod tests {
          (Error::TweetNotFound("x".into()), 404, "not_found"),
          (Error::UserSuspended("x".into()), 403, "suspended"),
          (Error::ProtectedUser("x".into()), 403, "protected"),
+         (Error::UpstreamForbidden, 403, "upstream_forbidden"),
          (Error::SearchDenylisted, 400, "blocked"),
          (Error::InvalidUrl("x".into()), 400, "invalid"),
          (Error::RateLimited, 429, "rate_limited"),
@@ -2539,8 +2623,9 @@ mod tests {
 
    #[test]
    fn both_descriptions_name_every_code_a_refusal_can_carry() {
-      let page = views::json_api::render("https://xitter.cf", false).into_string();
-      let spec = super::super::json_openapi::document("https://xitter.cf").to_string();
+      let page =
+         views::json_api::render("https://teapot.test", false, SearchGateMode::Off).into_string();
+      let spec = super::super::json_openapi::document("https://teapot.test").to_string();
       for code in [
          "pass_required",
          "invalid",
@@ -2548,7 +2633,9 @@ mod tests {
          "not_found",
          "suspended",
          "protected",
+         "upstream_forbidden",
          "rate_limited",
+         "maintenance",
          "unavailable",
          "error",
       ] {
@@ -2562,7 +2649,8 @@ mod tests {
          );
       }
       // The origin is the one the reader came through, scheme included.
-      let local = views::json_api::render("http://localhost:8080", true).into_string();
+      let local =
+         views::json_api::render("http://localhost:8080", true, SearchGateMode::Off).into_string();
       assert!(local.contains("http://localhost:8080/api/search?q=rust"));
    }
 
@@ -2696,11 +2784,12 @@ mod tests {
 
    #[test]
    fn both_descriptions_say_how_to_ask_for_the_raw_answer() {
-      let page = views::json_api::render("https://xitter.cf", false).into_string();
+      let page =
+         views::json_api::render("https://teapot.test", false, SearchGateMode::Off).into_string();
       assert!(page.contains("<h2>Raw search</h2>"));
       assert!(page.contains("<code>format=raw</code>"));
       assert!(page.contains("<code>format=compact</code>"));
-      assert!(page.contains("https://xitter.cf/api/search?q=rust&amp;f=latest&amp;format=raw"));
+      assert!(page.contains("https://teapot.test/api/search?q=rust&amp;f=latest&amp;format=raw"));
       // Where the results and the next cursor are in X's body.
       assert!(
          page.contains(
@@ -2713,7 +2802,7 @@ mod tests {
       assert!(page.contains("<code>TimelineTerminateTimeline</code>"));
       assert!(page.contains("<code>TopAndBottom</code>"));
 
-      let spec = super::super::json_openapi::document("https://xitter.cf");
+      let spec = super::super::json_openapi::document("https://teapot.test");
       let search = &spec["paths"]["/api/search"]["get"];
       assert!(
          search["description"]
@@ -2771,6 +2860,15 @@ mod tests {
       assert!(limited.headers().get(header::WWW_AUTHENTICATE).is_none());
       assert_eq!(body_of(limited).await["errors"][0]["code"], "rate_limited");
 
+      let denied = Refusal::from(Error::UpstreamForbidden).into_response();
+      assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+      assert_eq!(denied.headers()[header::CACHE_CONTROL], "private, no-store");
+      assert!(!denied.headers().contains_key(header::RETRY_AFTER));
+      assert_eq!(
+         body_of(denied).await["errors"][0]["code"],
+         "upstream_forbidden"
+      );
+
       let bad_id = invalid_id();
       assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
       assert_eq!(body_of(bad_id).await["errors"][0]["code"], "invalid");
@@ -2799,6 +2897,151 @@ mod tests {
             "invalid",
             "{uri}"
          );
+      }
+   }
+
+   #[tokio::test]
+   async fn maintenance_modes_restrict_only_search_and_keep_other_api_endpoints_open() {
+      let admin_tok = crate::passes::PassStore::test_token();
+      let user_tok = crate::passes::PassStore::test_token();
+      let passes = crate::passes::PassStore::for_tests(
+         Some(1),
+         &[1, 2, 3],
+         &[(&admin_tok, 1), (&user_tok, 2)],
+         &[("203.0.113.9", 2)],
+      );
+      let empty = HeaderMap::new();
+      let mut user_cookie = HeaderMap::new();
+      user_cookie.insert(
+         header::COOKIE,
+         format!("{}={user_tok}", crate::passes::SESSION_COOKIE)
+            .parse()
+            .unwrap(),
+      );
+      let mut admin_cookie = HeaderMap::new();
+      admin_cookie.insert(
+         header::COOKIE,
+         format!("{}={admin_tok}", crate::passes::SESSION_COOKIE)
+            .parse()
+            .unwrap(),
+      );
+
+      // BrowserMaintenance: unapproved active customer can call every non-search
+      // /api endpoint via API key, session cookie, or whitelisted IP, while
+      // /api/search returns 503 maintenance unless approved.
+      let browser_gate =
+         crate::search_gate::SearchGate::for_tests(SearchGateMode::BrowserMaintenance);
+      browser_gate
+         .set_maintenance_api_account(3, true)
+         .await
+         .unwrap();
+
+      crate::passes::scope_presented(2, async {
+         assert!(check_pass(&empty, &passes).is_ok());
+         let err = check_search_pass(&empty, &passes, &browser_gate).unwrap_err();
+         assert_eq!(
+            (err.status, err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
+         );
+         assert!(err.message.contains("Other /api endpoints"));
+      })
+      .await;
+
+      assert!(check_pass(&user_cookie, &passes).is_ok());
+      assert_eq!(
+         check_search_pass(&user_cookie, &passes, &browser_gate)
+            .unwrap_err()
+            .code,
+         "maintenance"
+      );
+
+      let whitelisted = crate::api::budget::ClientKey::from_ip("203.0.113.9".parse().unwrap());
+      crate::api::budget::CLIENT
+         .scope(whitelisted, async {
+            assert!(check_pass(&empty, &passes).is_ok());
+            assert_eq!(
+               check_search_pass(&empty, &passes, &browser_gate)
+                  .unwrap_err()
+                  .code,
+               "maintenance"
+            );
+         })
+         .await;
+
+      // Approved account's API key can call both non-search endpoints and
+      // /api/search.
+      crate::passes::scope_presented(3, async {
+         assert!(check_pass(&empty, &passes).is_ok());
+         assert!(check_search_pass(&empty, &passes, &browser_gate).is_ok());
+      })
+      .await;
+
+      // Global API maintenance blocks ALL /api/* endpoints (search and non-search)
+      // for non-admin customers, while permitting authenticated administrators.
+      browser_gate.set_api_maintenance(true).await.unwrap();
+      crate::passes::scope_presented(3, async {
+         let err = check_api_pass(&empty, &passes, &browser_gate).unwrap_err();
+         assert_eq!(
+            (err.status, err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
+         );
+         let search_err = check_search_pass(&empty, &passes, &browser_gate).unwrap_err();
+         assert_eq!(
+            (search_err.status, search_err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
+         );
+      })
+      .await;
+      assert_eq!(
+         check_api_pass(&user_cookie, &passes, &browser_gate)
+            .unwrap_err()
+            .status,
+         StatusCode::SERVICE_UNAVAILABLE
+      );
+      assert!(check_api_pass(&admin_cookie, &passes, &browser_gate).is_ok());
+      browser_gate.set_api_maintenance(false).await.unwrap();
+
+      // Unauthenticated request still gets 401 on non-search endpoints.
+      let no_pass = check_pass(&empty, &passes).unwrap_err();
+      assert_eq!(
+         (no_pass.status, no_pass.code),
+         (StatusCode::UNAUTHORIZED, "pass_required")
+      );
+
+      // AdminOnly: non-admin active customer can still call every non-search
+      // /api endpoint, while only admin can call /api/search.
+      let admin_gate = crate::search_gate::SearchGate::for_tests(SearchGateMode::AdminOnly);
+      crate::passes::scope_presented(2, async {
+         assert!(check_pass(&empty, &passes).is_ok());
+         let err = check_search_pass(&empty, &passes, &admin_gate).unwrap_err();
+         assert_eq!(
+            (err.status, err.code),
+            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
+         );
+         assert!(err.message.contains("Other /api endpoints"));
+      })
+      .await;
+      assert!(check_pass(&user_cookie, &passes).is_ok());
+      assert_eq!(
+         check_search_pass(&user_cookie, &passes, &admin_gate)
+            .unwrap_err()
+            .code,
+         "maintenance"
+      );
+      assert!(check_search_pass(&admin_cookie, &passes, &admin_gate).is_ok());
+      crate::passes::scope_presented(1, async {
+         assert!(check_search_pass(&empty, &passes, &admin_gate).is_ok());
+      })
+      .await;
+
+      // Docs page shows maintenance notice and non-search example in both modes.
+      for mode in [
+         SearchGateMode::BrowserMaintenance,
+         SearchGateMode::AdminOnly,
+      ] {
+         let html = views::json_api::render("https://teapot.test", true, mode).into_string();
+         assert!(html.contains("/api/users/nasa"), "{mode:?}");
+         assert!(html.contains("All other API endpoints"), "{mode:?}");
       }
    }
 }

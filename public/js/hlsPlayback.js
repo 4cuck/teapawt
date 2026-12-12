@@ -13,7 +13,9 @@ function playMedia(overlay) {
         hls.loadSource(url);
         hls.attachMedia(media);
         hls.on(Hls.Events.MANIFEST_PARSED, function () {
-            hls.loadLevel = hls.levels.length - 1;
+            // A broadcast can offer 480p through 4K. Let HLS adapt instead
+            // of forcing every viewer to start at the highest bitrate.
+            if (!media.closest(".broadcast-player")) hls.loadLevel = hls.levels.length - 1;
             hls.startLoad(startTime);
             media.play();
         });

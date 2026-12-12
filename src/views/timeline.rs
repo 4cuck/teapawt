@@ -309,26 +309,27 @@ fn render_timeline_items(
 /// Which posts slice and sort the profile menu is showing.
 #[derive(Clone, Copy)]
 pub struct PostsMenu<'a> {
-   pub filter:          &'a str,
-   pub sort:            &'a str,
-   pub show_highlights: bool,
-   pub show_articles:   bool,
+   pub filter:        &'a str,
+   pub sort:          &'a str,
+   pub show_articles: bool,
 }
 
 /// Profile path for a posts filter. Defaults stay on `/{username}`.
 pub fn posts_href(username: &str, filter: &str, sort: &str) -> String {
-   let mut query = Vec::new();
-   if filter != "all" {
-      query.push(format!("filter={filter}"));
+   let mut path = match filter {
+      "highlights" => format!("/{username}/highlights"),
+      "posts" => format!("/{username}?filter=posts"),
+      _ => format!("/{username}"),
+   };
+   if sort == "popular" {
+      path.push(if path.contains('?') { '&' } else { '?' });
+      path.push_str("sort=popular");
    }
-   if sort != "recent" {
-      query.push(format!("sort={sort}"));
-   }
-   if query.is_empty() {
-      format!("/{username}")
-   } else {
-      format!("/{username}?{}", query.join("&"))
-   }
+   path
+}
+
+pub fn livestreams_href(username: &str) -> String {
+   format!("/{username}/media?filter=live")
 }
 
 /// Render timeline with tabs (tweets, replies, media).
@@ -363,7 +364,7 @@ pub fn render_timeline_tabs(
                    a href=(format!("/{username}/articles")) { "Articles" }
                }
            }
-           li class=(if active_tab == TimelineKind::Media { "tab-item active" } else { "tab-item" }) {
+           li class=(if active_tab.is_media() { "tab-item active" } else { "tab-item" }) {
                a href=(format!("/{username}/media")) { "Media" }
            }
            li class=(if active_tab == TimelineKind::Search { "tab-item active" } else { "tab-item" }) {
@@ -385,9 +386,7 @@ fn render_posts_menu(username: &str, label: &str, menu: &PostsMenu<'_>) -> Marku
            div class="posts-filter-menu" {
                a class=(if menu.filter == "all" { "on" } else { "" }) href=(posts_href(username, "all", menu.sort)) { "All" }
                a class=(if menu.filter == "posts" { "on" } else { "" }) href=(posts_href(username, "posts", menu.sort)) { "Posts" }
-               @if menu.show_highlights || menu.filter == "highlights" {
-                   a class=(if menu.filter == "highlights" { "on" } else { "" }) href=(posts_href(username, "highlights", menu.sort)) { "Highlights" }
-               }
+               a class=(if menu.filter == "highlights" { "on" } else { "" }) href=(posts_href(username, "highlights", menu.sort)) { "Highlights" }
                div class="posts-filter-label" { "Sort by" }
                a class=(if menu.sort == "recent" { "on" } else { "" }) href=(recent) { "Most recent" }
                a class=(if menu.sort == "popular" { "on" } else { "" }) href=(popular) { "Popular" }
@@ -396,9 +395,31 @@ fn render_posts_menu(username: &str, label: &str, menu: &PostsMenu<'_>) -> Marku
    }
 }
 
+/// Keep the media filter and the layout independent when changing either.
+pub fn media_view_href(base: &str, view: &str) -> String {
+   let sep = if base.contains('?') { '&' } else { '?' };
+   format!("{base}{sep}view={view}")
+}
+
+pub fn render_profile_media_tabs(username: &str, active: TimelineKind, view: &str) -> Markup {
+   let media = format!("/{username}/media");
+   let live = livestreams_href(username);
+   let streams = active == TimelineKind::Livestreams;
+   html! {
+       ul class="tab media-filter-tabs" aria-label="Media type" {
+           li class=(if streams { "tab-item" } else { "tab-item active" }) {
+               a href=(media_view_href(&media, view)) { "All media" }
+           }
+           li class=(if streams { "tab-item active" } else { "tab-item" }) {
+               a href=(media_view_href(&live, view)) { "Livestreams" }
+           }
+       }
+       (render_media_view_tabs(if streams { &live } else { &media }, view))
+   }
+}
+
 /// Timeline / Grid / Gallery switcher for media tabs.
 pub fn render_media_view_tabs(base: &str, current: &str) -> Markup {
-   let sep = if base.contains('?') { '&' } else { '?' };
    let tabs: &[(&str, &str)] = &[
       ("timeline", "Timeline"),
       ("grid", "Grid"),
@@ -408,7 +429,7 @@ pub fn render_media_view_tabs(base: &str, current: &str) -> Markup {
        ul class="tab media-view-tabs" {
            @for &(id, label) in tabs {
                li class=(if current == id { "tab-item active" } else { "tab-item" }) {
-                   a href=(format!("{base}{sep}view={id}")) { (label) }
+                   a href=(media_view_href(base, id)) { (label) }
                }
            }
        }
@@ -468,5 +489,43 @@ pub fn render_list_header(list: &List, active_tab: &str, config: &Config, proxy:
                a href=(format!("{path}/members")) { "Members" }
            }
        }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn highlights_sort_and_pagination_stay_on_the_selected_feed() {
+      let menu = PostsMenu {
+         filter:        "highlights",
+         sort:          "popular",
+         show_articles: false,
+      };
+      let html = render_timeline_tabs(TimelineKind::Tweets, "Apple", &menu).into_string();
+      assert!(html.contains("<summary><span>Highlights</span>"));
+      assert!(html.contains(r#"href="/Apple/highlights">Most recent</a>"#));
+      assert!(html.contains(r#"href="/Apple/highlights?sort=popular">Popular</a>"#));
+      assert!(html.contains(r#"href="/Apple?sort=popular">All</a>"#));
+      let base = posts_href("Apple", menu.filter, menu.sort);
+      assert_eq!(
+         formatters::cursor_url(&base, "more+"),
+         "/Apple/highlights?sort=popular&cursor=more%2B"
+      );
+   }
+
+   #[test]
+   fn livestreams_keep_the_media_layout_and_their_own_pager() {
+      let tabs =
+         render_profile_media_tabs("owner", TimelineKind::Livestreams, "grid").into_string();
+      assert!(tabs.contains(r#"href="/owner/media?view=grid">All media</a>"#));
+      assert!(tabs.contains(r#"href="/owner/media?filter=live&amp;view=grid">Livestreams</a>"#));
+      assert!(tabs.contains(r#"href="/owner/media?filter=live&amp;view=gallery">Gallery</a>"#));
+      let base = media_view_href(&livestreams_href("owner"), "grid");
+      assert_eq!(
+         formatters::cursor_url(&base, "more+"),
+         "/owner/media?filter=live&view=grid&cursor=more%2B"
+      );
    }
 }

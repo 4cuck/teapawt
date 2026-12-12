@@ -99,6 +99,10 @@ pub struct Config {
    /// are set on `/admin/stats/autobuy`, not here.
    #[serde(default)]
    pub autobuy:         AutobuyConfig,
+   /// Each profile's first page of posts, kept in a Postgres database of its
+   /// own and served from it in place of calls to X.
+   #[serde(default, rename = "pageStore")]
+   pub page_store:      PageStoreConfig,
    /// Precomputed `{scheme}://{hostname}` value set in `Config::load`.
    #[serde(skip)]
    pub url_prefix:      String,
@@ -267,6 +271,14 @@ pub enum SearchGateMode {
    /// Search gate is off; all visitors may search freely.
    #[default]
    Off,
+   /// Maintenance mode: only authenticated administrators may run searches
+   /// (blocks free users, whitelisted IPs, and non-admin paid pass / API key
+   /// callers so search bugs can be debugged in isolation).
+   AdminOnly,
+   /// Maintenance mode: web search requires Turnstile. Public web search
+   /// is optional, and the search API is limited to approved pass accounts.
+   /// Search RSS and agent search are disabled.
+   BrowserMaintenance,
 }
 
 impl SearchGateMode {
@@ -276,6 +288,8 @@ impl SearchGateMode {
          Self::PassOnly => "pass_only",
          Self::Turnstile => "turnstile",
          Self::Off => "off",
+         Self::AdminOnly => "admin_only",
+         Self::BrowserMaintenance => "browser_maintenance",
       }
    }
 
@@ -285,8 +299,15 @@ impl SearchGateMode {
          "pass_only" | "pass-only" | "paid_only" | "paid-only" | "paid" => Some(Self::PassOnly),
          "turnstile" | "checkbox" => Some(Self::Turnstile),
          "off" | "open" | "disabled" => Some(Self::Off),
+         "admin_only" | "admin-only" | "maintenance" | "admin" => Some(Self::AdminOnly),
+         "browser_maintenance" | "browser-maintenance" => Some(Self::BrowserMaintenance),
          _ => None,
       }
+   }
+
+   #[must_use]
+   pub const fn requires_turnstile(self) -> bool {
+      matches!(self, Self::Turnstile | Self::BrowserMaintenance)
    }
 
    #[must_use]
@@ -295,6 +316,8 @@ impl SearchGateMode {
          Self::PassOnly => "Paid pass only",
          Self::Turnstile => "Turnstile checkbox",
          Self::Off => "Off (open)",
+         Self::AdminOnly => "Maintenance (admin only)",
+         Self::BrowserMaintenance => "Maintenance (configurable)",
       }
    }
 }
@@ -308,7 +331,14 @@ impl SearchGateMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SearchGateConfig {
    #[serde(default)]
-   pub mode: Option<SearchGateMode>,
+   pub mode:                      Option<SearchGateMode>,
+   /// Whether free visitors may use browser search during maintenance.
+   #[serde(default, rename = "maintenancePublicSearch")]
+   pub maintenance_public_search: Option<bool>,
+   /// Whether all JSON API (`/api/*`) and agent tool (`/mcp`, `/a2a`) access is
+   /// in maintenance mode (administrators only).
+   #[serde(default, rename = "apiMaintenance")]
+   pub api_maintenance:           Option<bool>,
 }
 
 impl SearchGateConfig {
@@ -353,7 +383,7 @@ impl Default for PassConfig {
 }
 
 const fn default_pass_cents() -> i64 {
-   1500
+   670
 }
 
 /// The Anti-DDoS gate: a Turnstile in front of visitors whose traffic is
@@ -501,6 +531,63 @@ impl ContactConfig {
          .iter()
          .any(|value| !value.is_empty())
    }
+}
+
+/// The page store: each profile's first page of posts, kept in the Postgres
+/// database `TEAPOT_STORE_DATABASE_URL` names. Off unless enabled: it needs a
+/// database of its own, and that database grows by tens of gigabytes a day on
+/// a busy instance.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PageStoreConfig {
+   #[serde(default)]
+   pub enabled:      bool,
+   /// Whether stored pages are served. Off, the store only keeps what X
+   /// answers, and every page still comes from X.
+   #[serde(default = "default_page_store_serve")]
+   pub serve:        bool,
+   /// The most disk the store's database may take, in GiB. Past it, the
+   /// oldest day of pages is dropped.
+   #[serde(default = "default_page_store_max_gb", rename = "maxGb")]
+   pub max_gb:       u64,
+   /// Per-process budget in MiB for compressed public snapshots, headers
+   /// and short-lived cache hints. Zero disables the memory tier.
+   #[serde(default, rename = "memoryMb")]
+   pub memory_mb:    u32,
+   /// Maximum no-check window in hours for profiles quiet for at least a
+   /// week. Zero leaves the normal three-minute freshness window in place.
+   #[serde(default, rename = "quietHours")]
+   pub quiet_hours:  u64,
+   /// Rolling age limit for other answers, including stale fallbacks, in
+   /// hours (maximum 24). Routes may set shorter freshness windows. Zero
+   /// disables this part of the store.
+   #[serde(default, rename = "answerHours")]
+   pub answer_hours: u64,
+   /// Whether to run 1-in-50 background accuracy audits against X for served
+   /// first pages and reply-less posts. Off by default to conserve X quota.
+   #[serde(default)]
+   pub audit:        bool,
+}
+
+impl Default for PageStoreConfig {
+   fn default() -> Self {
+      Self {
+         enabled:      false,
+         serve:        default_page_store_serve(),
+         max_gb:       default_page_store_max_gb(),
+         memory_mb:    0,
+         quiet_hours:  0,
+         answer_hours: 0,
+         audit:        false,
+      }
+   }
+}
+
+const fn default_page_store_serve() -> bool {
+   true
+}
+
+const fn default_page_store_max_gb() -> u64 {
+   100
 }
 
 fn default_mailer_export() -> String {
@@ -1050,5 +1137,51 @@ mod tests {
       .unwrap();
       assert_eq!(by_the_minute.anti_ddos.flood_percent, 99);
       assert_eq!(by_the_minute.anti_ddos.flood_window_minutes, 1);
+   }
+
+   #[test]
+   fn the_page_store_is_off_until_a_configuration_turns_it_on() {
+      // A deployment that says nothing gets no store: it needs a database of
+      // its own. The example ships it off as well.
+      let silent: Config = toml::from_str(concat!(
+         "[server]\n",
+         "[cache]\n",
+         "[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+      ))
+      .unwrap();
+      assert!(!silent.page_store.enabled);
+      assert!(silent.page_store.serve);
+      assert_eq!(silent.page_store.max_gb, 100);
+      assert_eq!(silent.page_store.memory_mb, 0);
+      // Asking X about an account every time is the default. Not asking is
+      // a choice.
+      assert_eq!(silent.page_store.quiet_hours, 0);
+      assert_eq!(silent.page_store.answer_hours, 0);
+      let example: Config = toml::from_str(include_str!("../config/teapot.example.toml")).unwrap();
+      assert!(!example.page_store.enabled);
+      assert_eq!(example.page_store.quiet_hours, 0);
+      assert_eq!(example.page_store.answer_hours, 0);
+
+      let on: Config = toml::from_str(concat!(
+         "[server]\n",
+         "[cache]\n",
+         "[config]\n",
+         "hmacKey = \"0123456789abcdef0123456789abcdef\"\n",
+         "[pageStore]\n",
+         "enabled = true\n",
+         "serve = false\n",
+         "maxGb = 1000\n",
+         "memoryMb = 1024\n",
+         "quietHours = 24\n",
+         "answerHours = 12\n",
+      ))
+      .unwrap();
+      assert!(on.page_store.enabled);
+      assert!(!on.page_store.serve);
+      assert_eq!(on.page_store.max_gb, 1000);
+      assert_eq!(on.page_store.memory_mb, 1024);
+      assert_eq!(on.page_store.quiet_hours, 24);
+      assert_eq!(on.page_store.answer_hours, 12);
    }
 }

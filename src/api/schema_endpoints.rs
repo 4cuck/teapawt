@@ -84,6 +84,12 @@ pub struct AudioSpaceMetadata {
 
 // ── Live broadcasts ──
 
+/// The player reads a single broadcast, unlike the REST previews below.
+#[derive(Deserialize, Default)]
+pub struct BroadcastQueryData {
+   pub broadcast: Option<BroadcastMetadata>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct BroadcastsData {
@@ -93,18 +99,38 @@ pub struct BroadcastsData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct BroadcastMetadata {
-   pub status:               String,
-   pub image_url:            String,
+   pub broadcast_id:         String,
+   pub status:               Option<String>,
+   pub image_url:            Option<String>,
    pub state:                String,
+   /// `BroadcastQuery` nests the host; REST previews use the two flat fields.
+   pub user_results:         Option<NestedResult<UserData>>,
    pub user_display_name:    String,
    pub twitter_username:     String,
    pub available_for_replay: bool,
-   #[serde(default)]
-   pub media_key:            String,
+   pub media_key:            Option<String>,
+   pub tweet_results:        Option<NestedResult<BroadcastPost>>,
    #[serde(default, deserialize_with = "deser_optional_i64")]
    pub total_watching:       Option<i64>,
    #[serde(default, deserialize_with = "deser_optional_i64")]
    pub total_watched:        Option<i64>,
+}
+
+/// Only the attached card is needed, not the post's author or conversation.
+#[derive(Deserialize, Default)]
+pub struct BroadcastPost {
+   pub card: Option<CardData>,
+}
+
+impl BroadcastMetadata {
+   /// The web response can also carry the media key on the original post.
+   /// Never take a key from a card for a different broadcast.
+   pub fn card_media_key(&self) -> Option<&str> {
+      let post = self.tweet_results.as_ref()?.result.as_deref()?;
+      let values = post.card.as_ref()?.binding_values();
+      (values.string("broadcast_id") == self.broadcast_id)
+         .then(|| values.string("broadcast_media_key"))
+   }
 }
 
 #[derive(Deserialize, Default)]
@@ -128,7 +154,7 @@ enum I64OrString {
    String(String),
 }
 
-fn deser_optional_i64<'de, D>(de: D) -> result::Result<Option<i64>, D::Error>
+pub(super) fn deser_optional_i64<'de, D>(de: D) -> result::Result<Option<i64>, D::Error>
 where
    D: Deserializer<'de>,
 {

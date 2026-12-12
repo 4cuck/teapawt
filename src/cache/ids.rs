@@ -53,6 +53,25 @@ use tokio_postgres::{
 
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
 
+/// Where the table is, when [`load`] was told. It is kept beside the page
+/// store when there is one: both are copies of what X says, on the volume
+/// set aside for that, and off the cluster the accounts are in.
+static URL: OnceLock<String> = OnceLock::new();
+
+/// The table's database: the one [`load`] was given, else the one the
+/// accounts are in.
+fn url() -> String {
+   URL.get().cloned().unwrap_or_else(|| {
+      env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned())
+   })
+}
+
+/// Blocks of the table a load may step over before it gives up. One damaged
+/// block costs the hundred or so names on it. Without stepping over it, it
+/// cost every name after it: ten million of them, the day one bit of one
+/// cached block was wrong.
+const DAMAGED_BLOCKS_STEPPED_OVER: usize = 64;
+
 const UPSERT: &str = "\
 INSERT INTO user_ids (username, id) VALUES ($1, $2) ON CONFLICT (username) DO UPDATE SET id = \
                       EXCLUDED.id";
@@ -214,7 +233,13 @@ pub fn remember(username: &str, id: &str) {
 
 /// Read every id already stored, then keep new ones as they show up. Runs
 /// beside the server; names remembered meanwhile are kept over the rows.
-pub async fn load() {
+///
+/// `database` is where the table is, when it is not in the accounts'
+/// database.
+pub async fn load(database: Option<String>) {
+   if let Some(database) = database {
+      let _ = URL.set(database);
+   }
    let Some(client) = connect().await else {
       return;
    };
@@ -248,7 +273,7 @@ pub async fn load() {
 /// The connection single rows are read on while the table loads. Without one
 /// a name waits for the table as before.
 async fn open_row_reader() -> Option<Arc<RowReader>> {
-   let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned());
+   let url = url();
    let (client, connection) = match tokio_postgres::connect(&url, NoTls).await {
       Ok(connected) => connected,
       Err(err) => {
@@ -272,7 +297,7 @@ async fn open_row_reader() -> Option<Arc<RowReader>> {
 
 /// The table's connection, with the table created if it was not there.
 async fn connect() -> Option<tokio_postgres::Client> {
-   let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned());
+   let url = url();
    let (client, connection) = match tokio_postgres::connect(&url, NoTls).await {
       Ok(connected) => connected,
       Err(err) => {
@@ -302,46 +327,129 @@ async fn connect() -> Option<tokio_postgres::Client> {
 
 /// Every stored row, sharded the way the directory is.
 async fn read_table(client: &tokio_postgres::Client) -> (Vec<Names>, Vec<Ids>, usize) {
-   // Sized up front so the shards do not double over and over while filling.
-   let estimate = row_estimate(client).await;
-   let per_shard = estimate / SHARDS + estimate / SHARDS / 8;
-   let mut names = iter::repeat_with(|| Names::with_capacity(per_shard))
-      .take(SHARDS)
-      .collect::<Vec<_>>();
-   let mut ids = iter::repeat_with(|| Ids::with_capacity(per_shard))
-      .take(SHARDS)
-      .collect::<Vec<_>>();
-   let mut count = 0_usize;
-   let rows = match client
-      .query_raw("SELECT username, id FROM user_ids", iter::empty::<&str>())
+   let mut table = Table::sized(row_estimate(client).await);
+   read_in_order(client).await;
+   let mut resume_at: Option<u64> = None;
+   // Read on from the block after a damaged one. A block before the point
+   // already reached would mean the server did not read in order.
+   while let Some(block) = table
+      .read(client, resume_at)
+      .await
+      .filter(|&damaged| resume_at.is_none_or(|from| damaged >= from))
+   {
+      if !table.step_over(block) {
+         break;
+      }
+      resume_at = Some(block + 1);
+   }
+   (table.names, table.ids, table.count)
+}
+
+/// One process reading from the first block to the last, so that when a
+/// block cannot be read, every block before it has been.
+async fn read_in_order(client: &tokio_postgres::Client) {
+   if let Err(err) = client
+      .batch_execute("SET max_parallel_workers_per_gather = 0; SET synchronize_seqscans = off")
       .await
    {
-      Ok(rows) => rows,
-      Err(err) => {
-         tracing::warn!("user ids were not read: {err}");
-         return (names, ids, count);
-      },
-   };
-   let mut rows = pin!(rows);
-   while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-      let row = match row {
-         Ok(row) => row,
+      tracing::warn!("user ids are read in whatever order the server chooses: {err}");
+   }
+}
+
+/// The rows read so far.
+struct Table {
+   names:        Vec<Names>,
+   ids:          Vec<Ids>,
+   count:        usize,
+   /// Damaged blocks stepped over.
+   stepped_over: usize,
+}
+
+impl Table {
+   /// Empty, with room for `rows`, so the shards do not double over and
+   /// over while filling.
+   fn sized(rows: usize) -> Self {
+      let per_shard = rows / SHARDS + rows / SHARDS / 8;
+      Self {
+         names:        iter::repeat_with(|| Names::with_capacity(per_shard))
+            .take(SHARDS)
+            .collect(),
+         ids:          iter::repeat_with(|| Ids::with_capacity(per_shard))
+            .take(SHARDS)
+            .collect(),
+         count:        0,
+         stepped_over: 0,
+      }
+   }
+
+   /// Whether the read may go on past damaged block `block`: it may, until
+   /// [`DAMAGED_BLOCKS_STEPPED_OVER`] have been.
+   fn step_over(&mut self, block: u64) -> bool {
+      if self.stepped_over == DAMAGED_BLOCKS_STEPPED_OVER {
+         tracing::warn!(
+            stepped_over = self.stepped_over,
+            "user ids: too many damaged blocks, stopping there"
+         );
+         return false;
+      }
+      self.stepped_over += 1;
+      tracing::warn!(
+         block,
+         "user ids: stepping over a block the server could not read"
+      );
+      true
+   }
+
+   /// Read the table from block `from` to its end, or from its start. When
+   /// a block the server could not read stops it, that block is returned.
+   async fn read(&mut self, client: &tokio_postgres::Client, from: Option<u64>) -> Option<u64> {
+      let query = from.map_or_else(
+         || "SELECT username, id FROM user_ids".to_owned(),
+         |block| format!("SELECT username, id FROM user_ids WHERE ctid >= '({block},0)'::tid"),
+      );
+      let rows = match client.query_raw(&query, iter::empty::<&str>()).await {
+         Ok(rows) => rows,
          Err(err) => {
-            tracing::warn!(count, "user ids were not all read: {err}");
-            break;
+            tracing::warn!(count = self.count, "user ids were not read: {err}");
+            return None;
          },
       };
-      let (Ok(username), Ok(id)) = (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) else {
-         continue;
-      };
-      let Ok(id) = id.parse::<u64>() else {
-         continue;
-      };
-      names[name_shard(username)].insert(username.into(), id);
-      ids[id_shard(id)].insert(id, username.into());
-      count += 1;
+      let mut rows = pin!(rows);
+      while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+         let row = match row {
+            Ok(row) => row,
+            Err(err) => {
+               tracing::warn!(count = self.count, "user ids were not all read: {err}");
+               return damaged_block(&err);
+            },
+         };
+         let (Ok(username), Ok(id)) = (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) else {
+            continue;
+         };
+         let Ok(id) = id.parse::<u64>() else {
+            continue;
+         };
+         self.names[name_shard(username)].insert(username.into(), id);
+         self.ids[id_shard(id)].insert(id, username.into());
+         self.count += 1;
+      }
+      None
    }
-   (names, ids, count)
+}
+
+/// The block Postgres says it could not read, from the error it gave.
+fn damaged_block(err: &tokio_postgres::Error) -> Option<u64> {
+   block_named_in(err.as_db_error()?.message())
+}
+
+/// The block number in `invalid page in block 543090 of relation "base/…"`.
+fn block_named_in(message: &str) -> Option<u64> {
+   message
+      .strip_prefix("invalid page in block ")?
+      .split(' ')
+      .next()?
+      .parse()
+      .ok()
 }
 
 /// Postgres's own count from its last analyze, which costs no table scan.
@@ -373,7 +481,7 @@ impl IdWriter {
 
    /// A new connection, if the server is giving any out.
    async fn reopen() -> Option<Self> {
-      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned());
+      let url = url();
       let opened = timeout(REOPEN_PATIENCE, async {
          let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
          tokio::spawn(async move {
@@ -523,16 +631,100 @@ mod tests {
       Names,
       SHARDS,
       adopt,
+      block_named_in,
       connect,
       file_row,
       from_table,
       get,
       id_shard,
       name_shard,
+      read_table,
       remember,
       username_for,
       write_new_ids,
    };
+
+   #[tokio::test]
+   #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket, entered as its \
+               superuser"]
+   async fn a_block_the_server_cannot_read_costs_only_the_names_on_it() {
+      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
+      assert!(url.starts_with("host=/tmp/teapot-runtime-test-"));
+      let (setup, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+      tokio::spawn(connection);
+      setup
+         .batch_execute(
+            "DROP TABLE IF EXISTS user_ids;
+             CREATE TABLE user_ids (username text PRIMARY KEY, id text NOT NULL);
+             INSERT INTO user_ids SELECT 'damagetest' || n, n::text FROM generate_series(1, 20000) \
+             AS n;
+             CREATE EXTENSION IF NOT EXISTS pg_buffercache;",
+         )
+         .await
+         .unwrap();
+      // Counted before anything is damaged. Reading the rows also sets their
+      // hint bits, which is the last change the server has to write out.
+      let on_the_block: i64 = setup
+         .query_one(
+            "SELECT count(*) FILTER (WHERE ctid >= '(5,0)' AND ctid < '(6,0)') FROM user_ids",
+            &[],
+         )
+         .await
+         .unwrap()
+         .get(0);
+      assert!(on_the_block > 0);
+      let file: String = setup
+         .query_one(
+            "SELECT current_setting('data_directory') || '/' || pg_relation_filepath('user_ids')",
+            &[],
+         )
+         .await
+         .unwrap()
+         .get(0);
+      // The table written out and dropped from the server's memory, then
+      // seven wrong bytes put in the middle of block 5 of its file. The
+      // next read of that block comes from the file, and its checksum no
+      // longer holds.
+      let middle_of_block_five = 5 * 8192 + 4000;
+      setup
+         .batch_execute(&format!(
+            "CHECKPOINT;
+             SELECT pg_buffercache_evict_relation('user_ids'::regclass);
+             COPY (SELECT 1) TO PROGRAM 'printf damaged | dd of={file} bs=1 \
+             seek={middle_of_block_five} conv=notrunc status=none';"
+         ))
+         .await
+         .unwrap();
+      assert!(
+         setup
+            .query_one("SELECT count(*) FROM user_ids", &[])
+            .await
+            .is_err(),
+         "the block was not damaged"
+      );
+
+      let client = connect().await.unwrap();
+      let (names, _, count) = read_table(&client).await;
+
+      assert_eq!(i64::try_from(count).unwrap(), 20_000 - on_the_block);
+      // The first name and the last are on blocks either side of it.
+      for kept in ["damagetest1", "damagetest20000"] {
+         assert!(names[name_shard(kept)].contains_key(kept), "{kept}");
+      }
+   }
+
+   #[test]
+   fn the_damaged_block_is_read_out_of_the_servers_complaint() {
+      assert_eq!(
+         block_named_in("invalid page in block 543090 of relation \"base/344441908/443001107\""),
+         Some(543_090)
+      );
+      assert_eq!(
+         block_named_in("canceling statement due to statement timeout"),
+         None
+      );
+      assert_eq!(block_named_in("invalid page in block  of relation"), None);
+   }
 
    #[test]
    fn an_id_is_found_again_without_storing_posts() {

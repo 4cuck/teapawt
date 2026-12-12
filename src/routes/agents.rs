@@ -981,6 +981,13 @@ async fn rpc(state: &AppState, body: Value, mcp: bool) -> Response {
 }
 
 async fn mcp_call(state: &AppState, params: &Value) -> Result<Value, String> {
+   if state.search_gate.api_maintenance() {
+      return Err(
+         "All API and agent endpoints are temporarily in maintenance mode while fresh X accounts \
+          are being provisioned. Please try again later."
+            .into(),
+      );
+   }
    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
    let args = params
       .get("arguments")
@@ -1021,6 +1028,13 @@ async fn mcp_call(state: &AppState, params: &Value) -> Result<Value, String> {
 }
 
 async fn a2a_message(state: &AppState, params: &Value) -> Result<String, String> {
+   if state.search_gate.api_maintenance() {
+      return Err(
+         "All API and agent endpoints are temporarily in maintenance mode while fresh X accounts \
+          are being provisioned. Please try again later."
+            .into(),
+      );
+   }
    let text = message_text(params);
    if text.is_empty() {
       return Err("message text is required".into());
@@ -1067,7 +1081,18 @@ fn clean_username(username: &str) -> String {
 }
 
 async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
-   if !super::search_gate::admits_non_browser(state) {
+   let mode = state.search_gate.effective_mode();
+   if !super::search_gate::admits_non_browser(state, mode) {
+      if mode == crate::config::SearchGateMode::BrowserMaintenance {
+         return Err(super::search_gate::BROWSER_ONLY_MESSAGE.into());
+      }
+      if mode == crate::config::SearchGateMode::AdminOnly {
+         return Err(
+            "Search is temporarily in maintenance mode (administrators only). Please try again \
+             later."
+               .into(),
+         );
+      }
       return Err(
          "Search is not available without a paid Search Pass. Do not retry search requests; only \
           public profiles (get_profile / GET /{username}) and posts (get_post / GET \
@@ -1076,9 +1101,7 @@ async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
             .into(),
       );
    }
-   let timeline = state
-      .api
-      .search(query, None, "Latest")
+   let timeline = super::helpers::get_cached_search(state, query, None, "Latest")
       .await
       .map_err(brief)?;
    let origin = origin(state);
@@ -1101,12 +1124,41 @@ async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
 }
 
 async fn profile_text(state: &AppState, username: &str) -> Result<String, String> {
-   let (user, timeline_res) = super::helpers::with_user(state, username, |user_id| {
-      async move { state.api.get_user_tweets(&user_id, None).await }
-   })
-   .await
-   .map_err(brief)?;
-   let tweets = timeline_res.map_err(brief)?;
+   let (user, tweets) = match super::helpers::first_page_from_store(state, username)
+      .await
+      .map_err(brief)?
+   {
+      crate::store::FirstPage::Stored(stored) => {
+         if let Some(chosen) = stored.audit {
+            super::helpers::audit_first_page(state, chosen, &stored.user, &stored.page);
+         }
+         (stored.user, stored.page.into_timeline())
+      },
+      crate::store::FirstPage::Stale { user, rail, last } if !user.protected && !user.suspended => {
+         match state.api.get_user_tweets(&user.id, None).await {
+            Ok(timeline) => {
+               state.store.keep_first_page(&user, &timeline, rail.as_ref());
+               (*user, timeline)
+            },
+            Err(err) => {
+               let Some(page) = state.store.instead(last, &err) else {
+                  return Err(brief(err));
+               };
+               (*user, page.into_timeline())
+            },
+         }
+      },
+      _ => {
+         let (user, timeline_res) = super::helpers::with_user(state, username, |user_id| {
+            async move { state.api.get_user_tweets(&user_id, None).await }
+         })
+         .await
+         .map_err(brief)?;
+         let timeline = timeline_res.map_err(brief)?;
+         state.store.keep_first_page(&user, &timeline, None);
+         (user, timeline)
+      },
+   };
    let origin = origin(state);
    let mut out = format!(
       "# @{}\n{}\n\n{}\n\n{} followers, {} following, {} posts\n{}\n\n## Recent posts\n\n",
@@ -1133,7 +1185,9 @@ async fn profile_text(state: &AppState, username: &str) -> Result<String, String
 }
 
 async fn post_text(state: &AppState, id: &str) -> Result<String, String> {
-   let tweet = state.api.get_tweet(id).await.map_err(brief)?;
+   let tweet = super::helpers::get_cached_tweet(state, id)
+      .await
+      .map_err(brief)?;
    Ok(format_tweet(&origin(state), &tweet))
 }
 

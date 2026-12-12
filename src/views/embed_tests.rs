@@ -68,6 +68,7 @@ fn test_config() -> Config {
       turnstile:       crate::config::TurnstileConfig::default(),
       search_gate:     crate::config::SearchGateConfig::default(),
       pass:            crate::config::PassConfig::default(),
+      page_store:      crate::config::PageStoreConfig::default(),
       anti_ddos:       crate::config::AntiDdosConfig::default(),
       contact:         crate::config::ContactConfig::default(),
       autobuy:         crate::config::AutobuyConfig::default(),
@@ -988,7 +989,9 @@ fn a_video_post_has_what_messages_asks_of_a_post_while_keeping_video_tags() {
    assert!(html.contains(
       r#"property="og:video" content="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/video.mp4?tag=12""#
    ));
-   assert!(html.contains(r#"name="twitter:player" content="https://teapot.test/i/videos/tweet/420""#));
+   assert!(
+      html.contains(r#"name="twitter:player" content="https://teapot.test/i/videos/tweet/420""#)
+   );
    assert!(html.contains(
       r#"name="twitter:player:stream" content="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/video.mp4?tag=12""#
    ));

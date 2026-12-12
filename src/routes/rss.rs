@@ -18,8 +18,9 @@ use serde::Deserialize;
 use super::{
    admin_stats,
    helpers::{
-      cache_rss,
-      check_rss_cache,
+      self,
+      audit_first_page,
+      first_page_from_store,
       remember_tweets,
       remember_user_id,
       rss_response,
@@ -29,17 +30,21 @@ use super::{
 };
 use crate::{
    AppState,
-   cache::{
-      Hit,
-      keys as cache_keys,
-   },
+   config::SearchGateMode,
    error::{
       Error,
       Result,
    },
+   store::{
+      FIRST_PAGE_FOR,
+      FirstPage,
+      GoodFor,
+      LATER_PAGE_FOR,
+      keys as store_keys,
+   },
    types::{
+      Conversation,
       Prefs,
-      Profile,
       Query as SearchQuery,
       QueryKind,
       Tweet,
@@ -66,39 +71,39 @@ pub fn router() -> Router<AppState> {
       .route("/i/lists/{id}/rss", get(list_rss))
 }
 
-/// Profile timeline already in cache, fresh, stale, or past the stale window.
-fn cached_profile_page(state: &AppState, username: &str, cursor: Option<&str>) -> Option<Profile> {
-   let key = match cursor {
-      Some(cursor) => cache_keys::profile_cursor(username, cursor),
-      None => cache_keys::profile(username),
-   };
-   match state.cache.lookup(&key) {
-      Some(Hit::Fresh(profile) | Hit::Stale(profile)) => Some(profile),
-      None => state.cache.recall(&key),
-   }
-}
-
-/// A proxied feed must not be served from the direct-media cache, or the other
-/// way around.
-fn feed_key(key: String, proxy: bool) -> String {
-   if proxy { format!("{key}:proxy") } else { key }
-}
-
 /// A search feed with no pass. Not 403: Cloudflare keeps a 403 on search paths
 /// for five minutes, which would hold a reader on a newly whitelisted address
 /// at this refusal.
-fn search_feed_blocked(state: &AppState) -> Response {
-   let origin = crate::utils::host::current_origin(state.config.url_prefix());
-   let mut response = (
-      StatusCode::PAYMENT_REQUIRED,
-      format!(
-         "Search and search RSS feeds require a paid Search Pass ({origin}/search-pass). Sign in, \
-          send an API key, or whitelist this reader's IP address on the pass page."
-      ),
-   )
-      .into_response();
-   super::import::no_store(response.headers_mut());
-   response
+fn search_feed_blocked(state: &AppState, mode: SearchGateMode) -> Response {
+   let response = match mode {
+      SearchGateMode::AdminOnly => {
+         (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Search and search RSS feeds are temporarily in maintenance mode (administrators \
+             only).",
+         )
+            .into_response()
+      },
+      SearchGateMode::BrowserMaintenance => {
+         (
+            StatusCode::SERVICE_UNAVAILABLE,
+            super::search_gate::BROWSER_ONLY_MESSAGE,
+         )
+            .into_response()
+      },
+      SearchGateMode::Off | SearchGateMode::PassOnly | SearchGateMode::Turnstile => {
+         let origin = crate::utils::host::current_origin(state.config.url_prefix());
+         (
+            StatusCode::PAYMENT_REQUIRED,
+            format!(
+               "Search and search RSS feeds require a paid Search Pass ({origin}/search-pass). \
+                Sign in, send an API key, or whitelist this reader's IP address on the pass page."
+            ),
+         )
+            .into_response()
+      },
+   };
+   super::search_gate::denied(response)
 }
 
 /// Return a 404 error when RSS is disabled.
@@ -128,69 +133,123 @@ async fn user_rss_handler(
    kind: UserRssKind,
    proxy: bool,
 ) -> Result<Response> {
-   let (feed_kind, cache_key_fn): (&str, fn(&str) -> String) = match kind {
-      UserRssKind::Tweets => ("tweets", cache_keys::rss_user),
-      UserRssKind::Replies => ("replies", cache_keys::rss_replies),
-      UserRssKind::Reposts => ("reposts", cache_keys::rss_reposts),
-      UserRssKind::Articles => ("articles", cache_keys::rss_articles),
-      UserRssKind::Media => ("media", cache_keys::rss_media),
+   let feed_kind = match kind {
+      UserRssKind::Tweets => "tweets",
+      UserRssKind::Replies => "replies",
+      UserRssKind::Reposts => "reposts",
+      UserRssKind::Articles => "articles",
+      UserRssKind::Media => "media",
    };
 
-   // Check RSS cache (first page only)
-   let rss_cache_key = if cursor.is_none() {
-      let key = feed_key(cache_key_fn(username), proxy);
-      if let Some(cached) = check_rss_cache(state, &key) {
-         return Ok(cached);
-      }
-      Some(key)
+   // A feed's first page of posts is the profile's first page, read without
+   // its photo rail, and the page store answers it the same way.
+   let first_page = matches!(kind, UserRssKind::Tweets) && cursor.is_none();
+   let stored = if first_page {
+      first_page_from_store(state, username).await?
    } else {
-      None
+      FirstPage::Unknown
    };
-
-   // The profile page already paid for these posts. Rebuild the feed from
-   // that copy instead of spending another UserTweets call.
-   if matches!(kind, UserRssKind::Tweets)
-      && let Some(profile) = cached_profile_page(state, username, cursor.as_deref())
-   {
-      let tweets = profile
-         .tweets
-         .content
-         .into_iter()
-         .flatten()
-         .collect::<Vec<_>>();
-      let rss = rss_view::render_user_rss(&profile.user, &tweets, &state.config, feed_kind, proxy);
-      if let Some(ref key) = rss_cache_key {
-         cache_rss(state, key, &rss, tweets.iter().map(|tweet| tweet.id).min());
-      }
-      return Ok(rss_response(rss, &tweets));
-   }
-
-   let (user, timeline) = with_user(state, username, |user_id| {
-      async move {
-         match kind {
-            UserRssKind::Tweets => state.api.get_user_tweets(&user_id, cursor).await,
-            UserRssKind::Replies => {
-               state
-                  .api
-                  .get_user_tweets_and_replies(&user_id, cursor)
-                  .await
-            },
-            UserRssKind::Reposts => state.api.get_user_reposts(&user_id, cursor).await,
-            UserRssKind::Articles => state.api.get_user_articles(&user_id, cursor).await,
-            UserRssKind::Media => state.api.get_user_media(&user_id, cursor).await,
+   let mut quiet = false;
+   let (user, timeline) = match stored {
+      FirstPage::Stored(stored) => {
+         quiet = stored.quiet;
+         if let Some(chosen) = stored.audit {
+            audit_first_page(state, chosen, &stored.user, &stored.page);
          }
-      }
-   })
-   .await?;
-   let tweets = timeline?.content.into_iter().flatten().collect::<Vec<_>>();
+         (stored.user, stored.page.into_timeline())
+      },
+      FirstPage::Stale { user, rail, last } if !user.protected && !user.suspended => {
+         match state.api.get_user_tweets(&user.id, None).await {
+            Ok(timeline) => {
+               state.store.keep_first_page(&user, &timeline, rail.as_ref());
+               (*user, timeline)
+            },
+            // X has newer posts and did not send them: the stored ones.
+            Err(err) => {
+               let Some(page) = state.store.instead(last, &err) else {
+                  return Err(err);
+               };
+               (*user, page.into_timeline())
+            },
+         }
+      },
+      // A closed account, another tab, a later cursor page, or nothing stored.
+      _ => {
+         let (user, timeline) = with_user(state, username, |user_id| {
+            async move {
+               let owner = helpers::numeric_owner(&user_id);
+               let good = GoodFor::Seconds(if cursor.is_some() {
+                  LATER_PAGE_FOR
+               } else {
+                  FIRST_PAGE_FOR
+               });
+               match kind {
+                  UserRssKind::Tweets => {
+                     if let Some(cur) = cursor {
+                        let key = store_keys::profile_cursor(&user_id, cur);
+                        state
+                           .store
+                           .fetch_answer(&key, owner, good, || {
+                              state.api.get_user_tweets(&user_id, Some(cur))
+                           })
+                           .await
+                     } else {
+                        state.api.get_user_tweets(&user_id, None).await
+                     }
+                  },
+                  UserRssKind::Replies => {
+                     let key = store_keys::tab(&user_id, "replies", cursor);
+                     state
+                        .store
+                        .fetch_answer(&key, owner, good, || {
+                           state.api.get_user_tweets_and_replies(&user_id, cursor)
+                        })
+                        .await
+                  },
+                  UserRssKind::Reposts => {
+                     helpers::cached_reposts(state, username, &user_id, cursor).await
+                  },
+                  UserRssKind::Articles => {
+                     let key = store_keys::tab(&user_id, "articles", cursor);
+                     state
+                        .store
+                        .fetch_answer(&key, owner, good, || {
+                           state.api.get_user_articles(&user_id, cursor)
+                        })
+                        .await
+                  },
+                  UserRssKind::Media => {
+                     let key = store_keys::tab(&user_id, "media", cursor);
+                     state
+                        .store
+                        .fetch_answer(&key, owner, good, || {
+                           state.api.get_user_media(&user_id, cursor)
+                        })
+                        .await
+                  },
+               }
+            }
+         })
+         .await?;
+         let timeline = timeline?;
+         if first_page {
+            state.store.keep_first_page(&user, &timeline, None);
+         }
+         (user, timeline)
+      },
+   };
+   let tweets = timeline.content.into_iter().flatten().collect::<Vec<_>>();
    remember_tweets(state, &tweets);
    let rss = rss_view::render_user_rss(&user, &tweets, &state.config, feed_kind, proxy);
 
-   if let Some(ref key) = rss_cache_key {
-      cache_rss(state, key, &rss, tweets.iter().map(|tweet| tweet.id).min());
-   }
-
-   Ok(rss_response(rss, &tweets))
+   let mut response = rss_response(rss, &tweets);
+   let edge_ttl = if cursor.is_some() {
+      Some(helpers::CURSOR_EDGE_TTL)
+   } else {
+      quiet.then_some(helpers::QUIET_PROFILE_EDGE_TTL)
+   };
+   helpers::set_tab_cache(&mut response, feed_kind, tweets.is_empty(), edge_ttl);
+   Ok(response)
 }
 
 async fn user_rss(
@@ -291,41 +350,23 @@ async fn search_rss(
    Query(query): Query<super::search::SearchQuery>,
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
+   let mode = state.search_gate.effective_mode();
+   if !super::search_gate::cleared(&state, &jar, mode) {
+      return Ok(search_feed_blocked(&state, mode));
+   }
+
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
    let search_query = query.query.as_deref().unwrap_or_default();
    if search_query.is_empty() {
       return Err(Error::InvalidUrl("Search query is required".into()));
    }
 
-   if !super::search_gate::cleared(&state, &jar) {
-      return Ok(search_feed_blocked(&state));
-   }
-
-   let rss_cache_key = feed_key(cache_keys::rss_search(search_query), proxy);
-   if let Some(cached) = check_rss_cache(&state, &rss_cache_key) {
-      // The cached response includes Min-Id exactly when the search had tweets.
-      let empty = !cached.headers().contains_key("min-id");
-      return Ok(admin_stats::search_result(cached, empty));
-   }
-
-   let timeline = state
-      .api
-      .search(
-         &SearchQuery::parse(search_query, QueryKind::Posts).build(),
-         None,
-         "Latest",
-      )
-      .await?;
+   let built = SearchQuery::parse(search_query, QueryKind::Posts).build();
+   let timeline = helpers::get_cached_search(&state, &built, None, "Latest").await?;
    let tweets = timeline.content.into_iter().flatten().collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_search_rss(search_query, &tweets, &state.config, proxy);
 
-   cache_rss(
-      &state,
-      &rss_cache_key,
-      &rss,
-      tweets.iter().map(|tweet| tweet.id).min(),
-   );
    Ok(admin_stats::search_result(
       rss_response(rss, &tweets),
       tweets.is_empty(),
@@ -346,25 +387,19 @@ async fn user_search_rss(
    Query(query): Query<UserSearchRssQuery>,
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
+   let mode = state.search_gate.effective_mode();
+   if !super::search_gate::cleared(&state, &jar, mode) {
+      return Ok(search_feed_blocked(&state, mode));
+   }
+
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
    let search_query = query.query.as_deref().unwrap_or_default();
    if search_query.is_empty() {
       return Err(Error::InvalidUrl("Search query is required".into()));
    }
 
-   if !super::search_gate::cleared(&state, &jar) {
-      return Ok(search_feed_blocked(&state));
-   }
-
    let api_query = format!("from:{username} {search_query}");
-   let rss_cache_key = feed_key(cache_keys::rss_user_search(&username, search_query), proxy);
-   if let Some(cached) = check_rss_cache(&state, &rss_cache_key) {
-      // The cached response includes Min-Id exactly when the search had tweets.
-      let empty = !cached.headers().contains_key("min-id");
-      return Ok(admin_stats::search_result(cached, empty));
-   }
-
-   let timeline = state.api.search(&api_query, None, "Latest").await?;
+   let timeline = helpers::get_cached_search(&state, &api_query, None, "Latest").await?;
    let tweets = timeline.content.into_iter().flatten().collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_search_rss(
@@ -374,12 +409,6 @@ async fn user_search_rss(
       proxy,
    );
 
-   cache_rss(
-      &state,
-      &rss_cache_key,
-      &rss,
-      tweets.iter().map(|tweet| tweet.id).min(),
-   );
    Ok(admin_stats::search_result(
       rss_response(rss, &tweets),
       tweets.is_empty(),
@@ -390,18 +419,28 @@ async fn user_search_rss(
 async fn thread_rss(
    State(state): State<AppState>,
    jar: CookieJar,
-   Path((_username, id)): Path<(String, String)>,
+   Path((username, id)): Path<(String, String)>,
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
 
-   let rss_cache_key = feed_key(cache_keys::rss_thread(&id), proxy);
-   if let Some(cached) = check_rss_cache(&state, &rss_cache_key) {
-      return Ok(cached);
-   }
-
    let ranking = Prefs::thread_ranking_mode(&state.config);
-   let conversation = state.api.get_conversation(&id, None, ranking).await?;
+   let conversation = if let Some(served) = state.store.post_alone(&username, &id).await {
+      Conversation {
+         tweet: served.value,
+         ..Conversation::default()
+      }
+   } else {
+      let key = store_keys::thread(&id, ranking, None);
+      let good =
+         helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+      state
+         .store
+         .fetch_answer(&key, None, good, || {
+            state.api.get_conversation(&id, None, ranking)
+         })
+         .await?
+   };
 
    // Collect thread tweet references: before → main → after
    let mut tweets: Vec<&Tweet> = Vec::new();
@@ -433,8 +472,9 @@ async fn thread_rss(
 
    let rss = rss_view::render_thread_rss(&conversation.tweet, &tweets, &state.config, proxy);
    let min_id = tweets.iter().map(|tweet| tweet.id).min();
-   cache_rss(&state, &rss_cache_key, &rss, min_id);
-   Ok(rss_response_with_min_id(rss, min_id))
+   let mut response = rss_response_with_min_id(rss, min_id);
+   helpers::set_edge_ttl(&mut response, helpers::post_edge_ttl(&id));
+   Ok(response)
 }
 
 async fn list_rss(
@@ -445,19 +485,27 @@ async fn list_rss(
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
-   let rss_cache_key = if query.cursor.is_none() {
-      let key = feed_key(cache_keys::rss_list(&id), proxy);
-      if let Some(cached) = check_rss_cache(&state, &key) {
-         return Ok(cached);
-      }
-      Some(key)
+   let cursor = query.cursor.as_deref();
+   let list_key = store_keys::list_meta(&id);
+   let list_ttl = i64::try_from(state.config.cache.list_minutes * 60).unwrap_or(LATER_PAGE_FOR);
+   let tweets_key = store_keys::list_tweets(&id, cursor);
+   let tweets_good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
    } else {
-      None
-   };
+      FIRST_PAGE_FOR
+   });
 
    let (list, timeline) = tokio::join!(
-      state.api.get_list(&id),
-      state.api.get_list_tweets(&id, query.cursor.as_deref()),
+      state
+         .store
+         .fetch_answer(&list_key, None, GoodFor::Seconds(list_ttl), || {
+            state.api.get_list(&id)
+         }),
+      state
+         .store
+         .fetch_answer(&tweets_key, None, tweets_good, || {
+            state.api.get_list_tweets(&id, cursor)
+         }),
    );
    let list = list?;
    let timeline = timeline?;
@@ -465,10 +513,11 @@ async fn list_rss(
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_list_rss(&list, &tweets, &state.config, proxy);
 
-   if let Some(ref key) = rss_cache_key {
-      cache_rss(&state, key, &rss, tweets.iter().map(|tweet| tweet.id).min());
+   let mut response = rss_response(rss, &tweets);
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
    }
-   Ok(rss_response(rss, &tweets))
+   Ok(response)
 }
 
 /// List RSS by owner username and slug.
@@ -480,27 +529,35 @@ async fn list_by_slug_rss(
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
-   let rss_cache_key = if query.cursor.is_none() {
-      let key = feed_key(cache_keys::rss_list_slug(&username, &slug), proxy);
-      if let Some(cached) = check_rss_cache(&state, &key) {
-         return Ok(cached);
-      }
-      Some(key)
-   } else {
-      None
-   };
+   let cursor = query.cursor.as_deref();
 
-   let list = state.api.get_list_by_slug(&username, &slug).await?;
+   let slug_key = format!("list_slug|{}|{slug}", username.to_lowercase());
+   let list_ttl = i64::try_from(state.config.cache.list_minutes * 60).unwrap_or(LATER_PAGE_FOR);
+   let list = state
+      .store
+      .fetch_answer(&slug_key, None, GoodFor::Seconds(list_ttl), || {
+         state.api.get_list_by_slug(&username, &slug)
+      })
+      .await?;
+   let tweets_key = store_keys::list_tweets(&list.id, cursor);
+   let tweets_good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    let timeline = state
-      .api
-      .get_list_tweets(&list.id, query.cursor.as_deref())
+      .store
+      .fetch_answer(&tweets_key, None, tweets_good, || {
+         state.api.get_list_tweets(&list.id, cursor)
+      })
       .await?;
    let tweets = timeline.content.into_iter().flatten().collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_list_rss(&list, &tweets, &state.config, proxy);
 
-   if let Some(ref key) = rss_cache_key {
-      cache_rss(&state, key, &rss, tweets.iter().map(|tweet| tweet.id).min());
+   let mut response = rss_response(rss, &tweets);
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
    }
-   Ok(rss_response(rss, &tweets))
+   Ok(response)
 }

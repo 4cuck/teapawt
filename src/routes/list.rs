@@ -19,17 +19,16 @@ use serde::Deserialize;
 use super::helpers;
 use crate::{
    AppState,
-   cache::keys as cache_keys,
-   error::{
-      Error,
-      Result,
+   error::Result,
+   store::{
+      FIRST_PAGE_FOR,
+      GoodFor,
+      LATER_PAGE_FOR,
+      keys as store_keys,
    },
    types::{
-      List,
-      PaginatedResult,
       Prefs,
       Tweet,
-      User,
    },
    views::{
       layout,
@@ -101,32 +100,52 @@ async fn list_by_slug(
    Query(query): Query<ListQuery>,
 ) -> Result<Response> {
    let prefs = Prefs::from_cookies(&jar, &state.config);
+   let cursor = query.cursor.as_deref();
 
    // Look up list by owner username and slug
-   let list = state.api.get_list_by_slug(&username, &slug).await?;
+   let slug_key = format!("list_slug|{}|{slug}", username.to_lowercase());
+   let list_ttl = i64::try_from(state.config.cache.list_minutes * 60).unwrap_or(LATER_PAGE_FOR);
+   let list = state
+      .store
+      .fetch_answer(&slug_key, None, GoodFor::Seconds(list_ttl), || {
+         state.api.get_list_by_slug(&username, &slug)
+      })
+      .await?;
 
    // Fetch list tweets with cursor support
+   let tweets_key = store_keys::list_tweets(&list.id, cursor);
+   let tweets_good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
    let timeline = state
-      .api
-      .get_list_tweets(&list.id, query.cursor.as_deref())
+      .store
+      .fetch_answer(&tweets_key, None, tweets_good, || {
+         state.api.get_list_tweets(&list.id, cursor)
+      })
       .await?;
    let exclude_rts = query.no_retweets.as_deref() == Some("true");
    let groups = maybe_filter_retweets(timeline.content, exclude_rts);
    for group in &groups {
       helpers::remember_tweets(&state, group);
    }
-   let cursor = timeline.bottom.as_deref();
+   let next_cursor = timeline.bottom.as_deref();
    let base_url = format!("/{username}/lists/{slug}");
    if query.scroll.as_deref() == Some("true") {
       let fragment =
-         timeline_view::render_timeline(&groups, &state.config, cursor, Some(&base_url));
-      return Ok(Html(fragment.into_string()).into_response());
+         timeline_view::render_timeline(&groups, &state.config, next_cursor, Some(&base_url));
+      let mut response = Html(fragment.into_string()).into_response();
+      if cursor.is_some() {
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+      }
+      return Ok(response);
    }
 
    let content = html! {
        div class="timeline-container" {
            (timeline_view::render_list_header(&list, "tweets", &state.config, prefs.proxy_media))
-           (timeline_view::render_timeline(&groups, &state.config, cursor, Some(&base_url)))
+           (timeline_view::render_timeline(&groups, &state.config, next_cursor, Some(&base_url)))
        }
    };
 
@@ -135,7 +154,11 @@ async fn list_by_slug(
       .description(&list.description)
       .prefs(&prefs)
       .render();
-   Ok(Html(markup.into_string()).into_response())
+   let mut response = Html(markup.into_string()).into_response();
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
 async fn list_by_id(
@@ -147,36 +170,48 @@ async fn list_by_id(
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let exclude_rts = query.no_retweets.as_deref() == Some("true");
    let base_url = format!("/i/lists/{id}");
+   let cursor = query.cursor.as_deref();
+   let tweets_key = store_keys::list_tweets(&id, cursor);
+   let tweets_good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
 
    if query.scroll.as_deref() == Some("true") {
       let timeline = state
-         .api
-         .get_list_tweets(&id, query.cursor.as_deref())
+         .store
+         .fetch_answer(&tweets_key, None, tweets_good, || {
+            state.api.get_list_tweets(&id, cursor)
+         })
          .await?;
       let groups = maybe_filter_retweets(timeline.content, exclude_rts);
       for group in &groups {
          helpers::remember_tweets(&state, group);
       }
-      let cursor = timeline.bottom.as_deref();
+      let next_cursor = timeline.bottom.as_deref();
       let fragment =
-         timeline_view::render_timeline(&groups, &state.config, cursor, Some(&base_url));
-      return Ok(Html(fragment.into_string()).into_response());
+         timeline_view::render_timeline(&groups, &state.config, next_cursor, Some(&base_url));
+      let mut response = Html(fragment.into_string()).into_response();
+      if cursor.is_some() {
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+      }
+      return Ok(response);
    }
 
+   let list_key = store_keys::list_meta(&id);
+   let list_ttl = i64::try_from(state.config.cache.list_minutes * 60).unwrap_or(LATER_PAGE_FOR);
    let (list, timeline) = tokio::join!(
-      async {
-         let cache_key = cache_keys::list(&id);
-         if let Some(cached) = state.cache.get::<List>(&cache_key) {
-            tracing::debug!("Cache hit for list: {id}");
-            return Ok::<_, Error>(cached);
-         }
-         let fetched = state.api.get_list(&id).await?;
-         state
-            .cache
-            .set(&cache_key, &fetched, state.config.cache.list_minutes * 60);
-         Ok(fetched)
-      },
-      state.api.get_list_tweets(&id, query.cursor.as_deref()),
+      state
+         .store
+         .fetch_answer(&list_key, None, GoodFor::Seconds(list_ttl), || {
+            state.api.get_list(&id)
+         }),
+      state
+         .store
+         .fetch_answer(&tweets_key, None, tweets_good, || {
+            state.api.get_list_tweets(&id, cursor)
+         }),
    );
    let list = list?;
    let timeline = timeline?;
@@ -184,12 +219,12 @@ async fn list_by_id(
    for group in &groups {
       helpers::remember_tweets(&state, group);
    }
-   let cursor = timeline.bottom.as_deref();
+   let next_cursor = timeline.bottom.as_deref();
 
    let content = html! {
        div class="timeline-container" {
            (timeline_view::render_list_header(&list, "tweets", &state.config, prefs.proxy_media))
-           (timeline_view::render_timeline(&groups, &state.config, cursor, Some(&base_url)))
+           (timeline_view::render_timeline(&groups, &state.config, next_cursor, Some(&base_url)))
        }
    };
 
@@ -198,7 +233,11 @@ async fn list_by_id(
       .description(&list.description)
       .prefs(&prefs)
       .render();
-   Ok(Html(markup.into_string()).into_response())
+   let mut response = Html(markup.into_string()).into_response();
+   if cursor.is_some() {
+      helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+   }
+   Ok(response)
 }
 
 async fn list_members(
@@ -208,42 +247,27 @@ async fn list_members(
    Query(query): Query<ListQuery>,
 ) -> Result<Response> {
    let prefs = Prefs::from_cookies(&jar, &state.config);
+   let cursor = query.cursor.as_deref();
+   let list_key = store_keys::list_meta(&id);
+   let list_ttl = i64::try_from(state.config.cache.list_minutes * 60).unwrap_or(LATER_PAGE_FOR);
+   let members_key = store_keys::list_members(&id, cursor);
+   let members_good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      list_ttl
+   });
 
    let (list, members_result) = tokio::join!(
-      async {
-         let cache_key = cache_keys::list(&id);
-         if let Some(cached) = state.cache.get::<List>(&cache_key) {
-            return Ok::<_, Error>(cached);
-         }
-         let fetched = state.api.get_list(&id).await?;
-         state
-            .cache
-            .set(&cache_key, &fetched, state.config.cache.list_minutes * 60);
-         Ok(fetched)
-      },
-      async {
-         let members_cache_key = cache_keys::list_members(&id);
-         if query.cursor.is_none() {
-            if let Some(cached) = state.cache.get::<PaginatedResult<User>>(&members_cache_key) {
-               tracing::debug!("Cache hit for list members: {id}");
-               return Ok(cached);
-            }
-            let result = state.api.get_list_members(&id, None).await;
-            if let Ok(ref members) = result {
-               state.cache.set(
-                  &members_cache_key,
-                  members,
-                  state.config.cache.list_minutes * 60,
-               );
-            }
-            result
-         } else {
-            state
-               .api
-               .get_list_members(&id, query.cursor.as_deref())
-               .await
-         }
-      },
+      state
+         .store
+         .fetch_answer(&list_key, None, GoodFor::Seconds(list_ttl), || {
+            state.api.get_list(&id)
+         }),
+      state
+         .store
+         .fetch_answer(&members_key, None, members_good, || {
+            state.api.get_list_members(&id, cursor)
+         }),
    );
    let list = list?;
 
@@ -252,23 +276,27 @@ async fn list_members(
          for user in &members.content {
             helpers::remember_user_id(&state, user);
          }
-         let cursor = members.bottom.as_deref();
+         let next_cursor = members.bottom.as_deref();
          let base_url = format!("/i/lists/{id}/members");
          if query.scroll.as_deref() == Some("true") {
             let fragment = user_list::render_user_list(
                &members.content,
                &state.config,
-               cursor,
+               next_cursor,
                Some(&base_url),
                Some(&prefs),
             );
-            return Ok(Html(fragment.into_string()).into_response());
+            let mut response = Html(fragment.into_string()).into_response();
+            if cursor.is_some() {
+               helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+            }
+            return Ok(response);
          }
 
          let content = html! {
              div class="timeline-container" {
                  (timeline_view::render_list_header(&list, "members", &state.config, prefs.proxy_media))
-                 (user_list::render_user_list(&members.content, &state.config, cursor, Some(&base_url), Some(&prefs)))
+                 (user_list::render_user_list(&members.content, &state.config, next_cursor, Some(&base_url), Some(&prefs)))
              }
          };
 
@@ -276,7 +304,11 @@ async fn list_members(
          let markup = layout::PageLayout::new(&state.config, &title, content)
             .prefs(&prefs)
             .render();
-         Ok(Html(markup.into_string()).into_response())
+         let mut response = Html(markup.into_string()).into_response();
+         if cursor.is_some() {
+            helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+         }
+         Ok(response)
       },
       Err(err) => {
          Ok(helpers::api_error_titled(

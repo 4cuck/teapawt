@@ -23,6 +23,12 @@
 !config/
 !config/teapot.example.toml
 
+# Offline page-store recovery and the Teapot-only Nginx policy
+!ops/
+!ops/rebuild_page_store.py
+!ops/test_rebuild_page_store.py
+!ops/teapot-cache-policy.conf
+
 # Session example
 !sessions.example.jsonl
 
@@ -46,9 +52,10 @@ web-bot-auth.pkcs8
 !src/
 !src/**
 
-# Patched crates, see [patch.crates-io] in Cargo.toml
+# Only the patch built from this repository belongs under vendor/.
 !vendor/
-!vendor/**
+!vendor/xitter-txid/
+!vendor/xitter-txid/**
 
 # Static assets
 !public/
@@ -68,3 +75,11 @@ web-bot-auth.pkcs8
 /chrome-net-export-log_*.json
 /*.har
 /*.ipa
+
+# Never track local keys or environment files in source or asset trees.
+.env
+.env.*
+*.pem
+*.pkcs8
+*.p12
+*.key

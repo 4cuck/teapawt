@@ -1,3 +1,8 @@
+use std::{
+   future::Future,
+   ops::ControlFlow,
+};
+
 use axum::{
    Router,
    extract::{
@@ -38,18 +43,24 @@ use super::{
 };
 use crate::{
    AppState,
-   cache::{
-      keys as cache_keys,
-      ttl,
-   },
+   cache::ids,
    config::Config,
    error::{
       Error,
       Result,
    },
+   store::{
+      Audit,
+      FIRST_PAGE_FOR,
+      GoodFor,
+      LATER_PAGE_FOR,
+      keys as store_keys,
+   },
    types::{
       Conversation,
+      PaginatedResult,
       Prefs,
+      Translation,
    },
    views::{
       embed,
@@ -203,11 +214,134 @@ async fn status(
    render_status(state, &jar, &headers, username, id, query, None).await
 }
 
-#[expect(
-   clippy::cognitive_complexity,
-   reason = "status handler has many conditional branches for caching, scrolling, pagination, and \
-             translation"
-)]
+/// Race only the local reads. A standalone post wins even if the thread
+/// arrived first, and never waits for a slower thread lookup.
+async fn prefer_post<P, T>(
+   post: impl Future<Output = Option<P>>,
+   thread: impl Future<Output = T>,
+) -> ControlFlow<P, T> {
+   tokio::pin!(post, thread);
+   tokio::select! {
+      biased;
+      served = &mut post => match served {
+         Some(standalone) => ControlFlow::Break(standalone),
+         None => ControlFlow::Continue(thread.await),
+      },
+      cached = &mut thread => post.await.map_or(ControlFlow::Continue(cached), ControlFlow::Break),
+   }
+}
+
+/// Return the page to enrich and whether to render it as paginated replies.
+/// Probe both cursor and first-page keys together. A cold cursor normally
+/// omits the focal post, so keep the two existing fetches concurrent.
+async fn fetch_conversation(
+   state: &AppState,
+   id: &str,
+   cursor: Option<&str>,
+   sort: &'static str,
+   username: Option<&str>,
+   recover_first: bool,
+) -> Result<(Conversation, bool)> {
+   let owner = username
+      .and_then(ids::get)
+      .and_then(|uid| helpers::numeric_owner(&uid));
+   let mut requests = Vec::with_capacity(2);
+   if cursor.is_some() {
+      requests.push((
+         store_keys::thread(id, sort, cursor),
+         owner,
+         GoodFor::Seconds(LATER_PAGE_FOR),
+      ));
+   }
+   if cursor.is_none() || recover_first {
+      let good = helpers::numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+      requests.push((store_keys::thread(id, sort, None), owner, good));
+   }
+
+   let lookup = state.store.answers_batch::<Conversation>(&requests);
+   let mut answers = if let Some(handle) = username.filter(|_| cursor.is_none()) {
+      match prefer_post(state.store.post_alone(handle, id), lookup).await {
+         ControlFlow::Break(served) => {
+            if let Some(audit) = served.audit {
+               audit_post(state, audit, id, sort);
+            }
+            let page = Conversation {
+               tweet: served.value,
+               ..Conversation::default()
+            };
+            return Ok((page, false));
+         },
+         ControlFlow::Continue(cached) => cached,
+      }
+   } else {
+      lookup.await
+   };
+
+   // The large network future is only allocated when the lookup misses.
+   let mut fetch = |key, after| {
+      state.store.fetch_after_lookup(
+         key,
+         owner,
+         answers.next().flatten(),
+         |_| true,
+         move || Box::pin(state.api.get_conversation(id, after, sort)),
+      )
+   };
+   let page = fetch(&requests[0].0, cursor);
+   if let Some(first) = requests.get(1) {
+      return Box::pin(cursor_with_first(page, async {
+         fetch(&first.0, None).await
+      }))
+      .await;
+   }
+   Ok((page.await?, cursor.is_some()))
+}
+
+async fn cursor_with_first(
+   page: impl Future<Output = Result<Conversation>>,
+   first: impl Future<Output = Result<Conversation>>,
+) -> Result<(Conversation, bool)> {
+   tokio::pin!(page, first);
+   tokio::select! {
+      // A complete cached page or a terminal error needs no other fetch.
+      biased;
+      result = &mut page => {
+         let cursor = result?;
+         if cursor.tweet.id != 0 && !cursor.replies.content.is_empty() {
+            return Ok((cursor, true));
+         }
+         recover_cursor(cursor, first.await)
+      },
+      result = &mut first => {
+         if matches!(result, Err(Error::UpstreamForbidden)) {
+            return Err(Error::UpstreamForbidden);
+         }
+         recover_cursor(page.await?, result)
+      },
+   }
+}
+
+fn recover_cursor(
+   mut page: Conversation,
+   first: Result<Conversation>,
+) -> Result<(Conversation, bool)> {
+   if matches!(first, Err(Error::UpstreamForbidden)) {
+      return Err(Error::UpstreamForbidden);
+   }
+   if page.replies.content.is_empty() {
+      // Dead end: show the first page without another link to this cursor.
+      let mut first_page = first?;
+      first_page.replies.bottom = None;
+      return Ok((first_page, false));
+   }
+   if page.tweet.id == 0
+      && let Ok(first_page) = first
+   {
+      page.tweet = first_page.tweet;
+   }
+   Ok((page, true))
+}
+
 async fn render_status(
    state: AppState,
    jar: &CookieJar,
@@ -229,58 +363,17 @@ async fn render_status(
 
    let sort_key = prefs.resolved_reply_sort(query.sort.as_deref());
    let sort = Prefs::reply_ranking_mode(sort_key);
-   let is_sorted = sort != "Relevance";
    let is_scroll = query.scroll.as_ref().is_some_and(|val| val == "true");
-   let has_cursor = query.cursor.is_some();
-
-   // Fetch conversation (with cache for first page, default sort only).
-   // Non-scroll cursor pages omit the focal tweet in X's response, so fetch the
-   // first page in the same wave when it is not cached.
-   let (conv_result, mut prefetched_first) = if !has_cursor && !is_sorted {
-      let cache_key = cache_keys::conversation(&id);
-      if let Some(cached) = state.cache.get(&cache_key) {
-         tracing::debug!("Cache hit for conversation: {id}");
-         (Ok(cached), None)
-      } else {
-         let result = state.api.get_conversation(&id, None, sort).await;
-         if let Ok(ref conv) = result {
-            state.cache.set(&cache_key, conv, ttl::DEFAULT);
-         }
-         (result, None)
-      }
-   } else if has_cursor && !is_scroll {
-      let cache_key = cache_keys::conversation(&id);
-      let cached_first = (!is_sorted)
-         .then(|| state.cache.get::<Conversation>(&cache_key))
-         .flatten();
-      if let Some(first) = cached_first {
-         let result = state
-            .api
-            .get_conversation(&id, query.cursor.as_deref(), sort)
-            .await;
-         (result, Some(Ok(first)))
-      } else {
-         let (cursor_res, first_res) = tokio::join!(
-            state
-               .api
-               .get_conversation(&id, query.cursor.as_deref(), sort),
-            state.api.get_conversation(&id, None, sort),
-         );
-         if !is_sorted && let Ok(ref first) = first_res {
-            state.cache.set(&cache_key, first, ttl::DEFAULT);
-         }
-         (cursor_res, Some(first_res))
-      }
-   } else {
-      let result = state
-         .api
-         .get_conversation(&id, query.cursor.as_deref(), sort)
-         .await;
-      (result, None)
-   };
+   // An empty cursor names the first-page key, not a second page to recover.
+   let cursor = query.cursor.as_deref().filter(|value| !value.is_empty());
+   let conv_result =
+      fetch_conversation(&state, &id, cursor, sort, Some(&username), !is_scroll).await;
 
    match conv_result {
-      Ok(mut conversation) => {
+      Ok((mut conversation, render_cursor)) => {
+         if is_scroll && conversation.replies.content.is_empty() {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+         }
          helpers::enrich_conversation(&state, &mut conversation).await;
 
          let focused_photo = photo.filter(|&idx| conversation.tweet.keep_only_photo(idx));
@@ -295,7 +388,7 @@ async fn render_status(
          if is_preview
             && !is_discord
             && !is_scroll
-            && !has_cursor
+            && query.cursor.is_none()
             && conversation.tweet.is_translatable
          {
             let kagi = &state.config.config.kagi_token;
@@ -307,12 +400,15 @@ async fn render_status(
             }
          }
 
+         let edge_ttl = if render_cursor {
+            helpers::CURSOR_EDGE_TTL
+         } else {
+            helpers::post_edge_ttl(&id)
+         };
+
          // For AJAX scroll requests, return only the replies HTML fragment.
          // Check this first because paginated responses omit the main tweet.
          if is_scroll {
-            if conversation.replies.content.is_empty() {
-               return Ok(StatusCode::NO_CONTENT.into_response());
-            }
             // infiniteScroll.js picks replies out of the fragment with
             // `.replies > div`, so the fragment needs the same wrapper the page
             // has or nothing it loads is ever shown.
@@ -329,61 +425,23 @@ async fn render_status(
                     ))
                 }
             };
-            return Ok(Html(content.into_string()).into_response());
+            let mut response = Html(content.into_string()).into_response();
+            helpers::set_edge_ttl(&mut response, edge_ttl);
+            return Ok(response);
          }
 
-         // Paginated requests with no replies indicate that the cursor reached a
-         // dead end. Render the first page without the bottom cursor so "Load more
-         // replies" disappears.
-         if has_cursor && conversation.replies.content.is_empty() {
-            let mut first_page = match prefetched_first.take() {
-               Some(res) => res?,
-               None => state.api.get_conversation(&id, None, sort).await?,
-            };
-            helpers::enrich_conversation(&state, &mut first_page).await;
-            first_page.replies.bottom = None;
-            if let Some(idx) = focused_photo {
-               first_page.tweet.keep_only_photo(idx);
-            }
-            return Ok(render_conversation(
-               &first_page,
-               false,
-               &username,
-               &id,
-               &prefs,
-               &state.config,
-               sort_key,
-               unfurl,
-            ));
-         }
-
-         // Paginated responses (with cursor) don't include the main tweet.
-         // Recover it from the parallel first-page fetch or cache.
-         #[expect(clippy::shadow_same, reason = "rebinding as mutable")]
-         let mut conversation = conversation;
-         if conversation.tweet.id == 0 && has_cursor {
-            if let Some(Ok(mut fresh)) = prefetched_first.take() {
-               helpers::enrich_conversation(&state, &mut fresh).await;
-               conversation.tweet = fresh.tweet;
-            } else if let Ok(mut fresh) = state.api.get_conversation(&id, None, sort).await {
-               helpers::enrich_conversation(&state, &mut fresh).await;
-               conversation.tweet = fresh.tweet;
-            }
-            if let Some(idx) = focused_photo {
-               conversation.tweet.keep_only_photo(idx);
-            }
-         }
-
-         Ok(render_conversation(
+         let mut response = render_conversation(
             &conversation,
-            has_cursor,
+            render_cursor,
             &username,
             &id,
             &prefs,
             &state.config,
             sort_key,
             unfurl,
-         ))
+         );
+         helpers::set_edge_ttl(&mut response, edge_ttl);
+         Ok(response)
       },
       Err(Error::TweetNotFound(msg)) => {
          let markup = layout::render_error(&state.config, "Tweet not found", &msg);
@@ -589,26 +647,11 @@ async fn status_by_id(
 
    // Fetch the conversation directly and render the tweet page inline instead of
    // redirecting, matching X.com behaviour.
-   let cache_key = cache_keys::conversation(&id);
-   let conv_result = if query.cursor.is_none() && sort == "Relevance" {
-      if let Some(cached) = state.cache.get(&cache_key) {
-         Ok(cached)
-      } else {
-         let result = state.api.get_conversation(&id, None, sort).await;
-         if let Ok(ref conv) = result {
-            state.cache.set(&cache_key, conv, ttl::DEFAULT);
-         }
-         result
-      }
-   } else {
-      state
-         .api
-         .get_conversation(&id, query.cursor.as_deref(), sort)
-         .await
-   };
+   let conv_result =
+      fetch_conversation(&state, &id, query.cursor.as_deref(), sort, None, false).await;
 
    match conv_result {
-      Ok(mut conversation) => {
+      Ok((mut conversation, has_cursor)) => {
          helpers::enrich_conversation(&state, &mut conversation).await;
          // Auto-translate for link-preview unfurlers (OG tags show translated text).
          if is_preview && !discord_activity && conversation.tweet.is_translatable {
@@ -626,16 +669,23 @@ async fn status_by_id(
             photo:   None,
             discord: discord_activity,
          };
-         Ok(render_conversation(
+         let mut response = render_conversation(
             &conversation,
-            query.cursor.is_some(),
+            has_cursor,
             &username,
             &id,
             &prefs,
             &state.config,
             sort_key,
             unfurl,
-         ))
+         );
+         let edge_ttl = if has_cursor {
+            helpers::CURSOR_EDGE_TTL
+         } else {
+            helpers::post_edge_ttl(&id)
+         };
+         helpers::set_edge_ttl(&mut response, edge_ttl);
+         Ok(response)
       },
       Err(Error::TweetNotFound(msg)) => {
          let markup = layout::render_error(&state.config, "Tweet not found", &msg);
@@ -675,7 +725,10 @@ async fn translate(
    } else {
       get_cached_strato_translation(&state, &id, true).await
    };
+   Ok(translation_response(&id, result))
+}
 
+fn translation_response(id: &str, result: Result<Translation>) -> Response {
    match result {
       Ok(tl) if !tl.text.is_empty() => {
          let markup = html! {
@@ -686,9 +739,18 @@ async fn translate(
                div class="translation-text" { (tl.text) }
             }
          };
-         Ok(Html(markup.into_string()).into_response())
+         Html(markup.into_string()).into_response()
       },
-      Ok(_) => Ok(StatusCode::NO_CONTENT.into_response()),
+      Ok(_) => StatusCode::NO_CONTENT.into_response(),
+      // Already counted upstream. Do not log the post, suggest a retry, or
+      // turn a terminal denial into a cacheable success.
+      Err(err @ Error::UpstreamForbidden) => {
+         let (status, _, message) = err.presentation();
+         let markup = html! { div class="translation-error" dir="auto" { (message) } };
+         let mut response = (status, Html(markup.into_string())).into_response();
+         err.set_response_headers(&mut response);
+         response
+      },
       Err(err) => {
          tracing::warn!("Translation failed for {id}: {err}");
          let message = if err.is_upstream_limit() {
@@ -707,7 +769,7 @@ async fn translate(
                }
             }
          };
-         Ok(Html(markup.into_string()).into_response())
+         Html(markup.into_string()).into_response()
       },
    }
 }
@@ -718,11 +780,8 @@ async fn user_by_id(State(state): State<AppState>, Path(id): Path<String>) -> Re
       return Ok(Redirect::to(&format!("/{username}")).into_response());
    }
 
-   match state.api.get_user_by_id(&id).await {
-      Ok(user) => {
-         helpers::remember_user_id(&state, &user);
-         Ok(Redirect::to(&format!("/{}", user.username)).into_response())
-      },
+   match helpers::get_cached_user_by_id(&state, &id).await {
+      Ok(user) => Ok(Redirect::to(&format!("/{}", user.username)).into_response()),
       Err(Error::UserNotFound(msg)) => {
          let content = html! {
              div class="error-page" {
@@ -763,6 +822,51 @@ fn engagement_tabs(username: &str, id: &str, active: &str) -> maud::Markup {
    }
 }
 
+/// Put a post's page that was just served from the page store to X, beside
+/// the request: was the post all X had to show as well?
+fn audit_post(state: &AppState, audit: Audit, id: &str, sort: &'static str) {
+   let state = state.clone();
+   let id = id.to_owned();
+   tokio::spawn(async move {
+      let alone = match Box::pin(state.api.get_conversation(&id, None, sort)).await {
+         Ok(live) => {
+            Some(
+               live.before.content.is_empty()
+                  && live.after.content.is_empty()
+                  && live.replies.content.is_empty(),
+            )
+         },
+         // X no longer shows the post the store has just served: deleted, or
+         // its author gone or protected. That is the store being wrong.
+         Err(
+            Error::TweetNotFound(_)
+            | Error::NotFound(_)
+            | Error::UserNotFound(_)
+            | Error::UserSuspended(_)
+            | Error::ProtectedUser(_),
+         ) => Some(false),
+         Err(_) => None,
+      };
+      state.store.audited_post(audit, alone);
+   });
+}
+
+/// Put an empty list of reposters that was just served from the page store
+/// to X, beside the request.
+fn audit_reposters(state: &AppState, audit: Audit, id: &str) {
+   let state = state.clone();
+   let id = id.to_owned();
+   tokio::spawn(async move {
+      let empty = state
+         .api
+         .get_retweeters(&id, None)
+         .await
+         .ok()
+         .map(|live| live.content.is_empty());
+      state.store.audited_reposters(audit, empty);
+   });
+}
+
 /// Render users who retweeted with infinite scrolling support.
 async fn retweets(
    State(state): State<AppState>,
@@ -773,16 +877,44 @@ async fn retweets(
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let is_scroll = query.scroll.as_deref() == Some("true");
 
-   let result = state
-      .api
-      .get_retweeters(&id, query.cursor.as_deref())
-      .await?;
+   // A post stored with no reposts has nobody on this list. The page store
+   // says so, and X is not asked.
+   let nobody = if query.cursor.is_none() {
+      state.store.no_reposters(&username, &id).await
+   } else {
+      None
+   };
+   let owner = ids::get(&username).and_then(|uid| helpers::numeric_owner(&uid));
+   let result = if let Some(served) = nobody {
+      if let Some(audit) = served.audit {
+         audit_reposters(&state, audit, &id);
+      }
+      PaginatedResult::default()
+   } else {
+      let key = store_keys::reposters(&id, query.cursor.as_deref());
+      let good = if query.cursor.is_some() {
+         GoodFor::Seconds(LATER_PAGE_FOR)
+      } else {
+         helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post)
+      };
+      state
+         .store
+         .fetch_answer(&key, owner, good, || {
+            state.api.get_retweeters(&id, query.cursor.as_deref())
+         })
+         .await?
+   };
    for user in &result.content {
       helpers::remember_user_id(&state, user);
    }
 
    let cursor = result.bottom.as_deref();
    let base_url = format!("/{username}/status/{id}/retweets");
+   let edge_ttl = if query.cursor.is_some() {
+      helpers::CURSOR_EDGE_TTL
+   } else {
+      helpers::post_edge_ttl(&id)
+   };
 
    // Return only the user list HTML fragment for a scroll request
    if is_scroll {
@@ -793,7 +925,9 @@ async fn retweets(
          Some(&base_url),
          Some(&prefs),
       );
-      return Ok(Html(fragment.into_string()).into_response());
+      let mut response = Html(fragment.into_string()).into_response();
+      helpers::set_edge_ttl(&mut response, edge_ttl);
+      return Ok(response);
    }
 
    let content = html! {
@@ -807,7 +941,9 @@ async fn retweets(
    let markup = layout::PageLayout::new(&state.config, &title, content)
       .prefs(&prefs)
       .render();
-   Ok(Html(markup.into_string()).into_response())
+   let mut response = Html(markup.into_string()).into_response();
+   helpers::set_edge_ttl(&mut response, edge_ttl);
+   Ok(response)
 }
 
 /// Render tweets that quote this tweet with infinite scrolling support.
@@ -858,10 +994,8 @@ async fn quotes(
       return Ok(response);
    }
 
-   let timeline = state
-      .api
-      .search(&search_query, query.cursor.as_deref(), "Latest")
-      .await?;
+   let timeline =
+      helpers::get_cached_search(&state, &search_query, query.cursor.as_deref(), "Latest").await?;
 
    let mut groups = timeline.content;
    let empty = groups.iter().all(Vec::is_empty);
@@ -918,8 +1052,18 @@ async fn edit_history(
    }
 
    let prefs = Prefs::from_cookies(&jar, &state.config);
+   let edit_key = store_keys::edit_history(&id);
+   let edit_good =
+      helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+   let edit_owner = ids::get(&username).and_then(|uid| helpers::numeric_owner(&uid));
 
-   if let Ok(edits) = state.api.get_edit_history(&id).await {
+   if let Ok(edits) = state
+      .store
+      .fetch_answer(&edit_key, edit_owner, edit_good, || {
+         state.api.get_edit_history(&id)
+      })
+      .await
+   {
       let title = format!(
          "Edit History: {} (@{})",
          edits.latest.text.chars().take(40).collect::<String>(),
@@ -965,11 +1109,44 @@ async fn edit_history(
 
 #[cfg(test)]
 mod tests {
+   use std::{
+      cell::Cell,
+      future,
+      time::Duration,
+   };
+
+   use tokio::{
+      task::yield_now,
+      time::{
+         Instant,
+         sleep,
+         timeout,
+      },
+   };
+
    use super::*;
    use crate::types::{
+      Chain,
       Tweet,
       User,
    };
+
+   #[tokio::test]
+   async fn a_denied_translation_is_not_a_success_or_a_retry_prompt() {
+      let response = translation_response("123456", Err(Error::UpstreamForbidden));
+      assert_eq!(response.status(), StatusCode::FORBIDDEN);
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+      assert!(!response.headers().contains_key(header::RETRY_AFTER));
+      let body = axum::body::to_bytes(response.into_body(), 4096)
+         .await
+         .unwrap();
+      let html = std::str::from_utf8(&body).unwrap();
+      assert!(html.contains("X denied access"));
+      assert!(!html.contains("hx-get") && !html.contains("123456"));
+   }
 
    fn sample_conversation() -> Conversation {
       Conversation {
@@ -987,6 +1164,107 @@ mod tests {
          },
          ..Conversation::default()
       }
+   }
+
+   #[tokio::test]
+   async fn local_thread_read_overlaps_but_never_beats_a_standalone_post() {
+      let read = Cell::new(false);
+      let post = async {
+         yield_now().await;
+         assert!(read.get());
+         Some(1)
+      };
+      let thread = async {
+         read.set(true);
+         2
+      };
+      assert_eq!(prefer_post(post, thread).await, ControlFlow::Break(1));
+      let stalled = prefer_post(future::ready(Some(1)), future::pending::<i32>());
+      assert_eq!(
+         timeout(Duration::from_secs(1), stalled).await.unwrap(),
+         ControlFlow::Break(1)
+      );
+      assert_eq!(
+         prefer_post(future::ready(None::<i32>), future::ready(2)).await,
+         ControlFlow::Continue(2)
+      );
+   }
+
+   #[test]
+   fn cursor_recovery_keeps_only_the_focal_tweet_unless_the_cursor_is_empty() {
+      let mut first = sample_conversation();
+      first.before.content.push(Tweet::default());
+      first.replies.bottom = Some("dead end".to_owned());
+      let mut cursor = Conversation::default();
+      cursor.replies.content.push(Chain::default());
+      cursor.replies.bottom = Some("next".to_owned());
+      let (page, paginated) = recover_cursor(cursor, Ok(first.clone())).unwrap();
+      assert!(paginated);
+      assert_eq!(page.tweet.id, 420);
+      assert!(page.before.content.is_empty());
+      assert_eq!(page.replies.content.len(), 1);
+      assert_eq!(page.replies.bottom.as_deref(), Some("next"));
+
+      let (fallback, has_more) = recover_cursor(Conversation::default(), Ok(first)).unwrap();
+      assert!(!has_more);
+      assert_eq!(fallback.before.content.len(), 1);
+      assert!(fallback.replies.bottom.is_none());
+      assert!(matches!(
+         recover_cursor(Conversation::default(), Err(Error::RateLimited)),
+         Err(Error::RateLimited)
+      ));
+   }
+
+   #[tokio::test(start_paused = true)]
+   async fn a_denied_focal_post_cannot_be_replaced_by_a_partial_reply_page() {
+      let mut replies = Conversation::default();
+      replies.replies.content.push(Chain::default());
+      assert!(matches!(
+         cursor_with_first(
+            future::ready(Ok(replies)),
+            future::ready(Err(Error::UpstreamForbidden))
+         )
+         .await,
+         Err(Error::UpstreamForbidden)
+      ));
+      assert!(matches!(
+         cursor_with_first(
+            future::pending(),
+            future::ready(Err(Error::UpstreamForbidden))
+         )
+         .await,
+         Err(Error::UpstreamForbidden)
+      ));
+   }
+
+   #[tokio::test(start_paused = true)]
+   async fn cursor_recovery_overlaps_misses_and_does_not_wait_on_a_complete_page() {
+      let mut cursor = Conversation::default();
+      cursor.replies.content.push(Chain::default());
+      let start = Instant::now();
+      let (page, _) = cursor_with_first(
+         async {
+            sleep(Duration::from_millis(120)).await;
+            Ok(cursor)
+         },
+         async {
+            sleep(Duration::from_millis(80)).await;
+            Ok(sample_conversation())
+         },
+      )
+      .await
+      .unwrap();
+      assert_eq!(start.elapsed(), Duration::from_millis(120));
+      assert_eq!(page.tweet.id, 420);
+      let polled = Cell::new(false);
+      let (kept, _) = cursor_with_first(future::ready(Ok(page)), async {
+         polled.set(true);
+         Err(Error::NoSessions)
+      })
+      .await
+      .unwrap();
+      assert!(!polled.get());
+      assert_eq!(kept.tweet.id, 420);
    }
 
    #[test]

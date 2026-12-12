@@ -499,10 +499,12 @@ Disallow: /*/status/*/quotes
    let mut body = format!(
       "\
 # nitter.cf / xitter.cf — public Twitter/X frontend. Crawl profiles and posts.
-# Search requires a paid Search Pass and is disallowed for automated crawlers.
+# Search requires \
+       a paid Search Pass and is disallowed for automated crawlers.
 
 User-agent: *
-# Cloudflare Content Signals. Bing does not parse this line; crawlers ignore it.
+# Cloudflare Content \
+       Signals. Bing does not parse this line; crawlers ignore it.
 # https://contentsignals.org/
 Content-Signal: ai-train=yes, search=yes, ai-input=yes
 {RULES}"
@@ -542,10 +544,9 @@ async fn sitemap_index(State(state): State<AppState>, headers: HeaderMap) -> Res
    let origin = public_origin(&headers, &state.config);
    let lastmod = today();
    let body = format!(
-      "\
-<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sitemap>\
-       
+      r#"<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap>
     <loc>{origin}/sitemap-static.xml</loc>
     <lastmod>{lastmod}</lastmod>
   </sitemap>
@@ -554,7 +555,7 @@ async fn sitemap_index(State(state): State<AppState>, headers: HeaderMap) -> Res
     <lastmod>{lastmod}</lastmod>
   </sitemap>
 </sitemapindex>
-"
+"#
    );
    text_response(body, XML_CONTENT_TYPE)
 }
@@ -587,31 +588,10 @@ async fn sitemap_static(State(state): State<AppState>, headers: HeaderMap) -> Re
    text_response(body, XML_CONTENT_TYPE)
 }
 
-fn collect_profile_usernames(state: &AppState) -> BTreeSet<String> {
+fn collect_profile_usernames() -> BTreeSet<String> {
    let mut names = BTreeSet::new();
    for handle in SEED_PROFILES {
       if let Some(clean) = sanitize_handle(handle) {
-         names.insert(clean);
-      }
-   }
-   for key in state.cache.keys_with_prefix("p:") {
-      if let Some(name) = key.strip_prefix("p:")
-         && let Some(clean) = sanitize_handle(name)
-      {
-         names.insert(clean);
-      }
-   }
-   for key in state.cache.keys_with_prefix("u:") {
-      if let Some(name) = key.strip_prefix("u:")
-         && let Some(clean) = sanitize_handle(name)
-      {
-         names.insert(clean);
-      }
-   }
-   for key in state.cache.keys_with_prefix("unid:") {
-      if let Some(name) = key.strip_prefix("unid:")
-         && let Some(clean) = sanitize_handle(name)
-      {
          names.insert(clean);
       }
    }
@@ -632,7 +612,7 @@ fn sanitize_handle(raw: &str) -> Option<String> {
 async fn sitemap_profiles(State(state): State<AppState>, headers: HeaderMap) -> Response {
    let origin = public_origin(&headers, &state.config);
    let lastmod = today();
-   let names = collect_profile_usernames(&state);
+   let names = collect_profile_usernames();
    let mut body = String::from(
       "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
    );

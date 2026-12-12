@@ -1,14 +1,24 @@
 use std::{
-   any::Any,
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      HashMap,
+      HashSet,
+   },
    future::Future,
    iter,
-   slice,
-   sync::LazyLock,
+   sync::{
+      LazyLock,
+      RwLock,
+   },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use axum::{
    http::{
+      HeaderValue,
       StatusCode,
       header,
    },
@@ -18,25 +28,40 @@ use axum::{
       Response,
    },
 };
-use tokio::sync::Semaphore;
+use tokio::{
+   sync::Semaphore,
+   time::timeout,
+};
 
 use crate::{
    AppState,
-   api::OpenProfile,
-   cache::{
-      Hit,
-      ids,
-      keys as cache_keys,
-      ttl,
+   api::{
+      OpenProfile,
+      parse_tweets_by_ids,
    },
+   cache::ids,
    config::Config,
    error::{
       Error,
       Result,
    },
+   store::{
+      Audit,
+      FIRST_PAGE_FOR,
+      FirstPage,
+      GoodFor,
+      KeptAnswer,
+      LATER_PAGE_FOR,
+      Page,
+      SEARCH_FIRST_FOR,
+      keys as store_keys,
+      posted,
+   },
    types::{
       AccountContext,
       Conversation,
+      List,
+      PaginatedResult,
       PhotoRail,
       Profile,
       Timeline,
@@ -48,58 +73,86 @@ use crate::{
    views::layout,
 };
 
-/// Caps background profile prefetches so they cannot crowd out live pages.
-static PROFILE_PREFETCH: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(3));
-const PREFETCH_PROFILES: usize = 4;
+/// Default Cloudflare edge TTL (seconds) for cacheable HTML/RSS pages.
+pub const DEFAULT_EDGE_TTL: u64 = 120;
+/// Cloudflare edge TTL (seconds) for paginated cursor pages whose entries
+/// stay fixed at their cursor position.
+pub const CURSOR_EDGE_TTL: u64 = 1800;
+/// Cloudflare edge TTL (seconds) for quiet profiles served unasked from the
+/// page store (silent for a week or more).
+pub const QUIET_PROFILE_EDGE_TTL: u64 = 600;
 
-#[derive(Clone)]
-struct CachedRss {
-   body:   String,
-   min_id: Option<i64>,
-}
-
-/// Fresh cache hit, or a stale value plus a single background refresh.
-pub fn swr_take<T, F, Fut>(state: &AppState, key: &str, refresh: F) -> Option<T>
-where
-   T: Any + Clone + Send + Sync,
-   F: FnOnce(AppState) -> Fut + Send + 'static,
-   Fut: Future<Output = ()> + Send + 'static,
-{
-   match state.cache.lookup(key) {
-      Some(Hit::Fresh(value)) => Some(value),
-      Some(Hit::Stale(value)) => {
-         if let Some(guard) = state.cache.start_refresh(key) {
-            let state = state.clone();
-            tokio::spawn(async move {
-               let _guard = guard;
-               refresh(state).await;
-            });
-         }
-         Some(value)
-      },
-      None => None,
+/// Age-aware Cloudflare edge TTL (seconds) for a post or its retweeters page,
+/// derived from the post's Snowflake id.
+#[must_use]
+pub fn post_edge_ttl(id: &str) -> u64 {
+   let Ok(numeric) = id.parse::<i64>() else {
+      return DEFAULT_EDGE_TTL;
+   };
+   let now = time::OffsetDateTime::now_utc().unix_timestamp();
+   let age = (now - posted(numeric)).max(0);
+   if age < 3600 {
+      120
+   } else if age < 24 * 3600 {
+      300
+   } else if age < 7 * 24 * 3600 {
+      1800
+   } else {
+      3600
    }
 }
 
-/// Cached user, or a stub that only has `id` so tweets can start immediately.
-pub fn user_hint(state: &AppState, username: &str) -> Option<User> {
-   if state.cache.enabled() {
-      let key = cache_keys::user(username);
-      if let Some(Hit::Fresh(user) | Hit::Stale(user)) = state.cache.lookup(&key) {
-         return Some(user);
-      }
-      if let Some(id) = state
-         .cache
-         .get::<String>(&cache_keys::username_id(username))
-      {
-         return Some(User {
-            id,
-            username: username.to_owned(),
-            ..User::default()
-         });
+/// Set `Cloudflare-CDN-Cache-Control: max-age={seconds}` on a cacheable 200
+/// response so Cloudflare caches it at the edge without altering browser
+/// `Cache-Control`. Does nothing on non-200 responses, responses with
+/// `Set-Cookie`, or responses that already declare `no-store`/`private` or a
+/// CDN cache header.
+pub fn set_edge_ttl(response: &mut Response, seconds: u64) {
+   if response.status() != StatusCode::OK {
+      return;
+   }
+   let headers = response.headers();
+   if headers.contains_key(header::SET_COOKIE)
+      || headers.contains_key("cloudflare-cdn-cache-control")
+      || headers.contains_key("cdn-cache-control")
+   {
+      return;
+   }
+   if let Some(cc) = headers
+      .get(header::CACHE_CONTROL)
+      .and_then(|value| value.to_str().ok())
+   {
+      let lower = cc.to_ascii_lowercase();
+      if lower.contains("no-store") || lower.contains("private") || lower.contains("no-cache") {
+         return;
       }
    }
-   crate::cache::ids::get(username).map(|id| {
+   if let Ok(value) = HeaderValue::from_str(&format!("max-age={seconds}")) {
+      response
+         .headers_mut()
+         .insert("cloudflare-cdn-cache-control", value);
+   }
+}
+
+/// Neither an inconclusive empty page nor a short-lived memory marker may
+/// become a longer-lived response in a browser or shared cache.
+pub fn set_tab_cache(response: &mut Response, kind: &str, empty: bool, edge_ttl: Option<u64>) {
+   if kind == "reposts" && empty {
+      super::import::no_store(response.headers_mut());
+   } else if let Some(seconds) = edge_ttl {
+      set_edge_ttl(response, seconds);
+   }
+}
+
+/// Parse a numeric X id into `i64` for store owner / post-age parameters.
+pub fn numeric_owner(id: &str) -> Option<i64> {
+   id.parse::<i64>().ok()
+}
+
+/// Stub carrying `id` from the Postgres `user_ids` directory so tweets can
+/// start in the same wave as `UserByScreenName`.
+pub fn user_hint(username: &str) -> Option<User> {
+   ids::get(username).map(|id| {
       User {
          id,
          username: username.to_owned(),
@@ -111,8 +164,8 @@ pub fn user_hint(state: &AppState, username: &str) -> Option<User> {
 /// [`user_hint`], or the id from its own Postgres row while the id directory
 /// is still loading after a restart. Without it every profile opened in
 /// those 40 seconds waited for `UserByScreenName` before asking for posts.
-pub async fn user_hint_resolved(state: &AppState, username: &str) -> Option<User> {
-   if let Some(user) = user_hint(state, username) {
+pub async fn user_hint_resolved(username: &str) -> Option<User> {
+   if let Some(user) = user_hint(username) {
       return Some(user);
    }
    let id = ids::from_table(username).await?;
@@ -123,176 +176,243 @@ pub async fn user_hint_resolved(state: &AppState, username: &str) -> Option<User
    })
 }
 
-/// Persist the bidirectional id mapping. Does not overwrite a full user card.
-pub fn remember_user_id(state: &AppState, user: &User) {
+/// Persist the bidirectional id mapping in the Postgres `user_ids` directory.
+pub fn remember_user_id(_state: &AppState, user: &User) {
    if user.id.is_empty() || user.username.is_empty() {
       return;
    }
-   crate::cache::ids::remember(&user.username, &user.id);
-   if !state.cache.enabled() {
+   ids::remember(&user.username, &user.id);
+}
+
+/// User ids known to have published at least one article (in-memory index so
+/// every profile view does not run a Postgres lookup for `articles`).
+static KNOWN_ARTICLES: LazyLock<RwLock<HashSet<i64>>> =
+   LazyLock::new(|| RwLock::new(HashSet::new()));
+const MAX_KNOWN_ARTICLES: usize = 200_000;
+
+/// Lowercase handles that have an `AccountContext` stored in Postgres `answers`
+/// (avoids running a Postgres lookup on every profile view when almost no
+/// account has `AboutAccount` stored).
+static KNOWN_ABOUT: LazyLock<RwLock<HashSet<String>>> =
+   LazyLock::new(|| RwLock::new(HashSet::new()));
+const MAX_KNOWN_ABOUT: usize = 200_000;
+
+/// Record whether `user_id` has published articles, learned when its Articles
+/// tab was read.
+pub fn note_has_articles(user_id: &str, has: bool) {
+   let Some(id) = numeric_owner(user_id) else {
       return;
-   }
-   state.cache.set(
-      &cache_keys::user_id(&user.id),
-      &user.username,
-      ttl::USER_ID_MAPPING,
-   );
-   state.cache.set(
-      &cache_keys::username_id(&user.username),
-      &user.id,
-      ttl::USER_ID_MAPPING,
-   );
-}
-
-/// Whether this account has published an article.
-///
-/// X does not put that on the profile record. A stored answer is used as-is.
-/// Anything else hides the tab and checks in the background. Showing the tab
-/// before that check treated every account as a writer, including ones whose
-/// tab on X is Subs.
-pub async fn user_has_articles(state: &AppState, user_id: &str) -> bool {
-   if user_id.is_empty() {
-      return false;
-   }
-   let key = cache_keys::articles_flag(user_id);
-   if let Some(Hit::Fresh(has) | Hit::Stale(has)) = state.cache.lookup(&key) {
-      return has;
-   }
-   if let Some(guard) = state.cache.start_refresh(&key) {
-      let state = state.clone();
-      let user_id = user_id.to_owned();
-      tokio::spawn(async move {
-         let _guard = guard;
-         let key = cache_keys::articles_flag(&user_id);
-         match state.api.get_user_articles(&user_id, None).await {
-            Ok(timeline) => {
-               let has = timeline.content.iter().flatten().next().is_some();
-               state
-                  .cache
-                  .set_swr(&key, &has, ttl::ARTICLES_FLAG, ttl::ARTICLES_FLAG_STALE);
-            },
-            Err(_) => {
-               state.cache.set(&key, &false, ttl::ARTICLES_FLAG_RETRY);
-            },
-         }
-      });
-   }
-   false
-}
-
-/// Store a full user record plus id mappings.
-pub fn store_user(state: &AppState, user: &User) {
-   remember_user_id(state, user);
-   if user.id.is_empty() || user.username.is_empty() {
-      return;
-   }
-   state.cache.set_swr(
-      &cache_keys::user(&user.username),
-      user,
-      ttl::DEFAULT,
-      ttl::DEFAULT_STALE,
-   );
-}
-
-/// Store a first-page profile and its user.
-///
-/// A media page the profile fetched for its rail is filed under the media
-/// tab's key instead of inside the profile, so the tab opens from cache and
-/// the profile entry stays small.
-pub fn store_profile(state: &AppState, profile: &Profile) {
-   store_user(state, &profile.user);
-   if let Some(ref media) = profile.media {
-      state.cache.set_swr(
-         &cache_keys::timeline(&profile.user.username, "media"),
-         media,
-         ttl::DEFAULT,
-         ttl::DEFAULT_STALE,
-      );
-   }
-   let slim = Profile {
-      media: None,
-      ..profile.clone()
    };
-   state.cache.set_swr(
-      &cache_keys::profile(&profile.user.username),
-      &slim,
-      ttl::DEFAULT,
-      ttl::DEFAULT_STALE,
-   );
+   let Ok(mut set) = KNOWN_ARTICLES.write() else {
+      return;
+   };
+   if has {
+      if set.len() < MAX_KNOWN_ARTICLES {
+         set.insert(id);
+      }
+   } else {
+      set.remove(&id);
+   }
 }
 
-/// Store the profile now, and file a photo rail that is still downloading
-/// when it arrives. The page does not wait on that call.
+/// Note that `username` now has an `AccountContext` stored in Postgres so
+/// subsequent profile views will look it up.
+pub fn note_known_about(username: &str) {
+   if username.is_empty() {
+      return;
+   }
+   let key = username.to_lowercase();
+   if KNOWN_ABOUT
+      .read()
+      .ok()
+      .is_some_and(|set| set.contains(&key))
+   {
+      return;
+   }
+   if let Ok(mut set) = KNOWN_ABOUT.write()
+      && set.len() < MAX_KNOWN_ABOUT
+   {
+      set.insert(key);
+   }
+}
+
+/// Whether this account is known to have published an article.
+///
+/// Checked in memory only: never queries Postgres or X on every profile view.
+pub fn user_has_articles(user_id: &str) -> bool {
+   let Some(id) = numeric_owner(user_id) else {
+      return false;
+   };
+   KNOWN_ARTICLES
+      .read()
+      .ok()
+      .is_some_and(|set| set.contains(&id))
+}
+
+/// What the page store makes of `username`'s first page of posts.
+///
+/// With a page stored for the account, X is asked for the account record
+/// alone, and the stored page is the answer when the record's post count,
+/// media count and pinned post are the ones stored with it. That is one call
+/// of about a kilobyte in place of three, two of them timelines.
+///
+/// X is not asked even for the record while it is unlikely to have another
+/// page: within a minute of vouching for this one, and for longer when the
+/// account had been silent a long time.
+///
+/// A record X will not send, for want of quota or because it is failing,
+/// does not cost the reader the page: the stored one is served as it is.
+pub async fn first_page_from_store(state: &AppState, username: &str) -> Result<FirstPage> {
+   let Some(found) = state.store.profile(username).await else {
+      return Ok(FirstPage::Unknown);
+   };
+   let kept = match state.store.unasked(found) {
+      Ok(served) => return Ok(served),
+      Err(asked_about) => asked_about,
+   };
+   match user_from_x(state, username).await {
+      Ok(user) => Ok(state.store.judge(kept, user)),
+      Err(err) => state.store.without_record(kept, &err).ok_or(err),
+   }
+}
+
+/// Put a profile that was just served from the page store to X, beside the
+/// request, so the store knows how often what it serves is still X's page.
+///
+/// A page served on the strength of X's account record is checked against
+/// X's posts. One served without asking X anything is checked against the
+/// account record that was not asked for.
+pub fn audit_first_page(state: &AppState, audit: Audit, user: &User, page: &Page) {
+   let state = state.clone();
+   let user = user.clone();
+   let page = page.clone();
+   tokio::spawn(async move {
+      if audit.unasked() {
+         let record = state.api.get_user(&page.user.username).await;
+         // A number on the record has moved. Whether the page was wrong is
+         // in the posts: a reply moves the count and not the page.
+         if state.store.audited_unasked(audit, &page, &record)
+            && let Ok(now) = record
+         {
+            let live = state.api.get_user_tweets(&now.id, None).await.ok();
+            state
+               .store
+               .audited_unasked_posts(audit, &page, &now, live.as_ref());
+         }
+         return;
+      }
+      let live = state.api.get_user_tweets(&user.id, None).await.ok();
+      state
+         .store
+         .audited_profile(audit, &page, &user, live.as_ref());
+   });
+}
+
+/// Keep the profile's first page (and any media page it fetched) in Postgres.
 pub fn publish_profile(state: &AppState, open: OpenProfile) -> Profile {
-   if !state.cache.enabled() {
-      remember_user_id(state, &open.profile.user);
+   // The page store keeps every first page X answers. The rail is the one
+   // that had landed with the posts; a page read without one says so.
+   let rail = (!open.profile.photo_rail.is_empty()).then_some(&open.profile.photo_rail);
+   state.store.remember_header(&open.profile.user);
+   state
+      .store
+      .keep_first_page(&open.profile.user, &open.profile.tweets, rail);
+   if let Some(ref media) = open.profile.media {
+      let media_key = store_keys::tab(&open.profile.user.id, "media", None);
+      state
+         .store
+         .keep_answer(&media_key, numeric_owner(&open.profile.user.id), media);
+   }
+   remember_user_id(state, &open.profile.user);
+   if !state.config.page_store.enabled || state.config.page_store.answer_hours == 0 {
       return open.into_profile();
    }
-   let (profile, media) = open.into_parts();
-   store_profile(state, &profile);
-   if let Some(handle) = media {
-      let state = state.clone();
-      let username = profile.user.username.clone();
+
+   // The media request may already be in flight when the posts land. Give
+   // it a short, bounded chance to populate the media tab for the next hit.
+   // This neither starts a new request nor delays writing the profile.
+   let (profile, pending) = open.into_parts();
+   if let Some(mut task) = pending {
+      static SLOTS: Semaphore = Semaphore::const_new(32);
+      let Ok(slot) = SLOTS.try_acquire() else {
+         task.abort();
+         return profile;
+      };
+      let store = state.store.clone();
+      let id = profile.user.id.clone();
       tokio::spawn(async move {
-         let Ok(Ok(media)) = handle.await else {
-            return;
-         };
-         store_late_media(&state, &username, media);
+         match timeout(Duration::from_millis(250), &mut task).await {
+            Ok(Ok(Ok(media))) => {
+               store.keep_answer(
+                  &store_keys::tab(&id, "media", None),
+                  numeric_owner(&id),
+                  &media,
+               );
+            },
+            Err(_) => task.abort(),
+            _ => {},
+         }
+         drop(slot);
       });
    }
    profile
 }
 
-fn store_late_media(state: &AppState, username: &str, media: Timeline) {
-   let rail = media.photo_rail();
-   state.cache.set_swr(
-      &cache_keys::timeline(username, "media"),
-      &media,
-      ttl::DEFAULT,
-      ttl::DEFAULT_STALE,
-   );
-   let key = cache_keys::profile(username);
-   let Some(mut profile) = state.cache.recall::<Profile>(&key) else {
-      return;
-   };
-   if profile.photo_rail.is_empty() && !rail.is_empty() {
-      profile.photo_rail = rail;
-      state
-         .cache
-         .set_swr(&key, &profile, ttl::DEFAULT, ttl::DEFAULT_STALE);
-   }
-}
-
-/// The photo rail cut from a cached media page, so a profile view does not
-/// spend a `UserMedia` call the media tab already paid for. A stale page is
-/// fine for ten thumbnails.
-pub fn cached_photo_rail(state: &AppState, username: &str) -> Option<PhotoRail> {
-   match state
-      .cache
-      .lookup::<Timeline>(&cache_keys::timeline(username, "media"))?
-   {
-      Hit::Fresh(media) | Hit::Stale(media) => Some(media.photo_rail()),
-   }
-}
-
-/// Photo rail for a header outside the profile page (replies, user search).
-/// Reads the cached media page and otherwise fetches and files one.
+/// Photo rail for a header outside the profile page (replies, reposts,
+/// articles, user search). Checks the profile's stored first page and the
+/// stored media tab in Postgres before calling `UserMedia`.
 pub async fn photo_rail(state: &AppState, username: &str, user_id: &str) -> PhotoRail {
-   if let Some(rail) = cached_photo_rail(state, username) {
+   if let Some(rail) = state.store.photo_rail(username).await {
       return rail;
    }
-   match state.api.get_user_media(user_id, None).await {
-      Ok(media) => {
-         state.cache.set_swr(
-            &cache_keys::timeline(username, "media"),
-            &media,
-            ttl::DEFAULT,
-            ttl::DEFAULT_STALE,
-         );
-         media.photo_rail()
-      },
-      Err(_) => Vec::new(),
+   let media_key = store_keys::tab(user_id, "media", None);
+   let owner = numeric_owner(user_id);
+   state
+      .store
+      .fetch_answer(&media_key, owner, GoodFor::Seconds(FIRST_PAGE_FOR), || {
+         state.api.get_user_media(user_id, None)
+      })
+      .await
+      .map(|media| media.photo_rail())
+      .unwrap_or_default()
+}
+
+/// Share first-page emptiness across HTML and RSS only when the response
+/// explicitly ended the public user's timeline. Never persist empty pages
+/// in the general answers table or treat a cursor as the entire tab.
+pub async fn cached_reposts(
+   state: &AppState,
+   handle: &str,
+   id: &str,
+   cursor: Option<&str>,
+) -> Result<Timeline> {
+   let owner = numeric_owner(id).filter(|&numeric| numeric > 0);
+   if cursor.is_none() && owner.is_some_and(|numeric| state.store.empty_reposts(numeric, handle)) {
+      return Ok(Timeline::default());
    }
+   let key = store_keys::tab(id, "reposts", cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   state
+      .store
+      .fetch_answer(&key, owner, good, || {
+         async {
+            let started = Instant::now();
+            let (page, confirmed) = Box::pin(state.api.get_user_reposts(id, cursor)).await?;
+            if let Some(numeric) = owner
+               && (cursor.is_none() || !page.content.is_empty())
+            {
+               state
+                  .store
+                  .note_reposts(numeric, handle, confirmed, started);
+            }
+            Ok(page)
+         }
+      })
+      .await
 }
 
 /// A page's main fetch, and the photo rail if it has landed by then. The
@@ -328,79 +448,80 @@ pub fn remember_tweets(state: &AppState, tweets: &[Tweet]) {
    }
 }
 
-/// Warm a few uncached profiles in the background after search/timeline HTML.
-pub fn prefetch_profiles(state: &AppState, tweets: &[Tweet]) {
-   // Origin does not keep profiles, so there is nothing to warm. Fetching
-   // them anyway would add several X calls behind every page.
-   if !state.cache.enabled() {
-      return;
+/// Fetch a user, checking the Postgres page store before asking X.
+///
+/// An account whose first page the store holds has its record there, and
+/// that record is good for the header over another tab on the terms the
+/// page itself is served on without asking.
+pub async fn get_cached_user(state: &AppState, username: &str) -> Result<User> {
+   if let Some(stored) = state.store.account(username).await {
+      return Ok(stored);
    }
-   let mut names = Vec::new();
-   for tweet in tweets {
-      let name = tweet.user.username.to_lowercase();
-      if name.is_empty() || names.iter().any(|seen: &String| seen == &name) {
-         continue;
-      }
-      if state
-         .cache
-         .get::<Profile>(&cache_keys::profile(&name))
-         .is_some()
-      {
-         continue;
-      }
-      names.push(name);
-      if names.len() >= PREFETCH_PROFILES {
-         break;
-      }
-   }
-   if names.is_empty() {
-      return;
-   }
-
-   let state = state.clone();
-   tokio::spawn(async move {
-      for name in names {
-         let Ok(permit) = PROFILE_PREFETCH.try_acquire() else {
-            break;
-         };
-         let hint = user_hint(&state, &name);
-         let rail = cached_photo_rail(&state, &name);
-         if let Ok(open) = state
-            .api
-            .get_profile_hinted(&name, None, hint.as_ref(), rail)
-            .await
-         {
-            publish_profile(&state, open);
-         }
-         drop(permit);
-      }
-   });
+   user_from_x(state, username).await
 }
 
-/// Fetch a user, using cache when available.
-pub async fn get_cached_user(state: &AppState, username: &str) -> Result<User> {
-   let cache_key = cache_keys::user(username);
-   if let Some(cached) = swr_take(state, &cache_key, {
-      let username = username.to_owned();
-      move |state| {
-         async move {
-            if let Ok(user) = state.api.get_user(&username).await {
-               store_user(&state, &user);
-            }
-         }
-      }
-   }) {
-      return Ok(cached);
+/// X's account record for `username`. The page store is not asked for a stored
+/// page (this is what stored pages are checked against), but concurrent misses
+/// are coalesced and deterministic terminal errors (not found, suspended,
+/// protected) are served from the short-TTL negative cache.
+async fn user_from_x(state: &AppState, username: &str) -> Result<User> {
+   let neg_key = store_keys::neg_user(username);
+   if let Some(err) = state.store.negative_get(&neg_key) {
+      return Err(err);
    }
-   let fetched = state.api.get_user(username).await?;
-   store_user(state, &fetched);
-   Ok(fetched)
+   let flight_key = format!("flight|user|{}", username.to_lowercase());
+   match state
+      .store
+      .coalesce(&flight_key, || Box::pin(state.api.get_user(username)))
+      .await
+   {
+      Ok(fetched) => {
+         state.store.negative_clear(&neg_key);
+         state.store.remember_header(&fetched);
+         remember_user_id(state, &fetched);
+         Ok(fetched)
+      },
+      Err(err) => {
+         state.store.header_error(username, &err);
+         state.store.negative_put(&neg_key, &err);
+         Err(err)
+      },
+   }
+}
+
+/// Fetch a user by numeric ID, reusing `first_pages` when known and caching
+/// the lookup in Postgres `answers` (with singleflight + negative caching).
+pub async fn get_cached_user_by_id(state: &AppState, id: &str) -> Result<User> {
+   if let Some(username) = ids::username_for(id)
+      && let Some(stored) = state.store.account(&username).await
+      && stored.id == id
+   {
+      return Ok(stored);
+   }
+   let key = store_keys::user_by_id(id);
+   let user = state
+      .store
+      .fetch_answer(
+         &key,
+         numeric_owner(id),
+         GoodFor::Seconds(FIRST_PAGE_FOR),
+         || {
+            async {
+               let user = Box::pin(state.api.get_user_by_id(id)).await?;
+               state.store.remember_header(&user);
+               Ok(user)
+            }
+         },
+      )
+      .await?;
+   remember_user_id(state, &user);
+   Ok(user)
 }
 
 /// Numeric user id, from the id directory when known or `UserByScreenName` on a
 /// first visit. Used by scroll fragments that do not render the profile header.
 pub async fn user_id(state: &AppState, username: &str) -> Result<String> {
-   if let Some(id) = user_hint_resolved(state, username)
+   if let Some(id) = user_hint_resolved(username)
       .await
       .map(|user| user.id)
       .filter(|id| !id.is_empty())
@@ -418,7 +539,7 @@ where
    F: Fn(String) -> Fut,
    Fut: Future<Output = T>,
 {
-   let known = user_hint_resolved(state, username)
+   let known = user_hint_resolved(username)
       .await
       .map(|user| user.id)
       .filter(|id| !id.is_empty());
@@ -459,54 +580,30 @@ pub fn apply_context_to_user(user: &mut User, context: &AccountContext) {
    user.location_accurate = context.location_accurate;
 }
 
-/// Apply About Account from cache only. A miss is filled in the background.
-pub fn apply_cached_account_context(state: &AppState, user: &mut User) {
+/// Apply About Account from Postgres only when known to exist, without calling
+/// X or querying Postgres on every profile load.
+pub async fn apply_cached_account_context(state: &AppState, user: &mut User) {
    let username = user.username.to_lowercase();
-   if username.is_empty() {
+   if username.is_empty()
+      || !KNOWN_ABOUT
+         .read()
+         .ok()
+         .is_some_and(|set| set.contains(&username))
+   {
       return;
    }
-   let key = cache_keys::account_context(&username);
-   if let Some(context) = state.cache.get::<AccountContext>(&key) {
+   let key = store_keys::about(&username);
+   if let Some(KeptAnswer::Good(context)) = state
+      .store
+      .answer::<AccountContext>(
+         &key,
+         numeric_owner(&user.id),
+         GoodFor::Seconds(LATER_PAGE_FOR),
+      )
+      .await
+   {
       apply_context_to_user(user, &context);
-      return;
    }
-   let Some(guard) = state.cache.start_refresh(&key) else {
-      return;
-   };
-   let state = state.clone();
-   tokio::spawn(async move {
-      let _guard = guard;
-      let _ = load_account_context(&state, &username).await;
-   });
-}
-
-/// Load About Account, overlapping community cache and X when needed.
-pub async fn load_account_context(state: &AppState, username: &str) -> Option<AccountContext> {
-   let username = username.to_lowercase();
-   if username.is_empty() {
-      return None;
-   }
-   let key = cache_keys::account_context(&username);
-   if let Some(cached) = state.cache.get::<AccountContext>(&key) {
-      return (!cached.is_empty()).then_some(cached);
-   }
-
-   let community = community_contexts(state, slice::from_ref(&username)).await;
-   let resolved = match community.into_values().next() {
-      Some(context) => context,
-      None => {
-         state
-            .api
-            .get_account_context(&username)
-            .await
-            .unwrap_or_else(|err| {
-               tracing::debug!(username, "About Account unavailable: {err}");
-               AccountContext::default()
-            })
-      },
-   };
-   state.cache.set(&key, &resolved, ttl::ACCOUNT_CONTEXT);
-   (!resolved.is_empty()).then_some(resolved)
 }
 
 /// Resolve about-account data for many users at once without spending X
@@ -517,25 +614,32 @@ pub async fn account_contexts(
 ) -> BTreeMap<String, AccountContext> {
    let mut resolved = BTreeMap::new();
    let mut missing = Vec::new();
-   for username in usernames {
+   let requests = usernames
+      .iter()
+      .map(|name| {
+         (
+            store_keys::about(name),
+            None,
+            GoodFor::Seconds(LATER_PAGE_FOR),
+         )
+      })
+      .collect::<Vec<_>>();
+   let answers = state.store.answers_batch::<AccountContext>(&requests).await;
+   for (username, answer) in usernames.iter().zip(answers) {
       let username = username.to_lowercase();
-      match state
-         .cache
-         .get::<AccountContext>(&cache_keys::account_context(&username))
-      {
-         Some(context) => {
+      match answer {
+         Some(KeptAnswer::Good(context)) => {
             resolved.insert(username, context);
          },
-         None => missing.push(username),
+         _ => missing.push(username),
       }
    }
 
    for (username, context) in community_contexts(state, &missing).await {
-      state.cache.set(
-         &cache_keys::account_context(&username),
-         &context,
-         ttl::ACCOUNT_CONTEXT,
-      );
+      note_known_about(&username);
+      state
+         .store
+         .keep_answer(&store_keys::about(&username), None, &context);
       resolved.insert(username, context);
    }
 
@@ -576,7 +680,7 @@ async fn resolve_for(
    state: &AppState,
    users: Vec<&User>,
 ) -> Option<BTreeMap<String, AccountContext>> {
-   if !state.cache.enabled() && !state.config.config.x_posed_community_cache {
+   if !state.config.config.x_posed_community_cache {
       return None;
    }
    let mut names = users
@@ -662,34 +766,215 @@ async fn community_contexts(
    if !state.config.config.x_posed_community_cache || usernames.is_empty() {
       return BTreeMap::new();
    }
-   state
-      .api
-      .get_community_account_contexts(usernames)
-      .await
-      .unwrap_or_else(|err| {
+   // Third-party metadata is optional. Bound the whole lookup, including
+   // every batch and its response body, and retain any local hits on timeout.
+   match timeout(
+      Duration::from_millis(250),
+      state.api.get_community_account_contexts(usernames),
+   )
+   .await
+   {
+      Ok(Ok(contexts)) => contexts,
+      Ok(Err(err)) => {
          tracing::debug!("X-Posed community cache unavailable: {err}");
          BTreeMap::new()
-      })
+      },
+      Err(_) => BTreeMap::new(),
+   }
 }
 
-/// Fetch one tweet, reusing either the conversation or tweet cache.
+/// Fetch one tweet, checking Postgres (`tweet` or kept `Conversation`) first,
+/// with singleflight coalescing and short-TTL negative caching on misses.
 pub async fn get_cached_tweet(state: &AppState, id: &str) -> Result<Tweet> {
-   if let Some(conversation) = state
-      .cache
-      .get::<Conversation>(&cache_keys::conversation(id))
-   {
-      return Ok(conversation.tweet);
-   }
-   let key = cache_keys::tweet(id);
-   if let Some(tweet) = state.cache.get::<Tweet>(&key) {
+   let good = numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+   let key = store_keys::tweet(id);
+   let answer = state.store.answer::<Tweet>(&key, None, good).await;
+   if let Some(KeptAnswer::Good(tweet)) = answer {
       return Ok(tweet);
    }
-   let tweet = state.api.get_tweet(id).await?;
-   state.cache.set(&key, &tweet, ttl::DEFAULT);
-   Ok(tweet)
+   let threads =
+      ["Likes", "Relevance"].map(|sort| (store_keys::thread(id, sort, None), None, good));
+   for thread in state.store.answers_batch::<Conversation>(&threads).await {
+      if let Some(KeptAnswer::Good(conv)) = thread
+         && conv.tweet.available
+         && conv.tweet.id > 0
+      {
+         return Ok(conv.tweet);
+      }
+   }
+   // A concurrent fetch may have handed off to the writer during the
+   // thread read and already released its singleflight slot.
+   let answer = state.store.pending_answer(&key, None, good).or(answer);
+   state
+      .store
+      .fetch_after_lookup(
+         &key,
+         None,
+         answer,
+         |_| true,
+         || Box::pin(state.api.get_tweet(id)),
+      )
+      .await
 }
 
-/// Translate a tweet once per backend and cache the result.
+/// Fetch a batch of tweets by ID, serving cached tweets from Postgres `answers`
+/// and calling `tweets_by_ids` only for missing/expired IDs (preserving input
+/// order and falling back to expired copies if X refuses/fails).
+pub async fn get_cached_tweets_batch(state: &AppState, ids: &[String]) -> Result<Vec<Tweet>> {
+   let mut seen = HashSet::new();
+   let unique = ids.iter().filter(|&id| seen.insert(id)).collect::<Vec<_>>();
+   let requests = unique
+      .iter()
+      .map(|id| {
+         let good = numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+         (store_keys::tweet(id), None, good)
+      })
+      .collect::<Vec<_>>();
+   let answers = state.store.answers_batch::<Tweet>(&requests).await;
+   let mut found = HashMap::with_capacity(unique.len());
+   let mut old_copies = HashMap::new();
+   let mut missing = Vec::new();
+   for (id, answer) in unique.into_iter().zip(answers) {
+      match answer {
+         Some(KeptAnswer::Good(tweet)) => {
+            found.insert(id.clone(), tweet);
+         },
+         Some(KeptAnswer::Old(tweet)) => {
+            old_copies.insert(id.clone(), tweet);
+            missing.push(id.clone());
+         },
+         None => {
+            missing.push(id.clone());
+         },
+      }
+   }
+
+   let mut first_err: Option<Error> = None;
+   for chunk in missing.chunks(20) {
+      match state.api.tweets_by_ids(chunk).await {
+         Ok(body) => {
+            let parsed = parse_tweets_by_ids(&body, chunk);
+            remember_tweets(state, &parsed);
+            for tweet in parsed {
+               let tid = tweet.id.to_string();
+               state.store.keep_answer(
+                  &store_keys::tweet(&tid),
+                  numeric_owner(&tweet.user.id),
+                  &tweet,
+               );
+               found.insert(tid, tweet);
+            }
+         },
+         Err(err) => {
+            let mut recovered_any = false;
+            for id in chunk {
+               if let Some(old) = old_copies.remove(id)
+                  && let Some(instead) = state.store.answer_instead(Some(old), &err)
+               {
+                  found.insert(id.clone(), instead);
+                  recovered_any = true;
+               }
+            }
+            if !recovered_any && first_err.is_none() {
+               first_err = Some(err);
+            }
+         },
+      }
+   }
+
+   if found.is_empty()
+      && let Some(err) = first_err
+   {
+      return Err(err);
+   }
+
+   // The usual case needs no deep copies of posts and their nested media.
+   if seen.len() == ids.len() {
+      return Ok(ids.iter().filter_map(|id| found.remove(id)).collect());
+   }
+   Ok(ids.iter().filter_map(|id| found.get(id).cloned()).collect())
+}
+
+/// Paginated search cursor TTL (10 minutes; cursor positions barely move).
+const SEARCH_CURSOR_TTL: i64 = 10 * 60;
+
+/// Search posts (page 1 and cursor pages) through Postgres `answers`, with
+/// singleflight coalescing, short-TTL negative caching, and stale-on-error
+/// fallback. Empty pages are never stored so an upstream hiccup is never
+/// cached.
+pub async fn get_cached_search(
+   state: &AppState,
+   query: &str,
+   cursor: Option<&str>,
+   product: &str,
+) -> Result<Timeline> {
+   let key = store_keys::search(query, product, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      SEARCH_CURSOR_TTL
+   } else {
+      SEARCH_FIRST_FOR
+   });
+   state
+      .store
+      .fetch_answer_if(
+         &key,
+         None,
+         good,
+         |tl: &Timeline| tl.content.iter().any(|group| !group.is_empty()),
+         || state.api.search(query, cursor, product),
+      )
+      .await
+}
+
+/// Search users (page 1 and cursor pages) through Postgres `answers`.
+pub async fn get_cached_search_users(
+   state: &AppState,
+   query: &str,
+   cursor: Option<&str>,
+) -> Result<PaginatedResult<User>> {
+   let key = store_keys::search_users(query, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      SEARCH_CURSOR_TTL
+   } else {
+      SEARCH_FIRST_FOR
+   });
+   state
+      .store
+      .fetch_answer_if(
+         &key,
+         None,
+         good,
+         |res: &PaginatedResult<User>| !res.content.is_empty(),
+         || state.api.search_users(query, cursor),
+      )
+      .await
+}
+
+/// Search Twitter lists (page 1 and cursor pages) through Postgres `answers`.
+pub async fn get_cached_search_lists(
+   state: &AppState,
+   query: &str,
+   cursor: Option<&str>,
+) -> Result<PaginatedResult<List>> {
+   let key = store_keys::search_lists(query, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      SEARCH_CURSOR_TTL
+   } else {
+      SEARCH_FIRST_FOR
+   });
+   state
+      .store
+      .fetch_answer_if(
+         &key,
+         None,
+         good,
+         |res: &PaginatedResult<List>| !res.content.is_empty(),
+         || state.api.search_lists(query, cursor),
+      )
+      .await
+}
+
+/// Translate a tweet once per backend and keep the result in Postgres.
 pub async fn get_cached_translation(
    state: &AppState,
    tweet: &Tweet,
@@ -701,20 +986,30 @@ pub async fn get_cached_translation(
    } else {
       "strato"
    };
-   let key = cache_keys::translation(tweet.id, backend);
-   if let Some(translation) = state.cache.get::<Translation>(&key) {
-      return Ok(translation);
-   }
+   let key = store_keys::translation(tweet.id, backend);
+   let old = match state
+      .store
+      .answer::<Translation>(&key, None, GoodFor::Seconds(LATER_PAGE_FOR))
+      .await
+   {
+      Some(KeptAnswer::Good(translation)) => return Ok(translation),
+      Some(KeptAnswer::Old(translation)) => Some(translation),
+      None => None,
+   };
    let _permit = if interactive {
       state.translation_limiter.acquire_interactive().await?
    } else {
       state.translation_limiter.acquire().await?
    };
-   let translation = state.api.translate_auto(tweet, kagi_token).await?;
-   if !translation.text.is_empty() {
-      state.cache.set(&key, &translation, ttl::TRANSLATION);
+   match state.api.translate_auto(tweet, kagi_token).await {
+      Ok(translation) => {
+         if !translation.text.is_empty() {
+            state.store.keep_answer(&key, None, &translation);
+         }
+         Ok(translation)
+      },
+      Err(err) => state.store.answer_instead(old, &err).ok_or(err),
    }
-   Ok(translation)
 }
 
 /// Translate a tweet by ID via Strato without fetching the tweet first.
@@ -724,20 +1019,30 @@ pub async fn get_cached_strato_translation(
    interactive: bool,
 ) -> Result<Translation> {
    let parsed_id = id.parse::<i64>().unwrap_or(0);
-   let key = cache_keys::translation(parsed_id, "strato");
-   if let Some(translation) = state.cache.get::<Translation>(&key) {
-      return Ok(translation);
-   }
+   let key = store_keys::translation(parsed_id, "strato");
+   let old = match state
+      .store
+      .answer::<Translation>(&key, None, GoodFor::Seconds(LATER_PAGE_FOR))
+      .await
+   {
+      Some(KeptAnswer::Good(translation)) => return Ok(translation),
+      Some(KeptAnswer::Old(translation)) => Some(translation),
+      None => None,
+   };
    let _permit = if interactive {
       state.translation_limiter.acquire_interactive().await?
    } else {
       state.translation_limiter.acquire().await?
    };
-   let translation = state.api.translate_tweet(id).await?;
-   if !translation.text.is_empty() {
-      state.cache.set(&key, &translation, ttl::TRANSLATION);
+   match state.api.translate_tweet(id).await {
+      Ok(translation) => {
+         if !translation.text.is_empty() {
+            state.store.keep_answer(&key, None, &translation);
+         }
+         Ok(translation)
+      },
+      Err(err) => state.store.answer_instead(old, &err).ok_or(err),
    }
-   Ok(translation)
 }
 
 /// Build an RSS response with `Content-Type` and `Min-Id` headers.
@@ -760,23 +1065,6 @@ pub fn rss_response_with_min_id(rss: String, min_id: Option<i64>) -> Response {
       );
    }
    response
-}
-
-/// Check RSS cache and return early if hit.
-pub fn check_rss_cache(state: &AppState, key: &str) -> Option<Response> {
-   let cached = state.cache.get::<CachedRss>(key)?;
-   Some(rss_response_with_min_id(cached.body, cached.min_id))
-}
-
-/// Cache an RSS result.
-pub fn cache_rss(state: &AppState, key: &str, rss: &str, min_id: Option<i64>) {
-   let cached = CachedRss {
-      body: rss.to_owned(),
-      min_id,
-   };
-   state
-      .cache
-      .set(key, &cached, state.config.cache.rss_minutes * 60);
 }
 
 /// The Content-Security-Policy pages are sent with.
@@ -857,11 +1145,7 @@ pub fn api_error_titled(config: &Config, err: &Error, generic: &str) -> Response
       Html(markup.into_string()),
    )
       .into_response();
-   if let Some(seconds) = err.retry_after() {
-      response
-         .headers_mut()
-         .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
-   }
+   err.set_response_headers(&mut response);
    response
 }
 
@@ -969,5 +1253,111 @@ mod tests {
          "{:?}",
          started.elapsed()
       );
+   }
+
+   #[test]
+   fn edge_ttl_respects_status_cookies_and_no_store_headers() {
+      use axum::{
+         http::{
+            HeaderValue,
+            StatusCode,
+            header,
+         },
+         response::IntoResponse as _,
+      };
+
+      // Cacheable 200 gets Cloudflare-CDN-Cache-Control without altering
+      // Cache-Control.
+      let mut ok = (StatusCode::OK, "hi").into_response();
+      super::set_edge_ttl(&mut ok, 300);
+      assert_eq!(ok.headers()["cloudflare-cdn-cache-control"], "max-age=300");
+      assert!(ok.headers().get(header::CACHE_CONTROL).is_none());
+
+      // Does not overwrite an already-set edge TTL.
+      super::set_edge_ttl(&mut ok, 120);
+      assert_eq!(ok.headers()["cloudflare-cdn-cache-control"], "max-age=300");
+
+      // Skips non-200, Set-Cookie, and private/no-store responses.
+      let mut not_found = (StatusCode::NOT_FOUND, "missing").into_response();
+      super::set_edge_ttl(&mut not_found, 120);
+      assert!(
+         !not_found
+            .headers()
+            .contains_key("cloudflare-cdn-cache-control")
+      );
+
+      let mut with_cookie = (StatusCode::OK, "hi").into_response();
+      with_cookie
+         .headers_mut()
+         .insert(header::SET_COOKIE, HeaderValue::from_static("a=1"));
+      super::set_edge_ttl(&mut with_cookie, 120);
+      assert!(
+         !with_cookie
+            .headers()
+            .contains_key("cloudflare-cdn-cache-control")
+      );
+
+      let mut private = (
+         StatusCode::OK,
+         [(header::CACHE_CONTROL, "private, no-store")],
+         "secret",
+      )
+         .into_response();
+      super::set_edge_ttl(&mut private, 120);
+      assert!(
+         !private
+            .headers()
+            .contains_key("cloudflare-cdn-cache-control")
+      );
+   }
+
+   #[test]
+   fn empty_reposts_never_acquire_a_browser_or_edge_ttl() {
+      use axum::{
+         http::header,
+         response::IntoResponse as _,
+      };
+
+      for ttl in [None, Some(super::CURSOR_EDGE_TTL)] {
+         for mut response in [
+            "no items".into_response(),
+            super::rss_response(String::new(), &[]),
+         ] {
+            super::set_tab_cache(&mut response, "reposts", true, ttl);
+            super::set_edge_ttl(&mut response, super::DEFAULT_EDGE_TTL);
+            assert_eq!(
+               response.headers()[header::CACHE_CONTROL],
+               "private, no-store"
+            );
+            assert_eq!(response.headers()["cdn-cache-control"], "no-store");
+            assert_eq!(
+               response.headers()["cloudflare-cdn-cache-control"],
+               "no-store"
+            );
+         }
+      }
+      for (kind, empty) in [("reposts", false), ("media", true)] {
+         let mut response = "page".into_response();
+         super::set_tab_cache(&mut response, kind, empty, Some(300));
+         assert_eq!(
+            response.headers()["cloudflare-cdn-cache-control"],
+            "max-age=300"
+         );
+         assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+      }
+   }
+
+   #[test]
+   fn post_edge_ttl_scales_with_snowflake_age() {
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let make_id = |age_secs: i64| -> String {
+         let ms = (now - age_secs) * 1000 - 1_288_834_974_657;
+         (ms << 22_u32).to_string()
+      };
+      assert_eq!(super::post_edge_ttl(&make_id(600)), 120);
+      assert_eq!(super::post_edge_ttl(&make_id(3 * 3600)), 300);
+      assert_eq!(super::post_edge_ttl(&make_id(3 * 86_400)), 1800);
+      assert_eq!(super::post_edge_ttl(&make_id(30 * 86_400)), 3600);
+      assert_eq!(super::post_edge_ttl("not-a-snowflake"), 120);
    }
 }

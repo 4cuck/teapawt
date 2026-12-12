@@ -211,6 +211,15 @@ pub struct Account {
    pub keys:       Vec<String>,
 }
 
+/// Administrator's directory entry. Never includes credentials or key hashes.
+pub(crate) struct MaintenanceCustomer {
+   pub id:          i64,
+   pub username:    String,
+   pub email:       String,
+   pub paid_until:  i64,
+   pub has_api_key: bool,
+}
+
 impl Account {
    pub fn is_admin(&self) -> bool {
       self.username == ADMIN_USERNAME
@@ -259,6 +268,7 @@ pub struct Granted {
 
 #[derive(Default)]
 struct Index {
+   admin_id:   Option<i64>,
    paid_until: HashMap<i64, i64>,
    sessions:   HashMap<String, i64>,
    addresses:  HashMap<String, Vec<i64>>,
@@ -267,20 +277,25 @@ struct Index {
 }
 
 tokio::task_local! {
-   /// Set for a request that sent the API key of a pass that is paid up.
-   /// The key is checked once, where the request comes in, and every later
-   /// question about the pass reads this instead of the headers.
-   static PRESENTED_KEY: ();
+   /// Set for a request that sent the API key of a pass that is paid up,
+   /// carrying the owning account id. The key is checked once where the
+   /// request comes in, and every later question about the pass reads this.
+   static PRESENTED_KEY: i64;
 }
 
-/// Run `future` as a request that sent a live API key.
-pub async fn scope_presented<F: std::future::Future>(future: F) -> F::Output {
-   PRESENTED_KEY.scope((), future).await
+/// Run `future` as a request that sent a live API key owned by `account_id`.
+pub async fn scope_presented<F: std::future::Future>(account_id: i64, future: F) -> F::Output {
+   PRESENTED_KEY.scope(account_id, future).await
+}
+
+/// Account id of the live API key presented on this request, if any.
+pub(crate) fn presented_account_id() -> Option<i64> {
+   PRESENTED_KEY.try_with(|id| *id).ok()
 }
 
 /// Whether this request sent an API key for a pass that is still paid up.
 fn holds_key() -> bool {
-   PRESENTED_KEY.try_with(|_| ()).is_ok()
+   presented_account_id().is_some()
 }
 
 /// A canonical API key from `Authorization: Bearer` or `X-Api-Key`.
@@ -323,9 +338,17 @@ impl Index {
          .is_some_and(|accounts| accounts.iter().any(|id| self.active(*id, now)))
    }
 
+   /// Whether `hash` is an API key for a pass that is still paid up,
+   /// returning the owning account id.
+   fn key_account(&self, hash: &str, now: i64) -> Option<i64> {
+      let &id = self.keys.get(hash)?;
+      self.active(id, now).then_some(id)
+   }
+
    /// Whether `hash` is an API key for a pass that is still paid up.
+   #[cfg(test)]
    fn key_active(&self, hash: &str, now: i64) -> bool {
-      self.keys.get(hash).is_some_and(|id| self.active(*id, now))
+      self.key_account(hash, now).is_some()
    }
 }
 
@@ -406,10 +429,16 @@ impl PassStore {
          .with(async |db| {
             let mut index = Index::default();
             for row in db
-               .query("SELECT id, paid_until FROM pass_accounts", &[])
+               .query("SELECT id, username, paid_until FROM pass_accounts", &[])
                .await?
             {
-               index.paid_until.insert(row.get(0), row.get(1));
+               let id: i64 = row.get(0);
+               let username: String = row.get(1);
+               let paid_until: i64 = row.get(2);
+               if username == ADMIN_USERNAME {
+                  index.admin_id = Some(id);
+               }
+               index.paid_until.insert(id, paid_until);
             }
             for row in db
                .query(
@@ -459,18 +488,49 @@ impl PassStore {
       by_session || index.address_active(now)
    }
 
-   /// Whether `key` belongs to a pass that is still paid up.
+   /// Whether `key` belongs to a pass that is still paid up, returning its
+   /// owning account id.
    #[must_use]
-   pub fn accept_key(&self, key: &str) -> bool {
-      let Some(canonical) = secret::canonical_api_key(key) else {
-         return false;
-      };
+   pub fn accept_key_account(&self, key: &str) -> Option<i64> {
+      let canonical = secret::canonical_api_key(key)?;
       let hash = secret::digest(&canonical);
       self
          .index
          .read()
          .unwrap_or_else(PoisonError::into_inner)
-         .key_active(&hash, now())
+         .key_account(&hash, now())
+   }
+
+   /// Whether `key` belongs to a pass that is still paid up.
+   #[must_use]
+   pub fn accept_key(&self, key: &str) -> bool {
+      self.accept_key_account(key).is_some()
+   }
+
+   /// Whether this request is authenticated specifically as the administrator
+   /// (via an active admin browser session cookie or an admin-owned API key).
+   /// Never matches ordinary paid passes, ordinary API keys, or whitelisted
+   /// IPs.
+   #[must_use]
+   pub fn is_admin_request(&self, jar: &CookieJar) -> bool {
+      let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+      let Some(admin_id) = index.admin_id else {
+         return false;
+      };
+      if presented_account_id() == Some(admin_id) {
+         return true;
+      }
+      session_hash(jar).and_then(|hash| index.sessions.get(&hash).copied()) == Some(admin_id)
+   }
+
+   /// [`is_admin_request`](Self::is_admin_request) for cookie-less machine
+   /// callers: true only when the request sent an active admin-owned API key.
+   #[must_use]
+   pub fn is_admin_key(&self) -> bool {
+      let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+      index
+         .admin_id
+         .is_some_and(|admin_id| presented_account_id() == Some(admin_id))
    }
 
    /// [`admits`](Self::admits) for callers that send no cookies: an API key
@@ -494,6 +554,53 @@ impl PassStore {
          .sessions
          .get(&hash)
          .copied()
+   }
+
+   pub(crate) fn account_active(&self, id: i64) -> bool {
+      self
+         .index
+         .read()
+         .unwrap_or_else(PoisonError::into_inner)
+         .active(id, now())
+   }
+
+   /// Active customers plus any approved accounts whose pass has expired.
+   pub(crate) async fn maintenance_customers(
+      &self,
+      approved: &[i64],
+      search: &str,
+      active_after: i64,
+      limit: i64,
+      offset: i64,
+   ) -> Result<Vec<MaintenanceCustomer>, PassError> {
+      self
+         .with(async |db| {
+            let rows = db
+               .query(
+                  "SELECT a.id, a.username, a.email, a.paid_until,
+                          EXISTS (SELECT 1 FROM pass_keys k WHERE k.account_id = a.id)
+                   FROM pass_accounts a
+                   WHERE (a.paid_until > $1 OR a.id = ANY($2))
+                     AND ($3 = '' OR strpos(lower(a.username), lower($3)) > 0
+                                  OR strpos(lower(a.email), lower($3)) > 0)
+                   ORDER BY (a.id = ANY($2)) DESC, a.username, a.id LIMIT $4 OFFSET $5",
+                  &[&active_after, &approved, &search, &limit, &offset],
+               )
+               .await?;
+            Ok(rows
+               .into_iter()
+               .map(|row| {
+                  MaintenanceCustomer {
+                     id:          row.get(0),
+                     username:    row.get(1),
+                     email:       row.get(2),
+                     paid_until:  row.get(3),
+                     has_api_key: row.get(4),
+                  }
+               })
+               .collect())
+         })
+         .await
    }
 
    pub fn price_cents(&self) -> i64 {
@@ -1492,6 +1599,45 @@ impl PassStore {
          tracing::warn!("expired search pass sessions not removed: {err}");
       }
    }
+
+   #[cfg(test)]
+   pub(crate) fn for_tests(
+      admin_id: Option<i64>,
+      active_accounts: &[i64],
+      sessions: &[(&str, i64)],
+      addresses: &[(&str, i64)],
+   ) -> Self {
+      let until = now() + 3600;
+      let mut index = Index {
+         admin_id,
+         ..Index::default()
+      };
+      for &id in active_accounts {
+         index.paid_until.insert(id, until);
+      }
+      for &(token, id) in sessions {
+         index.sessions.insert(secret::digest(token), id);
+      }
+      for &(client_key, id) in addresses {
+         index
+            .addresses
+            .entry(client_key.to_owned())
+            .or_default()
+            .push(id);
+      }
+      Self {
+         config:    Arc::new(Config::for_tests()),
+         db:        Mutex::new(None),
+         index:     RwLock::new(index),
+         hashing:   Semaphore::new(1),
+         checkouts: std::sync::Mutex::new(HashMap::new()),
+      }
+   }
+
+   #[cfg(test)]
+   pub(crate) fn test_token() -> String {
+      secret::token()
+   }
 }
 
 /// The whitelist entry for a typed address: the address itself, or the /64
@@ -1652,8 +1798,57 @@ mod tests {
 
    #[tokio::test]
    async fn a_presented_key_is_visible_to_the_request_it_scopes() {
-      let seen = scope_presented(async { holds_key() }).await;
-      assert!(seen);
+      let seen = scope_presented(42, async { (holds_key(), presented_account_id()) }).await;
+      assert_eq!(seen, (true, Some(42)));
       assert!(!holds_key());
+      assert_eq!(presented_account_id(), None);
+   }
+
+   #[tokio::test]
+   async fn admin_only_check_admits_admin_session_or_admin_key_only() {
+      let store = PassStore {
+         config:    Arc::new(Config::for_tests()),
+         db:        Mutex::new(None),
+         index:     RwLock::new(Index::default()),
+         hashing:   Semaphore::new(1),
+         checkouts: std::sync::Mutex::new(HashMap::new()),
+      };
+      let admin_tok = secret::token();
+      let user_tok = secret::token();
+      {
+         let mut idx = store.index.write().unwrap();
+         idx.admin_id = Some(1);
+         idx.paid_until.insert(1, now() + 3600);
+         idx.paid_until.insert(2, now() + 3600);
+         idx.sessions.insert(secret::digest(&admin_tok), 1);
+         idx.sessions.insert(secret::digest(&user_tok), 2);
+      }
+
+      let admin_jar = CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
+         SESSION_COOKIE,
+         admin_tok,
+      ));
+      let user_jar = CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
+         SESSION_COOKIE,
+         user_tok,
+      ));
+      let empty_jar = CookieJar::new();
+
+      assert!(store.is_admin_request(&admin_jar));
+      assert!(!store.is_admin_request(&user_jar));
+      assert!(!store.is_admin_request(&empty_jar));
+
+      // Admin API key passes even without cookies; regular pass API key fails.
+      let admin_by_key = scope_presented(1, async {
+         (store.is_admin_request(&empty_jar), store.is_admin_key())
+      })
+      .await;
+      assert_eq!(admin_by_key, (true, true));
+
+      let user_by_key = scope_presented(2, async {
+         (store.is_admin_request(&empty_jar), store.is_admin_key())
+      })
+      .await;
+      assert_eq!(user_by_key, (false, false));
    }
 }

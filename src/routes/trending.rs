@@ -18,20 +18,24 @@ use axum_extra::extract::CookieJar;
 use maud::html;
 use serde::Deserialize;
 
+use super::helpers;
 use crate::{
    AppState,
    api,
-   cache::{
-      Hit,
-      keys as cache_keys,
-      ttl,
-   },
    error::{
       Error,
       Result,
    },
+   store::{
+      FIRST_PAGE_FOR,
+      GoodFor,
+      KeptAnswer,
+      LATER_PAGE_FOR,
+      keys as store_keys,
+   },
    types::{
       Prefs,
+      Timeline,
       TrendStory,
       Tweet,
    },
@@ -40,6 +44,28 @@ use crate::{
       layout,
    },
 };
+
+/// Age-aware freshness for a trending story: minimum `FIRST_PAGE_FOR` (15m)
+/// scaling up to 10% of the Snowflake ID's age (capped at `answerHours` = 24h).
+fn story_good_for(id: &str) -> GoodFor {
+   helpers::numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post)
+}
+
+/// Populate single-post rows only from newly fetched posts. Re-saving a
+/// cached post would give it a new timestamp without actually refreshing it.
+fn warm_story_tweets(state: &AppState, tweets: &[Tweet]) {
+   helpers::remember_tweets(state, tweets);
+   for tweet in tweets {
+      if tweet.available && tweet.id > 0 {
+         let tid = tweet.id.to_string();
+         state.store.keep_answer(
+            &store_keys::tweet(&tid),
+            helpers::numeric_owner(&tweet.user.id),
+            tweet,
+         );
+      }
+   }
+}
 
 #[derive(Debug, Deserialize)]
 struct StoryQuery {
@@ -88,7 +114,9 @@ async fn story(
             more.as_deref(),
             &search,
          );
-         return Ok(Html(fragment.into_string()).into_response());
+         let mut response = Html(fragment.into_string()).into_response();
+         helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+         return Ok(response);
       }
       let (page, mut story) = tokio::try_join!(
          load_timeline(&state, timeline, Some(cursor)),
@@ -97,13 +125,13 @@ async fn story(
       story.tweets = page.tweets;
       story.timeline_id = timeline.to_owned();
       story.bottom = page.bottom;
-      return Ok(story_page(&state, &prefs, &story));
+      return Ok(story_page(&state, &prefs, &story, true));
    }
    let story = load_story(&state, &id).await?;
-   Ok(story_page(&state, &prefs, &story))
+   Ok(story_page(&state, &prefs, &story, false))
 }
 
-fn story_page(state: &AppState, prefs: &Prefs, story: &TrendStory) -> Response {
+fn story_page(state: &AppState, prefs: &Prefs, story: &TrendStory, has_cursor: bool) -> Response {
    let title = if story.title.is_empty() {
       "Trending story".to_owned()
    } else {
@@ -133,60 +161,89 @@ fn story_page(state: &AppState, prefs: &Prefs, story: &TrendStory) -> Response {
    if !prefs.infinite_scroll {
       markup = markup.head_extra(&scroll);
    }
-   Html(markup.render().into_string()).into_response()
+   let mut response = Html(markup.render().into_string()).into_response();
+   let edge_ttl = if has_cursor {
+      helpers::CURSOR_EDGE_TTL
+   } else {
+      helpers::post_edge_ttl(&story.id)
+   };
+   helpers::set_edge_ttl(&mut response, edge_ttl);
+   response
 }
 
-/// Fetch only the story writeup/header (reusing cached story if present),
+/// Fetch only the story writeup/header (reusing stored story if present),
 /// without paying for page 1's timeline when rendering a paginated cursor page.
 async fn load_story_header(state: &AppState, id: &str) -> Result<TrendStory> {
-   let key = cache_keys::trend_story(id);
-   if let Some(Hit::Fresh(story) | Hit::Stale(story)) = state.cache.lookup(&key) {
+   let good = story_good_for(id);
+   let story_key = store_keys::trend_story(id);
+   if let Some(KeptAnswer::Good(story)) = state
+      .store
+      .answer::<TrendStory>(&story_key, None, good)
+      .await
+   {
       return Ok(story);
    }
-   let data = state.api.ai_trend(id).await?;
-   Ok(api::parse_trend_story(id, &data))
+   let header_key = store_keys::trend_header(id);
+   state
+      .store
+      .fetch_answer(&header_key, None, good, || {
+         async {
+            let data = state.api.ai_trend(id).await?;
+            Ok(api::parse_trend_story(id, &data))
+         }
+      })
+      .await
 }
 
 async fn load_story(state: &AppState, id: &str) -> Result<TrendStory> {
-   let key = cache_keys::trend_story(id);
-   if let Some(Hit::Fresh(story) | Hit::Stale(story)) = state.cache.lookup(&key) {
-      return Ok(story);
-   }
-   let data = state.api.ai_trend(id).await?;
-   let mut story = api::parse_trend_story(id, &data);
-   let refs = api::story_post_refs(&data);
-   if let Some(timeline_id) = refs.timeline_ids.first() {
-      match load_timeline(state, timeline_id, None).await {
-         Ok(page) if !page.tweets.is_empty() => {
-            story.tweets = page.tweets;
-            story.timeline_id.clone_from(timeline_id);
-            story.bottom = page.bottom;
-         },
-         Ok(_) => {},
-         Err(err) => tracing::debug!(story = %id, "trend timeline failed: {err}"),
-      }
-   }
-   if story.tweets.is_empty() && !refs.tweet_ids.is_empty() {
-      let ids: Vec<String> = refs.tweet_ids.iter().take(20).cloned().collect();
-      match state.api.tweets_by_ids(&ids).await {
-         Ok(hydrated) => story.tweets = api::parse_tweets_by_ids(&hydrated, &ids),
-         Err(err) => tracing::debug!(story = %id, "trend posts failed: {err}"),
-      }
-   }
-   if story.tweets.is_empty() {
-      tracing::warn!(
-         story = %id,
-         timelines = refs.timeline_ids.len(),
-         tweet_ids = refs.tweet_ids.len(),
-         shape = %api::json_skeleton(&data),
-         clues = %api::story_clues(&data),
-         "trending story had no posts"
-      );
-   }
+   let key = store_keys::trend_story(id);
+   let good = story_good_for(id);
    state
-      .cache
-      .set_swr(&key, &story, ttl::EXPLORE, ttl::EXPLORE_STALE);
-   Ok(story)
+      .store
+      .fetch_answer(&key, None, good, || {
+         async {
+            let data = state.api.ai_trend(id).await?;
+            let mut story = api::parse_trend_story(id, &data);
+            let refs = api::story_post_refs(&data);
+            if let Some(timeline_id) = refs.timeline_ids.first() {
+               match load_timeline(state, timeline_id, None).await {
+                  Ok(page) if !page.tweets.is_empty() => {
+                     story.tweets = page.tweets;
+                     story.timeline_id.clone_from(timeline_id);
+                     story.bottom = page.bottom;
+                     // load_timeline already stores the posts on a fresh read.
+                     return Ok(story);
+                  },
+                  Ok(_) => {},
+                  Err(err) => tracing::debug!(story = %id, "trend timeline failed: {err}"),
+               }
+            }
+            if !story.tweets.is_empty() {
+               warm_story_tweets(state, &story.tweets);
+               return Ok(story);
+            }
+            if !refs.tweet_ids.is_empty() {
+               // The batch helper writes only newly fetched posts, not hits.
+               let ids: Vec<String> = refs.tweet_ids.iter().take(20).cloned().collect();
+               match helpers::get_cached_tweets_batch(state, &ids).await {
+                  Ok(hydrated) => story.tweets = hydrated,
+                  Err(err) => tracing::debug!(story = %id, "trend posts failed: {err}"),
+               }
+            }
+            if story.tweets.is_empty() {
+               tracing::warn!(
+                  story = %id,
+                  timelines = refs.timeline_ids.len(),
+                  tweet_ids = refs.tweet_ids.len(),
+                  shape = %api::json_skeleton(&data),
+                  clues = %api::story_clues(&data),
+                  "trending story had no posts"
+               );
+            }
+            Ok(story)
+         }
+      })
+      .await
 }
 
 fn is_story_id(id: &str) -> bool {
@@ -200,23 +257,34 @@ struct Page {
 }
 
 async fn load_timeline(state: &AppState, timeline_id: &str, cursor: Option<&str>) -> Result<Page> {
-   let key = cache_keys::trend_timeline(timeline_id, cursor);
-   if let Some(Hit::Fresh(page) | Hit::Stale(page)) = state.cache.lookup(&key) {
-      return Ok(page);
-   }
-   let data = state.api.timeline_by_id_at(timeline_id, cursor).await?;
-   let mut parsed = api::timeline_posts(&data);
-   if parsed.bottom.as_deref() == cursor {
-      parsed.bottom = None;
-   }
-   let page = Page {
-      tweets: parsed.tweets,
-      bottom: parsed.bottom,
-   };
-   state
-      .cache
-      .set_swr(&key, &page, ttl::EXPLORE, ttl::EXPLORE_STALE);
-   Ok(page)
+   let key = store_keys::trend_timeline(timeline_id, cursor);
+   let good = GoodFor::Seconds(if cursor.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let timeline = state
+      .store
+      .fetch_answer(&key, None, good, || {
+         async {
+            let data = state.api.timeline_by_id_at(timeline_id, cursor).await?;
+            let mut parsed = api::timeline_posts(&data);
+            if parsed.bottom.as_deref() == cursor {
+               parsed.bottom = None;
+            }
+            warm_story_tweets(state, &parsed.tweets);
+            Ok(Timeline {
+               content: parsed.tweets.into_iter().map(|tweet| vec![tweet]).collect(),
+               bottom: parsed.bottom,
+               ..Timeline::default()
+            })
+         }
+      })
+      .await?;
+   Ok(Page {
+      tweets: timeline.content.into_iter().flatten().collect(),
+      bottom: timeline.bottom,
+   })
 }
 
 fn more_url(story: &str, timeline: &str, cursor: &str) -> String {

@@ -1,5 +1,4 @@
-//! Search access gate: paid search-pass enforcement, optional five-minute
-//! Turnstile checkbox, or open access, controlled live by `state.search_gate`.
+//! Search access rules, controlled live by `state.search_gate`.
 
 use std::{
    collections::HashMap,
@@ -38,6 +37,7 @@ use time::{
 
 use crate::{
    AppState,
+   api::budget,
    config::SearchGateMode,
    types::Prefs,
    views::{
@@ -46,9 +46,82 @@ use crate::{
    },
 };
 
-/// How long one checkbox press unlocks search.
-const PASS_SECS: i64 = 5 * 60;
 const COOKIE: &str = "search_pass";
+// Like paid_search_pass, this must match the CDN's `search_pass=` cookie
+// bypass.
+const BROWSER_COOKIE: &str = "browser_search_pass";
+const BROWSER_ACTION: &str = "browser_search";
+pub(super) const BROWSER_ONLY_MESSAGE: &str =
+   "This search interface is unavailable during maintenance. Open /search in your browser.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchRoute {
+   Browser,
+   Json,
+   Rss,
+}
+
+impl SearchRoute {
+   pub(super) fn from_path(path: &str) -> Option<Self> {
+      let path = path.strip_suffix("/index.md").unwrap_or(path);
+      let mut segments = path.split('/').skip(1);
+      match (
+         segments.next(),
+         segments.next(),
+         segments.next(),
+         segments.next(),
+      ) {
+         (Some("api"), Some("search"), None, None) => Some(Self::Json),
+         (Some("search"), Some("rss"), None, None)
+         | (Some(_), Some("search"), Some("rss"), None) => Some(Self::Rss),
+         (Some("search"), None, None, None)
+         | (Some("hashtag"), Some(_), None, None)
+         | (Some(_), Some("search"), None, None) => Some(Self::Browser),
+         (Some(_), Some("status" | "statuses"), Some(_), Some("quotes"))
+            if segments.next().is_none() =>
+         {
+            Some(Self::Browser)
+         },
+         _ => None,
+      }
+   }
+}
+
+#[derive(Clone, Copy)]
+enum Check<'a> {
+   Standard,
+   Browser { client: &'a str, paid: bool },
+}
+
+impl Check<'_> {
+   const fn minutes(self) -> i64 {
+      match self {
+         Self::Browser { paid: true, .. } => 10,
+         _ => 5,
+      }
+   }
+
+   const fn cookie(self) -> &'static str {
+      match self {
+         Self::Standard => COOKIE,
+         Self::Browser { .. } => BROWSER_COOKIE,
+      }
+   }
+
+   const fn action(self) -> Option<&'static str> {
+      match self {
+         Self::Standard => None,
+         Self::Browser { .. } => Some(BROWSER_ACTION),
+      }
+   }
+
+   fn signed_value(self, expiry: i64) -> String {
+      match self {
+         Self::Standard => expiry.to_string(),
+         Self::Browser { client, paid } => format!("{BROWSER_COOKIE}:{client}:{paid}:{expiry}"),
+      }
+   }
+}
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
    reqwest::Client::builder()
@@ -65,6 +138,7 @@ static ACCEPTED: LazyLock<Mutex<HashMap<String, i64>>> =
 #[derive(Deserialize)]
 struct Siteverify {
    success:     bool,
+   action:      Option<String>,
    #[serde(default, rename = "error-codes")]
    error_codes: Vec<String>,
 }
@@ -76,8 +150,8 @@ pub struct Prompt<'a> {
    pub fields: &'a [(&'a str, &'a str)],
 }
 
-/// `Ok` means search may call X. `Err` is either the paid-only notice, the
-/// Turnstile checkbox page, or the redirect that stores a solved check.
+/// `Ok` means search may call X. `Err` is a refusal, a Turnstile prompt, or
+/// the redirect that stores a solved check.
 pub async fn admit(
    state: &AppState,
    jar: &CookieJar,
@@ -85,63 +159,139 @@ pub async fn admit(
    token: Option<&str>,
    prompt: Prompt<'_>,
 ) -> Result<(), Response> {
-   match state.search_gate.effective_mode() {
-      SearchGateMode::Off => Ok(()),
+   let access = state.search_gate.access(None);
+   let client = (access.mode == SearchGateMode::BrowserMaintenance)
+      .then(budget::current_client)
+      .flatten();
+   let check = match access.mode {
+      SearchGateMode::Off => return Ok(()),
+      SearchGateMode::AdminOnly => {
+         if state.passes.is_admin_request(jar) {
+            return Ok(());
+         }
+         return Err(maintenance(state, prefs, prompt.resume));
+      },
       SearchGateMode::PassOnly => {
          if state.passes.admits(jar) {
             return Ok(());
          }
-         Err(pass_required(state, prefs, prompt.resume))
+         return Err(pass_required(state, prefs, prompt.resume));
       },
-      SearchGateMode::Turnstile => {
-         if pass_valid(&state.config.config.hmac_key, jar) || state.passes.admits(jar) {
-            if token.is_some_and(|token| !token.is_empty()) {
-               let origin = crate::utils::host::current_origin(state.config.url_prefix());
-               return Err(redirect(None, &absolute(&origin, prompt.resume)));
-            }
-            return Ok(());
+      SearchGateMode::Turnstile => Check::Standard,
+      SearchGateMode::BrowserMaintenance => {
+         let paid = budget::has_search_pass();
+         if !paid && !access.maintenance_public_search {
+            return Err(paid_maintenance(state, prefs, prompt.resume));
          }
-
-         let Some(token) = token.filter(|token| !token.is_empty()) else {
-            return Err(challenge(state, prefs, &prompt, false));
+         let Some(client) = client
+            .as_ref()
+            .filter(|_| state.config.turnstile.configured())
+         else {
+            return Err(denied(
+               (
+                  StatusCode::SERVICE_UNAVAILABLE,
+                  "Browser search verification is temporarily unavailable.",
+               )
+                  .into_response(),
+            ));
          };
-         let fresh = verify(&state.config.turnstile.secret_key, token).await;
-         let accepted = fresh.is_ok() || (fresh.is_err() && already_accepted(token));
-         if accepted {
-            if fresh.is_ok() {
-               remember(token);
-            }
-            tracing::info!("search check passed");
-            let cookie = pass_cookie(&state.config.config.hmac_key, state.config.server.https);
-            let origin = crate::utils::host::current_origin(state.config.url_prefix());
-            return Err(redirect(Some(cookie), &absolute(&origin, prompt.resume)));
+         Check::Browser {
+            client: client.as_str(),
+            paid,
          }
-         let codes = fresh.unwrap_err();
-         tracing::info!(errors = %codes.join(","), "search check failed");
-         Err(challenge(state, prefs, &prompt, true))
       },
+   };
+
+   let key = &state.config.config.hmac_key;
+   let token = token.filter(|token| !token.is_empty());
+   if pass_valid(key, jar, check) || (matches!(check, Check::Standard) && state.passes.admits(jar))
+   {
+      return if token.is_some() {
+         let origin = crate::utils::host::current_origin(state.config.url_prefix());
+         Err(redirect(None, &absolute(&origin, prompt.resume)))
+      } else {
+         Ok(())
+      };
    }
+   let Some(token) = token else {
+      return Err(challenge(state, prefs, &prompt, check, false));
+   };
+   let fresh = verify_action(&state.config.turnstile.secret_key, token, check.action()).await;
+   // Maintenance only accepts a fresh token for this widget. A token used in
+   // another check, or already redeemed, cannot mint a maintenance cookie.
+   let legacy_retry = matches!(check, Check::Standard);
+   if fresh.is_ok() || (legacy_retry && already_accepted(token)) {
+      if legacy_retry && fresh.is_ok() {
+         remember(token);
+      }
+      tracing::info!("search check passed");
+      let cookie = pass_cookie(key, state.config.server.https, check);
+      let origin = crate::utils::host::current_origin(state.config.url_prefix());
+      return Err(redirect(Some(cookie), &absolute(&origin, prompt.resume)));
+   }
+   let codes = fresh.unwrap_err();
+   tracing::info!(errors = %codes.join(","), "search check failed");
+   Err(challenge(state, prefs, &prompt, check, true))
 }
 
 /// Whether this visitor may use non-interactive search feeds (search RSS).
 #[must_use]
-pub fn cleared(state: &AppState, jar: &CookieJar) -> bool {
-   match state.search_gate.effective_mode() {
+pub fn cleared(state: &AppState, jar: &CookieJar, mode: SearchGateMode) -> bool {
+   match mode {
       SearchGateMode::Off => true,
+      SearchGateMode::AdminOnly => state.passes.is_admin_request(jar),
       SearchGateMode::PassOnly => state.passes.admits(jar),
       SearchGateMode::Turnstile => {
-         pass_valid(&state.config.config.hmac_key, jar) || state.passes.admits(jar)
+         pass_valid(&state.config.config.hmac_key, jar, Check::Standard) || state.passes.admits(jar)
       },
+      SearchGateMode::BrowserMaintenance => false,
    }
 }
 
 /// Whether a cookie-less machine caller (MCP / A2A) may run search right now.
 #[must_use]
-pub fn admits_non_browser(state: &AppState) -> bool {
-   match state.search_gate.effective_mode() {
+pub fn admits_non_browser(state: &AppState, mode: SearchGateMode) -> bool {
+   match mode {
       SearchGateMode::Off => true,
+      SearchGateMode::AdminOnly => state.passes.is_admin_key(),
       SearchGateMode::PassOnly | SearchGateMode::Turnstile => state.passes.admits_address(),
+      SearchGateMode::BrowserMaintenance => false,
    }
+}
+
+/// An intentional search refusal, including a 503 from maintenance, is not
+/// an upstream failure and must not be cached.
+pub(super) fn denied(mut response: Response) -> Response {
+   response
+      .extensions_mut()
+      .insert(crate::stats::Outcome::Rejected);
+   super::import::no_store(response.headers_mut());
+   response
+}
+
+/// Maintenance-mode refusal page for HTML search routes (HTTP 503, no-store).
+pub fn maintenance(state: &AppState, prefs: &Prefs, referer: &str) -> Response {
+   maintenance_page(state, prefs, referer, false)
+}
+
+pub(super) fn paid_maintenance(state: &AppState, prefs: &Prefs, referer: &str) -> Response {
+   maintenance_page(state, prefs, referer, true)
+}
+
+fn maintenance_page(state: &AppState, prefs: &Prefs, referer: &str, paid_only: bool) -> Response {
+   let content = search_view::render_search_maintenance(paid_only);
+   let markup = layout::PageLayout::new(&state.config, "Search maintenance", content)
+      .description("Search is temporarily in maintenance mode.")
+      .prefs(prefs)
+      .referer(referer)
+      .render();
+   denied(
+      (
+         StatusCode::SERVICE_UNAVAILABLE,
+         axum::response::Html(markup.into_string()),
+      )
+         .into_response(),
+   )
 }
 
 /// Paid-only refusal page for HTML search routes.
@@ -157,20 +307,28 @@ pub fn pass_required(state: &AppState, prefs: &Prefs, referer: &str) -> Response
       .prefs(prefs)
       .referer(referer)
       .render();
-   let mut response = (
-      StatusCode::PAYMENT_REQUIRED,
-      axum::response::Html(markup.into_string()),
+   denied(
+      (
+         StatusCode::PAYMENT_REQUIRED,
+         axum::response::Html(markup.into_string()),
+      )
+         .into_response(),
    )
-      .into_response();
-   super::import::no_store(response.headers_mut());
-   response
 }
 
-fn challenge(state: &AppState, prefs: &Prefs, prompt: &Prompt<'_>, failed: bool) -> Response {
+fn challenge(
+   state: &AppState,
+   prefs: &Prefs,
+   prompt: &Prompt<'_>,
+   check: Check<'_>,
+   failed: bool,
+) -> Response {
    let content = search_view::render_turnstile_prompt(
       &state.config.turnstile.site_key,
       prompt.action,
       prompt.fields,
+      check.minutes(),
+      check.action(),
       failed,
    );
    let markup = layout::PageLayout::new(&state.config, "Confirm this search", content)
@@ -194,6 +352,9 @@ fn challenge(state: &AppState, prefs: &Prefs, prompt: &Prompt<'_>, failed: bool)
    response
       .extensions_mut()
       .insert(crate::stats::Outcome::Challenged);
+   if matches!(check, Check::Browser { .. }) {
+      super::import::no_store(response.headers_mut());
+   }
    response
 }
 
@@ -229,20 +390,21 @@ fn private(mut response: Response) -> Response {
    response
 }
 
-fn pass_cookie(key: &str, secure: bool) -> Cookie<'static> {
-   let expiry = OffsetDateTime::now_utc().unix_timestamp() + PASS_SECS;
-   let value = format!("{expiry}.{}", sign(key, expiry));
-   Cookie::build((COOKIE, value))
+fn pass_cookie(key: &str, secure: bool, check: Check<'_>) -> Cookie<'static> {
+   let secs = check.minutes() * 60;
+   let expiry = OffsetDateTime::now_utc().unix_timestamp() + secs;
+   let value = format!("{expiry}.{}", sign(key, expiry, check));
+   Cookie::build((check.cookie(), value))
       .path("/")
       .http_only(true)
       .secure(secure)
       .same_site(SameSite::Lax)
-      .max_age(Duration::seconds(PASS_SECS))
+      .max_age(Duration::seconds(secs))
       .build()
 }
 
-fn pass_valid(key: &str, jar: &CookieJar) -> bool {
-   let Some(cookie) = jar.get(COOKIE) else {
+fn pass_valid(key: &str, jar: &CookieJar, check: Check<'_>) -> bool {
+   let Some(cookie) = jar.get(check.cookie()) else {
       return false;
    };
    let Some((expiry, mac)) = cookie.value().split_once('.') else {
@@ -252,17 +414,17 @@ fn pass_valid(key: &str, jar: &CookieJar) -> bool {
       return false;
    };
    let now = OffsetDateTime::now_utc().unix_timestamp();
-   if expiry <= now || expiry > now + PASS_SECS + 60 {
+   if expiry <= now || expiry > now + check.minutes() * 60 + 60 {
       return false;
    }
    let Ok(bytes) = HEXLOWER.decode(mac.as_bytes()) else {
       return false;
    };
-   hmac::verify(&mac_key(key), expiry.to_string().as_bytes(), &bytes).is_ok()
+   hmac::verify(&mac_key(key), check.signed_value(expiry).as_bytes(), &bytes).is_ok()
 }
 
-fn sign(key: &str, expiry: i64) -> String {
-   HEXLOWER.encode(hmac::sign(&mac_key(key), expiry.to_string().as_bytes()).as_ref())
+fn sign(key: &str, expiry: i64, check: Check<'_>) -> String {
+   HEXLOWER.encode(hmac::sign(&mac_key(key), check.signed_value(expiry).as_bytes()).as_ref())
 }
 
 fn mac_key(key: &str) -> hmac::Key {
@@ -290,6 +452,10 @@ fn already_accepted(token: &str) -> bool {
 }
 
 pub(super) async fn verify(secret: &str, token: &str) -> Result<(), Vec<String>> {
+   verify_action(secret, token, None).await
+}
+
+async fn verify_action(secret: &str, token: &str, action: Option<&str>) -> Result<(), Vec<String>> {
    let remoteip = crate::api::budget::current_client().and_then(|client| {
       client
          .as_str()
@@ -314,11 +480,13 @@ pub(super) async fn verify(secret: &str, token: &str) -> Result<(), Vec<String>>
       tracing::warn!("search check answer was not JSON: {err}");
       vec!["parse".to_owned()]
    })?;
-   if body.success {
-      Ok(())
-   } else {
-      Err(body.error_codes)
+   if !body.success {
+      return Err(body.error_codes);
    }
+   if action.is_some() && body.action.as_deref() != action {
+      return Err(vec!["action-mismatch".to_owned()]);
+   }
+   Ok(())
 }
 
 #[cfg(test)]
@@ -372,6 +540,7 @@ mod tests {
       assert_eq!(
          SearchGateConfig {
             mode: Some(SearchGateMode::PassOnly),
+            ..SearchGateConfig::default()
          }
          .resolve(&TurnstileConfig::default()),
          SearchGateMode::PassOnly
@@ -379,6 +548,7 @@ mod tests {
       assert_eq!(
          SearchGateConfig {
             mode: Some(SearchGateMode::Off),
+            ..SearchGateConfig::default()
          }
          .resolve(&keys_on),
          SearchGateMode::Off
@@ -388,25 +558,53 @@ mod tests {
    #[test]
    fn a_pass_lasts_five_minutes() {
       let key = "0123456789abcdef0123456789abcdef";
-      let expiry = OffsetDateTime::now_utc().unix_timestamp() + PASS_SECS;
-      let jar = jar_with(&format!("{expiry}.{}", sign(key, expiry)));
-      assert!(pass_valid(key, &jar));
+      let check = Check::Standard;
+      let expiry = OffsetDateTime::now_utc().unix_timestamp() + 5 * 60;
+      let jar = jar_with(&format!("{expiry}.{}", sign(key, expiry, check)));
+      assert!(pass_valid(key, &jar, check));
    }
 
    #[test]
    fn an_expired_or_rewritten_pass_is_refused() {
       let key = "0123456789abcdef0123456789abcdef";
+      let check = Check::Standard;
       let old = OffsetDateTime::now_utc().unix_timestamp() - 1;
-      let expired = jar_with(&format!("{old}.{}", sign(key, old)));
-      assert!(!pass_valid(key, &expired));
+      let expired = jar_with(&format!("{old}.{}", sign(key, old, check)));
+      assert!(!pass_valid(key, &expired, check));
 
-      let expiry = OffsetDateTime::now_utc().unix_timestamp() + PASS_SECS;
+      let expiry = OffsetDateTime::now_utc().unix_timestamp() + 5 * 60;
       let flipped = expiry + 1;
-      let rewritten = jar_with(&format!("{flipped}.{}", sign(key, expiry)));
-      assert!(!pass_valid(key, &rewritten));
+      let rewritten = jar_with(&format!("{flipped}.{}", sign(key, expiry, check)));
+      assert!(!pass_valid(key, &rewritten, check));
 
-      let distant = OffsetDateTime::now_utc().unix_timestamp() + PASS_SECS + 120;
-      let too_long = jar_with(&format!("{distant}.{}", sign(key, distant)));
-      assert!(!pass_valid(key, &too_long));
+      let distant = expiry + 120;
+      let too_long = jar_with(&format!("{distant}.{}", sign(key, distant, check)));
+      assert!(!pass_valid(key, &too_long, check));
+   }
+
+   #[test]
+   fn browser_clearance_is_bound_to_the_caller_and_pass_tier() {
+      let key = "test-only";
+      let paid = Check::Browser {
+         client: "192.0.2.1",
+         paid:   true,
+      };
+      let public = Check::Browser {
+         client: "192.0.2.1",
+         paid:   false,
+      };
+      let other = Check::Browser {
+         client: "192.0.2.2",
+         paid:   true,
+      };
+      let paid_cookie = pass_cookie(key, true, paid);
+      let public_cookie = pass_cookie(key, true, public);
+      assert_eq!(paid_cookie.max_age(), Some(Duration::minutes(10)));
+      assert_eq!(public_cookie.max_age(), Some(Duration::minutes(5)));
+      let jar = CookieJar::new().add(paid_cookie);
+      assert!(pass_valid(key, &jar, paid));
+      assert!(!pass_valid(key, &jar, public));
+      assert!(!pass_valid(key, &jar, other));
+      assert!(!pass_valid(key, &jar, Check::Standard));
    }
 }

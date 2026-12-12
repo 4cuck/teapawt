@@ -69,9 +69,16 @@ CREATE TABLE IF NOT EXISTS stats_minute_buckets (
    other bigint NOT NULL,
    challenged bigint NOT NULL DEFAULT 0,
    latency_sum_ms bigint NOT NULL,
-   latency_max_ms bigint NOT NULL
+   latency_max_ms bigint NOT NULL,
+   answered_latency_samples bigint NOT NULL DEFAULT 0,
+   answered_latency_sum_ms bigint NOT NULL DEFAULT 0,
+   answered_latency_max_ms bigint NOT NULL DEFAULT 0
 );
-ALTER TABLE stats_minute_buckets ADD COLUMN IF NOT EXISTS challenged bigint NOT NULL DEFAULT 0;
+ALTER TABLE stats_minute_buckets
+   ADD COLUMN IF NOT EXISTS challenged bigint NOT NULL DEFAULT 0,
+   ADD COLUMN IF NOT EXISTS answered_latency_samples bigint NOT NULL DEFAULT 0,
+   ADD COLUMN IF NOT EXISTS answered_latency_sum_ms bigint NOT NULL DEFAULT 0,
+   ADD COLUMN IF NOT EXISTS answered_latency_max_ms bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS stats_restrictions (
    session_id bigint NOT NULL,
    kind smallint NOT NULL,
@@ -114,12 +121,14 @@ WITH minutes AS (
    SELECT * FROM jsonb_to_recordset($1) AS m (
       minute_unix bigint, received bigint, success bigint, empty bigint, rejected bigint,
       rate_limited bigint, failed bigint, other bigint, challenged bigint, latency_sum_ms bigint,
-      latency_max_ms bigint
+      latency_max_ms bigint, answered_latency_samples bigint, answered_latency_sum_ms bigint,
+      answered_latency_max_ms bigint
    )
 ), written_minutes AS (
    INSERT INTO stats_minute_buckets
       (minute_unix, received, success, empty, rejected, rate_limited, failed, other, challenged,
-       latency_sum_ms, latency_max_ms)
+       latency_sum_ms, latency_max_ms, answered_latency_samples, answered_latency_sum_ms,
+       answered_latency_max_ms)
    SELECT * FROM minutes ORDER BY minute_unix
    ON CONFLICT (minute_unix) DO UPDATE SET
       received = stats_minute_buckets.received + EXCLUDED.received,
@@ -131,7 +140,13 @@ WITH minutes AS (
       other = stats_minute_buckets.other + EXCLUDED.other,
       challenged = stats_minute_buckets.challenged + EXCLUDED.challenged,
       latency_sum_ms = stats_minute_buckets.latency_sum_ms + EXCLUDED.latency_sum_ms,
-      latency_max_ms = GREATEST(stats_minute_buckets.latency_max_ms, EXCLUDED.latency_max_ms)
+      latency_max_ms = GREATEST(stats_minute_buckets.latency_max_ms, EXCLUDED.latency_max_ms),
+      answered_latency_samples = stats_minute_buckets.answered_latency_samples
+                                 + EXCLUDED.answered_latency_samples,
+      answered_latency_sum_ms = stats_minute_buckets.answered_latency_sum_ms
+                                + EXCLUDED.answered_latency_sum_ms,
+      answered_latency_max_ms = GREATEST(stats_minute_buckets.answered_latency_max_ms,
+                                         EXCLUDED.answered_latency_max_ms)
 )
 INSERT INTO stats_restrictions (session_id, kind, last_seen_unix)
 SELECT * FROM unnest($2::bigint[], $3::smallint[], $4::bigint[]) AS r (session_id, kind, \
@@ -145,9 +160,11 @@ ON CONFLICT (session_id, kind) DO UPDATE SET
 pub enum Outcome {
    Success,
    Empty,
-   /// The caller was turned away with 401, 402 or 403, nearly always a search
-   /// feed asked for without a pass. Counted, and like a challenge not scored
-   /// as a fault: X refused nothing.
+   /// Successful navigation, but not a delivered search result. Preserve
+   /// the existing completion counters without timing it as an answer.
+   Redirect,
+   /// The caller was turned away (e.g. a missing pass or maintenance refusal).
+   /// Counted separately from faults, even if the gate responds with a 503.
    Rejected,
    RateLimited,
    Failed,
@@ -346,23 +363,28 @@ async fn reopen(url: &str, link: &Weak<Link>) -> Option<(Client, Connection<Sock
 /// Includes the partial current minute. Absent buckets are not treated as zero.
 #[derive(Serialize)]
 pub struct Snapshot {
-   pub minutes:        i32,
-   pub start_unix:     i64,
-   pub end_unix:       i64,
-   pub buckets:        Vec<MinuteBucket>,
-   pub totals:         RequestCounts,
-   pub latency:        LatencySummary,
-   pub restrictions:   Vec<RestrictionMinute>,
+   pub minutes:          i32,
+   pub start_unix:       i64,
+   pub end_unix:         i64,
+   pub buckets:          Vec<MinuteBucket>,
+   pub totals:           RequestCounts,
+   pub latency:          LatencySummary,
+   pub answered_latency: LatencySummary,
+   pub restrictions:     Vec<RestrictionMinute>,
    /// Process-local total of events lost to queue pressure or failed writes.
-   pub dropped_events: u64,
+   pub dropped_events:   u64,
 }
 
 #[derive(Serialize)]
 pub struct MinuteBucket {
    /// UTC Unix seconds at the start of this minute.
-   pub minute_unix: i64,
-   pub counts:      RequestCounts,
-   pub latency:     LatencySummary,
+   pub minute_unix:      i64,
+   pub counts:           RequestCounts,
+   /// All completions, including challenges and refusals.
+   pub latency:          LatencySummary,
+   /// Only timed successes and empty responses. Older writers recorded the
+   /// outcomes but not their separate timings, even in a shared minute.
+   pub answered_latency: LatencySummary,
 }
 
 #[derive(Default, Serialize)]
@@ -381,7 +403,7 @@ pub struct RequestCounts {
 impl RequestCounts {
    fn finish(&mut self, outcome: Outcome) {
       let count = match outcome {
-         Outcome::Success => &mut self.success,
+         Outcome::Success | Outcome::Redirect => &mut self.success,
          Outcome::Empty => &mut self.empty,
          Outcome::Rejected => &mut self.rejected,
          Outcome::RateLimited => &mut self.rate_limited,
@@ -414,19 +436,32 @@ impl RequestCounts {
    }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct LatencySummary {
    pub samples: i64,
+   pub sum_ms:  i64,
    pub avg_ms:  Option<f64>,
    pub max_ms:  Option<i64>,
 }
 
 impl LatencySummary {
-   fn new(samples: i64, sum: i64, max: i64) -> Self {
+   pub(crate) fn new(samples: i64, sum_ms: i64, max_ms: i64) -> Self {
       Self {
          samples,
-         avg_ms: (samples > 0).then(|| sum as f64 / samples as f64),
-         max_ms: (samples > 0).then_some(max),
+         sum_ms,
+         avg_ms: (samples > 0).then(|| sum_ms as f64 / samples as f64),
+         max_ms: (samples > 0).then_some(max_ms),
+      }
+   }
+
+   /// Combine measured requests, never rounded minute means or outcome counts.
+   pub(crate) fn merge(&mut self, other: Self) {
+      if other.samples > 0 {
+         *self = Self::new(
+            self.samples + other.samples,
+            self.sum_ms + other.sum_ms,
+            self.max_ms.max(other.max_ms).unwrap_or_default(),
+         );
       }
    }
 }
@@ -691,7 +726,8 @@ impl StatsStore {
          .client()
          .query(
             "SELECT minute_unix, received, success, empty, rejected, rate_limited, failed, other,
-                 challenged, latency_sum_ms, latency_max_ms
+                 challenged, latency_sum_ms, latency_max_ms, answered_latency_samples,
+                 answered_latency_sum_ms, answered_latency_max_ms
           FROM stats_minute_buckets WHERE minute_unix >= $1 AND minute_unix < $2 ORDER BY \
              minute_unix",
             &[&start_unix, &end_unix],
@@ -699,8 +735,8 @@ impl StatsStore {
          .await?;
       let mut buckets = Vec::with_capacity(rows.len());
       let mut totals = RequestCounts::default();
-      let mut sum_ms = 0_i64;
-      let mut max_ms = 0_i64;
+      let mut latency = LatencySummary::default();
+      let mut answered_latency = LatencySummary::default();
       for row in rows {
          let counts = RequestCounts {
             received:     row.try_get(1)?,
@@ -712,17 +748,20 @@ impl StatsStore {
             other:        row.try_get(7)?,
             challenged:   row.try_get(8)?,
          };
-         let sum: i64 = row.try_get(9)?;
-         let max = row.try_get(10)?;
-         let latency = LatencySummary::new(counts.finished(), sum, max);
-         sum_ms += sum;
-         max_ms = max_ms.max(max);
-         totals.add(&counts);
-         buckets.push(MinuteBucket {
+         let bucket = MinuteBucket {
             minute_unix: row.try_get(0)?,
+            latency: LatencySummary::new(counts.finished(), row.try_get(9)?, row.try_get(10)?),
+            answered_latency: LatencySummary::new(
+               row.try_get(11)?,
+               row.try_get(12)?,
+               row.try_get(13)?,
+            ),
             counts,
-            latency,
-         });
+         };
+         totals.add(&bucket.counts);
+         latency.merge(bucket.latency);
+         answered_latency.merge(bucket.answered_latency);
+         buckets.push(bucket);
       }
       let search_only = Restriction::SearchOnly as i16;
       let suspended = Restriction::Suspended as i16;
@@ -752,7 +791,8 @@ impl StatsStore {
          start_unix,
          end_unix,
          buckets,
-         latency: LatencySummary::new(totals.finished(), sum_ms, max_ms),
+         latency,
+         answered_latency,
          totals,
          restrictions,
          dropped_events: self.dropped_events.load(Ordering::Relaxed),
@@ -789,11 +829,14 @@ enum Event {
 
 #[derive(Default, Serialize)]
 struct MinuteUpdate {
-   minute_unix:    i64,
+   minute_unix:              i64,
    #[serde(flatten)]
-   counts:         RequestCounts,
-   latency_sum_ms: i64,
-   latency_max_ms: i64,
+   counts:                   RequestCounts,
+   latency_sum_ms:           i64,
+   latency_max_ms:           i64,
+   answered_latency_samples: i64,
+   answered_latency_sum_ms:  i64,
+   answered_latency_max_ms:  i64,
 }
 
 #[derive(Default)]
@@ -833,6 +876,11 @@ impl Batch {
             update.counts.finish(outcome);
             update.latency_sum_ms += elapsed_ms;
             update.latency_max_ms = update.latency_max_ms.max(elapsed_ms);
+            if matches!(outcome, Outcome::Success | Outcome::Empty) {
+               update.answered_latency_samples += 1;
+               update.answered_latency_sum_ms += elapsed_ms;
+               update.answered_latency_max_ms = update.answered_latency_max_ms.max(elapsed_ms);
+            }
          },
          Event::Restricted(session_id, kind, when) => {
             let latest = self
@@ -1056,30 +1104,63 @@ mod tests {
    fn separates_start_and_finish_minutes_and_tracks_all_outcomes() {
       let mut batch = Batch::default();
       batch.record(Event::Started(minute(119)));
-      for outcome in [
-         Outcome::Success,
-         Outcome::Empty,
-         Outcome::Rejected,
-         Outcome::RateLimited,
-         Outcome::Failed,
-         Outcome::Other,
+      for (outcome, elapsed) in [
+         (Outcome::Success, 20),
+         (Outcome::Empty, 31),
+         (Outcome::Rejected, 1),
+         (Outcome::RateLimited, 2),
+         (Outcome::Failed, 3),
+         (Outcome::Other, 4),
+         (Outcome::Challenged, 90),
       ] {
-         batch.record(Event::Finished(minute(120), outcome, 25));
+         batch.record(Event::Finished(minute(120), outcome, elapsed));
       }
       let started = &batch.minutes[&60];
       let finished = &batch.minutes[&120];
       assert_eq!(started.counts.received, 1);
       assert_eq!(started.counts.finished(), 0);
+      assert_eq!(started.answered_latency_samples, 0);
       assert_eq!(finished.counts.received, 0);
-      assert_eq!(finished.counts.finished(), 6);
+      assert_eq!(finished.counts.finished(), 7);
       assert_eq!(finished.counts.success, 1);
       assert_eq!(finished.counts.empty, 1);
       assert_eq!(finished.counts.rejected, 1);
       assert_eq!(finished.counts.rate_limited, 1);
       assert_eq!(finished.counts.failed, 1);
       assert_eq!(finished.counts.other, 1);
-      assert_eq!(finished.latency_sum_ms, 150);
-      assert_eq!(finished.latency_max_ms, 25);
+      assert_eq!(finished.counts.challenged, 1);
+      assert_eq!(finished.latency_sum_ms, 151);
+      assert_eq!(finished.latency_max_ms, 90);
+      assert_eq!(finished.answered_latency_samples, 2);
+      assert_eq!(finished.answered_latency_sum_ms, 51);
+      assert_eq!(finished.answered_latency_max_ms, 31);
+   }
+
+   #[test]
+   fn refusals_have_no_answer_timing_but_a_zero_ms_answer_counts() {
+      let mut batch = Batch::default();
+      batch.record(Event::Finished(60, Outcome::Rejected, 5));
+      batch.record(Event::Finished(60, Outcome::Challenged, 1));
+      batch.record(Event::Finished(60, Outcome::Redirect, 2));
+      batch.record(Event::Finished(120, Outcome::Success, 0));
+      let refused = &batch.minutes[&60];
+      assert_eq!(refused.counts.finished(), 3);
+      assert_eq!(refused.counts.success, 1);
+      assert_eq!(refused.latency_sum_ms, 8);
+      assert_eq!(refused.answered_latency_samples, 0);
+      assert_eq!(refused.answered_latency_sum_ms, 0);
+      assert_eq!(refused.answered_latency_max_ms, 0);
+      assert_eq!(batch.minutes[&120].answered_latency_samples, 1);
+
+      let mut timing = LatencySummary::new(0, 0, 0);
+      assert_eq!(timing.avg_ms, None);
+      assert_eq!(timing.max_ms, None);
+      timing.merge(LatencySummary::new(1, 0, 0));
+      assert_eq!(timing.avg_ms, Some(0.0));
+      assert_eq!(timing.max_ms, Some(0));
+      timing.merge(LatencySummary::new(2, 60, 50));
+      timing.merge(LatencySummary::default());
+      assert_eq!(timing, LatencySummary::new(3, 60, 50));
    }
 
    #[test]
@@ -1110,10 +1191,32 @@ mod tests {
       let url = env::var("TEAPOT_STATS_TEST_DATABASE_URL").unwrap();
       let (client, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
       tokio::spawn(connection);
+      let timestamp = now_unix();
+      let key = minute(timestamp);
+      // One historical minute and one shared with a pre-upgrade writer.
       client
-         .batch_execute(&SCHEMA.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+         .batch_execute(
+            "CREATE TEMP TABLE stats_minute_buckets (
+               minute_unix bigint PRIMARY KEY, received bigint NOT NULL, success bigint NOT NULL,
+               empty bigint NOT NULL, rejected bigint NOT NULL, rate_limited bigint NOT NULL,
+               failed bigint NOT NULL, other bigint NOT NULL, challenged bigint NOT NULL DEFAULT 0,
+               latency_sum_ms bigint NOT NULL, latency_max_ms bigint NOT NULL
+            )",
+         )
          .await
          .unwrap();
+      client
+         .execute(
+            "INSERT INTO stats_minute_buckets VALUES
+               ($1, 1, 1, 0, 0, 0, 0, 0, 0, 900, 900),
+               ($2, 1, 1, 0, 0, 0, 0, 0, 0, 300, 300)",
+            &[&(key - 180), &key],
+         )
+         .await
+         .unwrap();
+      let schema = SCHEMA.replace("CREATE TABLE", "CREATE TEMP TABLE");
+      client.batch_execute(&schema).await.unwrap();
+      client.batch_execute(&schema).await.unwrap();
       let client = Arc::new(client);
       let (tx, _) = mpsc::channel(1);
       let store = StatsStore {
@@ -1121,8 +1224,11 @@ mod tests {
          tx,
          dropped_events: Arc::default(),
       };
-      let timestamp = now_unix();
-      let key = minute(timestamp);
+      let old = store.snapshot(15).await.unwrap();
+      assert_eq!(old.totals.success, 2);
+      assert_eq!(old.latency.avg_ms, Some(600.0));
+      assert_eq!(old.answered_latency, LatencySummary::default());
+
       let mut batch = Batch::default();
       batch.record(Event::Started(key));
       batch.record(Event::Finished(key, Outcome::Empty, 35));
@@ -1142,6 +1248,11 @@ mod tests {
       batch.write(&client).await.unwrap();
       batch.write(&client).await.unwrap();
       let mut batch2 = Batch::default();
+      batch2.record(Event::Finished(key - 120, Outcome::Rejected, 4));
+      batch2.record(Event::Finished(key - 120, Outcome::Challenged, 1));
+      batch2.record(Event::Finished(key - 60, Outcome::Success, 110));
+      batch2.record(Event::Finished(key, Outcome::Success, 20));
+      batch2.record(Event::Finished(key, Outcome::Challenged, 1000));
       batch2.record(Event::SearchAccount(
          key,
          1235,
@@ -1150,9 +1261,20 @@ mod tests {
       ));
       batch2.write(&client).await.unwrap();
       let snapshot = store.snapshot(15).await.unwrap();
-      assert_eq!(snapshot.totals.received, 2);
+      assert_eq!(snapshot.totals.received, 4);
+      assert_eq!(snapshot.totals.success, 4);
       assert_eq!(snapshot.totals.empty, 2);
-      assert_eq!(snapshot.latency.avg_ms, Some(35.0));
+      assert_eq!(snapshot.latency, LatencySummary::new(9, 2405, 1000));
+      assert_eq!(snapshot.answered_latency, LatencySummary::new(4, 200, 110));
+      let [old, refused, admitted, mixed] = snapshot.buckets.as_slice() else {
+         panic!("expected four distinct minutes");
+      };
+      assert_eq!(old.answered_latency, LatencySummary::default());
+      assert_eq!(refused.answered_latency, LatencySummary::default());
+      assert_eq!(refused.latency, LatencySummary::new(2, 5, 4));
+      assert_eq!(admitted.answered_latency, LatencySummary::new(1, 110, 110));
+      assert_eq!(mixed.latency, LatencySummary::new(5, 1390, 1000));
+      assert_eq!(mixed.answered_latency, LatencySummary::new(3, 90, 35));
       assert_eq!(snapshot.restrictions.len(), 1);
       assert_eq!(snapshot.restrictions[0].suspended, 1);
 
@@ -1204,23 +1326,27 @@ mod tests {
    #[test]
    fn snapshot_exposes_aggregates_without_session_ids() {
       let snapshot = Snapshot {
-         minutes:        1,
-         start_unix:     60,
-         end_unix:       120,
-         buckets:        vec![],
-         totals:         RequestCounts::default(),
-         latency:        LatencySummary::new(0, 0, 0),
-         restrictions:   vec![RestrictionMinute {
+         minutes:          1,
+         start_unix:       60,
+         end_unix:         120,
+         buckets:          vec![],
+         totals:           RequestCounts::default(),
+         latency:          LatencySummary::new(0, 0, 0),
+         answered_latency: LatencySummary::default(),
+         restrictions:     vec![RestrictionMinute {
             minute_unix: 60,
             search_only: 1,
             suspended:   0,
          }],
-         dropped_events: 0,
+         dropped_events:   0,
       };
       let json = serde_json::to_value(snapshot).unwrap();
       assert!(!json.to_string().contains("session_id"));
       assert_eq!(json["restrictions"][0]["search_only"], 1);
       assert!(json["latency"]["avg_ms"].is_null());
+      assert_eq!(json["answered_latency"]["samples"], 0);
+      assert!(json["answered_latency"]["avg_ms"].is_null());
+      assert!(json["answered_latency"]["max_ms"].is_null());
       let latency = LatencySummary::new(2, 31, 20);
       assert_eq!(latency.avg_ms, Some(15.5));
       assert_eq!(latency.max_ms, Some(20));

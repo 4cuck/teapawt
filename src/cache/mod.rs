@@ -1,14 +1,10 @@
-//! Caching layer.
+//! Persistent disk/database helpers: sharded Postgres user-id directory and
+//! local transcoded GIF disk cache.
+//!
+//! Page caching lives in [`crate::store`] (PostgreSQL `first_pages` and
+//! `answers`).
 
 pub mod gif_cache;
 pub mod ids;
-/// Cache key builders.
-pub mod keys;
-mod store;
-/// Cache TTL constants (in seconds).
-pub mod ttl;
+
 pub use gif_cache::GifCache;
-pub use store::{
-   Cache,
-   Hit,
-};

@@ -137,6 +137,17 @@ The running `teapot` process automatically reconciles newly imported accounts fr
 
 **Never commit** a real `sessions.jsonl`, `config/teapot.toml`, `proxies.txt`, `session-proxies.json`, or `donations.json`. Those paths are gitignored.
 
+## Response times
+
+`server.httpMaxConnections` (default 100) limits requests being handled across **all routes together**. The 45-second deadline starts before waiting for a slot and ends when the response headers are ready. A timeout returns HTTP 408. Streaming the body does not hold a handler slot.
+
+- `/admin/stats` separates **answered latency** (successful and empty search results, including admission time) from **all completed latency** (also challenges, redirects, refusals and failures). Redirects still count as successful navigation but not timed answers. The additive schema upgrade runs at startup; old minutes have no answered timing, not zero latency. The live route table shows queue, handler, body and total p50/p95/p99 for the last 60 seconds (up to 1,024 samples per route on this process). Body timing ends when the server takes the last frame or the stream ends early, not when the visitor receives it. Only route templates are recorded.
+- Buffered API requests have a five-second total budget, including header attempts and body reads. The HTTP layer applies the header deadline to both GET and POST, and does not replay POST on timeout. The minute log reports failed attempts alongside successes and includes them in latency percentiles and the maximum.
+- Each media client allows 24 active HTTP/1 streams per origin. Waiting for a slot is limited to 250 ms; a full queue returns 503 instead of retrying the wait. The minute log separates these waits from slow upstream headers. Media relays retain a 60-second **idle** timeout, so a progressing video can play longer.
+- An unclassified upstream 403 is a terminal, non-cacheable 403 (`upstream_forbidden` in JSON). Concurrent waiters share the refusal, never its body. It cannot trigger a stale fallback. The minute log counts these denials instead of printing each response.
+
+For Nginx, include `ops/teapot-cache-policy.conf` once in `http {}`. In the Teapot HTML, RSS, media, static and metadata locations use `proxy_hide_header Cache-Control;` and `add_header Cache-Control $teapot_page_cache always;` together. Keep private routes explicitly `no-store`. The policy prevents shared caching of errors, non-read methods, cookies and private responses. It preserves the upstream policy for HLS playlists. Validate with the running instance's own `nginx -t` before a graceful reload.
+
 ## Account Pools, Rate Limits, and Cache
 
 - **Separate `search` and `view` pools**:
@@ -145,7 +156,8 @@ The running `teapot` process automatically reconciles newly imported accounts fr
   - Newly added search accounts are verified by a background audit before visitor traffic uses them, so you need at least one account in the `view` pool for profiles/tweets and at least one in the `search` pool if you want search to work.
 - **`maxConcurrentReqs`** is **per account**, not global (default: `2`). An account already at its cap is skipped and another account is used immediately.
 - **`clientBudget`** caps how fast one visitor IP can spend upstream X calls. Media and static assets are free.
-- **No in-process HTML cache**: Pages are fetched fresh from X and cached downstream by your CDN (`s-maxage`), while identical concurrent upstream calls are coalesced in flight.
+- **No in-process HTML cache**: The app renders HTML per request. The CDN can cache eligible responses.
+- **Page store** (optional, `[pageStore]`): a separate Postgres database caches parsed profile pages and other answers across routes. See [Page store](#page-store).
 - **Search refusals, suspensions, and denylist**:
   - An empty search 404 briefly rests the account instead of permanently banning it; confirmed search refusals demote the account to the `view` pool, and a periodic background probe can reinstate demoted accounts if X allows them to search again.
   - Dead credentials are HTTP `401` or `403` with code `326`. Confirmed suspensions (`403` code `64`) leave search and retire if view reads also fail. Stale `ct0` tokens are refreshed from CSRF rejections or can be replaced from `/admin/stats`.
@@ -252,23 +264,76 @@ All tables are created automatically in the target database (default: `host=/var
 | --- | --- | --- |
 | `account_sessions`, `account_cookies`, `account_migrations`, `account_import_batches` | Yes | Account inventory, pool assignments, per-account cookie jars, migration markers, and import history |
 | `session_limits` | Yes | One JSONB row per account for rate limits, refusals, suspensions, and filter flags (batched upserts) |
-| `user_ids` | Best-effort | Lowercase screen name ↔ numeric id directory so profiles can request header and posts in parallel; loaded in the background into sharded maps (stays in-memory only if unavailable) |
+| `user_ids` | Best-effort | Lowercase screen name ↔ numeric id directory so profiles can request header and posts in parallel; loaded in the background into sharded maps (stays in-memory only if unavailable). With `[pageStore]` enabled it is kept in the page store's database instead, or wherever `TEAPOT_IDS_DATABASE_URL` says |
 | `stats_minute_buckets`, `stats_restrictions`, `stats_account_events`, `stats_search_account_minutes` | Best-effort | 30-day operational telemetry for `/admin/stats` (optional separate DB via `TEAPOT_STATS_DATABASE_URL`) |
 | `pass_accounts`, `pass_orders`, `pass_sessions`, `pass_ips` | Best-effort | Optional paid search passes (`/search-pass`), whitelisted IPs, and the `admin` login used for `/admin/import` and `/admin/stats` |
 | `autobuy_settings`, `autobuy_orders`, `autobuy_products`, `autobuy_login_jobs` | Only with `[autobuy]` | Account auto-buy settings, the ledger of every order, which seller products import, and X Login jobs. Nothing is bought while this cannot be written |
 | `anti_ddos_settings` | Best-effort | The Anti-DDoS settings saved on `/admin/stats/antiddos`, one JSONB row, read over `[antiDdos]` at start. Without it the gate runs on the configuration file |
+| `first_pages`, `answers`, `store_minutes` | Only with `[pageStore]` | The page store, in the separate database `TEAPOT_STORE_DATABASE_URL` names. See [Page store](#page-store) |
 
-## Running
+### Page store
 
-```bash
-# Development
-cargo run --bin teapot
+The store uses two sets of daily partitions. `first_pages` holds compressed snapshots of profiles, including their posts and photo rails. `answers` holds other parsed results. Reads use the newest applicable row, skipping future partitions.
 
-# Production
-./target/release/teapot
+- **Memory tier.** `memoryMb` is a per-process budget in MiB, off by default. When enabled and serving, a sharded LRU holds compressed copies for at most three minutes. It charges for bytes and entry overhead, grows on demand, and does not cache HTML. Database writes invalidate the affected copy. Original timestamps, opaque keys, checksums and account visibility still apply on hits. A writer can reuse a recent comparison or a confirmed database miss; a reader never treats that hint as a negative cache entry.
+- **Profile headers and reposts.** Recently verified account records can serve other tabs for three minutes without loading the entire timeline. With answer caching on, an empty first Reposts page can be remembered for 60 seconds in memory only. This requires a matching verified header, explicit public visibility, and an empty entry list followed by bottom termination. Hints, cursor-only pages and partial responses do not qualify. Empty HTML, scroll and RSS responses are always `no-store`.
+- **Optional profile details.** A stored page missing thumbnails checks the cached media tab, without reading the profile again or making a media request. This lookup and cached author details share 20 ms. If the tab is unavailable, the page can show thumbnails from the author's own visible posts.
+- **Batch reads.** The store looks up sets of post IDs and author records together, so waiting for a slow database does not cost a separate timeout per item.
+- **The profile again**, page or feed. X is asked for the account record only (`UserByScreenName`, about a kilobyte). When its post count, media count, pinned post and handle are the ones stored with the page, the stored page is served, and `UserTweets` and `UserMedia` are not called. When one has moved, the posts are read from X and the page is stored again; the photo rail is read again only if the media count moved.
+- **The profile when X is not answering.** If X refuses the account record for want of quota, or X or the way to it fails (a timeout, a status in the five hundreds), the stored page is served as it is (`profile.served_x_refused`, `profile.served_x_failed`). If the record arrives, says there is a newer page, and X then fails to send the posts, the stored page is served under the new record (`profile.served_old`). It is not served when X says the account is suspended, protected or gone, nor when this server has turned the caller away itself.
+- **Headers and recently checked profiles.** After a new page or matching account record, the store can serve the profile and its header for three minutes without another check. Tabs cache their own posts separately.
+- **Quiet profiles.** If the newest post or repost was at least a week old at the last check, the no-check window can extend to a fiftieth of that silence, capped by `quietHours`. With `quietHours = 24`, a week of silence gives about 3.4 hours, and fifty days gives one day. Header counts reflect the stored snapshot.
+- **The page of a post that is on a stored first page**, when the post had no replies and answers no other post: that page is the post alone, and X is not asked at all. A stored reply count is gone by for a tenth of the age the post had when it was stored, and ten minutes at least.
+- **That post's retweeters**, when it was stored with no reposts, on the same terms.
+- **Other cached answers.** Post pages and retweeters stay fresh for a tenth of the post's age (at least 15 minutes), first pages of profile tabs/lists/communities/follows for 15 minutes, Explore feeds for 10 minutes, and most cursor pages for up to `answerHours`. On a transient failure the store can use a copy past its normal freshness window. `answerHours` (at most 24) is a rolling age limit even for that fallback. A whole partition can remain on disk longer.
+
+An answer waiting for a batch insert is readable from the bounded write queue. It shares the writer's compressed bytes and follows the same key, age and visibility rules as a database hit. The queue entry disappears when the batch succeeds or fails. Stale results stay compressed unless needed for a fallback.
+
+Nothing is served for an account once X has shown it protected, suspended, gone or without posts, and a post's page and its retweeters are not answered from the store once X has shown nothing of the account for a day. An account that goes protected is therefore read here for a day longer at most, or for `quietHours` if that is more. What X last said about each account is held in memory and is lost at a restart, which costs one question to X per account.
+
+```toml
+# config/teapot.toml
+[pageStore]
+enabled     = true
+serve       = true   # false keeps pages without serving any
+maxGb       = 1000
+memoryMb    = 1024   # per process, 0 disables the in-memory tier
+quietHours  = 24     # 0, the default, disables the extra window for quiet profiles
+answerHours = 24     # 0, the default, keeps only first_pages
+audit       = false  # optional background comparisons
 ```
 
-The server listens on `http://0.0.0.0:8080` by default (`server.address` / `server.port` in `config/teapot.toml`).
+The counts go to the log once a minute (`page store: ...`) and to `store_minutes`. With `audit = true`, one in fifty eligible profile, standalone post and empty retweeter results is compared with a fresh answer after serving. Audits are off by default.
+
+```sql
+-- psql "host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache"
+TABLE store_totals;
+-- Last 24 hours. Queue hits are already included in the *.served counts.
+SELECT key, sum(value::bigint) AS total
+FROM store_minutes CROSS JOIN LATERAL jsonb_each_text(counts)
+WHERE minute > extract(epoch FROM now())::bigint - 86400
+  AND (key LIKE 'store.lookup_failed%' OR key LIKE 'memory.%' OR key IN
+       ('store.invalid_body', 'store.write_failed', 'store.coalesced', 'store.neg_served',
+        'answers.written', 'answers.pending_hit', 'answers.pending_duplicate'))
+GROUP BY key ORDER BY key;
+-- how often a served answer differed from X's, by the age of the stored copy
+SELECT * FROM store_totals WHERE counter LIKE 'audit.%';
+```
+
+Counters are named in `src/store/name.rs`. `store.lookup_failed` is broken down by `.offline`, `.timeout`, `.query` and `.row`. A checksum, decode or key failure counts as `store.invalid_body`. `answers.pending_duplicate` counts writes skipped while an equal or newer version was already queued. Some counters also have age buckets (`.copy_1h`, `.copy_6h`, `.copy_1d`, `.copy_3d`, `.copy_7d`, `.copy_older`).
+
+The store needs a database of its own, by default `host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache`. Give it a Postgres cluster of its own on a volume it may fill: it grows by about a hundred gigabytes a day on a busy instance, and its write-ahead log goes where its cluster is. Rows are only inserted. A day's pages share a table, and past `maxGb` the oldest day's table is dropped whole. When the database cannot be reached the store is off and is tried again; pages come from X meanwhile.
+
+With the store enabled, the `user_ids` directory is kept in the same database. A block of that table the server cannot read costs the names on it, not the load: the read steps over it.
+
+### Recovering a damaged page store
+
+PostgreSQL page checksum failures are storage integrity incidents, distinct from an invalid compressed body. Keep checksums enabled. Preserve the original cluster and verified backups, check the storage path and RAM, and use a separate healthy target. Reindexing cannot repair a damaged heap or TOAST data.
+
+1. Provision an empty, checksummed database named `teapot_cache_rebuild_<suffix>` owned by the Teapot role, with room for the ID table, index, temporary sort files, WAL and the configured store size. Prefer a verified restored copy of `user_ids` as the source. Use PostgreSQL 14+.
+2. Set `TEAPOT_RECOVERY_SOURCE` and `TEAPOT_RECOVERY_TARGET` to explicit libpq connection settings (prefer service names). Run `python3 ops/rebuild_page_store.py --stage` with `psycopg2` installed. The source uses a read-only consistent snapshot. The target creates only `user_ids`, checks its row count and ID format, builds a primary key and commits only on success. No runtime configuration or existing tables are changed.
+3. The default is to stop at the first unreadable block. Only with acceptable mapping loss and no clean backup, `--allow-missing-blocks N` permits skipping up to N explicitly identified corrupt `user_ids` heap blocks (maximum 64). Other failures abort. Retain the block report. Changes after the snapshot are not included.
+4. Verify the staged directory and target health. In a maintenance window, change `TEAPOT_STORE_DATABASE_URL` and any explicit `TEAPOT_IDS_DATABASE_URL` to the replacement, then restart Teapot. The app creates clean page and answer partitions; snapshots start cold. Check the load count, lookup failures, PostgreSQL checksums and route latency. Keep the old database isolated for recovery and retain the previous configuration for rollback.
 
 ### Environment variables
 
@@ -277,6 +342,8 @@ The server listens on `http://0.0.0.0:8080` by default (`server.address` / `serv
 | `TEAPOT_CONF_FILE` | `config/teapot.toml` | Path to configuration file |
 | `TEAPOT_LIMITS_DATABASE_URL` | `host=/var/run/postgresql user=teapot dbname=teapot` | PostgreSQL connection string for accounts, limits, user IDs, and passes (and stats unless overridden) |
 | `TEAPOT_STATS_DATABASE_URL` | *(falls back to `TEAPOT_LIMITS_DATABASE_URL`)* | Optional separate PostgreSQL connection string for telemetry |
+| `TEAPOT_STORE_DATABASE_URL` | `host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache` | PostgreSQL connection string for the page store, used only with `[pageStore] enabled = true` |
+| `TEAPOT_IDS_DATABASE_URL` | *(the page store's database when `[pageStore]` is enabled, else `TEAPOT_LIMITS_DATABASE_URL`)* | PostgreSQL connection string for the `user_ids` directory |
 | `TEAPOT_SESSIONS_FILE` | `sessions.jsonl` | Legacy sessions file read by `import-accounts migrate` |
 | `TEAPOT_COOKIES_FILE` | `session-cookies.json` | Optional legacy cookies file read by `import-accounts migrate` |
 | `TEAPOT_GRAPHQL_OPS_FILE` | `graphql-ops.json` | Persisted GraphQL query IDs and feature switches |
@@ -326,6 +393,7 @@ teapawt/
 │   ├── types/             # Data structures (User, Tweet, Timeline, Session, Prefs)
 │   ├── api/               # X API client, koon-core HTTP/3 client, SOCKS5 pool, parsers
 │   ├── cache/             # Sharded Postgres-backed user-id store and GIF cache
+│   ├── store/             # Page store: first pages of profiles in Postgres, served in place of calls to X
 │   ├── routes/            # HTTP route handlers (pages, search, RSS, embeds, admin)
 │   ├── views/             # Maud HTML templates
 │   ├── utils/             # Utilities (HMAC, host routing, formatters)

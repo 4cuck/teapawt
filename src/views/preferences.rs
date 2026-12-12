@@ -58,9 +58,9 @@ fn gen_font_size_select(selected: &str) -> Markup {
 fn gen_choice(name: &str, label: &str, selected: &str, options: &[(&str, &str)]) -> Markup {
    let selected_norm = selected.trim().to_ascii_lowercase();
    html! {
-       div class="pref-choices" title=(name) {
+       div class="pref-group pref-choices" title=(name) {
            span class="choice-label" { (label) }
-           div class="choice-row" {
+           div class="choice-row" role="radiogroup" aria-label=(label) {
                @for &(value, display) in options {
                    @let id = format!("pref-{name}-{value}");
                    @let is_selected = value.eq_ignore_ascii_case(&selected_norm);
@@ -144,16 +144,13 @@ pub fn render_preferences_form(
 ) -> Markup {
    html! {
        div class="overlay-panel preferences-panel" {
-           fieldset class="preferences" {
-               // Close button for animated panel
-               a href=(referer) class="preferences-close" {
-                   span class="icon-close" {}
-               }
-
-               // Header with animation
-               div class="preferences-header" {
-                   h1 { "Preferences" }
-                   p { "Customize your teapawt experience" }
+           div class="preferences" {
+               header class="preferences-header" {
+                   div {
+                       h1 { "Preferences" }
+                       p { "Customize your teapawt experience" }
+                   }
+                   a href=(referer) class="preferences-close" aria-label="Close preferences" { "×" }
                }
 
                @if firefox {
@@ -163,11 +160,16 @@ pub fn render_preferences_form(
                    input type="hidden" name="referer" value=(referer);
 
                    // Display section
-                   div class="pref-section" data-section="display" {
-                       legend { "Display" }
+                   section class="pref-section" data-section="display" {
+                       h2 { "Display" }
                        div class="pref-grid" {
                            (gen_select("theme", "Theme", &prefs.theme, &themes.iter().map(|theme| (theme.as_str(), theme.as_str())).collect::<Vec<_>>()))
                            (gen_font_size_select(&prefs.font_size))
+                           (gen_choice("replySort", "Default reply sort", &prefs.reply_sort, &[
+                              ("relevance", "Relevant"),
+                              ("recency", "Recent"),
+                              ("likes", "Likes"),
+                           ]))
                            (gen_checkbox("infiniteScroll", "Infinite scrolling (experimental, requires JavaScript)", prefs.infinite_scroll))
                            (gen_checkbox("stickyProfile", "Make profile sidebar stick to top", prefs.sticky_profile))
                            (gen_checkbox("stickyNav", "Keep navbar fixed to top", prefs.sticky_nav))
@@ -176,11 +178,6 @@ pub fn render_preferences_form(
                            (gen_checkbox("hideBanner", "Hide profile banner", prefs.hide_banner))
                            (gen_checkbox("hidePins", "Hide pinned tweets", prefs.hide_pins))
                            (gen_checkbox("hideReplies", "Hide tweet replies", prefs.hide_replies))
-                           (gen_choice("replySort", "Default reply sort", &prefs.reply_sort, &[
-                              ("relevance", "Relevant"),
-                              ("recency", "Recent"),
-                              ("likes", "Likes"),
-                           ]))
                            (gen_checkbox("hideCommunityNotes", "Hide community notes", prefs.hide_community_notes))
                            (gen_checkbox("squareAvatars", "Square profile pictures", prefs.square_avatars))
                            (gen_checkbox("useTwemoji", "Use Twitter emoji (Twemoji)", prefs.use_twemoji))
@@ -188,8 +185,8 @@ pub fn render_preferences_form(
                    }
 
                    // Media section
-                   div class="pref-section" data-section="media" {
-                       legend { "Media" }
+                   section class="pref-section" data-section="media" {
+                       h2 { "Media" }
                        @if firefox {
                            (firefox_media_warning_body(true))
                        }
@@ -214,16 +211,17 @@ pub fn render_preferences_form(
                    }
 
                    // Link replacements section
-                   div class="pref-section" data-section="links" {
-                       legend { "Link replacements (blank to disable)" }
-                       (gen_input("replaceTwitter", "Twitter -> teapawt", &prefs.replace_twitter, "teapawt hostname"))
-                       (gen_input("replaceYouTube", "YouTube -> Piped/Invidious", &prefs.replace_youtube, "Piped hostname"))
-                       (gen_input("replaceReddit", "Reddit -> Teddit/Libreddit", &prefs.replace_reddit, "Teddit hostname"))
+                   section class="pref-section" data-section="links" {
+                       h2 { "Link replacements" }
+                       p class="bookmark-note" { "Leave a field blank to keep the original links." }
+                       (gen_input("replaceTwitter", "Twitter → teapawt", &prefs.replace_twitter, "teapawt hostname"))
+                       (gen_input("replaceYouTube", "YouTube → Piped/Invidious", &prefs.replace_youtube, "Piped hostname"))
+                       (gen_input("replaceReddit", "Reddit → Teddit/Libreddit", &prefs.replace_reddit, "Teddit hostname"))
                    }
 
                    // Translation section
-                   div class="pref-section" data-section="translation" {
-                       legend { "Translation" }
+                   section class="pref-section" data-section="translation" {
+                       h2 { "Translation" }
                        (gen_input("kagiToken", "Kagi session token", &prefs.kagi_token, "Paste session token here"))
                        p class="bookmark-note" {
                            "Uses Kagi Translate instead of Twitter. "
@@ -233,18 +231,16 @@ pub fn render_preferences_form(
                    }
 
                    // Bookmark section
-                   div class="pref-section pref-section-bookmark" data-section="bookmark" {
-                       legend { "Bookmark" }
+                   section class="pref-section pref-section-bookmark" data-section="bookmark" {
+                       h2 { "Bookmark" }
                        p class="bookmark-note" {
                            "Save this URL to restore your preferences (?prefs works on all pages)"
                        }
-                       div class="prefs-code-wrapper" {
+                       div class="prefs-code-wrapper code-block" {
                            pre class="prefs-code" {
                                code { (prefs_url) }
                            }
-                           button type="button" class="copy-prefs-btn" data-clipboard=(prefs_url) {
-                               span class="icon-copy" {}
-                           }
+                           button type="button" class="copy-prefs-btn copy-btn" aria-label="Copy preferences URL" { "Copy" }
                        }
                        p class="bookmark-note" {
                            (PreEscaped("You can override preferences with query parameters (e.g. <code>?mp4Playback=on</code>). These overrides aren't saved to cookies."))
@@ -262,7 +258,7 @@ pub fn render_preferences_form(
                    button type="submit" form="saveprefs-form" class="pref-submit" { "Save preferences" }
                }
 
-               h4 class="note preferences-footer-note" { "Preferences are stored client-side using cookies without any personal information." }
+               p class="preferences-footer-note" { "Preferences are stored in cookies in this browser." }
            }
        }
    }

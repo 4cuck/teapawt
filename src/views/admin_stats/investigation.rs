@@ -175,7 +175,7 @@ pub(crate) fn restrictions(
                table class="admin-table admin-investigation-table" {
                   thead {
                      tr {
-                        th scope="col" class="admin-col-time" { "Observed (UTC)" }
+                        th scope="col" class="admin-col-time" { "Observed (local)" }
                         th scope="col" { "Account" }
                         th scope="col" { "Pool" }
                         th scope="col" { "Observation" }

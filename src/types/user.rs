@@ -40,7 +40,7 @@ pub struct User {
    pub verified_type:     VerifiedType,
    pub protected:         bool,
    pub suspended:         bool,
-   /// X reported at least one highlighted post, so the posts menu can offer it.
+   /// X reported at least one highlight. False also covers missing metadata.
    pub has_highlights:    bool,
    #[serde(with = "time::serde::timestamp::option")]
    pub join_date:         Option<time::OffsetDateTime>,

@@ -17,7 +17,8 @@ use crate::{
    },
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GameSide {
    pub abbr:   String,
    pub name:   String,
@@ -25,7 +26,8 @@ pub struct GameSide {
    pub record: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct NflGame {
    pub id:            String,
    pub status:        String,
@@ -35,7 +37,8 @@ pub struct NflGame {
 }
 
 /// One row on the Sports tab. `id` is the game rest id.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ScheduledGame {
    pub id:     String,
    pub label:  String,

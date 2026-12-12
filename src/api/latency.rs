@@ -99,8 +99,12 @@ struct Operation {
    delay:           Option<Duration>,
    median:          Option<u32>,
    since_recompute: u32,
-   /// Since the last report.
+   /// Report every completed attempt, including errors. Keep these separate
+   /// from the successful responses used to calculate the next deadline.
+   attempts:        Vec<u32>,
+   longest:         u32,
    answered:        u64,
+   failed:          u64,
    hedged:          u64,
    rescued:         u64,
    /// Rolling hedge outcomes, decayed independently of minute reports.
@@ -110,7 +114,19 @@ struct Operation {
 }
 
 impl Operation {
+   fn observe(&mut self, millis: u32) {
+      if self.attempts.len() < WINDOW {
+         self.attempts.push(millis);
+      } else {
+         let slot =
+            usize::try_from((self.answered + self.failed) % WINDOW as u64).unwrap_or_default();
+         self.attempts[slot] = millis;
+      }
+      self.longest = self.longest.max(millis);
+   }
+
    fn push(&mut self, millis: u32) {
+      self.observe(millis);
       if self.ring.len() < WINDOW {
          self.ring.push(millis);
       } else {
@@ -233,6 +249,13 @@ impl Latency {
    /// proxy exit on port `exit` when there is one.
    pub fn record(&self, endpoint: &str, took: Duration, exit: Option<u16>) {
       self.record_at(endpoint, took, exit, Instant::now());
+   }
+
+   pub fn failed(&self, endpoint: &str, took: Duration) {
+      self.with(endpoint, |operation| {
+         operation.observe(u32::try_from(took.as_millis()).unwrap_or(u32::MAX));
+         operation.failed += 1;
+      });
    }
 
    fn record_at(&self, endpoint: &str, took: Duration, exit: Option<u16>, at: Instant) {
@@ -375,17 +398,17 @@ impl Latency {
       result
    }
 
-   /// One line per operation answered since the last report, busiest first,
-   /// and the counters behind it reset.
+   /// Percentiles of the most recent completed attempts this minute, plus
+   /// the maximum over the entire minute, including failed calls.
    pub fn report(&self) -> Vec<String> {
       let Ok(mut operations) = self.operations.lock() else {
          return Vec::new();
       };
       let mut busy = operations
          .iter_mut()
-         .filter(|entry| entry.1.answered > 0 || entry.1.hedged > 0)
+         .filter(|entry| !entry.1.attempts.is_empty() || entry.1.hedged > 0)
          .collect::<Vec<_>>();
-      busy.sort_by_key(|entry| Reverse(entry.1.answered));
+      busy.sort_by_key(|entry| Reverse(entry.1.answered + entry.1.failed));
       let lines = busy
          .into_iter()
          .map(|(name, operation)| {
@@ -395,19 +418,30 @@ impl Latency {
             } else {
                ""
             };
+            operation.attempts.sort_unstable();
+            let rank = |percent: usize| {
+               let n = operation.attempts.len();
+               let index = (n * percent).div_ceil(100).saturating_sub(1);
+               operation.attempts.get(index).copied().unwrap_or_default()
+            };
             let _ = write!(
                line,
-               "{name}: {} answered, p50 {} ms, p90 {} ms, p99 {} ms, hedge at {} ms{suppressed}, \
-                {} hedged, {} rescued",
+               "{name}: {} answered, {} failed, p50 {} ms, p90 {} ms, p99 {} ms, max {} ms, hedge \
+                at {} ms{suppressed}, {} hedged, {} rescued",
                operation.answered,
-               percentile(&operation.ring, 50),
-               percentile(&operation.ring, 90),
-               percentile(&operation.ring, 99),
+               operation.failed,
+               rank(50),
+               rank(90),
+               rank(99),
+               operation.longest,
                operation.delay.unwrap_or(HEDGE_DEFAULT).as_millis(),
                operation.hedged,
                operation.rescued,
             );
+            operation.attempts.clear();
+            operation.longest = 0;
             operation.answered = 0;
+            operation.failed = 0;
             operation.hedged = 0;
             operation.rescued = 0;
             line
@@ -535,6 +569,36 @@ mod tests {
          latency.header_deadline("x/UserTweets"),
          Duration::from_millis(1500)
       );
+   }
+
+   #[test]
+   fn reports_failed_attempts_without_changing_the_successful_response_window() {
+      let latency = Latency::default();
+      let op = "x/Example";
+      for _ in 0..40 {
+         latency.record(op, Duration::from_millis(100), None);
+      }
+      let deadline = latency.header_deadline(op);
+      for _ in 0..80 {
+         latency.failed(op, Duration::from_millis(4500));
+      }
+      let line = &latency.report()[0];
+      assert!(
+         line.contains("40 answered, 80 failed, p50 4500 ms"),
+         "{line}"
+      );
+      assert_eq!(latency.header_deadline(op), deadline);
+      latency.failed(op, Duration::from_millis(2000));
+      for _ in 0..WINDOW {
+         latency.failed(op, Duration::from_millis(900));
+      }
+      let failures = &latency.report()[0];
+      assert!(
+         failures.contains(&format!("0 answered, {} failed, p50 900 ms", WINDOW + 1)),
+         "{failures}"
+      );
+      assert!(failures.contains("max 2000 ms"), "{failures}");
+      assert!(latency.report().is_empty());
    }
 
    #[test]

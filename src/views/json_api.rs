@@ -5,12 +5,58 @@ use maud::{
    html,
 };
 
-/// The docs page. `origin` is this instance as the reader reached it, and
-/// `open` means this request may call the endpoints.
-pub fn render(origin: &str, open: bool) -> Markup {
+use crate::config::SearchGateMode;
+
+/// The docs page. `open` means the visitor has a Search Pass.
+pub fn render(origin: &str, open: bool, search_gate: SearchGateMode) -> Markup {
+   render_with_api_maintenance(origin, open, search_gate, false)
+}
+
+/// The docs page with global API maintenance notice support.
+pub fn render_with_api_maintenance(
+   origin: &str,
+   open: bool,
+   search_gate: SearchGateMode,
+   api_maintenance: bool,
+) -> Markup {
+   let search_restricted = matches!(
+      search_gate,
+      SearchGateMode::BrowserMaintenance | SearchGateMode::AdminOnly
+   );
+   let example = if search_restricted {
+      "/api/users/nasa"
+   } else {
+      "/api/search?q=rust&f=latest&f-images=on"
+   };
    html! {
        div class="overlay-panel api-doc" {
            h1 { "API" }
+           @if api_maintenance {
+               p class="pass-notice is-info" {
+                   strong { "API maintenance: " }
+                   "All JSON API endpoints ("
+                   code { "/api/*" }
+                   ", "
+                   code { "/mcp" }
+                   ", and "
+                   code { "/a2a" }
+                   ") are temporarily in maintenance mode while fresh X accounts are being provisioned. Only administrators can call the API during maintenance; public browser pages remain available."
+               }
+           } @else if search_gate == SearchGateMode::BrowserMaintenance {
+               p class="pass-notice is-info" {
+                   "Search maintenance only affects "
+                   code { "/api/search" }
+                   " (which requires an API key from an approved active Search Pass account) and "
+                   a href="/search" { "browser search" }
+                   " (which requires Turnstile). All other API endpoints — profiles, posts, lists, communities, and follows — work normally for every Search Pass."
+               }
+           } @else if search_gate == SearchGateMode::AdminOnly {
+               p class="pass-notice is-info" {
+                   "Search maintenance is active: "
+                   code { "/api/search" }
+                   " is temporarily paused for everyone except administrators. All other API endpoints — profiles, posts, lists, communities, and follows — work normally for every Search Pass."
+               }
+           }
            p {
                "Compact JSON for search, profiles, and posts. "
                "A page of results is the posts themselves, without the HTML chrome, so a client downloads much less than "
@@ -19,9 +65,13 @@ pub fn render(origin: &str, open: bool) -> Markup {
                a href="/api/openapi.json" { "OpenAPI" }
                ". A search can also answer with X's own response, unchanged: see Raw search below."
            }
-           @if open {
+           @if open && !search_restricted {
                p class="pass-notice is-good" {
                    "This browser's search pass can call the endpoints below."
+               }
+           } @else if open {
+               p class="pass-notice is-good" {
+                   "This browser's Search Pass can call all non-search endpoints below (profiles, posts, lists, communities, and follows)."
                }
            } @else {
                p class="pass-notice is-info" {
@@ -39,15 +89,24 @@ pub fn render(origin: &str, open: bool) -> Markup {
                a href="/search-pass" { "the search pass page" }
                ". It is 256 random bits, shown once. Send it on every call:"
            }
-           pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) "/api/search?q=rust&f=latest&f-images=on'" } }
+           pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) (example) "'" } }
            p {
                code { "X-Api-Key: tpk_…" }
-               " is the same key. A signed-in browser can use the "
-               code { "paid_search_pass" }
-               " cookie instead, and a whitelisted address needs neither. "
-               "The same key unlocks "
-               a href="/search" { "/search" }
-               " and search RSS."
+               " is the same key. "
+               @if search_gate == SearchGateMode::BrowserMaintenance {
+                   "Cookies and whitelisted addresses still authenticate all non-search endpoints. Keys do not bypass Turnstile on the browser search page."
+               } @else if search_gate == SearchGateMode::AdminOnly {
+                   "Cookies and whitelisted addresses still authenticate all non-search endpoints. Only "
+                   code { "/api/search" }
+                   " is restricted to administrators during search maintenance."
+               } @else {
+                   "A signed-in browser can use the "
+                   code { "paid_search_pass" }
+                   " cookie instead, and a whitelisted address needs neither. "
+                   "The same key unlocks "
+                   a href="/search" { "/search" }
+                   " and search RSS."
+               }
            }
            p {
                "Responses are "
@@ -435,7 +494,9 @@ pub fn render(origin: &str, open: bool) -> Markup {
                    tr { td { code { "not_found" } } td { "404" } td { "No such account or post." } }
                    tr { td { code { "suspended" } } td { "403" } td { "The account is suspended." } }
                    tr { td { code { "protected" } } td { "403" } td { "The account's posts are private." } }
+                   tr { td { code { "upstream_forbidden" } } td { "403" } td { "X denied access without specifying a reason." } }
                    tr { td { code { "rate_limited" } } td { "429" } td { "The accounts are out of calls, or this address is calling faster than its budget refills. " code { "Retry-After" } " says how many seconds to wait." } }
+                   tr { td { code { "maintenance" } } td { "503" } td { "Search maintenance is active on " code { "/api/search" } ". Non-search endpoints are unaffected." } }
                    tr { td { code { "unavailable" } } td { "503" } td { "X returned nothing for this call. Try it again." } }
                    tr { td { code { "error" } } td { "500" } td { "The call failed on this side." } }
                }

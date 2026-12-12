@@ -54,14 +54,15 @@ pub const GRAPH_LIST_TWEETS: &str = "wD-euF_1WoOc5VygdYIhYA/ListLatestTweetsTime
 pub const GRAPH_LIST_MEMBERS: &str = "BQp2IEYkgxuSxqbTAr1e1g/ListMembers";
 pub const GRAPH_USER_TWEETS_AND_REPLIES: &str = "kkaJ0Mf34PZVarrxzLihjg/UserTweetsAndReplies";
 /// Web query for a profile's Reposts tab, from a logged-in Chrome capture.
-pub const GRAPH_USER_REPOSTS: &str = "xqXxsWU5PFYzr90dfab6rg/UserRepostsTimeline";
+pub const GRAPH_USER_REPOSTS: &str = "X3Yar4H4vE0i_QHX-mVGVg/UserRepostsTimeline";
 /// Web query for a profile's Articles tab, from a logged-in Chrome capture of
 /// `/prestonjbyrne/articles`.
 pub const GRAPH_USER_ARTICLES: &str = "px0ZuoJAreztxT8_nJr9Xg/UserArticlesTweets";
 /// Original posts only. The Posts item in the profile posts menu.
-pub const GRAPH_USER_ORIGINALS: &str = "GMxl7_rXoC4G0o-kiH0oLA/UserOriginalsTimeline";
-/// Highlighted posts. Shown in that menu only when the account has some.
-pub const GRAPH_USER_HIGHLIGHTS: &str = "2vCerAWrlID9W2wM0pmuaA/UserHighlightsTweets";
+pub const GRAPH_USER_ORIGINALS: &str = "Rf7jALCjMzGchW8lPvEIEw/UserOriginalsTimeline";
+/// The web client's `/{user}/highlights` and `/{user}/media?filter=live`.
+pub const GRAPH_USER_HIGHLIGHTS: &str = "FJucF1E-ZTqvcHgxiGghTQ/UserHighlightsTweets";
+pub const GRAPH_USER_LIVE: &str = "HYiLvzCZDY3WoTNBFv5elA/UserLiveTimeline";
 pub const GRAPH_USER_TWEETS_AND_REPLIES_V2: &str =
    "BDX77Xzqypdt11-mDfgdpQ/UserWithProfileTweetsAndRepliesQueryV2";
 pub const GRAPH_TWEET_EDIT_HISTORY: &str = "upS9teTSG45aljmP9oTuXA/TweetEditHistory";
@@ -74,6 +75,8 @@ pub const GRAPH_FOLLOWING: &str = "eDqlbOS46zda8jDT8dEQ_Q/Following";
 pub const GRAPH_FOLLOWERS: &str = "Xe3y9_ndZ9-RtWz8zd_wpg/Followers";
 pub const GRAPH_ABOUT_ACCOUNT: &str = "XRqGa7EeokUU5kppkh13EA/AboutAccountQuery";
 pub const GRAPH_AUDIO_SPACE: &str = "xpwpkJD3FetGBaSq7zH4Lw/AudioSpaceById";
+/// The broadcast page reads the playback media key from `data.broadcast`.
+pub const GRAPH_BROADCAST: &str = "fvg7sWa5OCFUjGDxzybTyw/BroadcastQuery";
 pub const GRAPH_COMMUNITY: &str = "-ElI1vg3dYbttVMhBhGdLw/CommunityQuery";
 pub const GRAPH_COMMUNITY_TWEETS: &str = "EwftYyqQemkckQ0wzGM6uw/CommunityTweetsTimeline";
 pub const GRAPH_COMMUNITY_MEDIA: &str = "ESJtwnI_apuGesbJncpc0Q/CommunityMediaTimeline";
@@ -144,6 +147,32 @@ pub const TWEET_DETAIL_FIELD_TOGGLES: &str = r#"{"withPayments":false,"withDmBlo
 /// same post takes X a median 300 ms, against 200 by likes or by date.
 pub const RANK_RELEVANCE: &str = "Relevance";
 
+/// Ask for the highlight count on profile reads. Some user queries omit the
+/// field even with the switch on, so it is a hint, not a visibility check.
+pub static USER_PROFILE_FEATURES: LazyLock<String> = LazyLock::new(|| {
+   let mut features: serde_json::Value = serde_json::from_str(GQL_FEATURES).unwrap();
+   features["highlights_tweets_tab_ui_enabled"] = json!(true);
+   features.to_string()
+});
+
+/// Highlights and Livestreams send the same switches in Chrome 158. Keep
+/// their changes local: the older profile switches are shared with Search.
+pub static PROFILE_FEED_FEATURES: LazyLock<String> = LazyLock::new(|| {
+   let mut features: serde_json::Value = serde_json::from_str(USER_REPOSTS_FEATURES).unwrap();
+   features["x_elections_post_context_enabled"] = json!(true);
+   features["post_ctas_fetch_enabled"] = json!(true);
+   features["responsive_web_made_on_x_label_enabled"] = json!(false);
+   features.to_string()
+});
+
+/// Chrome's `BroadcastQuery` uses the Livestreams switches minus these two.
+pub static BROADCAST_FEATURES: LazyLock<String> = LazyLock::new(|| {
+   let mut features: serde_json::Map<_, _> = serde_json::from_str(&PROFILE_FEED_FEATURES).unwrap();
+   features.remove("rweb_video_screen_enabled");
+   features.remove("responsive_web_enhance_cards_enabled");
+   serde_json::Value::Object(features).to_string()
+});
+
 fn encode_query_value(raw: &str) -> String {
    form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
@@ -162,6 +191,12 @@ static ENCODED_TWEET_RESULTS_TOGGLES: LazyLock<String> =
    LazyLock::new(|| encode_query_value(TWEET_RESULTS_TOGGLES));
 
 static ENCODED_GQL_FEATURES: LazyLock<String> = LazyLock::new(|| encode_query_value(GQL_FEATURES));
+static ENCODED_USER_PROFILE_FEATURES: LazyLock<String> =
+   LazyLock::new(|| encode_query_value(&USER_PROFILE_FEATURES));
+static ENCODED_PROFILE_FEED_FEATURES: LazyLock<String> =
+   LazyLock::new(|| encode_query_value(&PROFILE_FEED_FEATURES));
+static ENCODED_BROADCAST_FEATURES: LazyLock<String> =
+   LazyLock::new(|| encode_query_value(&BROADCAST_FEATURES));
 static ENCODED_USER_REPOSTS_FEATURES: LazyLock<String> =
    LazyLock::new(|| encode_query_value(USER_REPOSTS_FEATURES));
 static ENCODED_EXPLORE_FEATURES: LazyLock<String> =
@@ -195,6 +230,9 @@ pub fn encoded_features(raw: &str) -> Cow<'static, str> {
       EXPLORE_FEATURES => Cow::Borrowed(ENCODED_EXPLORE_FEATURES.as_str()),
       TWEET_RESULTS_FEATURES => Cow::Borrowed(ENCODED_TWEET_RESULTS_FEATURES.as_str()),
       LIST_BY_ID_FEATURES => Cow::Borrowed(ENCODED_LIST_BY_ID_FEATURES.as_str()),
+      _ if raw == USER_PROFILE_FEATURES.as_str() => Cow::Borrowed(&ENCODED_USER_PROFILE_FEATURES),
+      _ if raw == PROFILE_FEED_FEATURES.as_str() => Cow::Borrowed(&ENCODED_PROFILE_FEED_FEATURES),
+      _ if raw == BROADCAST_FEATURES.as_str() => Cow::Borrowed(&ENCODED_BROADCAST_FEATURES),
       _ => Cow::Owned(encode_query_value(raw)),
    }
 }
@@ -280,6 +318,8 @@ pub fn user_articles_vars(user_id: &str, cursor: Option<&str>) -> String {
    }))
 }
 
+/// The web Media filters, including `UserLiveTimeline`, use `userId`, not
+/// the `rest_id` of the ordinary `MediaTimelineV2` feed.
 pub fn user_media_vars(user_id: &str, cursor: Option<&str>) -> String {
    vars(json!({
       "userId": user_id, "cursor": cursor, "count": 20,
@@ -349,8 +389,24 @@ pub fn broadcast_show_url(broadcast_id: &str) -> String {
    format!("https://x.com{BROADCAST_SHOW_PATH}?ids={broadcast_id}&include_events=false")
 }
 
-pub fn live_stream_url(media_key: &str) -> String {
-   format!("https://x.com{LIVE_VIDEO_STREAM_PATH}{media_key}")
+pub fn broadcast_vars(broadcast_id: &str) -> String {
+   json!({ "id": broadcast_id }).to_string()
+}
+
+#[derive(Clone, Copy)]
+pub enum StreamKind {
+   Broadcast,
+   Space,
+}
+
+/// Both players read the same resource. The broadcast player requests the
+/// web rendition; Spaces keep their existing audio request.
+pub fn live_stream_url(media_key: &str, kind: StreamKind) -> String {
+   let query = match kind {
+      StreamKind::Broadcast => "?client=web&use_syndication_guest_id=false&cookie_set_host=x.com",
+      StreamKind::Space => "",
+   };
+   format!("https://x.com{LIVE_VIDEO_STREAM_PATH}{media_key}{query}")
 }
 
 pub fn community_vars(community_id: &str) -> String {
@@ -661,6 +717,52 @@ mod tests {
    use super::*;
 
    #[test]
+   fn broadcast_requests_match_the_web_player() {
+      assert_eq!(
+         broadcast_vars("2rJRYjqaenZgAn"),
+         r#"{"id":"2rJRYjqaenZgAn"}"#
+      );
+      assert_eq!(
+         live_stream_url("13_42", StreamKind::Broadcast),
+         "https://x.com/i/api/1.1/live_video_stream/status/13_42?client=web&use_syndication_guest_id=false&cookie_set_host=x.com"
+      );
+      assert_eq!(
+         live_stream_url("28_42", StreamKind::Space),
+         "https://x.com/i/api/1.1/live_video_stream/status/28_42"
+      );
+   }
+
+   #[test]
+   fn highlights_and_livestreams_match_the_profile_capture() {
+      let first: serde_json::Value =
+         serde_json::from_str(&user_highlights_vars("42", None, false)).unwrap();
+      assert_eq!(
+         first,
+         json!({
+            "userId":"42", "count":20, "includePromotedContent":true, "withVoice":true
+         })
+      );
+      let popular: serde_json::Value =
+         serde_json::from_str(&user_highlights_vars("42", Some("next"), true)).unwrap();
+      assert_eq!(popular["sortByMostLiked"], true);
+      assert_eq!(popular["cursor"], "next");
+
+      let live: serde_json::Value = serde_json::from_str(&user_media_vars("42", None)).unwrap();
+      assert_eq!(
+         live,
+         json!({
+            "userId":"42", "count":20, "includePromotedContent":false,
+            "withClientEventToken":false, "withBirdwatchNotes":false, "withVoice":true
+         })
+      );
+      let page: serde_json::Value =
+         serde_json::from_str(&user_media_vars("42", Some("next"))).unwrap();
+      assert_eq!(page["cursor"], "next");
+      let profile: serde_json::Value = serde_json::from_str(&USER_PROFILE_FEATURES).unwrap();
+      assert_eq!(profile["highlights_tweets_tab_ui_enabled"], true);
+   }
+
+   #[test]
    fn search_vars_match_the_chrome_capture() {
       let first: serde_json::Value =
          serde_json::from_str(&search_vars("test", None, "Latest")).unwrap();
@@ -808,6 +910,9 @@ mod tests {
       for features in [
          "{}",
          GQL_FEATURES,
+         &USER_PROFILE_FEATURES,
+         &PROFILE_FEED_FEATURES,
+         &BROADCAST_FEATURES,
          USER_REPOSTS_FEATURES,
          EXPLORE_FEATURES,
          TWEET_RESULTS_FEATURES,

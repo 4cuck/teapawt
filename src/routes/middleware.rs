@@ -11,6 +11,8 @@ use axum::{
    },
    http::{
       HeaderValue,
+      Method,
+      StatusCode,
       header,
    },
    middleware::Next,
@@ -29,9 +31,15 @@ use axum_extra::extract::{
 };
 use time::Duration;
 
+use super::search_gate::{
+   BROWSER_ONLY_MESSAGE,
+   SearchRoute,
+   denied,
+};
 use crate::{
    AppState,
    api::budget,
+   config::SearchGateMode,
    error::Error,
    types::Prefs,
 };
@@ -69,28 +77,79 @@ pub async fn client_middleware(
    request: Request,
    next: Next,
 ) -> Response {
+   let guarded_search = state.search_gate.effective_mode() == SearchGateMode::BrowserMaintenance
+      && SearchRoute::from_path(request.uri().path()) == Some(SearchRoute::Browser);
+   if guarded_search {
+      let verified_bot = state.trusted_proxies.contains(&peer.ip())
+         && request
+            .headers()
+            .get("client-bot")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "true");
+      if verified_bot
+         || request.method() == Method::HEAD
+         || request
+            .extensions()
+            .get::<super::agents::WantsMarkdown>()
+            .is_some()
+      {
+         return denied((StatusCode::FORBIDDEN, BROWSER_ONLY_MESSAGE).into_response());
+      }
+   }
+   let is_get_or_head = matches!(*request.method(), Method::GET | Method::HEAD);
    let origin =
       crate::utils::host::origin_from_headers(request.headers(), state.config.url_prefix());
    let client = budget::client_from(peer.ip(), request.headers(), &state.trusted_proxies);
    let jar = CookieJar::from_headers(request.headers());
    let presented = crate::passes::presented_api_key(request.headers())
-      .is_some_and(|key| state.passes.accept_key(&key));
-   crate::utils::host::scope(origin, async move {
+      .and_then(|key| state.passes.accept_key_account(&key));
+   let mut response = crate::utils::host::scope(origin, async move {
       budget::CLIENT
          .scope(client, async move {
             let run = async move {
                let has_pass = state.passes.admits(&jar);
                budget::SEARCH_PASS.scope(has_pass, next.run(request)).await
             };
-            if presented {
-               crate::passes::scope_presented(run).await
+            if let Some(account_id) = presented {
+               crate::passes::scope_presented(account_id, run).await
             } else {
                run.await
             }
          })
          .await
    })
-   .await
+   .await;
+   if guarded_search {
+      // Neither a checked browser's results nor its prompt may be served to
+      // other visitors by a cache that honors the origin's headers.
+      super::import::no_store(response.headers_mut());
+   } else if !response
+      .headers()
+      .contains_key("cloudflare-cdn-cache-control")
+   {
+      let private_or_cookie = response.headers().contains_key(header::SET_COOKIE)
+         || response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|cc| {
+               let lower = cc.to_ascii_lowercase();
+               lower.contains("no-store") || lower.contains("private") || lower.contains("no-cache")
+            });
+      if private_or_cookie {
+         // Mirror private/no-store into Cloudflare-CDN-Cache-Control so an
+         // intermediate proxy rewriting Cache-Control cannot make it cacheable.
+         response.headers_mut().insert(
+            "cloudflare-cdn-cache-control",
+            HeaderValue::from_static("no-store"),
+         );
+      } else if is_get_or_head && !response.headers().contains_key(header::CACHE_CONTROL) {
+         // Default Cloudflare edge TTL (120s) for cacheable 200 responses that
+         // did not already specify an age-aware TTL or explicit Cache-Control.
+         super::helpers::set_edge_ttl(&mut response, super::helpers::DEFAULT_EDGE_TTL);
+      }
+   }
+   response
 }
 
 /// Browsers without `Sec-Fetch-Site` predate 2023, and non-browser clients

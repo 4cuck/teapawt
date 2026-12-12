@@ -710,10 +710,12 @@ fn render_card_image(card: &Card, config: &Config, proxy: bool) -> Markup {
    html! {
        div class="card-image-container" {
            div class="card-image" {
-               @let alt = alt_text(&card.title, "Link preview");
-               (gen_img(&card.image, "", &alt, config, proxy))
-               @if matches!(card.kind, CardKind::Player) {
-                   div class="card-overlay" {
+               @if !card.image.is_empty() {
+                   @let alt = alt_text(&card.title, "Link preview");
+                   (gen_img(&card.image, "", &alt, config, proxy))
+               }
+               @if matches!(card.kind, CardKind::Player | CardKind::Broadcast | CardKind::Periscope) {
+                   div class="card-overlay" aria-hidden="true" {
                        div class="overlay-circle" {
                            span class="overlay-triangle" {}
                        }
@@ -774,12 +776,21 @@ fn render_card(card: &Card, config: &Config, prefs: Option<&Prefs>) -> Markup {
       card.kind,
       CardKind::App | CardKind::Player | CardKind::Summary | CardKind::StoreLink
    );
-   let large = if is_small { "" } else { " large" };
-   let class = format!("card{large}");
+   let broadcast = matches!(card.kind, CardKind::Broadcast | CardKind::Periscope);
+   let class = if broadcast {
+      "card large broadcast-card"
+   } else if is_small {
+      "card"
+   } else {
+      "card large"
+   };
+   // Older stored broadcasts have a thumbnail-only Video. Make the whole
+   // preview, not just the caption, open the player for those cards too.
+   let inline_video = card.video.as_ref().filter(|_| !broadcast);
 
    html! {
        div class=(class) {
-           @if let Some(ref video) = card.video {
+           @if let Some(video) = inline_video {
                div class="card-container" {
                    (render_video(video, config, prefs, false))
                    a class="card-content-container" href=(card_href(&card.url)) {
@@ -788,7 +799,10 @@ fn render_card(card: &Card, config: &Config, prefs: Option<&Prefs>) -> Markup {
                }
            } @else {
                a class="card-container" href=(card_href(&card.url)) {
-                   @if !card.image.is_empty() {
+                   @if broadcast {
+                       span class="sr-only" { "Open broadcast: " }
+                   }
+                   @if !card.image.is_empty() || broadcast {
                        (render_card_image(card, config, proxy_media(prefs)))
                    }
                    div class="card-content-container" {

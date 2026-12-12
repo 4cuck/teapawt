@@ -40,14 +40,15 @@ use super::helpers::{
 };
 use crate::{
    AppState,
-   cache::{
-      keys as cache_keys,
-      ttl,
-   },
    config::Config,
    error::{
       Error,
       Result,
+   },
+   store::{
+      FIRST_PAGE_FOR,
+      GoodFor,
+      keys as store_keys,
    },
    types::{
       Conversation,
@@ -152,28 +153,16 @@ fn known_theme(theme: &str) -> bool {
 
 /// The frame's answer when the post cannot be shown. The site's own error
 /// page forbids framing, so in a frame it would be an empty box.
-fn embed_error(state: &AppState, prefs: &Prefs, err: &Error, link: &str) -> Response {
+fn embed_error(config: &Config, prefs: &Prefs, err: &Error, link: &str) -> Response {
    let (status, _, message) = err.presentation();
    if status.is_server_error() {
       tracing::error!(error = ?err, "embed failed");
    }
    let mut response = framed(
       status,
-      embed_view::render_error_embed(&state.config, prefs, message, link),
+      embed_view::render_error_embed(config, prefs, message, link),
    );
-   // As on the site: a refusal or a failure is about this moment, and is not
-   // left for a shared cache to hand to the next reader.
-   if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-      response.headers_mut().insert(
-         header::CACHE_CONTROL,
-         HeaderValue::from_static("private, no-store"),
-      );
-   }
-   if let Some(seconds) = err.retry_after() {
-      response
-         .headers_mut()
-         .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-   }
+   err.set_response_headers(&mut response);
    response
 }
 
@@ -225,7 +214,12 @@ async fn tweet_embed(
    let tweet = match get_cached_tweet(&state, &id).await {
       Ok(tweet) => tweet,
       Err(err) => {
-         return embed_error(&state, &prefs, &err, &format!("/{username}/status/{id}"));
+         return embed_error(
+            &state.config,
+            &prefs,
+            &err,
+            &format!("/{username}/status/{id}"),
+         );
       },
    };
 
@@ -254,12 +248,12 @@ async fn video_embed(
    let link = format!("/i/status/{id}");
    let tweet = match get_cached_tweet(&state, &id).await {
       Ok(tweet) => tweet,
-      Err(err) => return embed_error(&state, &prefs, &err, &link),
+      Err(err) => return embed_error(&state.config, &prefs, &err, &link),
    };
 
    if !embed_view::has_playable_video(&tweet) {
       return embed_error(
-         &state,
+         &state.config,
          &prefs,
          &Error::NotFound("This post has no video.".into()),
          &link,
@@ -376,14 +370,14 @@ async fn activity_response(state: &AppState, activity: ActivityId) -> Result<Res
 }
 
 async fn cached_conversation(state: &AppState, id: &str) -> Result<Conversation> {
-   let cache_key = cache_keys::conversation(id);
-   if let Some(cached) = state.cache.get::<Conversation>(&cache_key) {
-      return Ok(cached);
-   }
-
-   let conversation = state.api.get_conversation(id, None, "Relevance").await?;
-   state.cache.set(&cache_key, &conversation, ttl::DEFAULT);
-   Ok(conversation)
+   let key = store_keys::thread(id, "Relevance", None);
+   let good = helpers::numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+   state
+      .store
+      .fetch_answer(&key, None, good, || {
+         state.api.get_conversation(id, None, "Relevance")
+      })
+      .await
 }
 
 /// oEmbed JSON endpoint for engagement metrics in Discord embed footers.
@@ -460,7 +454,7 @@ async fn oembed_standard(
    let tweet_id = extract_tweet_id(&query.url)
       .ok_or_else(|| Error::InvalidUrl("Could not parse tweet URL".into()))?;
 
-   let tweet = state.api.get_tweet(tweet_id).await?;
+   let tweet = helpers::get_cached_tweet(&state, tweet_id).await?;
    let url_prefix = crate::utils::host::current_origin(state.config.url_prefix());
 
    let author_name = format!("{} (@{})", tweet.user.fullname, tweet.user.username);
@@ -558,6 +552,25 @@ mod tests {
          helpers::content_security_policy("'none'").strip_suffix("frame-ancestors 'none'")
       );
       assert_eq!(response.status(), StatusCode::OK);
+   }
+
+   #[test]
+   fn an_upstream_denial_is_not_cacheable_even_in_a_frame() {
+      let config = Config::for_tests();
+      let prefs = embed_prefs(&CookieJar::new(), &config, None);
+      let response = embed_error(&config, &prefs, &Error::UpstreamForbidden, "/i/status/20");
+      assert_eq!(response.status(), StatusCode::FORBIDDEN);
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+      assert!(!response.headers().contains_key(header::RETRY_AFTER));
+      assert!(
+         response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .ends_with("frame-ancestors *")
+      );
    }
 
    #[test]

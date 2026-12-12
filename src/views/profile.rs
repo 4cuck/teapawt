@@ -6,6 +6,8 @@ use maud::{
 
 use super::timeline::{
    PostsMenu,
+   livestreams_href,
+   posts_href,
    render_timeline_tabs,
    render_timeline_with_pinned_and_prefs,
    tab_to_kind,
@@ -131,7 +133,7 @@ pub fn render_profile_page(
 ) -> Markup {
    let hide_banner = prefs.hide_banner;
    let sticky = prefs.sticky_profile;
-   let is_gallery = tab == TimelineKind::Media && view == "gallery";
+   let is_gallery = tab.is_media() && view == "gallery";
    let tabs_class = if is_gallery {
       "profile-tabs media-only"
    } else {
@@ -472,6 +474,17 @@ fn render_user_card(user: &User, config: &Config, prefs: Option<&Prefs>) -> Mark
                        (render_stat(user.followers, "followers", "", Some(&format!("/{}/followers", user.username))))
                        (render_stat(user.likes, "likes", "", None))
                    }
+                   // Neither feed can be inferred from the regular post or media count.
+                   @if !user.protected && !user.suspended {
+                       nav class="profile-feeds" aria-label="Profile feeds" {
+                           a rel="nofollow" href=(posts_href(&user.username, "highlights", "recent")) {
+                               span class="icon-pin" aria-hidden="true" {} "Highlights"
+                           }
+                           a rel="nofollow" href=(livestreams_href(&user.username)) {
+                               span class="icon-play" aria-hidden="true" {} "Livestreams"
+                           }
+                       }
+                   }
                }
            }
        }
@@ -554,6 +567,38 @@ mod tests {
          following: 160,
          ..User::default()
       }
+   }
+
+   #[test]
+   fn empty_profiles_link_to_highlights_and_livestreams_without_a_count() {
+      let config = Config::for_tests();
+      let mut profile = Profile {
+         user: User {
+            username: "Apple".to_owned(),
+            ..User::default()
+         },
+         ..Profile::default()
+      };
+      let menu = PostsMenu {
+         filter:        "all",
+         sort:          "recent",
+         show_articles: false,
+      };
+      let render = |profile: &Profile| {
+         render_profile_with_prefs(profile, &config, "tweets", None, None, &menu).into_string()
+      };
+      for known in [false, true] {
+         profile.user.has_highlights = known;
+         let page = render(&profile);
+         assert!(page.contains(r#"href="/Apple/highlights">Highlights</a>"#));
+         assert!(page.contains(r#"href="/Apple/media?filter=live""#));
+         assert!(page.contains("No items found"));
+      }
+      profile.user.protected = true;
+      assert!(!render(&profile).contains("profile-feeds"));
+      profile.user.protected = false;
+      profile.user.suspended = true;
+      assert!(!render(&profile).contains("profile-feeds"));
    }
 
    #[test]

@@ -24,6 +24,12 @@ use crate::{
    AppState,
    api::budget,
    error::Result,
+   routes::helpers,
+   store::{
+      FIRST_PAGE_FOR,
+      GoodFor,
+      keys as store_keys,
+   },
    types::{
       ArticleBlockType,
       ArticleEntityType,
@@ -62,10 +68,28 @@ async fn show_note(
 
 async fn show_note_inner(state: AppState, jar: CookieJar, id: String) -> Result<impl IntoResponse> {
    let prefs = Prefs::from_cookies(&jar, &state.config);
-   let (_tweet, article) = state.api.get_article_tweet(&id).await?;
+   let article_key = store_keys::article(&id);
+   let article_good =
+      helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
+   let article = state
+      .store
+      .fetch_answer(&article_key, None, article_good, || {
+         async {
+            let (tweet, article) = state.api.get_article_tweet(&id).await?;
+            state.store.keep_answer(
+               &store_keys::tweet(&id),
+               helpers::numeric_owner(&tweet.user.id),
+               &tweet,
+            );
+            helpers::remember_user_id(&state, &article.user);
+            Ok(article)
+         }
+      })
+      .await?;
 
-   // Hydrate embedded tweets in batches of 20 via `TweetResultsByRestIds`,
-   // falling back to individual fetches only for any IDs not returned.
+   // Hydrate embedded tweets via Postgres `answers` first, batching only missing
+   // IDs through `TweetResultsByRestIds`, falling back to cached single-tweet
+   // lookups for any IDs not returned.
    let mut seen = HashSet::new();
    let all_ids = article
       .entities
@@ -77,11 +101,11 @@ async fn show_note_inner(state: AppState, jar: CookieJar, id: String) -> Result<
       .collect::<Vec<_>>();
 
    let mut tweets = HashMap::new();
-   for chunk in all_ids.chunks(20) {
-      if let Ok(hydrated) = state.api.tweets_by_ids(chunk).await {
-         for tweet in crate::api::parse_tweets_by_ids(&hydrated, chunk) {
-            tweets.insert(tweet.id, tweet);
-         }
+   if !all_ids.is_empty()
+      && let Ok(hydrated) = helpers::get_cached_tweets_batch(&state, &all_ids).await
+   {
+      for tweet in hydrated {
+         tweets.insert(tweet.id, tweet);
       }
    }
 
@@ -98,20 +122,20 @@ async fn show_note_inner(state: AppState, jar: CookieJar, id: String) -> Result<
       let Some(tweet_id) = tweet_ids.pop_front() else {
          break;
       };
-      let api = state.api.clone();
-      tasks.spawn(budget::scoped(
-         async move { api.get_tweet(&tweet_id).await },
-      ));
+      let state = state.clone();
+      tasks.spawn(budget::scoped(async move {
+         helpers::get_cached_tweet(&state, &tweet_id).await
+      }));
    }
    while let Some(joined) = tasks.join_next().await {
       if let Ok(Ok(tweet)) = joined {
          tweets.insert(tweet.id, tweet);
       }
       if let Some(tweet_id) = tweet_ids.pop_front() {
-         let api = state.api.clone();
-         tasks.spawn(budget::scoped(
-            async move { api.get_tweet(&tweet_id).await },
-         ));
+         let state = state.clone();
+         tasks.spawn(budget::scoped(async move {
+            helpers::get_cached_tweet(&state, &tweet_id).await
+         }));
       }
    }
 
@@ -163,5 +187,7 @@ async fn show_note_inner(state: AppState, jar: CookieJar, id: String) -> Result<
       .head_extra(&head_extra)
       .render();
 
-   Ok(Html(markup.into_string()))
+   let mut response = Html(markup.into_string()).into_response();
+   helpers::set_edge_ttl(&mut response, helpers::post_edge_ttl(&id));
+   Ok(response)
 }

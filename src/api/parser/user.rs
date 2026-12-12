@@ -71,6 +71,13 @@ impl TryFrom<&UserData> for User {
          .first()
          .or_else(|| raw.profile_bio.as_ref()?.entities.first())
          .and_then(|url_item| url_item.expanded_url.as_deref())
+         .or_else(|| {
+            raw.website
+               .as_ref()?
+               .url
+               .as_deref()
+               .filter(|url| !url.is_empty())
+         })
          .unwrap_or_default()
          .to_owned();
 
@@ -124,16 +131,11 @@ impl TryFrom<&UserData> for User {
          .or(legacy.protected)
          .unwrap_or(false);
       let suspended = raw.unavailable_message;
-      let has_highlights = raw.highlights_info.as_ref().is_some_and(|info| {
-         info.can_highlight_tweets.unwrap_or(false)
-            && info
-               .highlighted_tweets
-               .as_deref()
-               .unwrap_or("0")
-               .parse::<i64>()
-               .unwrap_or(0)
-               > 0
-      });
+      let has_highlights = raw
+         .highlights_info
+         .as_ref()
+         .and_then(|info| info.highlighted_tweets)
+         .is_some_and(|count| count > 0);
 
       let is_blue = raw.is_blue_verified.unwrap_or(false);
       // Check verified_type first -- Business/Government accounts also have
@@ -307,6 +309,21 @@ mod tests {
       assert_eq!(user.verified_type, VerifiedType::Government);
       assert!(user.join_date.is_some());
       assert!(!user.has_highlights);
+   }
+
+   #[test]
+   fn highlights_are_independent_of_the_post_count_and_ability_to_add_more() {
+      for count in [serde_json::json!("9"), serde_json::json!(9)] {
+         let raw = serde_json::from_value::<UserData>(serde_json::json!({
+            "__typename":"User", "rest_id":"42", "core":{"screen_name":"Apple"},
+            "tweet_counts":{"tweets":0,"media_tweets":0},
+            "highlights_info":{"highlighted_tweets":count}
+         }))
+         .unwrap();
+         let user = User::try_from(&raw).unwrap();
+         assert_eq!((user.tweets, user.media), (0, 0));
+         assert!(user.has_highlights);
+      }
    }
 
    #[test]

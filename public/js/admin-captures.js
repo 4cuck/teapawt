@@ -225,12 +225,30 @@
     };
   }
 
+  // Render a server UTC timestamp string in the viewer's local time, 12-hour
+  // with an AM/PM marker and the local timezone abbreviation.
   function formatUtc(value) {
     if (!value) return '—';
     const text = String(value);
-    const m = text.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2}):(\d{2})/);
+    const m = text.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2}):(\d{2})/);
     if (m) {
-      return m[1] + ' ' + m[2].padStart(2, '0') + ':' + m[3] + ':' + m[4] + 'Z';
+      const date = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+      if (!Number.isNaN(date.getTime())) {
+        try {
+          return new Intl.DateTimeFormat(undefined, {
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: true,
+            timeZoneName: 'short',
+          }).format(date);
+        } catch (error) {
+          return date.toLocaleString();
+        }
+      }
     }
     return text.slice(0, 19);
   }
