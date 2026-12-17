@@ -452,12 +452,7 @@ fn embed_provider_name(tweet: &Tweet, config: &Config) -> String {
 
 /// Build the oEmbed URL for a tweet's engagement metrics.
 fn build_oembed_url(tweet: &Tweet, config: &Config) -> String {
-   let engagement_text = formatters::format_engagement_text(
-      tweet.stats.likes,
-      tweet.stats.retweets,
-      tweet.stats.replies,
-      tweet.stats.views,
-   );
+   let engagement_text = formatters::format_engagement_text(&tweet.stats);
    let mut url = format!(
       "{}/owoembed?text={}&author={}&status={}",
       crate::utils::host::current_origin(config.url_prefix()),

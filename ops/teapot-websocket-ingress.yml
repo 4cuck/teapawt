@@ -1,0 +1,37 @@
+# Merge the matching hostname entries BEFORE their ordinary ingress rules.
+# Keep the tunnel's existing TLS settings, HTTP routes and final catch-all.
+ingress:
+  - &teapot_ws
+    hostname: nitter.cf
+    path: ^/api/ws$
+    service: https://127.0.0.1:18443
+    originRequest:
+      http2Origin: false
+  - <<: *teapot_ws
+    hostname: www.nitter.cf
+  - <<: *teapot_ws
+    hostname: xitter.cf
+  - <<: *teapot_ws
+    hostname: www.xitter.cf
+  - <<: *teapot_ws
+    hostname: nitter.gq
+  - <<: *teapot_ws
+    hostname: www.nitter.gq
+  - <<: *teapot_ws
+    hostname: xitter.gq
+  - <<: *teapot_ws
+    hostname: www.xitter.gq
+  - <<: *teapot_ws
+    hostname: teapaw.org
+  - <<: *teapot_ws
+    hostname: www.teapaw.org
+  - <<: *teapot_ws
+    hostname: teapawt.net
+  - <<: *teapot_ws
+    hostname: www.teapawt.net
+  - <<: *teapot_ws
+    hostname: teapawt.org
+  - <<: *teapot_ws
+    hostname: www.teapawt.org
+  # For standalone ingress validation only.
+  - service: http_status:404

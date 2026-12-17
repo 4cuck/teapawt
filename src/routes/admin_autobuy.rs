@@ -48,6 +48,7 @@ use crate::{
    accounts::RecentAccount,
    autobuy::{
       AutoBuy,
+      Destination,
       LineKey,
       SettingsInput,
    },
@@ -253,19 +254,42 @@ async fn check<B: Backend>(State(state): State<B>, jar: CookieJar, request: Requ
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuyRequest {
-   quantity: u32,
+   quantity:    u32,
+   #[serde(default)]
+   destination: Option<String>,
 }
 
 async fn buy<B: Backend>(State(state): State<B>, jar: CookieJar, request: Request) -> Response {
    if let Some(response) = turned_away(&state, &jar, request.headers()).await {
       return response;
    }
-   let wanted =
-      match json_body::<BuyRequest>(request, r#"{"quantity": <accounts>}"#, MAX_JSON_BYTES).await {
-         Ok(wanted) => wanted,
-         Err(response) => return response,
-      };
-   match state.autobuy().buy_now(wanted.quantity, BUY_PATIENCE).await {
+   let wanted = match json_body::<BuyRequest>(
+      request,
+      r#"{"quantity": <accounts>, "destination": "search" | "view" (optional)}"#,
+      MAX_JSON_BYTES,
+   )
+   .await
+   {
+      Ok(wanted) => wanted,
+      Err(response) => return response,
+   };
+   let destination = match wanted.destination.as_deref() {
+      None => None,
+      Some(raw) => match Destination::parse(raw) {
+         Some(dest) => Some(dest),
+         None => {
+            return refused(
+               StatusCode::BAD_REQUEST,
+               "Destination must be \"search\" or \"view\".",
+            );
+         },
+      },
+   };
+   match state
+      .autobuy()
+      .buy_now_for(wanted.quantity, destination, BUY_PATIENCE)
+      .await
+   {
       Ok(true) => {
          let panel = state.autobuy().panel();
          done(
@@ -347,7 +371,9 @@ async fn dismiss<B: Backend>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoginRequest {
-   accounts: String,
+   accounts:    String,
+   #[serde(default)]
+   destination: Option<String>,
 }
 
 async fn submit_logins<B: Backend>(
@@ -360,7 +386,7 @@ async fn submit_logins<B: Backend>(
    }
    let input = match json_body::<LoginRequest>(
       request,
-      r#"{"accounts": "username:password:2fa_secret, one per line"}"#,
+      r#"{"accounts": "username:password:2fa_secret, one per line", "destination": "search" | "view" (optional)}"#,
       MAX_LOGIN_BYTES,
    )
    .await
@@ -368,9 +394,21 @@ async fn submit_logins<B: Backend>(
       Ok(input) => input,
       Err(response) => return response,
    };
+   let destination = match input.destination.as_deref() {
+      None => None,
+      Some(raw) => match Destination::parse(raw) {
+         Some(dest) => Some(dest),
+         None => {
+            return refused(
+               StatusCode::BAD_REQUEST,
+               "Destination must be \"search\" or \"view\".",
+            );
+         },
+      },
+   };
    match state
       .autobuy()
-      .submit_logins(&input.accounts, BUY_PATIENCE)
+      .submit_logins_for(&input.accounts, destination, BUY_PATIENCE)
       .await
    {
       Ok(message) => done(message),
@@ -519,7 +557,7 @@ mod tests {
          "max_order": 500, "trial_order": 10, "max_unit_price_usd": 0.05,
          "daily_budget_usd": 20, "reserve_usd": 0, "low_balance_usd": 5,
          "public_share_percent": 3, "platforms": ["web", "android", "ios"],
-         "product_filter": ""
+         "product_filter": "", "coupon_code": ""
       })
    }
 
@@ -682,6 +720,7 @@ mod tests {
       changed["threshold_per_minute"] = json!(1800);
       changed["public_share_percent"] = json!(2.5);
       changed["platforms"] = json!(["web"]);
+      changed["coupon_code"] = json!("SAVE10");
       let response = post(changed.to_string()).await.unwrap();
       assert_eq!(response.status(), StatusCode::OK);
       let answer: Value = serde_json::from_str(&text(response).await).unwrap();
@@ -696,6 +735,7 @@ mod tests {
       assert_eq!(settings.threshold_per_minute, 1800);
       assert!((settings.public_share_percent - 2.5).abs() < f64::EPSILON);
       assert_eq!(settings.platforms, ["web"]);
+      assert_eq!(settings.coupon_code, "SAVE10");
       assert_eq!(seller.order_calls(), 0);
 
       // Switched on, the look that follows the save buys.

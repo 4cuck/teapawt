@@ -45,11 +45,13 @@ use super::{
    PaginatedResult,
    PhotoRail,
    Profile,
+   ProfileSpotlightsData,
    Result,
    RetweetersData,
    SearchTimelineData,
    SessionKind,
    SessionLease,
+   SidebarUserRecommendationsData,
    Timeline,
    Translation,
    Tweet,
@@ -74,7 +76,14 @@ use super::{
    timeout,
 };
 use crate::{
-   types::ExploreFeed,
+   stats::{
+      DegradedEvent,
+      DegradedOutcome,
+   },
+   types::{
+      ExploreFeed,
+      operation_name,
+   },
    utils::media::{
       MediaKind,
       is_playlist_url,
@@ -114,6 +123,25 @@ impl<'a> PostsCursor<'a> {
    }
 }
 
+/// A cursor page must stay below the post already shown. X repeats the pin
+/// and sometimes answers with the first page, or with a cursor back to it.
+fn without_repeated_pin(mut timeline: Timeline, cursor: Option<&str>) -> Timeline {
+   if let Some(cursor) = cursor {
+      timeline.confine_to_cursor(cursor);
+   }
+   timeline
+}
+
+/// Prefix the next-page cursor and keep the top cursor, so the page store
+/// still treats this as the profile's own first page.
+fn tag_bottom(mut timeline: Timeline, tag: &str) -> Timeline {
+   timeline.bottom = timeline
+      .bottom
+      .take()
+      .map(|cursor| format!("{tag}{cursor}"));
+   timeline
+}
+
 /// Tag a fallback page's next cursor with its timeline. The top cursor is
 /// dropped: nothing asks for newer posts through it.
 fn tag_cursor(mut timeline: Timeline, tag: &str) -> Timeline {
@@ -135,10 +163,12 @@ fn tag_cursor(mut timeline: Timeline, tag: &str) -> Timeline {
 #[must_use]
 pub fn from_user_tweets(timeline: &Timeline) -> bool {
    timeline.top.is_some()
-      && timeline
-         .bottom
-         .as_deref()
-         .is_none_or(|cursor| matches!(PostsCursor::parse(cursor), PostsCursor::Tweets(_)))
+      && timeline.bottom.as_deref().is_none_or(|cursor| {
+         matches!(
+            PostsCursor::parse(cursor),
+            PostsCursor::Tweets(_) | PostsCursor::Originals(_)
+         )
+      })
 }
 
 const fn secondary_route(primary_answered_empty: bool, fallback: Route) -> Route {
@@ -551,16 +581,37 @@ fn snowflake(id: &str) -> Result<()> {
 )]
 impl ApiClient {
    /// Get user by screen name.
+   ///
+   /// Resolves exclusively through `UserResultByIdQuery` and
+   /// `ProfileSpotlightsQuery` (both 500/15m across all active view accounts,
+   /// including read-only suspended accounts). Never depends on
+   /// `UserByScreenName`, which X blocks for suspended accounts.
    pub async fn get_user(&self, screen_name: &str) -> Result<User> {
-      let data = self
-         .graphql_request::<UserResultData>(
-            endpoints::GRAPH_USER,
-            &endpoints::user_by_screen_name_vars(screen_name),
-            endpoints::GQL_FEATURES,
-            Some(endpoints::USER_FIELD_TOGGLES),
+      let known_id = match crate::cache::ids::get(screen_name) {
+         Some(id) => Some(id),
+         None => crate::cache::ids::from_table(screen_name).await,
+      };
+      if let Some(known_id) = known_id {
+         match self.get_user_by_id(&known_id).await {
+            Ok(user) if user.username.eq_ignore_ascii_case(screen_name) => return Ok(user),
+            Err(err @ (Error::UserSuspended(_) | Error::UpstreamForbidden)) => return Err(err),
+            _ => {},
+         }
+      }
+      let spotlight = self
+         .graphql_request::<ProfileSpotlightsData>(
+            endpoints::GRAPH_PROFILE_SPOTLIGHTS,
+            &endpoints::profile_spotlights_vars(screen_name),
+            "{}",
+            None,
          )
          .await?;
-      let user = parser::parse_user(&data)?;
+      let Some(rest_id) = spotlight.rest_id() else {
+         return Err(Error::UserNotFound(format!(
+            "User @{screen_name} not found"
+         )));
+      };
+      let user = self.get_user_by_id(&rest_id).await?;
       crate::cache::ids::remember(&user.username, &user.id);
       Ok(user)
    }
@@ -679,6 +730,31 @@ impl ApiClient {
       Ok(user)
    }
 
+   /// Fetch related/recommended users for `profile_user_id` via
+   /// `SidebarUserRecommendations` (works on suspended view accounts too) and
+   /// passively populate the username->id directory for every returned user.
+   pub async fn get_sidebar_recommendations(&self, profile_user_id: &str) -> Result<Vec<User>> {
+      snowflake(profile_user_id)?;
+      let data = self
+         .graphql_request::<SidebarUserRecommendationsData>(
+            endpoints::GRAPH_SIDEBAR_USER_RECOMMENDATIONS,
+            &endpoints::sidebar_user_recommendations_vars(profile_user_id),
+            endpoints::SIDEBAR_USER_RECOMMENDATIONS_FEATURES,
+            None,
+         )
+         .await?;
+      let mut users = Vec::with_capacity(data.sidebar_user_recommendations.len());
+      for entry in data.sidebar_user_recommendations {
+         if let Some(raw) = entry.user_results.and_then(|res| res.result)
+            && let Ok(user) = User::try_from(&*raw)
+         {
+            crate::cache::ids::remember(&user.username, &user.id);
+            users.push(user);
+         }
+      }
+      Ok(users)
+   }
+
    /// Get edit history for a tweet.
    pub async fn get_edit_history(&self, tweet_id: &str) -> Result<EditHistory> {
       let data = self
@@ -694,11 +770,11 @@ impl ApiClient {
 
    /// Lightweight single-tweet lookup via `TweetResultsByRestIds`.
    ///
-   /// Returns `None` if the request errors or X omits/tombstones the tweet, so
-   /// [`Self::get_tweet`] falls back to `TweetDetail` for authoritative status.
-   async fn fetch_tweet_by_rest_id(&self, tweet_id: &str) -> Option<Tweet> {
+   /// An access denial must reach the caller. Other misses still let
+   /// [`Self::get_tweet`] ask `TweetDetail` for authoritative status.
+   async fn fetch_tweet_by_rest_id(&self, tweet_id: &str) -> Result<Option<Tweet>> {
       let ids = [tweet_id.to_owned()];
-      let data = self
+      match self
          .graphql_request::<TweetResultsByRestIdsData>(
             endpoints::GRAPH_TWEETS_BY_IDS,
             &endpoints::tweets_by_ids_vars(&ids),
@@ -706,7 +782,14 @@ impl ApiClient {
             Some(endpoints::TWEET_RESULTS_TOGGLES),
          )
          .await
-         .ok()?;
+      {
+         Ok(data) => Ok(Self::single_tweet(&data)),
+         Err(err @ Error::UpstreamForbidden) => Err(err),
+         Err(_) => Ok(None),
+      }
+   }
+
+   fn single_tweet(data: &TweetResultsByRestIdsData) -> Option<Tweet> {
       let raw = data
          .tweet_result
          .iter()
@@ -722,13 +805,46 @@ impl ApiClient {
       Some(parsed)
    }
 
-   /// Get tweet by ID.
-   ///
-   /// Tries `TweetResultsByRestIds` first to avoid hydrating the reply tree,
-   /// falling back to `TweetDetail` when the tweet is unavailable or omitted.
+   /// Unauthenticated embed fallback (`cdn.syndication.twimg.com/tweet-result`)
+   /// used only when clean view accounts are exhausted/shed on `TweetDetail`.
+   pub(crate) async fn fetch_syndication_conversation(
+      &self,
+      tweet_id: &str,
+   ) -> Result<Conversation> {
+      let url = parser::syndication::syndication_url(tweet_id)
+         .ok_or_else(|| Error::InvalidUrl("Invalid tweet id".into()))?;
+      let response = timeout(Duration::from_secs(5), self.client.get(&url))
+         .await
+         .map_err(|_| Error::TransientUpstream)??;
+      let status = response.status();
+      if status.as_u16() == 404 {
+         return Err(Error::TweetNotFound("Tweet not found".into()));
+      }
+      if !status.is_success() {
+         return Err(Error::TransientUpstream);
+      }
+      let bytes = response.bytes_limited(2 * 1024 * 1024).await?;
+      parser::syndication::parse_syndication_conversation(&bytes)
+   }
+
+   /// Whether an upstream error means the clean view pool had no capacity (so
+   /// an unauthenticated syndication fallback is worth trying).
+   pub(crate) const fn pool_unavailable(err: &Error) -> bool {
+      matches!(
+         err,
+         Error::RateLimited
+            | Error::TransientUpstream
+            | Error::NoSessions
+            | Error::AccountRefused
+            | Error::IpThrottled
+      )
+   }
+
+   /// Get a cacheable tweet by ID. Try `TweetResultsByRestIds` before
+   /// `TweetDetail` to avoid hydrating the reply tree.
    pub async fn get_tweet(&self, tweet_id: &str) -> Result<Tweet> {
       snowflake(tweet_id)?;
-      if let Some(mut tweet) = self.fetch_tweet_by_rest_id(tweet_id).await {
+      if let Some(mut tweet) = self.fetch_tweet_by_rest_id(tweet_id).await? {
          self.enrich_audio_space_card(&mut tweet).await;
          self.enrich_broadcast_card(&mut tweet).await;
          return Ok(tweet);
@@ -762,6 +878,20 @@ impl ApiClient {
       Ok(tweet)
    }
 
+   /// Quote resolution has no stored copy of its own to fall back to.
+   async fn get_quote(&self, id: &str) -> Result<Tweet> {
+      match self.get_tweet(id).await {
+         Err(err) if Self::pool_unavailable(&err) => {
+            self
+               .fetch_syndication_conversation(id)
+               .await
+               .map(|preview| preview.tweet)
+               .map_err(|_| err)
+         },
+         result => result,
+      }
+   }
+
    /// Re-fetch unavailable quote tweets (e.g. blocked-quoter tombstones).
    /// The tweet still exists but is hidden from the quoter's context.
    pub async fn resolve_unavailable_quote(&self, tweet: &mut Tweet) {
@@ -773,7 +903,7 @@ impl ApiClient {
          return;
       }
       let quote_id = tweet.quote.as_ref().unwrap().id.to_string();
-      if let Ok(resolved) = self.get_tweet(&quote_id).await {
+      if let Ok(resolved) = self.get_quote(&quote_id).await {
          tweet.quote = Some(Box::new(resolved));
       }
    }
@@ -909,7 +1039,7 @@ impl ApiClient {
             },
             async {
                match quote_id {
-                  Some(ref qid) => self.get_tweet(qid).await.ok(),
+                  Some(ref qid) => self.get_quote(qid).await.ok(),
                   None => None,
                }
             },
@@ -923,104 +1053,47 @@ impl ApiClient {
 
    /// Get user's tweets timeline.
    ///
-   /// A first page goes to `UserTweets` only on an account free to answer
-   /// it now. When every account with quota is mid-call, or none has quota,
-   /// the page comes from `UserOriginalsTimeline`, then from the replies
-   /// timeline, instead of queueing seconds behind the calls holding them.
-   /// Only when both fail on a busy pool does it wait for `UserTweets`.
-   /// An empty page moves down the same ladder; see [`FirstPage`].
+   /// Chrome loads a profile, and every page after it, with
+   /// `UserOriginalsTimeline`. A cursor from that timeline is tagged
+   /// `originals:` so the next page is asked of the same one. An untagged
+   /// cursor is from the older replies query and stays on that query.
+   /// `UserWithProfileTweetsAndRepliesQueryV2` is only the fallback when
+   /// originals does not answer the first page.
    pub async fn get_user_tweets(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
       if let Some(cursor) = cursor {
          return match PostsCursor::parse(cursor) {
-            PostsCursor::Tweets(cursor) => self.fetch_user_tweets(user_id, Some(cursor)).await,
             PostsCursor::Originals(cursor) => self.originals_page(user_id, Some(cursor)).await,
             PostsCursor::Replies(cursor) => self.posts_from_replies(user_id, Some(cursor)).await,
+            PostsCursor::Tweets(cursor) => self.fetch_user_tweets_v2(user_id, Some(cursor)).await,
          };
       }
 
-      let variables = endpoints::user_tweets_vars(user_id, None);
-      let key = Self::inflight_key(
-         endpoints::GRAPH_USER_TWEETS,
-         &variables,
-         Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
-      );
-      let guard = match self.join_or_lead(key) {
-         super::InflightTicket::Follower(rx) => {
-            if let Some(bytes) = super::InflightAnswer::wait(rx).await?
-               && let Ok(parsed) = Self::parse_coalesced::<UserTimelineData>(&bytes)
-               && let Ok(timeline) = parser::parse_timeline(&parsed)
-               && timeline.has_posts()
-            {
-               return Ok(timeline);
-            }
-            None
-         },
-         super::InflightTicket::Leader(guard) => Some(guard),
-      };
-
       let mut page = FirstPage::default();
-
-      // The guard is released before any other route: the wait below sends
-      // this same call, which would otherwise queue behind itself.
-      let busy = match self
-         .charged_free_session(endpoints::GRAPH_USER_TWEETS)
-         .await
-      {
-         Ok(Some(session)) => {
-            match self.user_tweets_on(session, &variables, guard).await {
-               Err(Error::RateLimited) => false,
-               Err(err) => return Err(err),
-               answer => {
-                  if let Some(settled) = self.settle(&mut page, Route::Primary, answer) {
-                     return settled;
-                  }
-                  false
-               },
+      match self.originals_page(user_id, None).await {
+         Ok(timeline) if timeline.has_posts() => {
+            self.timeline_routes.count(Route::Primary);
+            Ok(timeline)
+         },
+         Ok(sparse) => {
+            let _ = page.hear(Ok(sparse));
+            let v2 = self.fetch_user_tweets_v2(user_id, None).await;
+            if let Some(settled) = self.settle(&mut page, Route::EmptyVerified, v2) {
+               settled
+            } else {
+               Err(page.unsettled())
             }
          },
-         Ok(None) => {
-            drop(guard);
-            true
+         Err(err) => {
+            if let Some(settled) = self.settle(&mut page, Route::Primary, Err(err)) {
+               return settled;
+            }
+            let v2 = self.fetch_user_tweets_v2(user_id, None).await;
+            if let Some(settled) = self.settle(&mut page, Route::Originals, v2) {
+               settled
+            } else {
+               Err(page.unsettled())
+            }
          },
-         Err(Error::RateLimited) => {
-            drop(guard);
-            false
-         },
-         Err(err) => return Err(err),
-      };
-
-      // When `UserTweets` already answered empty on a free session, the
-      // secondary call is only verifying that empty timeline rather than
-      // compensating for a busy or spent `UserTweets` pool.
-      let primary_answered_empty = page.empty.is_some();
-
-      // Without `UserTweets`, so without reposts: original posts, which have
-      // about five times its quota per account, else the replies timeline
-      // with replies removed. Either one's cursor stays on its own timeline.
-      let originals = self.originals_page(user_id, None).await;
-      if let Some(settled) = self.settle(
-         &mut page,
-         secondary_route(primary_answered_empty, Route::Originals),
-         originals,
-      ) {
-         return settled;
-      }
-      let replies = self.posts_from_replies(user_id, None).await;
-      if let Some(settled) = self.settle(
-         &mut page,
-         secondary_route(primary_answered_empty, Route::Replies),
-         replies,
-      ) {
-         return settled;
-      }
-
-      if !busy {
-         return Err(page.unsettled());
-      }
-      self.timeline_routes.count(Route::Waited);
-      match self.fetch_user_tweets(user_id, None).await {
-         Err(err) => Err(err),
-         answer => page.hear(answer).unwrap_or_else(|| Err(page.unsettled())),
       }
    }
 
@@ -1038,55 +1111,92 @@ impl ApiClient {
       Some(settled)
    }
 
-   /// The first page on a lease already taken, shared with identical calls
-   /// that arrived meanwhile.
-   async fn user_tweets_on(
-      &self,
-      session: SessionLease,
-      variables: &str,
-      guard: Option<super::InflightGuard>,
-   ) -> Result<Timeline> {
-      let result = self
-         .graphql_request_with_session::<UserTimelineData>(
-            session,
-            endpoints::GRAPH_USER_TWEETS,
-            variables,
+   /// Fetch a profile timeline page via `UserWithProfileTweetsAndRepliesQueryV2`
+   /// and strip replies to other accounts. The pinned post stays on the first
+   /// page and is left off a continuation, along with original posts,
+   /// self-threads, retweets, and both cursors.
+   async fn profile_posts_v2(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+      let data = self
+         .graphql_request::<UserTimelineData>(
+            endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
+            &endpoints::user_tweets_and_replies_v2_vars(user_id, cursor),
             endpoints::GQL_FEATURES,
-            Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
             None,
          )
-         .await;
-      if let Some(guard) = guard {
-         guard.complete(&result);
-      }
-      let (data, _) = result?;
-      parser::parse_timeline(&data)
+         .await?;
+      let mut timeline = parser::parse_timeline(&data)?;
+      timeline.keep_posts();
+      Ok(timeline)
    }
 
-   /// A page without `UserTweets`: original posts, which have about five
-   /// times its quota per account. It has no reposts.
-   async fn originals_page(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+   async fn fetch_user_tweets_v2(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+      let timeline = self.profile_posts_v2(user_id, cursor).await?;
+      let Some(cursor) = cursor else {
+         return Ok(timeline);
+      };
+      // A blank answer, or the first page under this cursor, is asked for
+      // once more. X does both for a cursor that does have a later page.
+      let kept = without_repeated_pin(timeline, Some(cursor));
+      if kept.has_posts() || kept.bottom.is_some() {
+         return Ok(kept);
+      }
+      if let Ok(again) = self.profile_posts_v2(user_id, Some(cursor)).await {
+         let retried = without_repeated_pin(again, Some(cursor));
+         if retried.has_posts() || retried.bottom.is_some() {
+            return Ok(retried);
+         }
+      }
+      Ok(kept)
+   }
+
+   async fn originals_once(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
       let data = self
          .graphql_request::<UserTimelineData>(
             endpoints::GRAPH_USER_ORIGINALS,
             &endpoints::user_originals_vars(user_id, cursor, false),
-            endpoints::USER_REPOSTS_FEATURES,
+            endpoints::USER_ORIGINALS_FEATURES,
             Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
          )
          .await?;
-      parser::parse_timeline(&data).map(|timeline| tag_cursor(timeline, PostsCursor::ORIGINALS))
+      parser::parse_timeline(&data)
+   }
+
+   fn finish_originals(timeline: Timeline, cursor: Option<&str>) -> Timeline {
+      let timeline = without_repeated_pin(timeline, cursor);
+      if cursor.is_some() {
+         tag_cursor(timeline, PostsCursor::ORIGINALS)
+      } else {
+         tag_bottom(timeline, PostsCursor::ORIGINALS)
+      }
+   }
+
+   /// Chrome's profile timeline: original posts, no replies to other accounts.
+   /// The first page keeps its top cursor so it can be stored. A later page
+   /// drops that cursor and tags the bottom one for the same query.
+   ///
+   /// One answer with nothing below the cursor is not the end of the
+   /// timeline. X does that for a cursor that still has older posts, and
+   /// infinite scroll would stop on "No more items".
+   async fn originals_page(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+      let timeline = self.originals_once(user_id, cursor).await?;
+      let Some(cursor) = cursor else {
+         return Ok(Self::finish_originals(timeline, None));
+      };
+      let kept = Self::finish_originals(timeline, Some(cursor));
+      if kept.has_posts() || kept.bottom.is_some() {
+         return Ok(kept);
+      }
+      if let Ok(again) = self.originals_once(user_id, Some(cursor)).await {
+         let retried = Self::finish_originals(again, Some(cursor));
+         if retried.has_posts() || retried.bottom.is_some() {
+            return Ok(retried);
+         }
+      }
+      Ok(kept)
    }
 
    async fn fetch_user_tweets(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
-      let data = self
-         .graphql_request::<UserTimelineData>(
-            endpoints::GRAPH_USER_TWEETS,
-            &endpoints::user_tweets_vars(user_id, cursor),
-            endpoints::GQL_FEATURES,
-            Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
-         )
-         .await?;
-      parser::parse_timeline(&data)
+      self.fetch_user_tweets_v2(user_id, cursor).await
    }
 
    /// Posts menu: All (optionally Popular), original Posts, or Highlights.
@@ -1113,11 +1223,12 @@ impl ApiClient {
          .graphql_request::<UserTimelineData>(
             endpoints::GRAPH_USER_ORIGINALS,
             &endpoints::user_originals_vars(user_id, cursor, popular),
-            endpoints::USER_REPOSTS_FEATURES,
+            endpoints::USER_ORIGINALS_FEATURES,
             Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
          )
          .await?;
       parser::parse_timeline(&data)
+         .map(|timeline| without_repeated_pin(timeline, cursor))
    }
 
    /// A profile's Livestreams filter, including past broadcasts.
@@ -1191,66 +1302,25 @@ impl ApiClient {
    async fn posts_from_replies(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
       let mut timeline = self.get_user_tweets_and_replies(user_id, cursor).await?;
       timeline.keep_posts();
-      Ok(tag_cursor(timeline, PostsCursor::REPLIES))
+      Ok(tag_cursor(
+         without_repeated_pin(timeline, cursor),
+         PostsCursor::REPLIES,
+      ))
    }
 
    /// Get user's media timeline.
-   #[expect(
-      clippy::significant_drop_tightening,
-      reason = "session lease is transferred into the complete upstream request"
-   )]
+   ///
+   /// Uses `MediaTimelineV2` (500/15m across all active view accounts,
+   /// including read-only suspended accounts that X blocks from `UserMedia`).
    pub async fn get_user_media(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
-      let key = Self::inflight_key(
-         endpoints::GRAPH_USER_MEDIA,
-         &endpoints::user_media_vars(user_id, cursor),
-         None,
-      );
-      let guard = match self.join_or_lead(key) {
-         super::InflightTicket::Follower(rx) => {
-            if let Some(bytes) = super::InflightAnswer::wait(rx).await?
-               && let Ok(parsed) = Self::parse_coalesced::<UserTimelineData>(&bytes)
-            {
-               return parser::parse_timeline(&parsed);
-            }
-            None
-         },
-         super::InflightTicket::Leader(guard) => Some(guard),
-      };
-
-      // Select the endpoint from the same leased session used for the request.
-      let session = self
-         .charged_session_by_kind(endpoints::GRAPH_USER_MEDIA, endpoints::GRAPH_USER_MEDIA_V2)
-         .await?;
-      let (endpoint, variables) = match session.kind {
-         SessionKind::OAuth => {
-            (
-               endpoints::GRAPH_USER_MEDIA_V2,
-               endpoints::user_media_v2_vars(user_id, cursor),
-            )
-         },
-         SessionKind::Cookie => {
-            (
-               endpoints::GRAPH_USER_MEDIA,
-               endpoints::user_media_vars(user_id, cursor),
-            )
-         },
-      };
-
-      let retry_kind = session.kind;
-      let result = self
-         .graphql_request_with_session::<UserTimelineData>(
-            session,
-            endpoint,
-            &variables,
+      let data = self
+         .graphql_request::<UserTimelineData>(
+            endpoints::GRAPH_USER_MEDIA_V2,
+            &endpoints::user_media_v2_vars(user_id, cursor),
             endpoints::GQL_FEATURES,
             None,
-            Some(retry_kind),
          )
-         .await;
-      if let Some(guard) = guard {
-         guard.complete(&result);
-      }
-      let (data, _) = result?;
+         .await?;
       parser::parse_timeline(&data)
    }
 
@@ -1523,6 +1593,90 @@ impl ApiClient {
          timeline.bottom = None;
       }
       Ok(timeline)
+   }
+
+   /// Degraded search fallback used during maintenance: the global community
+   /// post search, which X still serves to suspended accounts.
+   ///
+   /// Routed only to the view suspended pool, so non-suspended accounts are
+   /// never spent on it and never risk a suspension. `NoSessions` when the
+   /// pool holds no suspended account, which the caller turns into the
+   /// maintenance notice.
+   pub async fn global_communities_search(
+      &self,
+      query: &str,
+      cursor: Option<&str>,
+      latest: bool,
+   ) -> Result<Timeline> {
+      let endpoint = if latest {
+         endpoints::GRAPH_GLOBAL_COMMUNITIES_SEARCH_LATEST
+      } else {
+         endpoints::GRAPH_GLOBAL_COMMUNITIES_SEARCH
+      };
+      let suspended = self.sessions.suspended_session_ids();
+      if suspended.is_empty() {
+         self.note_degraded_search(DegradedEvent::NoAccount);
+         return Err(Error::NoSessions);
+      }
+      let vars = endpoints::global_communities_search_vars(query, cursor);
+      let session = match self
+         .charged_session_where(endpoint, None, move |id| suspended.contains(&id))
+         .await
+      {
+         Ok(session) => session,
+         Err(err) => {
+            // The caller's own budget running out says nothing of the pool.
+            if !matches!(err, Error::ClientBudgetExhausted) {
+               self.note_degraded_search(DegradedEvent::NoAccount);
+            }
+            return Err(err);
+         },
+      };
+      // The pool leases this call to suspended accounts only. An operator can
+      // restore an account in the moment between the lease and the send, so
+      // the mark is read again on the account in hand. Nothing is sent on one
+      // that is not suspended, and the dashboard counts every such lease.
+      if self.sessions.is_suspended(session.id) != Some(true) {
+         tracing::warn!(
+            session_id = session.id,
+            operation = operation_name(endpoint),
+            "degraded search was leased an account that is not suspended; nothing was sent on it"
+         );
+         self.note_degraded_search(DegradedEvent::Refused {
+            session_id: session.id,
+         });
+         self.refund(endpoint).await;
+         return Err(Error::NoSessions);
+      }
+      let answer = self
+         .graphql_request_inner::<serde_json::Value>(
+            &session,
+            endpoint,
+            &vars,
+            endpoints::SEARCH_FEATURES,
+            None,
+         )
+         .await
+         .map(|(value, _)| parser::parse_global_communities_search(&value));
+      let outcome = match &answer {
+         Ok(page) if page.content.iter().any(|group| !group.is_empty()) => {
+            DegradedOutcome::Results
+         },
+         Ok(_) => DegradedOutcome::Empty,
+         Err(_) => DegradedOutcome::Failed,
+      };
+      self.note_degraded_search(DegradedEvent::Call {
+         session_id: session.id,
+         latest,
+         outcome,
+      });
+      answer
+   }
+
+   fn note_degraded_search(&self, event: DegradedEvent) {
+      if let Some(stats) = &self.telemetry {
+         stats.degraded_search(event);
+      }
    }
 
    /// Search users. A denylisted string is remembered and rewritten the same
@@ -1860,70 +2014,56 @@ impl ApiClient {
    }
 
    /// Get user's tweets and replies timeline.
-   #[expect(
-      clippy::significant_drop_tightening,
-      reason = "session lease is transferred into the complete upstream request"
-   )]
+   ///
+   /// Uses X's web `UserRepliesTimeline` (all active view accounts, full
+   /// conversation thread modules), falling back to
+   /// `UserWithProfileTweetsAndRepliesQueryV2` (500/15m across all active view
+   /// accounts) when `UserRepliesTimeline` has no reply threads on page 1 or
+   /// errors.
    pub async fn get_user_tweets_and_replies(
       &self,
       user_id: &str,
       cursor: Option<&str>,
    ) -> Result<Timeline> {
-      let key = Self::inflight_key(
-         endpoints::GRAPH_USER_TWEETS_AND_REPLIES,
-         &endpoints::user_tweets_and_replies_vars(user_id, cursor),
-         Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
-      );
-      let guard = match self.join_or_lead(key) {
-         super::InflightTicket::Follower(rx) => {
-            if let Some(bytes) = super::InflightAnswer::wait(rx).await?
-               && let Ok(parsed) = Self::parse_coalesced::<UserTimelineData>(&bytes)
-            {
-               return parser::parse_timeline(&parsed);
-            }
-            None
-         },
-         super::InflightTicket::Leader(guard) => Some(guard),
-      };
-
-      let session = self
-         .charged_session_by_kind(
-            endpoints::GRAPH_USER_TWEETS_AND_REPLIES,
-            endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
-         )
-         .await?;
-      let (endpoint, variables, field_toggles) = match session.kind {
-         SessionKind::OAuth => {
-            (
+      if let Some(v2_cursor) = cursor.and_then(|cur| cur.strip_prefix("v2:")) {
+         let data = self
+            .graphql_request::<UserTimelineData>(
                endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
-               endpoints::user_tweets_and_replies_v2_vars(user_id, cursor),
+               &endpoints::user_tweets_and_replies_v2_vars(user_id, Some(v2_cursor)),
+               endpoints::GQL_FEATURES,
                None,
             )
-         },
-         SessionKind::Cookie => {
-            (
-               endpoints::GRAPH_USER_TWEETS_AND_REPLIES,
-               endpoints::user_tweets_and_replies_vars(user_id, cursor),
-               Some(endpoints::USER_TWEETS_FIELD_TOGGLES),
-            )
-         },
-      };
-      let retry_kind = session.kind;
-      let result = self
-         .graphql_request_with_session::<UserTimelineData>(
-            session,
-            endpoint,
-            &variables,
-            endpoints::GQL_FEATURES,
-            field_toggles,
-            Some(retry_kind),
-         )
-         .await;
-      if let Some(guard) = guard {
-         guard.complete(&result);
+            .await?;
+         return parser::parse_timeline(&data).map(|timeline| tag_cursor(timeline, "v2:"));
       }
-      let (data, _) = result?;
-      parser::parse_timeline(&data)
+
+      let primary = self
+         .graphql_request::<UserTimelineData>(
+            endpoints::GRAPH_USER_REPLIES,
+            &endpoints::user_replies_vars(user_id, cursor),
+            endpoints::USER_REPOSTS_FEATURES,
+            Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
+         )
+         .await
+         .and_then(|data| parser::parse_timeline(&data));
+
+      match primary {
+         Ok(timeline) if !timeline.content.is_empty() || cursor.is_some() => Ok(timeline),
+         Err(err @ Error::UpstreamForbidden) => Err(err),
+         Ok(_) | Err(_) if cursor.is_none() => {
+            let data = self
+               .graphql_request::<UserTimelineData>(
+                  endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
+                  &endpoints::user_tweets_and_replies_v2_vars(user_id, None),
+                  endpoints::GQL_FEATURES,
+                  None,
+               )
+               .await?;
+            parser::parse_timeline(&data).map(|timeline| tag_cursor(timeline, "v2:"))
+         },
+         Ok(timeline) => Ok(timeline),
+         Err(err) => Err(err),
+      }
    }
 
    /// Get a tweet with its inline article data.
@@ -2059,7 +2199,7 @@ impl ApiClient {
           translationSource=Some(Google),feature=None,timeout=None,onlyCached=None/translation/\
           service/translateTweet"
       );
-      let (bearer, tid) = self.bearer_and_tid(&api_path).await;
+      let (bearer, tid) = self.bearer_and_tid(session.id, false, &api_path).await;
 
       let mut headers = header::HeaderMap::new();
       headers.insert(
@@ -2076,24 +2216,24 @@ impl ApiClient {
          .ct0(session.id)
          .unwrap_or_else(|| session.ct0.clone());
       super::install_csrf(&mut headers, &session.auth_token, &ct0)?;
-      headers.insert(
-         header::ORIGIN,
-         header::HeaderValue::from_static("https://x.com"),
-      );
+      // No Origin: a browser sends none with a same-origin GET.
       headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
-      headers.insert(
-         "x-twitter-active-user",
-         header::HeaderValue::from_static("yes"),
-      );
       headers.insert(
          "x-twitter-client-language",
          header::HeaderValue::from_static("en"),
+      );
+      headers.insert(
+         "x-twitter-active-user",
+         header::HeaderValue::from_static("yes"),
       );
 
       if let Some(tid) = tid
          && let Ok(val) = tid.parse()
       {
          headers.insert("x-client-transaction-id", val);
+      }
+      if let Some(zone) = self.timezone_header(session.id).await {
+         headers.insert("timezone", zone);
       }
 
       let response = self
@@ -2998,6 +3138,7 @@ mod first_page_tests {
 
    #[tokio::test]
    async fn a_denial_stops_alternate_routes_even_when_confirming_an_empty_page() {
+      assert!(!super::ApiClient::pool_unavailable(&Error::UpstreamForbidden));
       let mut first = FirstPage::default();
       assert!(matches!(
          first.hear(Err(Error::UpstreamForbidden)),

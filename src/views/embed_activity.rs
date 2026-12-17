@@ -565,6 +565,12 @@ fn engagement_html(tweet: &Tweet) -> String {
          formatters::abbreviate_number(tweet.stats.likes)
       ));
    }
+   if tweet.stats.bookmarks > 0 {
+      parts.push(format!(
+         "🔖 {}",
+         formatters::abbreviate_number(tweet.stats.bookmarks)
+      ));
+   }
    if tweet.stats.views > 0 {
       parts.push(format!(
          "👁️ {}",

@@ -9,6 +9,7 @@ mod game;
 mod media;
 mod search;
 mod story;
+pub mod syndication;
 mod timeline;
 mod tweet;
 mod user;
@@ -57,6 +58,7 @@ pub use story::{
 };
 pub use timeline::{
    confirmed_empty_reposts,
+   parse_global_communities_search,
    parse_list_timeline,
    parse_profile_feed,
    parse_search_timeline,

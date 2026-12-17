@@ -156,6 +156,9 @@ pub enum Error {
    #[error("X search backend failed this query")]
    SearchTimelineFailed,
 
+   #[error("No cached search page available during maintenance")]
+   SearchCacheMiss,
+
    /// X refused the account that asked, not the thing asked for: a suspended
    /// account asking for a community. That account is off such calls from
    /// here on, and another account can still be given the answer.
@@ -241,6 +244,11 @@ impl Error {
          response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+      }
+      if matches!(self, Self::SearchCacheMiss) {
+         response
+            .headers_mut()
+            .insert("x-teapot-search", HeaderValue::from_static("cache-miss"));
       }
    }
 
@@ -336,6 +344,14 @@ impl Error {
                "X did not return a search page. Try again in a moment.",
             )
          },
+         // Only a search made without a Search Pass is answered this way.
+         Self::SearchCacheMiss => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Search maintenance",
+            "Search is in maintenance, and there are no cached or community-search results for \
+             this page right now. This is temporary and applies only to free searches: Search \
+             Pass holders get full, live results.",
+         ),
          // Out of sessions is an operator problem, not an upstream quota one.
          // So is every account that was tried being one X refuses the call.
          Self::NoSessions | Self::SessionRejected(_) | Self::AccountRefused => {
@@ -363,6 +379,7 @@ impl IntoResponse for Error {
       if matches!(
          self,
          Error::TransientUpstream | Error::SearchRefused | Error::SearchTimelineFailed
+            | Error::SearchCacheMiss
       ) {
          tracing::trace!(error = ?self, "upstream empty");
       } else if status == StatusCode::TOO_MANY_REQUESTS {

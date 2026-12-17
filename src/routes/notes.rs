@@ -73,17 +73,15 @@ async fn show_note_inner(state: AppState, jar: CookieJar, id: String) -> Result<
       helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
    let article = state
       .store
-      .fetch_answer(&article_key, None, article_good, || {
-         async {
-            let (tweet, article) = state.api.get_article_tweet(&id).await?;
-            state.store.keep_answer(
-               &store_keys::tweet(&id),
-               helpers::numeric_owner(&tweet.user.id),
-               &tweet,
-            );
-            helpers::remember_user_id(&state, &article.user);
-            Ok(article)
-         }
+      .fetch_answer(&article_key, None, article_good, || async {
+         let (tweet, article) = state.api.get_article_tweet(&id).await?;
+         state.store.keep_answer(
+            &store_keys::tweet(&id),
+            helpers::numeric_owner(&tweet.user.id),
+            &tweet,
+         );
+         helpers::remember_user_id(&state, &article.user);
+         Ok(article)
       })
       .await?;
 

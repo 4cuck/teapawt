@@ -207,11 +207,9 @@ async fn list_by_id(
          .fetch_answer(&list_key, None, GoodFor::Seconds(list_ttl), || {
             state.api.get_list(&id)
          }),
-      state
-         .store
-         .fetch_answer(&tweets_key, None, tweets_good, || {
-            state.api.get_list_tweets(&id, cursor)
-         }),
+      state.store.fetch_answer(&tweets_key, None, tweets_good, || {
+         state.api.get_list_tweets(&id, cursor)
+      }),
    );
    let list = list?;
    let timeline = timeline?;

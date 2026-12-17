@@ -137,6 +137,59 @@ The running `teapot` process automatically reconciles newly imported accounts fr
 
 **Never commit** a real `sessions.jsonl`, `config/teapot.toml`, `proxies.txt`, `session-proxies.json`, or `donations.json`. Those paths are gitignored.
 
+## Search Pass: WebSocket and replies
+
+`GET /api/tweets/{id}` returns the focal post. `GET /api/tweets/{id}/replies` returns a `data` array of reply chains flattened in display order, including nested replies. It excludes the focal post, ancestors and the separate author continuation. Use `in_reply_to_status_id` to identify direct replies. The usual `tweet.fields` and `user.fields` apply. Omit `cursor` initially; then URL-encode `meta.cursor` for the next GET, keeping `ranking` (`relevance`, `recency` or `likes`) fixed. Stop when the cursor is absent.
+
+Connect to `wss://<instance>/api/ws` with `Authorization: Bearer <Search Pass key>` or `X-Api-Key: <Search Pass key>` in the upgrade request, or connect from a whitelisted IP. Do not put keys in URLs. Cookies alone are not accepted. A browser must use the same origin and a whitelisted IP.
+
+Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the full table or `/api/openapi.json` for `x-websocket-op` on each GET and `x-websocket-operations` on `/api/ws`. Send one JSON object per text message. Use the same path and query parameter names as HTTP, all at the top level. IDs must be strings; `count` can also be an integer and `ids` can be a comma-separated string or an array of ID strings.
+
+```json
+{"op":"search","request_id":"s1","q":"rust","f":"latest"}
+```
+
+```json
+{"op":"tweet","request_id":"t1","id":"20"}
+```
+
+```json
+{"op":"replies","request_id":"r1","id":"20","ranking":"recency"}
+```
+
+```json
+{"op":"tweets","request_id":"b1","ids":["20","21"]}
+```
+
+```json
+{"op":"followers","request_id":"f1","username":"nasa","count":50,"user.fields":"verified"}
+```
+
+```json
+{"op":"recommendations","request_id":"u1","username":"nasa"}
+```
+
+Answers look like `{"request_id":"r1","status":200,"body":{"data":[],"meta":{"result_count":0}}}`. `body` is the HTTP JSON, including `errors` on failure. Send `body.meta.cursor` as an unencoded string for the next socket page. Use unique `request_id` strings for concurrent reads: up to four can finish out of order. Requests are limited to 16 KiB. Each operation uses the HTTP admission pool and 45-second deadline. Open sockets are separately capped at `server.httpMaxConnections`.
+
+Keep reading frames and let your client respond to control Pings (every 20 seconds; the server closes after 60 seconds without a Pong). Pings do not extend the operation deadline. Allow at least 60 seconds per response; [Cloudflare can disconnect a healthy socket](https://developers.cloudflare.com/network/websockets/). Reconnect with jittered exponential backoff and retry only unanswered reads. There is no replay or deduplication across connections. Respect `retry_after` in seconds on 429. Check credentials after 401. Wait out `503 maintenance`.
+
+In `browser_maintenance`, the same active account keys approved for `/api/search` can run WebSocket `search`. IP-only connections cannot use this exception. Changes to approvals take effect on open connections. `admin_only` still pauses WebSocket search for everyone. All non-search reads work in either mode. Global `apiMaintenance` refuses upgrades, blocks reads and closes connected sockets.
+
+### Reverse proxy and Cloudflare Tunnel
+
+Include `ops/teapot-websocket.conf` in the Teapot `server` blocks. It expects an `upstream teapot` and this map in `http {}` (only once):
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+Forward only the verified client address. When using Cloudflare Tunnel, restrict origin access to trusted peers, configure nginx real-IP handling for them, and trust only nginx in Teapot. Never use a visitor-supplied `X-Forwarded-For` as an IP grant.
+
+For a locally managed tunnel with `http2Origin: true`, merge the matching entries in `ops/teapot-websocket-ingress.yml` **before** the existing hostname routes. Set the service to the nginx origin; keep the existing TLS configuration, non-WebSocket routes, and final catch-all. Only `/api/ws` needs HTTP/1.1 Upgrade. Check WebSockets is on for each Cloudflare zone. Run `nginx -t` with the service's prefix and configuration, `cloudflared tunnel --config <file> ingress validate`, and `cloudflared tunnel --config <file> ingress rule https://<host>/api/ws` before rollout. Verify ordinary HTTPS paths still select the original service. Gracefully reload nginx and roll the tunnel connectors with a healthy replica where available; restarting a connector drops its long-lived connections.
+
 ## Response times
 
 `server.httpMaxConnections` (default 100) limits requests being handled across **all routes together**. The 45-second deadline starts before waiting for a slot and ends when the response headers are ready. A timeout returns HTTP 408. Streaming the body does not hold a handler slot.
@@ -181,7 +234,7 @@ The seller has to speak the "Twitter Seller API v1": `X-Api-Key` authentication,
 
 - **When**: the ceiling has to stay under *Buy under* (default 2,000 searches/min) for *Stay under for* minutes. Accounts are then bought until the pools hold enough for *Refill to* (2,300). Accounts already in the pools count towards that while they wait to be verified, for up to three hours, so nothing is bought twice.
 - **What**: the cheapest X accounts in stock (`web`, `android`, `ios`) under *Highest price each*. Microsoft mailboxes (`email`) are never bought. A product never bought before gets a small trial order first; if its lines do not import as accounts it is blocked until an operator allows it again.
-- **How much**: each order is cut to the stock, *Largest order*, the *Daily budget* (any 24 hours) and the wallet balance above *Keep in wallet*.
+- **How much**: each order is cut to the stock, *Largest order*, the *Daily budget* (any 24 hours) and the wallet balance above *Keep in wallet*. An optional *Coupon code* (`couponCode`) is attached to each order; if the seller refuses it, the order is automatically retried without the coupon under a fresh idempotency key.
 - **Where**: *Public pool share* of each delivery (default 3%) goes to the public `search` pool, the rest to `search-pass`. The share is exact over time: fractions of an account carry over to the next delivery.
 
 The page also shows the wallet balance, the seller's stock, what was spent and bought over 24 hours, 7 days and 30 days, and every order. *Buy* places an order by hand under the same caps, and switching *Buy automatically* off leaves the buyer watching and saying what it would do.
@@ -235,7 +288,33 @@ sessionProxiesFile = "session-proxies.json"
 
 All lines in `proxies.txt` must share one hostname (different ports are the rotating exits). On startup `teapot` probes that host's A records (when there is more than one) and picks the lowest-ping IP. Each account stays on a stable port: existing pins in `sessionProxiesFile` (`{ "sessionId": port }`) are read if present (read-only), and all other or newly imported sessions deterministically map to a port from the sorted port list.
 
-An exit that gets throttled at X's edge (HTML 429) or responds far slower than the rest of the fleet is parked temporarily with exponential backoff while traffic continues through the remaining healthy ports. Cloudflare IP blocks are written to `disabled-proxies.txt` (`TEAPOT_DISABLED_PROXIES_FILE`) and lapse automatically after 3 hours.
+An exit that X's edge turns away (an HTML 429 that names no wait) or that responds far slower than the rest of the fleet is parked temporarily with exponential backoff while traffic continues through the remaining healthy ports. Cloudflare's rate-limit page, which does name its wait, is not the exit's doing and parks nothing (see below). Cloudflare IP blocks are written to `disabled-proxies.txt` (`TEAPOT_DISABLED_PROXIES_FILE`) and lapse automatically after 3 hours.
+
+#### Cloudflare's rate limit on a visitor, and the clearance cookie
+
+X's edge (Cloudflare) limits a *visitor*: the calls that carry Cloudflare's clearance cookie (`cf_clearance`, what a browser is handed for passing the JavaScript check on x.com) from one address and one browser fingerprint. Whichever accounts' cookies those calls carry, they are one visitor to it, and one visitor may ask one GraphQL query about sixty times a minute. Past that, every such call is answered for a minute with the "Error 1015 – You are being rate limited" page: an HTML `429` with a `retry-after` that counts down from 60. Calls that carry no clearance are not counted with them: through one exit, with a query nothing else was sending, the ban came after some 85 calls every time the cookie was sent, and 1,560 calls in eighty seconds were all answered when it was not.
+
+`teapot` mints a clearance for a Chrome account before it searches or writes its settings (`searchClearance`). It is sent with a search, with those settings writes and with Cloudflare's own challenge, and with nothing else (`takes_clearance` in `src/api/cookies.rs`). Sent on every call, as it used to be, it made the dozens of Chrome accounts behind each exit one visitor asking for a post seven times a second: every exit was banned from every busy query forty to fifty times an hour, a thousand calls a minute were refused, and each refusal was taken for X refusing the account.
+
+Should the page be met all the same, it is not held against the account: the account sits that query out for exactly as long as the page says, the call is sent again on an account behind another exit, and nothing is counted towards a longer rest or a move to another pool. The minute's log then names the query (`exit limits TweetDetail: 12 calls refused with the edge's rate-limit page, in 3 bans after 240 calls in ten seconds each; …`). With the clearance kept to where it belongs there should be no such line.
+
+### Time zone
+
+X's web client sends the browser's IANA time zone on every API call (`timezone: America/New_York`). `teapot` sends it for every cookie account, where the browser does in its header order. Set it to where your exits are:
+
+```toml
+# config/teapot.toml
+timezone = "America/New_York"
+```
+
+For exits that are not all in one place (residential proxies, mostly), have each exit asked where it is:
+
+```toml
+timezoneFromExit = true
+timezoneLookup   = "https://get.geojs.io/v1/ip/geo.json"
+```
+
+Each exit (each SOCKS5 port, and each residential sticky session) is then asked once, through itself, for the time zone of the address it leaves from, and the accounts behind it say that zone. The lookup sees only the exit's address, never an account's cookies. It is asked again every six hours, since the address behind a residential session changes; `timezone` is what an account says while its exit cannot be asked. Any service that answers a zone as plain text or as JSON under `timezone` works.
 
 ### Fallback proxies (direct mode)
 
@@ -275,6 +354,7 @@ All tables are created automatically in the target database (default: `host=/var
 
 The store uses two sets of daily partitions. `first_pages` holds compressed snapshots of profiles, including their posts and photo rails. `answers` holds other parsed results. Reads use the newest applicable row, skipping future partitions.
 
+- **Search during maintenance.** Set `maintenanceCacheOnly = true` under `[searchGate]` to turn off live searches while `browser_maintenance` is active. This is opt-in and does not change access checks. Admitted browser and compact API searches can only read a saved page for the same query, tab and cursor within `pageStore.answerHours` (at most 24 hours). A missing page, a disabled or unavailable store, and `format=raw` return HTTP 503. Cached-only results and stale results served during a temporary outage carry a warning (`meta.notice` for JSON and WebSocket clients).
 - **Memory tier.** `memoryMb` is a per-process budget in MiB, off by default. When enabled and serving, a sharded LRU holds compressed copies for at most three minutes. It charges for bytes and entry overhead, grows on demand, and does not cache HTML. Database writes invalidate the affected copy. Original timestamps, opaque keys, checksums and account visibility still apply on hits. A writer can reuse a recent comparison or a confirmed database miss; a reader never treats that hint as a negative cache entry.
 - **Profile headers and reposts.** Recently verified account records can serve other tabs for three minutes without loading the entire timeline. With answer caching on, an empty first Reposts page can be remembered for 60 seconds in memory only. This requires a matching verified header, explicit public visibility, and an empty entry list followed by bottom termination. Hints, cursor-only pages and partial responses do not qualify. Empty HTML, scroll and RSS responses are always `no-store`.
 - **Optional profile details.** A stored page missing thumbnails checks the cached media tab, without reading the profile again or making a media request. This lookup and cached author details share 20 ms. If the tab is unavailable, the page can show thumbnails from the author's own visible posts.
@@ -322,9 +402,21 @@ SELECT * FROM store_totals WHERE counter LIKE 'audit.%';
 
 Counters are named in `src/store/name.rs`. `store.lookup_failed` is broken down by `.offline`, `.timeout`, `.query` and `.row`. A checksum, decode or key failure counts as `store.invalid_body`. `answers.pending_duplicate` counts writes skipped while an equal or newer version was already queued. Some counters also have age buckets (`.copy_1h`, `.copy_6h`, `.copy_1d`, `.copy_3d`, `.copy_7d`, `.copy_older`).
 
-The store needs a database of its own, by default `host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache`. Give it a Postgres cluster of its own on a volume it may fill: it grows by about a hundred gigabytes a day on a busy instance, and its write-ahead log goes where its cluster is. Rows are only inserted. A day's pages share a table, and past `maxGb` the oldest day's table is dropped whole. When the database cannot be reached the store is off and is tried again; pages come from X meanwhile.
+The store needs a database of its own, by default `host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache`. Give it a Postgres cluster of its own on a volume it may fill: it grows by about a hundred gigabytes a day on a busy instance, and its write-ahead log goes where its cluster is. Healthy rows are append-only. A day's pages share a table, and past `maxGb` the oldest day's table is dropped whole. When the database cannot be reached the store is off and is tried again; pages come from X meanwhile.
 
-With the store enabled, the `user_ids` directory is kept in the same database. A block of that table the server cannot read costs the names on it, not the load: the read steps over it.
+### Automatic cache recovery
+
+Malformed ID mappings and damaged profile or answer bodies are misses. A background worker deletes only the matching key and bad value (including the fetch time and a digest for compressed bodies). A replacement that wins the race survives. Unfamiliar formats, older revisions, visibility checks, timeouts, permission failures and ordinary database errors do not trigger deletion. Database errors include the PostgreSQL SQLSTATE and primary message.
+
+PostgreSQL cannot delete a row from a page it cannot read. For specific `XX001` or `XX002` errors on PostgreSQL 14+, Teapot checks the file or index against the catalog. Only its own `public.user_ids` and attached daily `public.first_pages_YYYYMMDD` and `public.answers_YYYYMMDD` partitions qualify.
+
+- **Broken primary key.** This includes `heap tid from index tuple … points past end of heap page line pointer array`. The worker runs `REINDEX INDEX CONCURRENTLY` on that index and verifies its replacement. Its separate 32 GiB limit counts the main table and primary index, not out-of-line bodies (TOAST). The ID writer continues during the build. After success, queued ID retries fill missing names without overwriting newer mappings. A rebuild cannot restore missing rows. If a failed build leaves an invalid index, Teapot refuses further builds on that table until an operator investigates.
+- **Unreadable heap or TOAST page.** For a checksummed table or partition up to 512 MiB including indexes and TOAST, Teapot stages readable rows and restores them in a transaction. It omits at most one confirmed heap block or eight rows affected by one TOAST block. A second bad block or failed verification aborts the rewrite. This can pause writes and briefly block reads.
+- **Larger tables.** By default Teapot keeps readable data. The ID loader can skip unreadable heap blocks. A fresh profile can supersede a damaged snapshot; answer partitions expire normally. Large ID heap damage needs [operator recovery](#recovering-a-damaged-page-store).
+
+`TEAPOT_CACHE_RESET_DAMAGED_DAYS=1` is an optional last resort. It can discard **all rows, including healthy ones, in one oversized, closed UTC day**. Two single-key lookups must report the same bad block at least five minutes apart. The worker checks the partition bounds, replays the lookup under lock and requires the same error before `TRUNCATE ONLY`. A replacement or expired answer that makes the lookup succeed cancels the reset. This never resets `user_ids`, today or a future partition.
+
+Physical repairs use a separate connection and a database-wide advisory lock. Repeated reports have a five-minute cooldown per cache per process, with separate cooldowns for named indexes and file errors. Repairs need temporary disk and WAL space. Keep checksums enabled and investigate recurring faults even if the cache is serving again.
 
 ### Recovering a damaged page store
 
@@ -344,6 +436,9 @@ PostgreSQL page checksum failures are storage integrity incidents, distinct from
 | `TEAPOT_STATS_DATABASE_URL` | *(falls back to `TEAPOT_LIMITS_DATABASE_URL`)* | Optional separate PostgreSQL connection string for telemetry |
 | `TEAPOT_STORE_DATABASE_URL` | `host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache` | PostgreSQL connection string for the page store, used only with `[pageStore] enabled = true` |
 | `TEAPOT_IDS_DATABASE_URL` | *(the page store's database when `[pageStore]` is enabled, else `TEAPOT_LIMITS_DATABASE_URL`)* | PostgreSQL connection string for the `user_ids` directory |
+| `TEAPOT_CACHE_REPAIR_MAX_MB` | `512` | Maximum total MiB for a transactional cache rewrite. `0` disables all physical repairs, including concurrent reindexing and day resets, but keeps malformed-row eviction. |
+| `TEAPOT_CACHE_REINDEX_MAX_MB` | `32768` | Maximum heap plus primary index MiB for a concurrent rebuild. `0` disables reindexing. |
+| `TEAPOT_CACHE_RESET_DAMAGED_DAYS` | `0` | Only `1` allows clearing an oversized closed cache day after repeated, confirmed physical damage. |
 | `TEAPOT_SESSIONS_FILE` | `sessions.jsonl` | Legacy sessions file read by `import-accounts migrate` |
 | `TEAPOT_COOKIES_FILE` | `session-cookies.json` | Optional legacy cookies file read by `import-accounts migrate` |
 | `TEAPOT_GRAPHQL_OPS_FILE` | `graphql-ops.json` | Persisted GraphQL query IDs and feature switches |
@@ -352,7 +447,7 @@ PostgreSQL page checksum failures are storage integrity incidents, distinct from
 | `RUST_LOG` | `teapot=info,tower_http=info` | Tracing log filter |
 | `SCRAPE_SOCKS_LISTEN` | `127.0.0.1` | Additional listen IPs for `scrape-socks` |
 
-Donation providers can also be configured via environment variables instead of `config/teapot.toml`: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `NOWPAYMENTS_API_KEY`, `NOWPAYMENTS_IPN_SECRET`, `LZT_ACCESS_TOKEN`, `LZT_MERCHANT_ID`, `LZT_SECRET_KEY`, and `LZT_CURRENCY`.
+Donation providers can also be configured via environment variables instead of `config/teapot.toml`: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `PAYGATE_API_ENDPOINT`, `PAYGATE_CHECKOUT_DOMAIN`, `PAYGATE_CARDS`, `PAYGATE_ADD_FEES`, `PAYGATE_CARD_EMAIL`, `PAYGATE_CALLBACK_PUBLIC_KEY`, `PAYGATE_WALLET_EVM` (plus optional `PAYGATE_WALLET_BTC`, `PAYGATE_WALLET_BITCOINCASH`, `PAYGATE_WALLET_XMR`, `PAYGATE_WALLET_LTC`, `PAYGATE_WALLET_DOGE`, `PAYGATE_WALLET_SOLANA`, `PAYGATE_WALLET_ZEC`, `PAYGATE_WALLET_TRC20`, `PAYGATE_WALLET_TON`, `PAYGATE_WALLET_XRP`), `LZT_ACCESS_TOKEN`, `LZT_MERCHANT_ID`, `LZT_SECRET_KEY`, and `LZT_CURRENCY`.
 
 ### Admin and operational routes
 
@@ -384,7 +479,8 @@ teapawt/
 │   ├── stats.rs           # PostgreSQL operational telemetry store
 │   ├── passes/            # Paid search pass store, checkout, IP whitelist
 │   ├── autobuy/           # Buys search accounts from a seller when the pools run low
-│   ├── donations.rs       # Stripe / NOWPayments / LZT donation ledger
+│   ├── donations.rs       # Stripe / PayGate / LZT donation ledger
+│   ├── paygate.rs         # PayGate.to crypto & card checkout + RSA callback verification
 │   ├── pressure.rs        # Pool-pressure detector for automatic Anti-DDoS gate
 │   ├── gate.rs            # Anti-DDoS settings in force: config file, admin-panel overrides in Postgres
 │   ├── transcode.rs       # Local/external GIF transcoding
@@ -392,7 +488,7 @@ teapawt/
 │   ├── error.rs           # Error types and HTTP error pages
 │   ├── types/             # Data structures (User, Tweet, Timeline, Session, Prefs)
 │   ├── api/               # X API client, koon-core HTTP/3 client, SOCKS5 pool, parsers
-│   ├── cache/             # Sharded Postgres-backed user-id store and GIF cache
+│   ├── cache/             # Sharded Postgres-backed user-id store and cache recovery
 │   ├── store/             # Page store: first pages of profiles in Postgres, served in place of calls to X
 │   ├── routes/            # HTTP route handlers (pages, search, RSS, embeds, admin)
 │   ├── views/             # Maud HTML templates
@@ -425,7 +521,7 @@ Videos can be played directly in Discord embeds using `twitter:player` meta tags
 - `twitter:player:stream` - Direct MP4 URL
 - `twitter:player:width/height` - Dimensions
 
-Twitter MP4 "GIFs" can also be transcoded to real GIFs for inline Discord playback via `[gifTranscoding]` (local `ffmpeg` with disk cache, or an external transcoding domain).
+Twitter MP4 "GIFs" can be transcoded for inline Discord playback via `[gifTranscoding]` (local `ffmpeg` or an external transcoding domain). Teapot leaves media caching to the CDN. Concurrent requests for the same GIF share one conversion, then the result is discarded. Local mode uses a temporary, seekable MP4 input and reads the GIF directly from `ffmpeg`. The old `cacheDir` and `cacheMaxMb` TOML settings are ignored; existing files are not read or removed.
 
 ### Image Dimensions
 

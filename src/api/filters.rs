@@ -119,11 +119,14 @@ impl Drop for ResurrectGuard {
 /// within a minute, and this is what notices them.
 const RESCAN_EVERY: Duration = Duration::from_mins(30);
 
-/// How long X's refusal of the settings write is believed when it names the
-/// account itself (code 64, "not permitted to access this feature"). A
-/// suspension is often lifted, so the account is asked again rather than
-/// staying wrong forever.
-pub(super) const REFUSAL_MEMORY: Duration = Duration::from_hours(24);
+/// How long X's refusal of the settings write is believed on first refusal
+/// when it names the account itself (code 64, "not permitted to access this
+/// feature"). Kept long enough that thousands of refused view accounts do not
+/// flood proxy exits with rejected settings POSTs every day.
+pub(super) const REFUSAL_MEMORY: Duration = Duration::from_hours(24 * 7);
+
+/// Backoff after a repeat settings-write refusal on the same account.
+pub(super) const REPEAT_REFUSAL_MEMORY: Duration = Duration::from_hours(24 * 30);
 
 /// How long to wait when the write was refused without naming the account: a
 /// bodyless 404 with code 34 means X would not take the transaction id, not
@@ -306,39 +309,46 @@ impl ApiClient {
                   )
                   .await;
             },
-            // No transaction id: nothing was asked of this account, and the
-            // next account would get the same answer. Stop the batch instead of
-            // walking the rest at five seconds each.
+            // Per-account TID unavailable (logged-out, locked, or transient
+            // homepage failure): skip this account without aborting the rest of
+            // the batch so newly imported accounts behind it still run.
             Err(Error::NoTransactionId) => {
-               outcome.unusable = ids.len() - outcome.settled();
-               break;
+               outcome.unusable += 1;
             },
             // This account could not be used just now — rate-limited, resting,
-            // or gone from the pool. X was never asked about it, so it stays
-            // pending and the batch moves on. Logged because a batch of nothing
-            // but these looks identical to a batch of refusals, and the two
-            // need different fixes.
-            Err(err @ Error::NoSessions | err @ Error::RateLimited) => {
+            // gone from the pool, or on an exit the edge has banned for a
+            // minute. X was never asked about it, so it stays pending and the
+            // batch moves on. Logged because a batch of nothing but these
+            // looks identical to a batch of refusals, and the two need
+            // different fixes.
+            Err(err @ Error::NoSessions | err @ Error::RateLimited | err @ Error::IpThrottled) => {
                tracing::info!(session_id = id, "settings write skipped: {err}");
                outcome.unusable += 1;
             },
-            // X refuses the account itself (403 code 64): it is suspended. This
-            // write is the one probe that asks that question, so it runs once
-            // and the answer is kept. The account leaves search for the view
-            // pool, where its cookie may still read profiles, and nothing ever
-            // writes its settings again — a daily retry across thousands of
-            // suspended accounts exists only to be told what is already known.
+            // X refuses the account itself (403 code 64 or code 63).
+            // `account_response_inner` already paced HTTP 403 code 64 through
+            // `note_suspended(Settings)`; only record it here when the refusal
+            // arrived through another path (e.g. JSON code 63) so the event is
+            // not logged twice.
             Err(err @ Error::UserSuspended(_)) => {
                tracing::info!(session_id = id, "X says this account is suspended: {err}");
-               self
+               let now = time::OffsetDateTime::now_utc().unix_timestamp();
+               let already_paced = self
                   .sessions
-                  .note_suspended(
-                     id,
-                     SuspensionProbe::Settings,
-                     None,
-                     "Settings write refused: account suspended",
-                  )
-                  .await;
+                  .account_state(id)
+                  .await
+                  .is_some_and(|st| st.filters_failed && st.filters_retry_at > now);
+               if !already_paced {
+                  self
+                     .sessions
+                     .note_suspended(
+                        id,
+                        SuspensionProbe::Settings,
+                        None,
+                        "Settings write refused: account suspended",
+                     )
+                     .await;
+               }
                outcome.refused += 1;
             },
             // 326 is an account lock and 401 is a dead token. Take the account
@@ -828,6 +838,9 @@ impl ApiClient {
 
    /// The headers a cookie session uses for its own settings writes, which go
    /// out as the browser the session is presented as.
+   ///
+   /// `content_type` describes the body, so a GET, which has none, goes
+   /// without it: X's web client sets no content type on a GET to this API.
    pub(super) async fn settings_headers(
       &self,
       session: &SessionLease,
@@ -835,7 +848,10 @@ impl ApiClient {
       api_path: &str,
       content_type: &'static str,
    ) -> Result<header::HeaderMap> {
-      let (bearer, tid) = self.bearer_and_tid_for(method, api_path).await;
+      let strict_tid = self.sessions.is_search_session(session.id);
+      let (bearer, tid) = self
+         .bearer_and_tid_for(session.id, strict_tid, method, api_path)
+         .await;
       // A cookie session's settings write needs a transaction id: X answers
       // one without it with a bodyless 404 (code 34), which reads exactly like
       // an account that X will not let write settings. Refuse the write here
@@ -859,27 +875,35 @@ impl ApiClient {
          header::HeaderValue::from_static("OAuth2Session"),
       );
       super::client::install_csrf(&mut headers, &session.auth_token, &ct0)?;
+      // Origin stays on every call made with these: each is either a POST or
+      // a GET to api.x.com, which is another origin to a page on x.com.
       headers.insert(
          header::ORIGIN,
          header::HeaderValue::from_static("https://x.com"),
       );
-      headers.insert(
-         header::CONTENT_TYPE,
-         header::HeaderValue::from_static(content_type),
-      );
+      if method != "GET" {
+         headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static(content_type),
+         );
+      }
       headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
-      headers.insert(
-         "x-twitter-active-user",
-         header::HeaderValue::from_static("yes"),
-      );
       headers.insert(
          "x-twitter-client-language",
          header::HeaderValue::from_static("en"),
+      );
+      headers.insert(
+         "x-twitter-active-user",
+         header::HeaderValue::from_static("yes"),
       );
       if let Some(tid) = tid
          && let Ok(val) = tid.parse()
       {
          headers.insert("x-client-transaction-id", val);
+      }
+      // X's web client says its time zone on these as on every call.
+      if let Some(zone) = self.timezone_header(session.id).await {
+         headers.insert("timezone", zone);
       }
       Ok(headers)
    }

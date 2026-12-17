@@ -418,6 +418,7 @@ pub struct ClearanceStatus {
 /// The browser a session presents as, for the JSD payload and request headers.
 pub(crate) struct ClientInfo {
    pub user_agent:         String,
+   pub accept:             String,
    pub sec_ch_ua:          String,
    pub sec_ch_ua_platform: String,
    pub navigator_platform: String,
@@ -737,15 +738,18 @@ fn header_map(extra: &[(&'static str, String)], cookie: Option<String>) -> Heade
    headers
 }
 
+const DEFAULT_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+
 fn document_headers(info: &ClientInfo, _target: &ClearanceTarget) -> Vec<(&'static str, String)> {
+   let accept = if info.accept.is_empty() {
+      DEFAULT_DOCUMENT_ACCEPT.to_owned()
+   } else {
+      info.accept.clone()
+   };
    vec![
       ("cache-control", "max-age=0".to_owned()),
       ("user-agent", info.user_agent.clone()),
-      (
-         "accept",
-         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
-            .to_owned(),
-      ),
+      ("accept", accept),
       ("accept-language", "en-US,en;q=0.9".to_owned()),
       ("sec-ch-ua", info.sec_ch_ua.clone()),
       ("sec-ch-ua-mobile", "?0".to_owned()),
@@ -1440,6 +1444,7 @@ mod tests {
       let os = browser::identity_for(sid).os;
       let info = ClientInfo {
          user_agent:         browser::profile_header(sid, "user-agent").expect("ua"),
+         accept:             browser::profile_header(sid, "accept").unwrap_or_default(),
          sec_ch_ua:          browser::profile_header(sid, "sec-ch-ua").unwrap_or_default(),
          sec_ch_ua_platform: browser::profile_header(sid, "sec-ch-ua-platform")
             .unwrap_or_else(|| browser::sec_ch_ua_platform(os)),
@@ -1553,6 +1558,7 @@ mod tests {
    fn payload_has_windows_hints() {
       let info = ClientInfo {
          user_agent:         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0".to_owned(),
+         accept:             String::new(),
          sec_ch_ua:          "\"Chromium\";v=\"158\"".to_owned(),
          sec_ch_ua_platform: "\"Windows\"".to_owned(),
          navigator_platform: "Win32".to_owned(),

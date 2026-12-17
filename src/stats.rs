@@ -112,6 +112,147 @@ CREATE TABLE IF NOT EXISTS stats_search_account_minutes (
 );
 CREATE INDEX IF NOT EXISTS stats_search_account_minutes_session_idx
    ON stats_search_account_minutes (session_id, minute_unix DESC);
+CREATE TABLE IF NOT EXISTS stats_degraded_search_minutes (
+   minute_unix bigint PRIMARY KEY,
+   top_results bigint NOT NULL,
+   top_empty bigint NOT NULL,
+   top_failed bigint NOT NULL,
+   latest_results bigint NOT NULL,
+   latest_empty bigint NOT NULL,
+   latest_failed bigint NOT NULL,
+   refused bigint NOT NULL,
+   no_account bigint NOT NULL,
+   live_cache bigint NOT NULL,
+   fallback bigint NOT NULL,
+   unavailable bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stats_degraded_search_accounts (
+   session_id bigint PRIMARY KEY,
+   calls bigint NOT NULL,
+   results bigint NOT NULL,
+   empty bigint NOT NULL,
+   failed bigint NOT NULL,
+   refused bigint NOT NULL,
+   first_unix bigint NOT NULL,
+   last_call_unix bigint,
+   last_refused_unix bigint
+);
+";
+
+/// One row per minute and one per account, so neither table grows with the
+/// number of calls: the accounts take turns, and a row per call would be one
+/// for every search.
+const WRITE_DEGRADED_MINUTES: &str = "
+INSERT INTO stats_degraded_search_minutes
+   (minute_unix, top_results, top_empty, top_failed, latest_results, latest_empty, latest_failed,
+    refused, no_account, live_cache, fallback, unavailable)
+SELECT * FROM jsonb_to_recordset($1) AS m (
+   minute_unix bigint, top_results bigint, top_empty bigint, top_failed bigint,
+   latest_results bigint, latest_empty bigint, latest_failed bigint, refused bigint,
+   no_account bigint, live_cache bigint, fallback bigint, unavailable bigint
+)
+ORDER BY minute_unix
+ON CONFLICT (minute_unix) DO UPDATE SET
+   top_results = stats_degraded_search_minutes.top_results + EXCLUDED.top_results,
+   top_empty = stats_degraded_search_minutes.top_empty + EXCLUDED.top_empty,
+   top_failed = stats_degraded_search_minutes.top_failed + EXCLUDED.top_failed,
+   latest_results = stats_degraded_search_minutes.latest_results + EXCLUDED.latest_results,
+   latest_empty = stats_degraded_search_minutes.latest_empty + EXCLUDED.latest_empty,
+   latest_failed = stats_degraded_search_minutes.latest_failed + EXCLUDED.latest_failed,
+   refused = stats_degraded_search_minutes.refused + EXCLUDED.refused,
+   no_account = stats_degraded_search_minutes.no_account + EXCLUDED.no_account,
+   live_cache = stats_degraded_search_minutes.live_cache + EXCLUDED.live_cache,
+   fallback = stats_degraded_search_minutes.fallback + EXCLUDED.fallback,
+   unavailable = stats_degraded_search_minutes.unavailable + EXCLUDED.unavailable
+";
+
+const WRITE_DEGRADED_ACCOUNTS: &str = "
+INSERT INTO stats_degraded_search_accounts
+   (session_id, calls, results, empty, failed, refused, first_unix, last_call_unix,
+    last_refused_unix)
+SELECT * FROM unnest(
+   $1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[],
+   $7::bigint[], $8::bigint[], $9::bigint[]
+) AS a (
+   session_id, calls, results, empty, failed, refused, first_unix, last_call_unix,
+   last_refused_unix
+)
+ORDER BY session_id
+ON CONFLICT (session_id) DO UPDATE SET
+   calls = stats_degraded_search_accounts.calls + EXCLUDED.calls,
+   results = stats_degraded_search_accounts.results + EXCLUDED.results,
+   empty = stats_degraded_search_accounts.empty + EXCLUDED.empty,
+   failed = stats_degraded_search_accounts.failed + EXCLUDED.failed,
+   refused = stats_degraded_search_accounts.refused + EXCLUDED.refused,
+   first_unix = LEAST(stats_degraded_search_accounts.first_unix, EXCLUDED.first_unix),
+   last_call_unix = GREATEST(
+      stats_degraded_search_accounts.last_call_unix,
+      EXCLUDED.last_call_unix
+   ),
+   last_refused_unix = GREATEST(
+      stats_degraded_search_accounts.last_refused_unix,
+      EXCLUDED.last_refused_unix
+   )
+";
+
+/// `$1` is the windows in minutes and `$2` the end of the current minute.
+/// One row per window, whether or not anything was counted in it.
+const READ_DEGRADED_WINDOWS: &str = "
+SELECT w.minutes,
+   COALESCE(SUM(m.top_results), 0)::bigint,
+   COALESCE(SUM(m.top_empty), 0)::bigint,
+   COALESCE(SUM(m.top_failed), 0)::bigint,
+   COALESCE(SUM(m.latest_results), 0)::bigint,
+   COALESCE(SUM(m.latest_empty), 0)::bigint,
+   COALESCE(SUM(m.latest_failed), 0)::bigint,
+   COALESCE(SUM(m.refused), 0)::bigint,
+   COALESCE(SUM(m.no_account), 0)::bigint,
+   COALESCE(SUM(m.live_cache), 0)::bigint,
+   COALESCE(SUM(m.fallback), 0)::bigint,
+   COALESCE(SUM(m.unavailable), 0)::bigint
+FROM unnest($1::integer[]) AS w (minutes)
+LEFT JOIN stats_degraded_search_minutes AS m
+   ON m.minute_unix >= $2::bigint - w.minutes::bigint * 60 AND m.minute_unix < $2::bigint
+GROUP BY w.minutes ORDER BY w.minutes
+";
+
+/// An account was used in a window exactly when its last call falls in it.
+const READ_DEGRADED_WINDOW_ACCOUNTS: &str = "
+SELECT w.minutes,
+   COUNT(a.session_id) FILTER (
+      WHERE a.last_call_unix >= $2::bigint - w.minutes::bigint * 60
+   ),
+   COUNT(a.session_id) FILTER (
+      WHERE a.last_refused_unix >= $2::bigint - w.minutes::bigint * 60
+   )
+FROM unnest($1::integer[]) AS w (minutes)
+LEFT JOIN stats_degraded_search_accounts AS a ON true
+GROUP BY w.minutes ORDER BY w.minutes
+";
+
+const READ_DEGRADED_ACCOUNTS: &str = "
+SELECT session_id, calls, results, empty, failed, refused, first_unix, last_call_unix,
+   last_refused_unix
+FROM stats_degraded_search_accounts
+ORDER BY (refused > 0) DESC,
+   GREATEST(COALESCE(last_call_unix, 0), COALESCE(last_refused_unix, 0)) DESC,
+   session_id
+LIMIT $1::bigint
+";
+
+const READ_DEGRADED_USED_IDS: &str =
+   "SELECT session_id FROM stats_degraded_search_accounts WHERE calls > 0 ORDER BY session_id";
+
+const PRUNE: &str = "
+WITH pruned_minutes AS (DELETE FROM stats_minute_buckets WHERE minute_unix < $1),
+pruned_search_accounts AS (DELETE FROM stats_search_account_minutes WHERE minute_unix < $1),
+pruned_degraded_minutes AS (DELETE FROM stats_degraded_search_minutes WHERE minute_unix < $1),
+pruned_degraded_accounts AS (
+   DELETE FROM stats_degraded_search_accounts
+   WHERE GREATEST(first_unix, COALESCE(last_call_unix, 0), COALESCE(last_refused_unix, 0)) < $2
+),
+pruned_restrictions AS (DELETE FROM stats_restrictions WHERE last_seen_unix < $2)
+DELETE FROM stats_account_events WHERE observed_unix < $2
 ";
 
 // Both aggregates are applied atomically in a single round trip. The in-memory
@@ -198,6 +339,10 @@ pub enum Restriction {
    /// A supposedly valid (verified) search account repeatedly answered with no
    /// results.
    SearchEmptyStreak   = 12,
+   /// X refused the account the same query again and again, and the pool
+   /// moved it to the other kind of work: a view account to search, a search
+   /// account to views.
+   Moved               = 13,
 }
 
 impl Restriction {
@@ -215,6 +360,7 @@ impl Restriction {
          10 => Self::SearchRested,
          11 => Self::Reinstated,
          12 => Self::SearchEmptyStreak,
+         13 => Self::Moved,
          _ => return None,
       })
    }
@@ -232,6 +378,7 @@ impl Restriction {
          Self::SearchRested => "Search temporarily rested",
          Self::Reinstated => "Reinstated by probe",
          Self::SearchEmptyStreak => "Consistent empty search",
+         Self::Moved => "Moved to the other pool",
       }
    }
 }
@@ -255,6 +402,164 @@ pub struct SearchAccountSummary {
    pub last_empty_unix:     Option<i64>,
    pub last_non_empty_unix: Option<i64>,
 }
+
+/// What X made of one call to a degraded search endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DegradedOutcome {
+   /// A page with posts on it.
+   Results,
+   /// An answer with no posts.
+   Empty,
+   /// No usable answer.
+   Failed,
+}
+
+/// One thing that happened on the degraded search path: the global community
+/// post search that answers free searches during maintenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DegradedEvent {
+   /// A call sent on `session_id`. It is only ever sent on an account the
+   /// pool has marked suspended.
+   Call {
+      session_id: i64,
+      /// The Latest endpoint, or else Top.
+      latest:     bool,
+      outcome:    DegradedOutcome,
+   },
+   /// A call that was not sent: the account leased for it was not suspended.
+   Refused { session_id: i64 },
+   /// A call that was not sent: no suspended account could be leased.
+   NoAccount,
+   /// A free search answered from a page a live search had stored.
+   LiveCache,
+   /// A free search answered from the community search.
+   Fallback,
+   /// A free search that neither could answer.
+   Unavailable,
+}
+
+/// Degraded search counts for one minute, or summed over a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DegradedCounts {
+   pub top_results:    i64,
+   pub top_empty:      i64,
+   pub top_failed:     i64,
+   pub latest_results: i64,
+   pub latest_empty:   i64,
+   pub latest_failed:  i64,
+   /// Leases dropped unsent because the account was not suspended.
+   pub refused:        i64,
+   /// Calls not made for want of a suspended account.
+   pub no_account:     i64,
+   pub live_cache:     i64,
+   pub fallback:       i64,
+   pub unavailable:    i64,
+}
+
+impl DegradedCounts {
+   /// Calls sent to the Top endpoint.
+   #[must_use]
+   pub const fn top(&self) -> i64 {
+      self.top_results + self.top_empty + self.top_failed
+   }
+
+   /// Calls sent to the Latest endpoint.
+   #[must_use]
+   pub const fn latest(&self) -> i64 {
+      self.latest_results + self.latest_empty + self.latest_failed
+   }
+
+   /// Calls sent to either endpoint.
+   #[must_use]
+   pub const fn calls(&self) -> i64 {
+      self.top() + self.latest()
+   }
+
+   #[must_use]
+   pub const fn results(&self) -> i64 {
+      self.top_results + self.latest_results
+   }
+
+   #[must_use]
+   pub const fn empty(&self) -> i64 {
+      self.top_empty + self.latest_empty
+   }
+
+   #[must_use]
+   pub const fn failed(&self) -> i64 {
+      self.top_failed + self.latest_failed
+   }
+
+   /// Free searches answered, or not, while degraded search was on.
+   #[must_use]
+   pub const fn free_searches(&self) -> i64 {
+      self.live_cache + self.fallback + self.unavailable
+   }
+
+   fn record(&mut self, event: DegradedEvent) {
+      let counter = match event {
+         DegradedEvent::Call {
+            latest, outcome, ..
+         } => {
+            match (latest, outcome) {
+               (false, DegradedOutcome::Results) => &mut self.top_results,
+               (false, DegradedOutcome::Empty) => &mut self.top_empty,
+               (false, DegradedOutcome::Failed) => &mut self.top_failed,
+               (true, DegradedOutcome::Results) => &mut self.latest_results,
+               (true, DegradedOutcome::Empty) => &mut self.latest_empty,
+               (true, DegradedOutcome::Failed) => &mut self.latest_failed,
+            }
+         },
+         DegradedEvent::Refused { .. } => &mut self.refused,
+         DegradedEvent::NoAccount => &mut self.no_account,
+         DegradedEvent::LiveCache => &mut self.live_cache,
+         DegradedEvent::Fallback => &mut self.fallback,
+         DegradedEvent::Unavailable => &mut self.unavailable,
+      };
+      *counter += 1;
+   }
+}
+
+/// Degraded search over the last `minutes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DegradedWindow {
+   pub minutes:          i32,
+   pub counts:           DegradedCounts,
+   /// Accounts a call was sent on.
+   pub accounts:         i64,
+   /// Accounts a lease was dropped for because they were not suspended.
+   pub refused_accounts: i64,
+}
+
+/// What one account has been asked on the degraded search endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DegradedAccount {
+   pub session_id:        i64,
+   pub calls:             i64,
+   pub results:           i64,
+   pub empty:             i64,
+   pub failed:            i64,
+   pub refused:           i64,
+   pub first_unix:        i64,
+   pub last_call_unix:    Option<i64>,
+   pub last_refused_unix: Option<i64>,
+}
+
+/// Degraded search as the dashboard shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DegradedSearchReport {
+   /// One per entry of [`DEGRADED_WINDOWS`], shortest first.
+   pub windows:  Vec<DegradedWindow>,
+   /// Accounts a lease was refused for first, then the latest used. At most
+   /// [`DEGRADED_ACCOUNTS_LISTED`].
+   pub accounts: Vec<DegradedAccount>,
+   /// Every account a call was sent on, for checking each against the pool.
+   pub used_ids: Vec<i64>,
+}
+
+/// The windows the dashboard sums degraded search over, in minutes.
+pub const DEGRADED_WINDOWS: [i32; 3] = [60, 24 * 60, 7 * 24 * 60];
+pub const DEGRADED_ACCOUNTS_LISTED: i64 = 25;
 
 /// Operational evidence only: credentials and request payloads never belong
 /// here.
@@ -522,6 +827,71 @@ impl StatsStore {
    pub fn search_account_outcome(&self, session_id: i64, outcome: SearchAccountOutcome) {
       let now = now_unix();
       self.submit(Event::SearchAccount(minute(now), session_id, outcome, now));
+   }
+
+   pub fn degraded_search(&self, event: DegradedEvent) {
+      let now = now_unix();
+      self.submit(Event::Degraded(minute(now), event, now));
+   }
+
+   /// Degraded search over each of [`DEGRADED_WINDOWS`], and the accounts it
+   /// was asked of.
+   pub async fn degraded_search_report(&self) -> Result<DegradedSearchReport, Error> {
+      let client = self.link.client();
+      let end_unix = minute(now_unix()) + 60;
+      let windows = DEGRADED_WINDOWS.to_vec();
+      let sums = client
+         .query(READ_DEGRADED_WINDOWS, &[&windows, &end_unix])
+         .await?;
+      let used = client
+         .query(READ_DEGRADED_WINDOW_ACCOUNTS, &[&windows, &end_unix])
+         .await?;
+      let mut report = DegradedSearchReport::default();
+      for (sum, account) in sums.iter().zip(&used) {
+         report.windows.push(DegradedWindow {
+            minutes:          sum.try_get(0)?,
+            counts:           DegradedCounts {
+               top_results:    sum.try_get(1)?,
+               top_empty:      sum.try_get(2)?,
+               top_failed:     sum.try_get(3)?,
+               latest_results: sum.try_get(4)?,
+               latest_empty:   sum.try_get(5)?,
+               latest_failed:  sum.try_get(6)?,
+               refused:        sum.try_get(7)?,
+               no_account:     sum.try_get(8)?,
+               live_cache:     sum.try_get(9)?,
+               fallback:       sum.try_get(10)?,
+               unavailable:    sum.try_get(11)?,
+            },
+            accounts:         account.try_get(1)?,
+            refused_accounts: account.try_get(2)?,
+         });
+      }
+      report.accounts = client
+         .query(READ_DEGRADED_ACCOUNTS, &[&DEGRADED_ACCOUNTS_LISTED])
+         .await?
+         .into_iter()
+         .map(|row| {
+            Ok(DegradedAccount {
+               session_id:        row.try_get(0)?,
+               calls:             row.try_get(1)?,
+               results:           row.try_get(2)?,
+               empty:             row.try_get(3)?,
+               failed:            row.try_get(4)?,
+               refused:           row.try_get(5)?,
+               first_unix:        row.try_get(6)?,
+               last_call_unix:    row.try_get(7)?,
+               last_refused_unix: row.try_get(8)?,
+            })
+         })
+         .collect::<Result<_, Error>>()?;
+      report.used_ids = client
+         .query(READ_DEGRADED_USED_IDS, &[])
+         .await?
+         .into_iter()
+         .map(|row| row.try_get(0))
+         .collect::<Result<_, Error>>()?;
+      Ok(report)
    }
 
    pub async fn search_account_summaries(
@@ -825,6 +1195,8 @@ enum Event {
    Restricted(i64, Restriction, i64),
    Account(AccountEvent),
    SearchAccount(i64, i64, SearchAccountOutcome, i64),
+   /// The minute, what happened, and when.
+   Degraded(i64, DegradedEvent, i64),
 }
 
 #[derive(Default, Serialize)]
@@ -848,13 +1220,52 @@ struct SearchAccountMinuteUpdate {
    last_non_empty_unix: Option<i64>,
 }
 
+#[derive(Default, Serialize)]
+struct DegradedMinuteUpdate {
+   minute_unix: i64,
+   #[serde(flatten)]
+   counts:      DegradedCounts,
+}
+
+struct DegradedAccountUpdate {
+   calls:             i64,
+   results:           i64,
+   empty:             i64,
+   failed:            i64,
+   refused:           i64,
+   first_unix:        i64,
+   last_call_unix:    Option<i64>,
+   last_refused_unix: Option<i64>,
+}
+
+impl DegradedAccountUpdate {
+   const fn starting(when: i64) -> Self {
+      Self {
+         calls:             0,
+         results:           0,
+         empty:             0,
+         failed:            0,
+         refused:           0,
+         first_unix:        when,
+         last_call_unix:    None,
+         last_refused_unix: None,
+      }
+   }
+}
+
+fn latest_of(known: Option<i64>, when: i64) -> Option<i64> {
+   Some(known.map_or(when, |prev| prev.max(when)))
+}
+
 #[derive(Default)]
 struct Batch {
-   minutes:         BTreeMap<i64, MinuteUpdate>,
-   restrictions:    HashMap<(i64, i16), i64>,
-   account_events:  Vec<AccountEvent>,
-   search_accounts: BTreeMap<(i64, i64), SearchAccountMinuteUpdate>,
-   events:          usize,
+   minutes:           BTreeMap<i64, MinuteUpdate>,
+   restrictions:      HashMap<(i64, i16), i64>,
+   account_events:    Vec<AccountEvent>,
+   search_accounts:   BTreeMap<(i64, i64), SearchAccountMinuteUpdate>,
+   degraded_minutes:  BTreeMap<i64, DegradedMinuteUpdate>,
+   degraded_accounts: BTreeMap<i64, DegradedAccountUpdate>,
+   events:            usize,
 }
 
 impl Batch {
@@ -911,6 +1322,44 @@ impl Batch {
                },
                SearchAccountOutcome::RateLimited => {
                   entry.rate_limited += 1;
+               },
+            }
+         },
+         Event::Degraded(minute_unix, event, when) => {
+            self
+               .degraded_minutes
+               .entry(minute_unix)
+               .or_insert_with(|| {
+                  DegradedMinuteUpdate {
+                     minute_unix,
+                     ..Default::default()
+                  }
+               })
+               .counts
+               .record(event);
+            let (DegradedEvent::Call { session_id, .. } | DegradedEvent::Refused { session_id }) =
+               event
+            else {
+               return;
+            };
+            let account = self
+               .degraded_accounts
+               .entry(session_id)
+               .or_insert_with(|| DegradedAccountUpdate::starting(when));
+            account.first_unix = account.first_unix.min(when);
+            match event {
+               DegradedEvent::Call { outcome, .. } => {
+                  account.calls += 1;
+                  match outcome {
+                     DegradedOutcome::Results => account.results += 1,
+                     DegradedOutcome::Empty => account.empty += 1,
+                     DegradedOutcome::Failed => account.failed += 1,
+                  }
+                  account.last_call_unix = latest_of(account.last_call_unix, when);
+               },
+               _ => {
+                  account.refused += 1;
+                  account.last_refused_unix = latest_of(account.last_refused_unix, when);
                },
             }
          },
@@ -1014,6 +1463,47 @@ impl Batch {
             )
             .await?;
       }
+      // Last, so nothing above waits on these.
+      if !self.degraded_minutes.is_empty() {
+         let minutes = serde_json::json!(self.degraded_minutes.values().collect::<Vec<_>>());
+         client.execute(WRITE_DEGRADED_MINUTES, &[&minutes]).await?;
+      }
+      if !self.degraded_accounts.is_empty() {
+         let cap = self.degraded_accounts.len();
+         let mut ids = Vec::with_capacity(cap);
+         let mut calls = Vec::with_capacity(cap);
+         let mut results = Vec::with_capacity(cap);
+         let mut empty = Vec::with_capacity(cap);
+         let mut failed = Vec::with_capacity(cap);
+         let mut refused = Vec::with_capacity(cap);
+         let mut first: Vec<i64> = Vec::with_capacity(cap);
+         let mut last_call: Vec<Option<i64>> = Vec::with_capacity(cap);
+         let mut last_refused: Vec<Option<i64>> = Vec::with_capacity(cap);
+         for (&session_id, update) in &self.degraded_accounts {
+            ids.push(session_id);
+            calls.push(update.calls);
+            results.push(update.results);
+            empty.push(update.empty);
+            failed.push(update.failed);
+            refused.push(update.refused);
+            first.push(update.first_unix);
+            last_call.push(update.last_call_unix);
+            last_refused.push(update.last_refused_unix);
+         }
+         client
+            .execute(WRITE_DEGRADED_ACCOUNTS, &[
+               &ids,
+               &calls,
+               &results,
+               &empty,
+               &failed,
+               &refused,
+               &first,
+               &last_call,
+               &last_refused,
+            ])
+            .await?;
+      }
       Ok(())
    }
 }
@@ -1052,6 +1542,8 @@ async fn run_writer(
          || !batch.restrictions.is_empty()
          || !batch.account_events.is_empty()
          || !batch.search_accounts.is_empty()
+         || !batch.degraded_minutes.is_empty()
+         || !batch.degraded_accounts.is_empty()
       {
          match batch.write(&link.client()).await {
             Ok(()) => last_heartbeat = Some(current_minute),
@@ -1084,14 +1576,7 @@ async fn prune(client: &Client, now: i64) -> Result<(), Error> {
    let bucket_cutoff = minute(now) - retention;
    let restriction_cutoff = now - retention;
    client
-      .execute(
-         "WITH pruned_minutes AS (DELETE FROM stats_minute_buckets WHERE minute_unix < $1),
-          pruned_search_accounts AS (DELETE FROM stats_search_account_minutes WHERE minute_unix < \
-          $1),
-          pruned_restrictions AS (DELETE FROM stats_restrictions WHERE last_seen_unix < $2)
-          DELETE FROM stats_account_events WHERE observed_unix < $2",
-         &[&bucket_cutoff, &restriction_cutoff],
-      )
+      .execute(PRUNE, &[&bucket_cutoff, &restriction_cutoff])
       .await?;
    Ok(())
 }
@@ -1245,8 +1730,43 @@ mod tests {
          SearchAccountOutcome::RateLimited,
          timestamp,
       ));
+      for (minute_unix, event, when) in [
+         (key, degraded_call(77, true, DegradedOutcome::Results), timestamp),
+         (key, degraded_call(77, false, DegradedOutcome::Empty), timestamp + 1),
+         (key, DegradedEvent::Refused { session_id: 78 }, timestamp),
+         (key, DegradedEvent::LiveCache, timestamp),
+         (key - 7200, DegradedEvent::Unavailable, timestamp - 7200),
+      ] {
+         batch.record(Event::Degraded(minute_unix, event, when));
+      }
       batch.write(&client).await.unwrap();
       batch.write(&client).await.unwrap();
+
+      // Written twice, so every count is doubled and every time is kept.
+      let degraded = store.degraded_search_report().await.unwrap();
+      let [hour, day, week] = degraded.windows.as_slice() else {
+         panic!("expected one window per entry of DEGRADED_WINDOWS");
+      };
+      assert_eq!([hour.minutes, day.minutes, week.minutes], DEGRADED_WINDOWS);
+      assert_eq!((hour.counts.latest_results, hour.counts.top_empty), (2, 2));
+      assert_eq!(hour.counts.calls(), 4);
+      assert_eq!((hour.counts.refused, hour.counts.live_cache), (2, 2));
+      assert_eq!((hour.counts.unavailable, day.counts.unavailable), (0, 2));
+      assert_eq!(week.counts, day.counts);
+      assert_eq!((hour.accounts, hour.refused_accounts), (1, 1));
+      assert_eq!(degraded.used_ids, [77]);
+      let [flagged, used] = degraded.accounts.as_slice() else {
+         panic!("expected the refused account, then the one used");
+      };
+      assert_eq!((flagged.session_id, flagged.calls, flagged.refused), (78, 0, 2));
+      assert_eq!(flagged.last_refused_unix, Some(timestamp));
+      assert_eq!((used.session_id, used.calls, used.refused), (77, 4, 0));
+      assert_eq!((used.results, used.empty, used.failed), (2, 2, 0));
+      assert_eq!(
+         (used.first_unix, used.last_call_unix, used.last_refused_unix),
+         (timestamp, Some(timestamp + 1), None)
+      );
+
       let mut batch2 = Batch::default();
       batch2.record(Event::Finished(key - 120, Outcome::Rejected, 4));
       batch2.record(Event::Finished(key - 120, Outcome::Challenged, 1));
@@ -1373,6 +1893,10 @@ mod tests {
          Restriction::from_i16(12),
          Some(Restriction::SearchEmptyStreak)
       );
+      // An account moved to the other pool is restricted in nothing.
+      assert_eq!(restricted_bucket_kind(Restriction::Moved), None);
+      assert_eq!(Restriction::from_i16(13), Some(Restriction::Moved));
+      assert_eq!(Restriction::from_i16(14), None);
    }
 
    #[test]
@@ -1422,5 +1946,94 @@ mod tests {
       assert_eq!(healthy.rate_limited, 0);
       assert_eq!(healthy.last_empty_unix, Some(80));
       assert_eq!(healthy.last_non_empty_unix, Some(75));
+   }
+
+   const fn degraded_call(session_id: i64, latest: bool, outcome: DegradedOutcome) -> DegradedEvent {
+      DegradedEvent::Call {
+         session_id,
+         latest,
+         outcome,
+      }
+   }
+
+   #[test]
+   fn degraded_search_is_counted_by_minute_and_by_account() {
+      let mut batch = Batch::default();
+      for (minute_unix, event, when) in [
+         (60, degraded_call(7, true, DegradedOutcome::Results), 70),
+         (60, degraded_call(7, true, DegradedOutcome::Empty), 95),
+         (60, degraded_call(8, false, DegradedOutcome::Failed), 80),
+         (120, degraded_call(7, false, DegradedOutcome::Results), 130),
+         (120, DegradedEvent::Refused { session_id: 9 }, 140),
+         (120, DegradedEvent::NoAccount, 150),
+         (120, DegradedEvent::LiveCache, 150),
+         (120, DegradedEvent::LiveCache, 151),
+         (120, DegradedEvent::Fallback, 152),
+         (120, DegradedEvent::Unavailable, 153),
+      ] {
+         batch.record(Event::Degraded(minute_unix, event, when));
+      }
+      assert_eq!(batch.events, 10);
+
+      let first = batch.degraded_minutes[&60].counts;
+      assert_eq!(
+         (first.latest_results, first.latest_empty, first.top_failed),
+         (1, 1, 1)
+      );
+      assert_eq!((first.top(), first.latest(), first.calls()), (1, 2, 3));
+      assert_eq!((first.results(), first.empty(), first.failed()), (1, 1, 1));
+      assert_eq!(first.free_searches(), 0);
+
+      let second = batch.degraded_minutes[&120].counts;
+      assert_eq!((second.top_results, second.calls()), (1, 1));
+      // A lease dropped unsent and a call with no account are not calls.
+      assert_eq!((second.refused, second.no_account), (1, 1));
+      assert_eq!(
+         (second.live_cache, second.fallback, second.unavailable),
+         (2, 1, 1)
+      );
+      assert_eq!(second.free_searches(), 4);
+
+      // Only an event that names an account is kept against one.
+      assert_eq!(
+         batch.degraded_accounts.keys().copied().collect::<Vec<_>>(),
+         [7, 8, 9]
+      );
+      let used = &batch.degraded_accounts[&7];
+      assert_eq!((used.calls, used.results, used.empty, used.failed), (3, 2, 1, 0));
+      assert_eq!(used.refused, 0);
+      assert_eq!(
+         (used.first_unix, used.last_call_unix, used.last_refused_unix),
+         (70, Some(130), None)
+      );
+      let refused = &batch.degraded_accounts[&9];
+      assert_eq!((refused.calls, refused.refused), (0, 1));
+      assert_eq!(
+         (refused.first_unix, refused.last_call_unix, refused.last_refused_unix),
+         (140, None, Some(140))
+      );
+
+      // The row the upsert reads names every column it sets.
+      let row = serde_json::to_value(&batch.degraded_minutes[&120]).unwrap();
+      assert_eq!(row["minute_unix"], 120);
+      assert_eq!(row["live_cache"], 2);
+      for column in [
+         "top_results",
+         "top_empty",
+         "top_failed",
+         "latest_results",
+         "latest_empty",
+         "latest_failed",
+         "refused",
+         "no_account",
+         "live_cache",
+         "fallback",
+         "unavailable",
+      ] {
+         assert!(row.get(column).is_some(), "{column}");
+         assert!(WRITE_DEGRADED_MINUTES.contains(&format!("{column} bigint")), "{column}");
+         assert!(SCHEMA.contains(&format!("{column} bigint NOT NULL")), "{column}");
+      }
+      assert_eq!(row.as_object().unwrap().len(), 12);
    }
 }

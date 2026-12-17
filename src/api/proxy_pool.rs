@@ -147,6 +147,13 @@ impl ProxyPool {
       })
    }
 
+   /// Every exit's port, lowest first. An exit's place here is the number
+   /// the pool knows it by ([`super::exit_limits`]).
+   #[must_use]
+   pub fn ports(&self) -> &[u16] {
+      &self.fallback_ports
+   }
+
    /// First endpoint, used for TID bootstrap and other unscoped API fetches.
    #[must_use]
    pub fn first(&self) -> ProxyConfig {

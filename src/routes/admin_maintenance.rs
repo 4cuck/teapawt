@@ -37,6 +37,7 @@ use crate::{
    utils::host::current_origin,
    views::admin_stats::{
       self as view,
+      DegradedSearchPanel,
       MAINTENANCE_PATH,
       MaintenancePage,
    },
@@ -44,6 +45,8 @@ use crate::{
 
 const PAGE_SIZE: i64 = 40;
 const MAX_SEARCH_CHARS: usize = 254;
+/// How long the page waits for the degraded search call log.
+const STATS_PATIENCE: Duration = Duration::from_secs(3);
 
 #[derive(Default, Deserialize)]
 struct DirectoryQuery {
@@ -99,9 +102,58 @@ fn notice(value: Option<&str>) -> Option<&'static str> {
       Some("activated") => Some("Configurable search maintenance is active."),
       Some("public_on") => Some("Public browser search is allowed during maintenance."),
       Some("public_off") => Some("Public browser search is blocked during maintenance."),
-      Some("approved") => Some("Approved the customer for /api/search during maintenance."),
-      Some("revoked") => Some("Removed the customer's maintenance /api/search access."),
+      Some("cache_on") => {
+         Some("Degraded search is on: free searches use the cache and community fallback.")
+      },
+      Some("cache_off") => Some("Degraded search is off: free searches use live search."),
+      Some("approved") => {
+         Some("Approved HTTP and WebSocket search during configurable maintenance.")
+      },
+      Some("revoked") => Some("Revoked HTTP and WebSocket search during configurable maintenance."),
       _ => None,
+   }
+}
+
+/// Which accounts the degraded search endpoints were asked of, from the
+/// pool's own record and from the call log, each checked against the pool.
+///
+/// The call log is telemetry: the page is shown without it when the
+/// statistics database is slow or away.
+async fn degraded_search(state: &AppState) -> DegradedSearchPanel {
+   let sessions = &state.api.sessions;
+   let audit = sessions.degraded_search_audit();
+   let report = match &state.stats {
+      Some(stats) => {
+         match tokio::time::timeout(STATS_PATIENCE, stats.degraded_search_report()).await {
+            Ok(Ok(report)) => Some(report),
+            Ok(Err(err)) => {
+               tracing::warn!("degraded search statistics could not be read: {err}");
+               None
+            },
+            Err(_) => {
+               tracing::warn!("degraded search statistics were not read in time");
+               None
+            },
+         }
+      },
+      None => None,
+   };
+   let (used, marks) = report.as_ref().map_or_else(Default::default, |report| {
+      let listed: Vec<i64> = report
+         .accounts
+         .iter()
+         .map(|account| account.session_id)
+         .collect();
+      (
+         sessions.used_accounts(&report.used_ids),
+         sessions.account_marks(&listed),
+      )
+   });
+   DegradedSearchPanel {
+      audit,
+      report,
+      used,
+      marks,
    }
 }
 
@@ -148,6 +200,7 @@ async fn page(
    let prev = (page > 1).then(|| url(&filter, page - 1, None));
    let next = more.then(|| url(&filter, page.saturating_add(1), None));
    let action_url = url(&filter, page, None);
+   let degraded = degraded_search(&state).await;
    let status = if rows.is_some() {
       StatusCode::OK
    } else {
@@ -163,6 +216,7 @@ async fn page(
       Html(
          view::maintenance(&theme, &MaintenancePage {
             gate: &gate,
+            degraded: &degraded,
             customers: rows.as_deref(),
             filter: &filter,
             action_url: &action_url,
@@ -205,6 +259,13 @@ async fn update(
          state
             .search_gate
             .set_maintenance_public_search(form.action == "public_on")
+            .await
+            .map(|()| form.action.as_str())
+      },
+      "cache_on" | "cache_off" => {
+         state
+            .search_gate
+            .set_maintenance_cache_only(form.action == "cache_on")
             .await
             .map(|()| form.action.as_str())
       },

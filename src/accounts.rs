@@ -13,6 +13,7 @@ use std::{
    sync::{
       Arc,
       Mutex as StdMutex,
+      PoisonError,
       Weak,
    },
    time::{
@@ -80,8 +81,13 @@ const SCHEMA: &str = "\
       ordinal bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
       body jsonb NOT NULL
    );
+   ALTER TABLE account_sessions ADD COLUMN IF NOT EXISTS imported_at bigint;
+   ALTER TABLE account_sessions ADD COLUMN IF NOT EXISTS import_source text;
+   ALTER TABLE account_sessions ADD COLUMN IF NOT EXISTS import_batch_id bigint;
    CREATE INDEX IF NOT EXISTS account_sessions_auth_token_idx
       ON account_sessions ((body->>'auth_token')) WHERE body->>'auth_token' <> '';
+   CREATE INDEX IF NOT EXISTS account_sessions_batch_idx
+      ON account_sessions (import_batch_id) WHERE import_batch_id IS NOT NULL;
    CREATE TABLE IF NOT EXISTS account_cookies (
       account_id bigint NOT NULL REFERENCES account_sessions(id) ON DELETE CASCADE,
       name text NOT NULL,
@@ -95,8 +101,12 @@ const SCHEMA: &str = "\
       imported bigint NOT NULL,
       duplicates bigint NOT NULL,
       invalid bigint NOT NULL
-   );";
+   );
+   ALTER TABLE account_import_batches ADD COLUMN IF NOT EXISTS pool text;
+   ALTER TABLE account_import_batches ADD COLUMN IF NOT EXISTS source text;";
 const INSERT_ACCOUNT: &str = "INSERT INTO account_sessions (id, body) VALUES ($1, $2)";
+const INSERT_IMPORTED_ACCOUNT: &str = "\
+   INSERT INTO account_sessions (id, body, imported_at, import_source) VALUES ($1, $2, $3, $4)";
 const INSERT_COOKIE: &str =
    "INSERT INTO account_cookies (account_id, name, value) VALUES ($1, $2, $3)";
 
@@ -116,6 +126,8 @@ pub struct Stats {
    pub search:      i64,
    pub search_pass: i64,
    pub view:        i64,
+   pub view_clean:  i64,
+   pub view_pass:   i64,
    pub ct0_dead:    i64,
    pub rejected:    i64,
 }
@@ -139,6 +151,45 @@ pub struct RecentAccount {
    pub has_ct0:  bool,
 }
 
+/// Stored import record for `/admin/stats/recent`, joined with live runtime
+/// state at render time. Never carries raw secret cookie values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportedAccountRecord {
+   pub id:              i64,
+   pub ordinal:         i64,
+   pub username:        String,
+   pub kind:            SessionKind,
+   pub stored_pool:     String,
+   pub demoted_from:    String,
+   pub has_auth_token:  bool,
+   pub has_ct0:         bool,
+   pub imported_at:     Option<i64>,
+   pub import_source:   Option<String>,
+   pub import_batch_id: Option<i64>,
+}
+
+/// One recorded batch from `account_import_batches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportBatchRecord {
+   pub id:          i64,
+   pub imported_at: i64,
+   pub imported:    usize,
+   pub duplicates:  usize,
+   pub invalid:     usize,
+   pub pool:        Option<String>,
+   pub source:      Option<String>,
+}
+
+/// Rolling import volume across recent windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ImportVelocity {
+   pub added_24h:   i64,
+   pub added_7d:    i64,
+   pub added_30d:   i64,
+   pub batches_24h: i64,
+   pub batches_7d:  i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ImportSummary {
    pub imported:   usize,
@@ -155,6 +206,26 @@ fn store_error(message: &str) -> Error {
 
 fn count_to_db(count: usize) -> Result<i64> {
    i64::try_from(count).map_err(|_| store_error("import batch count out of range"))
+}
+
+#[allow(
+   dead_code,
+   reason = "the standalone import CLI does not serve the stats dashboard"
+)]
+fn parse_batch_record(row: tokio_postgres::Row) -> Result<ImportBatchRecord> {
+   let count = |index| -> Result<usize> {
+      let value: i64 = row.try_get(index).map_err(db_error)?;
+      usize::try_from(value).map_err(|_| store_error("invalid import batch count"))
+   };
+   Ok(ImportBatchRecord {
+      id:          row.try_get(0).map_err(db_error)?,
+      imported_at: row.try_get(1).map_err(db_error)?,
+      imported:    count(2)?,
+      duplicates:  count(3)?,
+      invalid:     count(4)?,
+      pool:        row.try_get(5).map_err(db_error)?,
+      source:      row.try_get(6).map_err(db_error)?,
+   })
 }
 
 fn db_error(_: tokio_postgres::Error) -> Error {
@@ -467,11 +538,35 @@ impl AccountStore {
    }
 
    pub async fn import_text(&self, text: &str, pool: AccountPool) -> Result<ImportSummary> {
+      self.import_text_with_source(text, pool, "import").await
+   }
+
+   pub async fn import_text_with_source(
+      &self,
+      text: &str,
+      pool: AccountPool,
+      source: &str,
+   ) -> Result<ImportSummary> {
       let (accounts, mut summary) = parse_import(text);
       let mut client = self.client.lock().await;
       let tx = client.transaction().await.map_err(db_error)?;
       lock(&tx).await?;
       require_migration(&tx).await?;
+      let imported_at: i64 = tx
+         .query_one("SELECT extract(epoch FROM now())::bigint", &[])
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      let source_label = {
+         let trimmed = source.trim();
+         if trimmed.is_empty() {
+            "import"
+         } else {
+            trimmed
+         }
+      };
+      let mut inserted_ids = Vec::with_capacity(accounts.len());
       if !accounts.is_empty() {
          let mut max_id = max_existing_id(&tx).await?;
          let exists = tx
@@ -481,7 +576,7 @@ impl AccountStore {
             )
             .await
             .map_err(db_error)?;
-         let insert_account = tx.prepare(INSERT_ACCOUNT).await.map_err(db_error)?;
+         let insert_account = tx.prepare(INSERT_IMPORTED_ACCOUNT).await.map_err(db_error)?;
          let insert_cookie = tx.prepare(INSERT_COOKIE).await.map_err(db_error)?;
          let pool_name = pool.stored();
          for (mut session, jar) in accounts {
@@ -502,26 +597,53 @@ impl AccountStore {
                pool_name.clone_into(&mut session.pool);
             }
             let body = session_body(&session)?;
-            tx.execute(&insert_account, &[&session.id, &Secret(body)])
-               .await
-               .map_err(db_error)?;
+            tx.execute(&insert_account, &[
+               &session.id,
+               &Secret(body),
+               &imported_at,
+               &source_label,
+            ])
+            .await
+            .map_err(db_error)?;
             for (name, value) in jar {
                tx.execute(&insert_cookie, &[&session.id, &name, &Secret(value)])
                   .await
                   .map_err(db_error)?;
             }
+            inserted_ids.push(session.id);
             summary.imported += 1;
          }
       }
       let imported = count_to_db(summary.imported)?;
       let duplicates = count_to_db(summary.duplicates)?;
       let invalid = count_to_db(summary.invalid)?;
-      tx.execute(
-         "INSERT INTO account_import_batches (imported, duplicates, invalid) VALUES ($1, $2, $3)",
-         &[&imported, &duplicates, &invalid],
-      )
-      .await
-      .map_err(db_error)?;
+      let batch_pool = pool.as_str();
+      let batch_id: i64 = tx
+         .query_one(
+            "INSERT INTO account_import_batches \
+             (imported_at, imported, duplicates, invalid, pool, source) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            &[
+               &imported_at,
+               &imported,
+               &duplicates,
+               &invalid,
+               &batch_pool,
+               &source_label,
+            ],
+         )
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      if !inserted_ids.is_empty() {
+         tx.execute(
+            "UPDATE account_sessions SET import_batch_id = $1 WHERE id = ANY($2)",
+            &[&batch_id, &inserted_ids],
+         )
+         .await
+         .map_err(db_error)?;
+      }
       tx.commit().await.map_err(db_error)?;
       self.invalidate_stats_cache();
       Ok(summary)
@@ -674,6 +796,188 @@ impl AccountStore {
          .collect()
    }
 
+   /// Metadata for the most recently imported accounts (newest first), or all
+   /// accounts belonging to a specific `batch_id`. Never returns credentials.
+   #[allow(
+      dead_code,
+      reason = "the standalone import CLI does not serve the stats dashboard"
+   )]
+   pub async fn recent_imported_accounts(
+      &self,
+      limit: Option<i64>,
+      batch_id: Option<i64>,
+   ) -> Result<Vec<ImportedAccountRecord>> {
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let rows = if let Some(batch) = batch_id {
+         client
+            .query(
+               "SELECT id, ordinal, coalesce(body->>'username', ''), body->>'kind', \
+                coalesce(body->>'pool', ''), coalesce(body->>'demoted_from', ''), \
+                coalesce(body->>'auth_token', '') <> '', coalesce(body->>'ct0', '') <> '', \
+                imported_at, import_source, import_batch_id
+                FROM account_sessions
+                WHERE import_batch_id = $1
+                ORDER BY ordinal DESC",
+               &[&batch],
+            )
+            .await
+            .map_err(db_error)?
+      } else if let Some(max_rows) = limit {
+         let clamped = max_rows.clamp(1, 100_000);
+         client
+            .query(
+               "SELECT id, ordinal, coalesce(body->>'username', ''), body->>'kind', \
+                coalesce(body->>'pool', ''), coalesce(body->>'demoted_from', ''), \
+                coalesce(body->>'auth_token', '') <> '', coalesce(body->>'ct0', '') <> '', \
+                imported_at, import_source, import_batch_id
+                FROM account_sessions
+                ORDER BY ordinal DESC
+                LIMIT $1",
+               &[&clamped],
+            )
+            .await
+            .map_err(db_error)?
+      } else {
+         client
+            .query(
+               "SELECT id, ordinal, coalesce(body->>'username', ''), body->>'kind', \
+                coalesce(body->>'pool', ''), coalesce(body->>'demoted_from', ''), \
+                coalesce(body->>'auth_token', '') <> '', coalesce(body->>'ct0', '') <> '', \
+                imported_at, import_source, import_batch_id
+                FROM account_sessions
+                ORDER BY ordinal DESC",
+               &[],
+            )
+            .await
+            .map_err(db_error)?
+      };
+      rows
+         .into_iter()
+         .map(|row| {
+            Ok(ImportedAccountRecord {
+               id:              row.try_get(0).map_err(db_error)?,
+               ordinal:         row.try_get(1).map_err(db_error)?,
+               username:        row.try_get(2).map_err(db_error)?,
+               kind:            row
+                  .try_get::<_, Option<String>>(3)
+                  .map_err(db_error)?
+                  .and_then(|kind| serde_json::from_value(Value::String(kind)).ok())
+                  .unwrap_or(SessionKind::Cookie),
+               stored_pool:     row.try_get(4).map_err(db_error)?,
+               demoted_from:    row.try_get(5).map_err(db_error)?,
+               has_auth_token:  row.try_get(6).map_err(db_error)?,
+               has_ct0:         row.try_get(7).map_err(db_error)?,
+               imported_at:     row.try_get(8).map_err(db_error)?,
+               import_source:   row.try_get(9).map_err(db_error)?,
+               import_batch_id: row.try_get(10).map_err(db_error)?,
+            })
+         })
+         .collect()
+   }
+
+   /// Recent batches from `account_import_batches` with optional pool and
+   /// source metadata, newest first.
+   #[allow(
+      dead_code,
+      reason = "the standalone import CLI does not serve the stats dashboard"
+   )]
+   pub async fn recent_import_batch_records(&self, limit: i64) -> Result<Vec<ImportBatchRecord>> {
+      let client = self.client.lock().await;
+      let rows = client
+         .query(
+            "SELECT id, imported_at, imported, duplicates, invalid, pool, source
+             FROM account_import_batches
+             ORDER BY id DESC
+             LIMIT $1",
+            &[&limit.clamp(1, 100)],
+         )
+         .await
+         .map_err(db_error)?;
+      rows.into_iter().map(parse_batch_record).collect()
+   }
+
+   /// Look up a single batch from `account_import_batches` by ID.
+   #[allow(
+      dead_code,
+      reason = "the standalone import CLI does not serve the stats dashboard"
+   )]
+   pub async fn import_batch_record(&self, batch_id: i64) -> Result<Option<ImportBatchRecord>> {
+      let client = self.client.lock().await;
+      let row = client
+         .query_opt(
+            "SELECT id, imported_at, imported, duplicates, invalid, pool, source
+             FROM account_import_batches
+             WHERE id = $1",
+            &[&batch_id],
+         )
+         .await
+         .map_err(db_error)?;
+      row.map(parse_batch_record).transpose()
+   }
+
+   /// Account IDs belonging to each supplied batch ID.
+   #[allow(
+      dead_code,
+      reason = "the standalone import CLI does not serve the stats dashboard"
+   )]
+   pub async fn batch_account_ids(&self, batch_ids: &[i64]) -> Result<HashMap<i64, Vec<i64>>> {
+      if batch_ids.is_empty() {
+         return Ok(HashMap::new());
+      }
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let rows = client
+         .query(
+            "SELECT import_batch_id, id
+             FROM account_sessions
+             WHERE import_batch_id = ANY($1)
+             ORDER BY ordinal DESC",
+            &[&batch_ids],
+         )
+         .await
+         .map_err(db_error)?;
+      let mut by_batch: HashMap<i64, Vec<i64>> = HashMap::new();
+      for row in rows {
+         let batch_id: i64 = row.try_get(0).map_err(db_error)?;
+         let account_id: i64 = row.try_get(1).map_err(db_error)?;
+         by_batch.entry(batch_id).or_default().push(account_id);
+      }
+      Ok(by_batch)
+   }
+
+   /// Rolling import counts over the last 24h, 7d, and 30d.
+   #[allow(
+      dead_code,
+      reason = "the standalone import CLI does not serve the stats dashboard"
+   )]
+   pub async fn import_velocity(&self, now_unix: i64) -> Result<ImportVelocity> {
+      let client = self.client.lock().await;
+      let day_cutoff = now_unix.saturating_sub(86_400);
+      let week_cutoff = now_unix.saturating_sub(7 * 86_400);
+      let month_cutoff = now_unix.saturating_sub(30 * 86_400);
+      let row = client
+         .query_one(
+            "SELECT
+                coalesce(sum(imported) FILTER (WHERE imported_at >= $1), 0)::bigint,
+                coalesce(sum(imported) FILTER (WHERE imported_at >= $2), 0)::bigint,
+                coalesce(sum(imported) FILTER (WHERE imported_at >= $3), 0)::bigint,
+                count(*) FILTER (WHERE imported_at >= $1 AND imported > 0),
+                count(*) FILTER (WHERE imported_at >= $2 AND imported > 0)
+             FROM account_import_batches",
+            &[&day_cutoff, &week_cutoff, &month_cutoff],
+         )
+         .await
+         .map_err(db_error)?;
+      Ok(ImportVelocity {
+         added_24h:   row.try_get(0).map_err(db_error)?,
+         added_7d:    row.try_get(1).map_err(db_error)?,
+         added_30d:   row.try_get(2).map_err(db_error)?,
+         batches_24h: row.try_get(3).map_err(db_error)?,
+         batches_7d:  row.try_get(4).map_err(db_error)?,
+      })
+   }
+
    pub async fn find_identities(&self, query: &str, limit: i64) -> Result<Vec<i64>> {
       let client = self.client.lock().await;
       require_migration(&*client).await?;
@@ -699,19 +1003,38 @@ impl AccountStore {
    }
 
    pub async fn stats(&self) -> Result<Stats> {
-      {
-         let cached = self
-            .stats_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-         if let Some((fetched_at, stats)) = *cached
-            && fetched_at.elapsed() < STATS_CACHE_TTL
-         {
-            return Ok(stats);
+      Self::stats_with_cache(&self.stats_cache, &self.client, Self::query_stats).await
+   }
+
+   async fn stats_with_cache<C>(
+      cache: &StdMutex<CachedStats>,
+      client: &Mutex<C>,
+      query: impl AsyncFnOnce(&C) -> Result<Stats>,
+   ) -> Result<Stats> {
+      let cached = || {
+         let entry = cache.lock().unwrap_or_else(PoisonError::into_inner);
+         match *entry {
+            Some((fetched_at, stats)) if fetched_at.elapsed() < STATS_CACHE_TTL => Some(stats),
+            _ => None,
          }
+      };
+      if let Some(stats) = cached() {
+         return Ok(stats);
       }
-      let client = self.client.lock().await;
-      require_migration(&*client).await?;
+      let client = client.lock().await;
+      // Another caller may have refreshed the counts while we waited for the client.
+      if let Some(stats) = cached() {
+         return Ok(stats);
+      }
+      let stats = query(&client).await?;
+      // Publish before unlocking so the next waiter always sees the result.
+      *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), stats));
+      drop(client);
+      Ok(stats)
+   }
+
+   async fn query_stats(client: &Client) -> Result<Stats> {
+      require_migration(client).await?;
       let has_limits: bool = client
          .query_one("SELECT to_regclass('session_limits') IS NOT NULL", &[])
          .await
@@ -743,6 +1066,26 @@ impl AccountStore {
                          AND NOT COALESCE((l.body->>'retired')::boolean, false)
                          AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
                          AND lower(COALESCE(s.body->>'pool', '')) = 'search-pass'
+                   ),
+                   count(*) FILTER (
+                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                         AND NOT COALESCE((l.body->>'retired')::boolean, false)
+                         AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
+                         AND NOT COALESCE((l.body->>'suspended')::boolean, false)
+                         AND lower(COALESCE(s.body->>'pool', '')) NOT IN ('search', 'search-pass', 'view-pass')
+                   ),
+                   count(*) FILTER (
+                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                         AND NOT COALESCE((l.body->>'retired')::boolean, false)
+                         AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
+                         AND NOT COALESCE((l.body->>'suspended')::boolean, false)
+                         AND lower(COALESCE(s.body->>'pool', '')) = 'view-pass'
+                   ),
+                   count(*) FILTER (
+                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                         AND NOT COALESCE((l.body->>'retired')::boolean, false)
+                         AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
+                         AND lower(COALESCE(s.body->>'pool', '')) = 'view-pass'
                    )
                 FROM account_sessions s
                 LEFT JOIN session_limits l ON l.id = s.id",
@@ -755,11 +1098,16 @@ impl AccountStore {
          let ct0_dead: i64 = row.try_get(2).map_err(db_error)?;
          let search: i64 = row.try_get(3).map_err(db_error)?;
          let search_pass: i64 = row.try_get(4).map_err(db_error)?;
+         let view_clean: i64 = row.try_get(5).map_err(db_error)?;
+         let view_pass: i64 = row.try_get(6).map_err(db_error)?;
+         let view_pass_all: i64 = row.try_get(7).map_err(db_error)?;
          Stats {
             total,
             search,
             search_pass,
-            view: total - rejected - ct0_dead - search - search_pass,
+            view: total - rejected - ct0_dead - search - search_pass - view_pass_all,
+            view_clean,
+            view_pass,
             ct0_dead,
             rejected,
          }
@@ -769,7 +1117,8 @@ impl AccountStore {
                "SELECT
                    count(*),
                    count(*) FILTER (WHERE lower(body->>'pool') = 'search'),
-                   count(*) FILTER (WHERE lower(body->>'pool') = 'search-pass')
+                   count(*) FILTER (WHERE lower(body->>'pool') = 'search-pass'),
+                   count(*) FILTER (WHERE lower(body->>'pool') = 'view-pass')
                 FROM account_sessions",
                &[],
             )
@@ -778,19 +1127,19 @@ impl AccountStore {
          let total: i64 = row.try_get(0).map_err(db_error)?;
          let search: i64 = row.try_get(1).map_err(db_error)?;
          let search_pass: i64 = row.try_get(2).map_err(db_error)?;
+         let view_pass: i64 = row.try_get(3).map_err(db_error)?;
+         let view = total - search - search_pass - view_pass;
          Stats {
             total,
             search,
             search_pass,
-            view: total - search - search_pass,
+            view,
+            view_clean: view,
+            view_pass,
             ct0_dead: 0,
             rejected: 0,
          }
       };
-      *self
-         .stats_cache
-         .lock()
-         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), stats));
       Ok(stats)
    }
 
@@ -1201,6 +1550,38 @@ fn valid_cookie(name: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[tokio::test]
+   async fn stats_coalesces_concurrent_refreshes_after_expiry() {
+      use std::sync::atomic::{
+         AtomicU32,
+         Ordering,
+      };
+
+      use tokio::task::yield_now;
+
+      async fn query(calls: &AtomicU32) -> Result<Stats> {
+         calls.fetch_add(1, Ordering::Relaxed);
+         // Let the other caller see the expired entry before publishing the result.
+         yield_now().await;
+         Ok(Stats {
+            total: 7,
+            ..Stats::default()
+         })
+      }
+
+      let stale = (
+         Instant::now().checked_sub(STATS_CACHE_TTL).unwrap(),
+         Stats::default(),
+      );
+      let cache = StdMutex::new(Some(stale));
+      let client = Mutex::new(AtomicU32::new(0));
+      let request = || AccountStore::stats_with_cache(&cache, &client, query);
+      let (first, second) = tokio::join!(request(), request());
+      assert_eq!(first.unwrap().total, 7);
+      assert_eq!(second.unwrap().total, 7);
+      assert_eq!(client.into_inner().into_inner(), 1);
+   }
 
    #[test]
    fn parses_export_lines_and_keeps_auth_token_without_ct0() {

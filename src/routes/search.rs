@@ -568,6 +568,12 @@ async fn search(
             )
          },
       };
+      // Nothing has been searched for yet, so say what a search will show.
+      // A Search Pass holder searches live and is not told otherwise.
+      let content = search_view::with_notice(
+         content,
+         helpers::cache_only_search(&state).then_some(search_view::SearchNotice::Maintenance),
+      );
       let description = search_description("", &search_host(&state.config), active_tab);
       let markup = layout::PageLayout::new(&state.config, "Search", content)
          .description(&description)
@@ -599,7 +605,7 @@ async fn search(
          helpers::get_cached_search_lists(&state, &raw_q, params.cursor.as_deref()).await;
 
       match search_result {
-         Ok(result) => {
+         Ok(helpers::SearchPage { page: result, notice }) => {
             let empty = result.content.is_empty();
             let cursor = result.bottom.as_deref();
             let newer_url = params.cursor.is_some().then(|| {
@@ -616,6 +622,7 @@ async fn search(
                newer_url.as_deref(),
                prefs.proxy_media,
             );
+            let content = search_view::with_notice(content, notice);
             let title = format!("Search ({raw_q}) | Lists");
             let canonical = format!(
                "https://x.com/search?q={}&src=typed_query&f=lists",
@@ -650,7 +657,7 @@ async fn search(
          helpers::get_cached_search_users(&state, &raw_q, params.cursor.as_deref()).await;
 
       match search_result {
-         Ok(result) => {
+         Ok(helpers::SearchPage { page: result, notice }) => {
             let empty = result.content.is_empty();
             for user in &result.content {
                helpers::remember_user_id(&state, user);
@@ -671,6 +678,7 @@ async fn search(
                newer_url.as_deref(),
                Some(&prefs),
             );
+            let content = search_view::with_notice(content, notice);
             let title = format!("Search ({raw_q}) | Users");
             let canonical = format!(
                "https://x.com/search?q={}&src=typed_query",
@@ -714,7 +722,7 @@ async fn search(
          helpers::get_cached_search(&state, &api_query, params.cursor.as_deref(), product).await;
 
       match search_result {
-         Ok(timeline) => {
+         Ok(helpers::SearchPage { page: timeline, notice }) => {
             let mut tweets = dedup_search_tweets(timeline.content.into_iter().flatten().collect());
             // X's Media product occasionally mixes in plain-text posts. They
             // are useful in timeline mode, but become blank masonry cells in
@@ -723,7 +731,9 @@ async fn search(
                tweets.retain(Tweet::has_gallery_media);
             }
             let empty = tweets.is_empty();
-            helpers::enrich_tweet_groups(&state, slice::from_mut(&mut tweets)).await;
+            if notice.is_none() {
+               helpers::enrich_tweet_groups(&state, slice::from_mut(&mut tweets)).await;
+            }
             helpers::remember_tweets(&state, &tweets);
             let cursor = timeline.bottom.as_deref();
 
@@ -757,6 +767,7 @@ async fn search(
                active_tab,
                media_view,
             );
+            let content = search_view::with_notice(content, notice);
             let title = format!("Search ({raw_q})");
             let canonical = format!(
                "https://x.com/search?f=live&q={}&src=typed_query",

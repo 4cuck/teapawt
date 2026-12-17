@@ -70,6 +70,9 @@ trait Backend: Clone + Send + Sync + 'static {
    fn origin(&self) -> String;
    fn upload(&self, text: &str, pool: AccountPool)
    -> impl Future<Output = Option<ImportSummary>> + Send;
+   /// Import Grok Plus cookie exports into the Grok pool. They are attached to
+   /// healthy X accounts by the background worker, not stored as X accounts.
+   fn upload_grok(&self, text: &str) -> impl Future<Output = Option<ImportSummary>> + Send;
    fn on_accounts_imported(&self) {}
 }
 
@@ -111,7 +114,20 @@ impl Backend for AppState {
    }
 
    async fn upload(&self, text: &str, pool: AccountPool) -> Option<ImportSummary> {
-      self.accounts.import_text(text, pool).await.ok()
+      self
+         .accounts
+         .import_text_with_source(text, pool, "manual")
+         .await
+         .ok()
+   }
+
+   async fn upload_grok(&self, text: &str) -> Option<ImportSummary> {
+      let summary = self.grok_pool.import(text).await;
+      Some(ImportSummary {
+         imported:   summary.imported,
+         duplicates: summary.duplicates,
+         invalid:    summary.invalid,
+      })
    }
 
    fn on_accounts_imported(&self) {
@@ -304,10 +320,14 @@ fn now() -> i64 {
 }
 
 fn pool_selection(pool: Option<&str>) -> &'static str {
-   pool
-      .and_then(AccountPool::parse)
-      .unwrap_or(AccountPool::View)
-      .as_str()
+   match pool.map(str::trim) {
+      Some("grok") => "grok",
+      Some("view-clean") => "view-clean",
+      other => other
+         .and_then(AccountPool::parse)
+         .unwrap_or(AccountPool::View)
+         .as_str(),
+   }
 }
 
 fn form<B: Backend>(
@@ -481,13 +501,6 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
          "The form expired or could not be verified. Reload the page and try again.",
       );
    }
-   let Some(target_pool) = pool.as_deref().and_then(AccountPool::parse) else {
-      return error_with_pool(
-         selected_pool,
-         StatusCode::BAD_REQUEST,
-         "Choose an import pool.",
-      );
-   };
    let Some(accounts) = accounts.filter(|value| !value.trim().is_empty()) else {
       return error_with_pool(
          selected_pool,
@@ -502,6 +515,36 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
          "The account text exceeds the upload limit.",
       );
    }
+   // Grok Plus accounts go to their own pool and are attached to healthy X
+   // accounts by the background worker, not stored as X scraping accounts.
+   if pool.as_deref().map(str::trim) == Some("grok") {
+      return match state.upload_grok(&accounts).await {
+         Some(counts) => {
+            form(
+               &state,
+               &theme,
+               session,
+               "grok",
+               StatusCode::OK,
+               Some(AdminNotice::Saved(counts)),
+            )
+         },
+         None => {
+            error_with_pool(
+               "grok",
+               StatusCode::SERVICE_UNAVAILABLE,
+               "The Grok import could not be saved. Check the Grok panel before retrying.",
+            )
+         },
+      };
+   }
+   let Some(target_pool) = pool.as_deref().and_then(AccountPool::parse) else {
+      return error_with_pool(
+         selected_pool,
+         StatusCode::BAD_REQUEST,
+         "Choose an import pool.",
+      );
+   };
    match state.upload(&accounts, target_pool).await {
       Some(counts) => {
          if counts.imported > 0 {
@@ -563,6 +606,8 @@ mod tests {
                   search:      8,
                   search_pass: 10,
                   view:        13,
+                  view_clean:  13,
+                  view_pass:   0,
                   ct0_dead:    0,
                   rejected:    0,
                },
@@ -600,6 +645,15 @@ mod tests {
       async fn upload(&self, text: &str, pool: AccountPool) -> Option<ImportSummary> {
          assert_eq!(text, SECRET);
          *self.last_pool.lock().unwrap() = Some(pool);
+         self.writes.fetch_add(1, Ordering::Relaxed);
+         (!self.failed).then_some(ImportSummary {
+            imported:   1,
+            duplicates: 0,
+            invalid:    0,
+         })
+      }
+
+      async fn upload_grok(&self, _text: &str) -> Option<ImportSummary> {
          self.writes.fetch_add(1, Ordering::Relaxed);
          (!self.failed).then_some(ImportSummary {
             imported:   1,

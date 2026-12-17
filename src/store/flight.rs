@@ -1,7 +1,6 @@
 //! In-flight request coalescing (singleflight) and short-TTL negative caching.
 //!
-//! Two protections sit in front of upstream X calls inside
-//! [`super::PageStore`]:
+//! Two protections sit in front of upstream X calls inside [`super::PageStore`]:
 //!
 //! 1. **Singleflight ([`FlightTable`]):** When multiple concurrent requests
 //!    miss Postgres for the same X resource at the same moment (viral tweets,
@@ -11,11 +10,10 @@
 //!    RAII guard removes the slot so followers fall through cleanly without
 //!    ever deadlocking.
 //! 2. **Negative cache ([`NegativeCache`]):** Deterministic terminal responses
-//!    from X (`UserNotFound`, `UserSuspended`, `ProtectedUser`,
-//!    `TweetNotFound`, `NotFound`, `SearchDenylisted`) are remembered in memory
-//!    for a few minutes so repeated hits to deleted tweets or dead handles do
-//!    not keep spending X account quota. Transient and quota errors are never
-//!    stored.
+//!    from X (`UserNotFound`, `UserSuspended`, `ProtectedUser`, `TweetNotFound`,
+//!    `NotFound`, `SearchDenylisted`) are remembered in memory for a few
+//!    minutes so repeated hits to deleted tweets or dead handles do not keep
+//!    spending X account quota. Transient and quota errors are never stored.
 
 use std::{
    collections::HashMap,
@@ -238,9 +236,10 @@ impl FlightTable {
 }
 
 /// Wait for a singleflight leader's outcome. Returns `None` if the leader was
-/// cancelled before producing a result (so the caller should run its own
-/// fetch).
-pub async fn await_flight(mut rx: watch::Receiver<Option<FlightOutcome>>) -> Option<FlightOutcome> {
+/// cancelled before producing a result (so the caller should run its own fetch).
+pub async fn await_flight(
+   mut rx: watch::Receiver<Option<FlightOutcome>>,
+) -> Option<FlightOutcome> {
    loop {
       if let Some(outcome) = rx.borrow().clone() {
          return Some(outcome);
@@ -301,10 +300,13 @@ impl NegativeCache {
             }
          }
       }
-      map.insert(key.to_owned(), NegativeEntry {
-         error:   neg,
-         expires: now + NEGATIVE_TTL,
-      });
+      map.insert(
+         key.to_owned(),
+         NegativeEntry {
+            error:   neg,
+            expires: now + NEGATIVE_TTL,
+         },
+      );
    }
 
    pub fn clear(&self, key: &str) {
@@ -460,10 +462,7 @@ mod tests {
       // Deterministic terminal errors are kept until NEGATIVE_TTL.
       cache.put("u1", &Error::UserNotFound("gone".into()), now);
       cache.put("t1", &Error::TweetNotFound("deleted".into()), now);
-      assert!(matches!(
-         cache.get("u1", now + 60),
-         Some(Error::UserNotFound(_))
-      ));
+      assert!(matches!(cache.get("u1", now + 60), Some(Error::UserNotFound(_))));
       assert!(matches!(
          cache.get("t1", now + NEGATIVE_TTL - 1),
          Some(Error::TweetNotFound(_))

@@ -15,6 +15,7 @@ use crate::{
       Query,
       Timeline,
       Tweets,
+      valid_timeline_cursor,
    },
 };
 
@@ -38,10 +39,52 @@ pub fn parse_timeline(data: &UserTimelineData) -> Result<Timeline> {
 /// same bottom cursor we sent. Do not give infinite scroll that page again.
 pub fn parse_profile_feed(data: &UserTimelineData, cursor: Option<&str>) -> Result<Timeline> {
    let mut page = parse_timeline(data)?;
-   page.bottom = page
-      .bottom
-      .filter(|next| !next.is_empty() && next != "0" && Some(next.as_str()) != cursor);
+   // The pin rides along on later pages, and a bottom cursor sometimes points
+   // back at the first page. The first page is the one that shows both.
+   if let Some(cursor) = cursor {
+      page.confine_to_cursor(cursor);
+   }
+   page.bottom = page.bottom.filter(|next| Some(next.as_str()) != cursor);
    Ok(page)
+}
+
+/// A continuation can replace the cursor in the initial entries, or end
+/// the timeline even when those entries still include a bottom cursor.
+fn bottom_cursor(instructions: &[Instruction]) -> Option<String> {
+   let mut bottom = None;
+   for instruction in instructions {
+      let entry = match instruction.instruction_type.unwrap_or_default() {
+         InstructionType::TimelineAddEntries => instruction
+            .entries
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|entry| entry.entry_id_str().starts_with("cursor-bottom")),
+         InstructionType::TimelineReplaceEntry => instruction.entry.as_ref().filter(|entry| {
+            instruction
+               .entry_id_to_replace
+               .as_deref()
+               .unwrap_or_else(|| entry.entry_id_str())
+               .starts_with("cursor-bottom")
+         }),
+         InstructionType::TimelineTerminateTimeline
+            if matches!(
+               instruction.direction.as_deref(),
+               Some("Bottom" | "TopAndBottom")
+            ) =>
+         {
+            return None;
+         },
+         _ => None,
+      };
+      if let Some(entry) = entry {
+         bottom = entry.cursor_value();
+      }
+   }
+   bottom
+      .filter(|value| valid_timeline_cursor(value))
+      .map(str::to_owned)
 }
 
 /// `parse_timeline` intentionally returns empty on missing instructions and
@@ -135,7 +178,6 @@ pub fn parse_list_timeline(data: &ListTimelineData) -> Result<Timeline> {
 pub(crate) fn parse_timeline_instructions(raw_instructions: &[Instruction]) -> Result<Timeline> {
    let mut tweets: Vec<Tweets> = Vec::new();
    let mut top_cursor = None;
-   let mut bottom_cursor = None;
 
    for instruction in raw_instructions {
       // Handle moduleItems (grid modules used in media timelines).
@@ -179,8 +221,6 @@ pub(crate) fn parse_timeline_instructions(raw_instructions: &[Instruction]) -> R
                   if !entry_tweets.is_empty() {
                      tweets.push(entry_tweets);
                   }
-               } else if entry_id.starts_with("cursor-bottom-") {
-                  bottom_cursor = entry.cursor_value().map(str::to_owned);
                } else if entry_id.starts_with("cursor-top-") {
                   top_cursor = entry.cursor_value().map(str::to_owned);
                }
@@ -205,7 +245,7 @@ pub(crate) fn parse_timeline_instructions(raw_instructions: &[Instruction]) -> R
    Ok(Timeline {
       content:   tweets,
       top:       top_cursor,
-      bottom:    bottom_cursor,
+      bottom:    bottom_cursor(raw_instructions),
       beginning: false,
       query:     Query::default(),
    })
@@ -235,12 +275,35 @@ fn parse_timeline_entry(entry: &Entry) -> Tweets {
    tweets
 }
 
+/// Parse the global community post search timeline (the maintenance fallback).
+///
+/// The envelope key is not from a capture, so the first `instructions` array
+/// in the response is used wherever X nests it, then read as an ordinary
+/// search/timeline page.
+pub fn parse_global_communities_search(data: &Value) -> Timeline {
+   find_instructions(data)
+      .and_then(|value| serde_json::from_value::<Vec<Instruction>>(value.clone()).ok())
+      .and_then(|instructions| parse_timeline_instructions(&instructions).ok())
+      .unwrap_or_default()
+}
+
+/// The first array under an `"instructions"` key, at any depth.
+fn find_instructions(value: &Value) -> Option<&Value> {
+   match value {
+      Value::Object(map) => map
+         .get("instructions")
+         .filter(|found| found.is_array())
+         .or_else(|| map.values().find_map(find_instructions)),
+      Value::Array(items) => items.iter().find_map(find_instructions),
+      _ => None,
+   }
+}
+
 /// Parse search results.
 pub fn parse_search_timeline(data: &SearchTimelineData) -> Timeline {
    let raw_instructions = data.instructions();
 
    let mut tweets: Vec<Tweets> = Vec::new();
-   let mut bottom_cursor = None;
 
    for instruction in raw_instructions {
       if let Some(ref module_items) = instruction.module_items {
@@ -257,44 +320,26 @@ pub fn parse_search_timeline(data: &SearchTimelineData) -> Timeline {
          }
       }
 
-      match instruction.instruction_type.unwrap_or_default() {
-         InstructionType::TimelineAddEntries => {
-            for entry in instruction.entries.as_deref().unwrap_or_default() {
-               let entry_id = entry.entry_id_str();
-
-               if entry_id.contains("promoted") {
-                  continue;
-               }
-               if entry_id.starts_with("tweet-") || entry_id.starts_with("search-grid-") {
-                  let entry_tweets = parse_timeline_entry(entry);
-                  if !entry_tweets.is_empty() {
-                     tweets.push(entry_tweets);
-                  }
-               } else if entry_id.starts_with("cursor-bottom-") {
-                  bottom_cursor = entry.cursor_value().map(str::to_owned);
+      if instruction.instruction_type == Some(InstructionType::TimelineAddEntries) {
+         for entry in instruction.entries.as_deref().unwrap_or_default() {
+            let entry_id = entry.entry_id_str();
+            if entry_id.contains("promoted") {
+               continue;
+            }
+            if entry_id.starts_with("tweet-") || entry_id.starts_with("search-grid-") {
+               let entry_tweets = parse_timeline_entry(entry);
+               if !entry_tweets.is_empty() {
+                  tweets.push(entry_tweets);
                }
             }
-         },
-         // TimelineReplaceEntry replaces the bottom cursor
-         InstructionType::TimelineReplaceEntry => {
-            if let Some(cursor) = instruction
-               .entry_id_to_replace
-               .as_deref()
-               .filter(|id| id.starts_with("cursor-bottom"))
-               .and(instruction.entry.as_ref())
-               .and_then(|entry| entry.cursor_value())
-            {
-               bottom_cursor = Some(cursor.to_owned());
-            }
-         },
-         _ => {},
+         }
       }
    }
 
    Timeline {
       content:   tweets,
       top:       None,
-      bottom:    bottom_cursor,
+      bottom:    bottom_cursor(raw_instructions),
       beginning: false,
       query:     Query::default(),
    }
@@ -303,6 +348,62 @@ pub fn parse_search_timeline(data: &SearchTimelineData) -> Timeline {
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::api::schema::ProfileSpotlightsData;
+
+   #[test]
+   fn global_community_search_is_read_wherever_x_nests_the_timeline() {
+      use serde_json::json;
+
+      // The envelope key is unknown, so the parser must find the instructions
+      // at any depth and read tweets and the bottom cursor from them.
+      let data = json!({
+         "global_communities_post_search": { "search_timeline": { "timeline": {
+            "instructions": [{
+               "type": "TimelineAddEntries",
+               "entries": [
+                  {"entryId": "tweet-5", "content": {"itemContent": {"tweet_results": {"result": {
+                     "__typename": "Tweet", "rest_id": "5", "legacy": {"full_text": "community hit"}
+                  }}}}},
+                  {"entryId": "cursor-bottom-0", "content": {"value": "MORE"}}
+               ]
+            }]
+         }}}
+      });
+      let page = parse_global_communities_search(&data);
+      assert_eq!(page.content.len(), 1);
+      assert_eq!(page.content[0][0].id, 5);
+      assert_eq!(page.content[0][0].text, "community hit");
+      assert_eq!(page.bottom.as_deref(), Some("MORE"));
+
+      // A response with no timeline is an empty page, not an error.
+      assert!(parse_global_communities_search(&json!({"data": {}})).content.is_empty());
+   }
+
+   #[test]
+   fn profile_continuations_use_the_replacement_unless_the_bottom_was_terminated() {
+      use serde_json::json;
+
+      let page = |next: &str, direction: &str| {
+         let data = serde_json::from_value(json!({"user_result":{"result":{"timeline_response":{
+            "timeline":{"instructions":[
+               {"__typename":"TimelineTerminateTimeline","direction":direction},
+               {"__typename":"TimelineAddEntries","entries":[
+                  {"entryId":"cursor-bottom-0","content":{"value":"first"}}
+               ]},
+               {"__typename":"TimelineReplaceEntry","entryIdToReplace":"cursor-bottom-0",
+                "entry":{"entryId":"cursor-bottom-1","content":{"value":next}}},
+               {"__typename":"TimelineReplaceEntry","entry_id_to_replace":"cursor-top-0",
+                "entry":{"entryId":"cursor-top-1","content":{"value":"newer"}}}
+            ]}
+         }}}})).unwrap();
+         parse_timeline(&data).unwrap().bottom
+      };
+      assert_eq!(page("A+/=", "Top").as_deref(), Some("A+/="));
+      assert!(page("A+/=", "Bottom").is_none());
+      assert!(page("A+/=", "TopAndBottom").is_none());
+      assert!(page("0", "Top").is_none());
+      assert!(page("", "Top").is_none());
+   }
 
    #[test]
    fn highlights_keep_the_curated_order_and_stop_at_the_repeated_cursor() {
@@ -339,6 +440,22 @@ mod tests {
       let last = parse_profile_feed(&page(json!([bottom])), Some("next")).unwrap();
       assert!(last.content.is_empty());
       assert!(last.bottom.is_none());
+
+      let pin = json!({
+         "type": "TimelinePinEntry",
+         "entry": {"entryId": "tweet-9", "content": {"itemContent": {"tweet_results": {"result": {
+            "__typename": "Tweet", "rest_id": "9", "legacy": {"full_text": "Pinned"}
+         }}}}}
+      });
+      let continued = serde_json::from_value(json!({"user":{"result":{"timeline":{"timeline":{
+         "instructions": [pin, {"type":"TimelineAddEntries","entries":[tweet("4"), bottom]}]
+      }}}}})).unwrap();
+      let later = parse_profile_feed(&continued, Some("here")).unwrap();
+      let ids: Vec<_> = later.content.iter().flatten().map(|tweet| tweet.id).collect();
+      assert_eq!(ids, [4]);
+      assert_eq!(later.bottom.as_deref(), Some("next"));
+      let first_with_pin = parse_profile_feed(&continued, None).unwrap();
+      assert!(first_with_pin.content.iter().flatten().any(|tweet| tweet.pinned && tweet.id == 9));
    }
 
    #[test]
@@ -568,5 +685,22 @@ mod tests {
       assert_eq!(timeline.content[0][0].text, "hello from v2");
       assert_eq!(timeline.top.as_deref(), Some("TOP_CURSOR"));
       assert_eq!(timeline.bottom.as_deref(), Some("BOTTOM_CURSOR"));
+   }
+
+   #[test]
+   fn extracts_numeric_id_from_profile_spotlights_response() {
+      let raw = r#"{
+         "user_result_by_screen_name": {
+            "id": "VXNlclJlc3VsdHM6NDM5ODYyNjEyMg==",
+            "result": {
+               "id": "VXNlcjo0Mzk4NjI2MTIy"
+            }
+         }
+      }"#;
+      let parsed: ProfileSpotlightsData = serde_json::from_str(raw).unwrap();
+      assert_eq!(parsed.rest_id().as_deref(), Some("4398626122"));
+
+      let empty: ProfileSpotlightsData = serde_json::from_str("{}").unwrap();
+      assert_eq!(empty.rest_id(), None);
    }
 }

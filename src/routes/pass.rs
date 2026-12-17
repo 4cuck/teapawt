@@ -5,6 +5,7 @@ use axum::{
    Router,
    body::Bytes,
    extract::{
+      OriginalUri,
       Query,
       State,
    },
@@ -54,6 +55,8 @@ use crate::{
       NewOrder,
       Payment,
    },
+   paygate,
+   paygate_ledger::CallbackUpdate,
    routes::middleware::same_origin_guard,
    types::Prefs,
    utils::host::current_origin,
@@ -83,7 +86,7 @@ pub fn router() -> Router<AppState> {
       .route("/search-pass/grant", guarded(grant))
       .route("/search-pass/gate", guarded(set_search_gate))
       .route("/search-pass/pool-move", guarded(move_search_pool))
-      .route("/search-pass/nowpayments/ipn", post(nowpayments_ipn))
+      .route("/search-pass/paygate/callback", get(paygate_callback))
       .route("/search-pass/lzt/callback", post(lzt_callback))
 }
 
@@ -221,8 +224,8 @@ fn note(key: &str) -> Option<Notice> {
       "gate-browser-maintenance" => {
          (
             Good,
-            "Configurable search maintenance is ON. Manage public search and customer /api/search \
-             access in Search maintenance settings.",
+            "Configurable search maintenance is ON. Manage public search and customer HTTP and \
+             WebSocket search access in Search maintenance settings.",
          )
       },
       "gate-reset" => {
@@ -296,9 +299,10 @@ fn order_cookie(jar: &CookieJar) -> Option<(&str, &str)> {
 fn methods(state: &AppState) -> view::Methods {
    let keys = &state.config.donations;
    view::Methods {
-      card:   keys.stripe.configured(),
-      crypto: keys.nowpayments.configured(),
-      lzt:    keys.lzt.configured(),
+      card:         keys.stripe.configured(),
+      paygate_card: keys.paygate.card_configured(),
+      crypto:       keys.paygate.crypto_configured(),
+      lzt:          keys.lzt.configured(),
    }
 }
 
@@ -307,6 +311,7 @@ fn render(state: &AppState, jar: &CookieJar, title: &str, content: Markup) -> Re
    let markup = PageLayout::new(&state.config, title, content)
       .description("Search Pass for full X search, search RSS feeds, and the JSON API")
       .prefs(&prefs)
+      .no_ads()
       .render();
    private(Html(markup.into_string()).into_response())
 }
@@ -356,12 +361,14 @@ async fn page(
 fn buy_page(state: &AppState, jar: CookieJar, notice: Option<Notice>) -> Response {
    let price = donations::format_usd(state.passes.price_cents());
    let methods = methods(state);
+   let access = state.search_gate.access(None);
    let content = view::render_buy(&view::BuyPage {
       price: &price,
       methods: &methods,
       mail: state.passes.mail_enabled(),
       max_addresses: passes::MAX_ADDRESSES,
-      search_gate: state.search_gate.effective_mode(),
+      search_gate: access.mode,
+      api_maintenance: access.api_maintenance,
       notice,
    });
    let jar = jar.add(cookie(
@@ -418,6 +425,7 @@ fn account_page(
       price: &price,
       methods: &methods,
       search_gate: search_gate.mode,
+      api_maintenance: search_gate.api_maintenance,
       maintenance_api_allowed,
       mail: state.passes.mail_enabled(),
       notice,
@@ -480,7 +488,7 @@ async fn buy(State(state): State<AppState>, jar: CookieJar, Form(form): Form<Buy
    };
    match state
       .passes
-      .checkout(&order_id, provider, email, &origin)
+      .checkout(&order_id, provider, email, &origin, &state.paygate_ledger)
       .await
    {
       Ok(url) => {
@@ -502,7 +510,7 @@ async fn buy(State(state): State<AppState>, jar: CookieJar, Form(form): Form<Buy
 
 /// Page on this site between the buy form and the provider's checkout.
 ///
-/// Answering the form post with a redirect straight to Stripe/NOWPayments/LZT
+/// Answering the form post with a redirect straight to Stripe/PayGate/LZT
 /// makes Chromium/Brave run that cross-origin hop through CSP `form-action`
 /// (it checks form redirect chains), which does not — and should not — list
 /// the payment hosts, so Brave blocked `/search-pass/buy` outright. A normal
@@ -517,6 +525,7 @@ fn checkout_handoff(state: &AppState, jar: CookieJar, url: &str) -> Response {
    )
    .description("Search pass checkout")
    .prefs(&prefs)
+   .no_ads()
    .render();
    let mut response = Html(markup.into_string()).into_response();
    if let Ok(refresh) = HeaderValue::from_str(&format!("0; url={url}")) {
@@ -536,7 +545,8 @@ fn show_return(state: &AppState, jar: CookieJar, page: &view::Return<'_>) -> Res
    let refresh = html! { meta http-equiv="refresh" content="10"; };
    let mut layout = PageLayout::new(&state.config, "Search pass", view::render_return(page))
       .description("Search pass checkout")
-      .prefs(&prefs);
+      .prefs(&prefs)
+      .no_ads();
    if matches!(page, view::Return::Waiting) {
       layout = layout.head_extra(&refresh);
    }
@@ -1097,60 +1107,157 @@ async fn move_search_pool(
    }
 }
 
-async fn nowpayments_ipn(
+async fn paygate_callback(
    State(state): State<AppState>,
+   OriginalUri(uri): OriginalUri,
    headers: HeaderMap,
-   body: Bytes,
 ) -> Response {
-   let secret = &state.config.donations.nowpayments.ipn_secret;
-   if secret.is_empty() {
-      return StatusCode::SERVICE_UNAVAILABLE.into_response();
+   let paygate_cfg = &state.config.donations.paygate;
+   if !paygate_cfg.configured() {
+      return private(StatusCode::SERVICE_UNAVAILABLE.into_response());
    }
-   let signature = headers
-      .get("x-nowpayments-sig")
-      .and_then(|value| value.to_str().ok())
-      .unwrap_or("");
-   if !donations::nowpayments_signature_ok(&body, signature, secret) {
-      tracing::warn!("search pass nowpayments ipn rejected");
-      return StatusCode::UNAUTHORIZED.into_response();
+   let callback_base = format!(
+      "{}/search-pass/paygate/callback",
+      state.config.url_prefix().trim_end_matches('/')
+   );
+   if !paygate::verify_callback_signature(paygate_cfg, &callback_base, uri.query(), &headers).await
+   {
+      tracing::warn!("search pass paygate callback signature rejected");
+      return private(StatusCode::FORBIDDEN.into_response());
    }
-   let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-      return StatusCode::BAD_REQUEST.into_response();
+   let Some(cb) = uri.query().and_then(|qs| paygate::parse_callback(qs, "order")) else {
+      return private(StatusCode::BAD_REQUEST.into_response());
    };
-   let order_id = payload["order_id"].as_str().unwrap_or("");
-   let status = payload["payment_status"]
-      .as_str()
-      .unwrap_or("")
-      .to_ascii_lowercase();
-   // Coins that are only seen on the chain can still be double spent.
-   if !passes::valid_order_id(order_id)
-      || !matches!(status.as_str(), "confirmed" | "sending" | "finished")
-   {
-      return StatusCode::OK.into_response();
+   if !passes::valid_order_id(&cb.id) {
+      return private(StatusCode::BAD_REQUEST.into_response());
    }
-   let reference = payload["payment_id"]
-      .as_i64()
-      .map(|id| id.to_string())
-      .or_else(|| payload["payment_id"].as_str().map(str::to_owned))
-      .unwrap_or_default();
-   if let Some(cents) = donations::nowpayments_received_cents(&payload)
-      && !reference.is_empty()
-   {
+   // Coins that are only seen on the chain can still be double spent, so record
+   // `sent` for immediate checkout redirect without issuing the pass yet.
+   if cb.pending {
+      if let Ok(Some(order)) = state.passes.order(&cb.id).await
+         && matches!(order.provider.as_str(), "paygate_crypto" | "paygate_card")
+         && !order.paid
+      {
+         state
+            .paygate_ledger
+            .record_sent(&CallbackUpdate {
+               id:                   &order.id,
+               kind:                 "search_pass",
+               provider:             &order.provider,
+               status:               "sent",
+               requested_cents:      order.cents,
+               received_cents:       0,
+               coin:                 &cb.coin,
+               value_coin:           &cb.value_coin_raw,
+               value_forwarded_coin: "",
+               txid_in:              &cb.txid_in,
+               txid_out:             "",
+               address_in:           &cb.address_in,
+               origin:               state.config.url_prefix(),
+            })
+            .await;
+      }
+      return private((StatusCode::OK, "ok").into_response());
+   }
+   let order = match state.passes.order(&cb.id).await {
+      Ok(Some(order)) => order,
+      Ok(None) => return private((StatusCode::OK, "ok").into_response()),
+      Err(err) => {
+         tracing::warn!(order = cb.id, "search pass order not read on callback: {err}");
+         return private(StatusCode::SERVICE_UNAVAILABLE.into_response());
+      },
+   };
+   if !matches!(order.provider.as_str(), "paygate_crypto" | "paygate_card") {
+      return private((StatusCode::OK, "ok").into_response());
+   }
+   if order.paid {
+      return private((StatusCode::OK, "ok").into_response());
+   }
+   let received_cents =
+      match paygate::received_usd_cents(paygate_cfg, &cb.coin, cb.value_coin).await {
+         Ok(cents) => cents,
+         Err(err) => {
+            tracing::warn!(
+               order = cb.id,
+               coin = cb.coin,
+               "search pass paygate price lookup failed: {}",
+               err.0
+            );
+            return private(StatusCode::SERVICE_UNAVAILABLE.into_response());
+         },
+      };
+   let Some(settlement_cents) =
+      paygate::pass_settlement_cents(&order.provider, received_cents, order.cents)
+   else {
       state
-         .passes
-         .settle(
-            &Payment {
-               order_id,
-               provider: "nowpayments",
-               reference: &reference,
-               cents,
-               subscription: None,
-            },
-            true,
-         )
+         .paygate_ledger
+         .record_callback(&CallbackUpdate {
+            id:                   &order.id,
+            kind:                 "search_pass",
+            provider:             &order.provider,
+            status:               "short",
+            requested_cents:      order.cents,
+            received_cents,
+            coin:                 &cb.coin,
+            value_coin:           &cb.value_coin_raw,
+            value_forwarded_coin: &cb.value_forwarded_coin,
+            txid_in:              &cb.txid_in,
+            txid_out:             &cb.txid_out,
+            address_in:           &cb.address_in,
+            origin:               state.config.url_prefix(),
+         })
          .await;
-   }
-   StatusCode::OK.into_response()
+      tracing::warn!(
+         order = cb.id,
+         provider = order.provider,
+         coin = cb.coin,
+         received_cents,
+         owed = order.cents,
+         "search pass paygate paid short"
+      );
+      return private((StatusCode::OK, "ok").into_response());
+   };
+   state
+      .passes
+      .settle(
+         &Payment {
+            order_id:     &order.id,
+            provider:     &order.provider,
+            reference:    cb.reference(),
+            cents:        settlement_cents,
+            subscription: None,
+         },
+         true,
+      )
+      .await;
+   state
+      .paygate_ledger
+      .record_callback(&CallbackUpdate {
+         id:                   &order.id,
+         kind:                 "search_pass",
+         provider:             &order.provider,
+         status:               "paid",
+         requested_cents:      order.cents,
+         received_cents,
+         coin:                 &cb.coin,
+         value_coin:           &cb.value_coin_raw,
+         value_forwarded_coin: &cb.value_forwarded_coin,
+         txid_in:              &cb.txid_in,
+         txid_out:             &cb.txid_out,
+         address_in:           &cb.address_in,
+         origin:               state.config.url_prefix(),
+      })
+      .await;
+   tracing::info!(
+      order = order.id,
+      provider = order.provider,
+      coin = cb.coin,
+      address_in = cb.address_in,
+      received_cents,
+      settlement_cents,
+      "search pass paygate callback processed"
+   );
+   private((StatusCode::OK, "ok").into_response())
 }
 
 /// Taken as a hint: the invoice is read back from LZT before it counts.

@@ -40,9 +40,9 @@ use error::{
 
 const USAGE: &str = "Usage:
   import-accounts migrate
-  import-accounts import <file> <search|search-pass|view>
+  import-accounts import <file> <search|search-pass|view|view-clean|view-pass>
   import-accounts stats
-  import-accounts <file> [search|search-pass|view]  (legacy syntax; default: view)
+  import-accounts <file> [search|search-pass|view|view-clean|view-pass]  (legacy syntax; default: view)
 
 Migration reads TEAPOT_SESSIONS_FILE (default: sessions.jsonl) and
 TEAPOT_COOKIES_FILE (default: session-cookies.json).
@@ -105,8 +105,15 @@ fn legacy_path(variable: &'static str, default: &str) -> Result<String> {
 
 fn print_stats(stats: Stats) {
    println!(
-      "total={} search={} search_pass={} view={} ct0_dead={} rejected={}",
-      stats.total, stats.search, stats.search_pass, stats.view, stats.ct0_dead, stats.rejected
+      "total={} search={} search_pass={} view={} view_clean={} view_pass={} ct0_dead={} rejected={}",
+      stats.total,
+      stats.search,
+      stats.search_pass,
+      stats.view,
+      stats.view_clean,
+      stats.view_pass,
+      stats.ct0_dead,
+      stats.rejected
    );
 }
 
@@ -125,7 +132,7 @@ async fn run(command: Command) -> Result<()> {
             .await
             .map_err(|_| Error::Internal("could not read the UTF-8 import file".to_owned()))?;
          let store = AccountStore::connect().await?;
-         let summary = store.import_text(&text, pool).await?;
+         let summary = store.import_text_with_source(&text, pool, "cli").await?;
          println!(
             "imported={} duplicates={} invalid={}",
             summary.imported, summary.duplicates, summary.invalid

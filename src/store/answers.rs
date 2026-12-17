@@ -23,8 +23,13 @@
 //! When X fails, a copy past its route's freshness window can be used up to
 //! the store's hard age limit. Keep it compressed until it is actually needed.
 //!
-//! Rows are only inserted, into a table for the day, and the day before
-//! yesterday's table is dropped whole.
+//! This does not save much, and is not meant to be read as if it did. On the
+//! day it was built 6.7% of post pages, 2.4% of retweeter lists and 4.7% of
+//! later profile pages were for something already asked for that day. The
+//! rest were asked for once.
+//!
+//! Healthy rows are only inserted, into a table for the day, and the day
+//! before yesterday's table is dropped whole.
 
 use std::{
    collections::HashMap,
@@ -79,6 +84,11 @@ use crate::{
       WatchedBroadcast,
       WatchedSpace,
    },
+   cache::repair::{
+      Cache,
+      Probe,
+      describe,
+   },
    error::Error,
    store::{
       flight::{
@@ -95,6 +105,7 @@ use crate::{
       },
       name,
       pack::{
+         UnpackError,
          squeeze_fast,
          unsqueeze,
       },
@@ -141,7 +152,8 @@ ON CONFLICT DO NOTHING";
 
 const DAY_TABLES: &str = "\
 SELECT child.relname FROM pg_inherits JOIN pg_class AS child ON child.oid = pg_inherits.inhrelid \
-                          WHERE pg_inherits.inhparent = 'answers'::regclass ORDER BY child.relname";
+                          WHERE pg_inherits.inhparent = 'answers'::regclass ORDER BY \
+                          child.relname";
 
 /// A post's page is served for this long whatever the post's age...
 const POST_AT_LEAST: i64 = 15 * 60;
@@ -351,9 +363,15 @@ pub trait Answer: Sized {
    /// The answer as it is written to a row.
    type Row: Serialize + DeserializeOwned + Send + 'static;
    const KIND: Kind;
+   /// Older layouts can be used on refresh failure only, never as fresh.
+   const REVISION: u8 = 0;
 
    fn row(&self) -> Self::Row;
    fn from_row(row: Self::Row) -> Self;
+
+   fn usable_previous_revision(&self, _revision: u8) -> bool {
+      false
+   }
 
    /// The account the answer is about, when the answer itself says. Nothing
    /// of an account X has shown closed is served.
@@ -452,6 +470,7 @@ impl Answer for Conversation {
    type Row = Thread;
 
    const KIND: Kind = Kind::Thread;
+   const REVISION: u8 = 1;
 
    fn row(&self) -> Thread {
       Thread {
@@ -491,13 +510,22 @@ impl Answer for Conversation {
       self.tweet.user.id.parse().ok()
    }
 
+   fn usable_previous_revision(&self, revision: u8) -> bool {
+      // Old syndication rows could include a parent but never replies or a
+      // thread continuation. Keep proven TweetDetail copies for outages.
+      revision == 0
+         && (!self.replies.content.is_empty()
+            || !self.after.content.is_empty()
+            || self.tweet.usable_previous_revision(revision))
+   }
+
    /// A later page of replies comes without the post. A first page without
    /// one, or with one that is not to be seen, is X saying there is none.
    fn is_answer(&self) -> bool {
       if self.tweet.id == 0 {
          !self.replies.content.is_empty()
       } else {
-         self.tweet.available
+         self.tweet.is_answer()
       }
    }
 }
@@ -540,6 +568,7 @@ impl Answer for Tweet {
    type Row = Self;
 
    const KIND: Kind = Kind::Tweet;
+   const REVISION: u8 = 1;
 
    fn row(&self) -> Self {
       self.clone()
@@ -553,8 +582,14 @@ impl Answer for Tweet {
       self.user.id.parse().ok()
    }
 
+   fn usable_previous_revision(&self, revision: u8) -> bool {
+      // Before bookmarks and source tracking, only these counts distinguish
+      // a full result from a preview. New posts can legitimately have zeros.
+      revision == 0 && (self.stats.retweets > 0 || self.stats.quotes > 0 || self.stats.views > 0)
+   }
+
    fn is_answer(&self) -> bool {
-      self.available && self.id > 0
+      self.available && self.id > 0 && !self.syndicated
    }
 }
 
@@ -839,14 +874,12 @@ impl Answer for WatchedSpace {
          speakers:    self
             .speakers
             .iter()
-            .map(|speaker| {
-               SpeakerRow {
-                  username: speaker.username.clone(),
-                  name:     speaker.name.clone(),
-                  avatar:   speaker.avatar.clone(),
-                  verified: speaker.verified,
-                  role:     speaker.role.to_owned(),
-               }
+            .map(|speaker| SpeakerRow {
+               username: speaker.username.clone(),
+               name:     speaker.name.clone(),
+               avatar:   speaker.avatar.clone(),
+               verified: speaker.verified,
+               role:     speaker.role.to_owned(),
             })
             .collect(),
          m3u8:        self.m3u8.clone(),
@@ -872,18 +905,16 @@ impl Answer for WatchedSpace {
          speakers:    row
             .speakers
             .into_iter()
-            .map(|speaker| {
-               SpaceSpeaker {
-                  username: speaker.username,
-                  name:     speaker.name,
-                  avatar:   speaker.avatar,
-                  verified: speaker.verified,
-                  role:     match speaker.role.as_str() {
-                     "Host" => "Host",
-                     "Co-host" => "Co-host",
-                     _ => "",
-                  },
-               }
+            .map(|speaker| SpaceSpeaker {
+               username: speaker.username,
+               name:     speaker.name,
+               avatar:   speaker.avatar,
+               verified: speaker.verified,
+               role:     match speaker.role.as_str() {
+                  "Host" => "Host",
+                  "Co-host" => "Co-host",
+                  _ => "",
+               },
             })
             .collect(),
          m3u8:        row.m3u8,
@@ -940,9 +971,11 @@ impl Answer for (NflGame, Vec<Tweet>) {
 struct Envelope<R> {
    /// Rows are found by a number made from the key. Two keys can make the
    /// same number, and this says which one the row is for.
-   key:   String,
-   owner: Option<i64>,
-   value: R,
+   key:      String,
+   owner:    Option<i64>,
+   #[serde(default)]
+   revision: u8,
+   value:    R,
 }
 
 /// A kept answer.
@@ -1166,9 +1199,10 @@ impl PageStore {
       };
       let fetched = now_unix();
       let envelope = Envelope {
-         key:   key.to_owned(),
-         owner: value.owner().or(owner),
-         value: value.row(),
+         key:      key.to_owned(),
+         owner:    value.owner().or(owner),
+         revision: T::REVISION,
+         value:    value.row(),
       };
       let counters = T::KIND.counters();
       let kind = T::KIND.code();
@@ -1205,7 +1239,7 @@ impl PageStore {
    pub fn answer_instead<T: Answer>(&self, old: Option<Stale<T>>, error: &Error) -> Option<T> {
       let inner = self.serving()?;
       let old = old.filter(|_| x_did_not_answer(error))?;
-      let value = inner.decode_answer::<T>(&old.key, old.owner, old.fetched, &old.body)?;
+      let (value, _) = inner.decode_answer::<T>(&old.key, old.owner, old.fetched, &old.body)?;
       inner.tally.add(T::KIND.counters().instead);
       Some(value)
    }
@@ -1226,8 +1260,7 @@ impl PageStore {
       F: FnOnce() -> Fut,
       Fut: Future<Output = Result<T, Error>>,
    {
-      self
-         .fetch_answer_if(key, owner, good, |_| true, fetch)
+      self.fetch_answer_if(key, owner, good, |_| true, fetch)
          .await
    }
 
@@ -1250,8 +1283,7 @@ impl PageStore {
       Fut: Future<Output = Result<T, Error>>,
    {
       let answer = self.answer::<T>(key, owner, good).await;
-      self
-         .fetch_after_lookup(key, owner, answer, should_keep, fetch)
+      self.fetch_after_lookup(key, owner, answer, should_keep, fetch)
          .await
    }
 
@@ -1359,9 +1391,8 @@ impl PageStore {
       }
    }
 
-   /// Coalesce concurrent upstream fetches for any `Serialize +
-   /// DeserializeOwned` value (used for uncached profile first pages and
-   /// account-record lookups).
+   /// Coalesce concurrent upstream fetches for any `Serialize + DeserializeOwned`
+   /// value (used for uncached profile first pages and account-record lookups).
    pub async fn coalesce<T, F, Fut>(&self, key: &str, fetch: F) -> Result<T, Error>
    where
       T: Serialize + DeserializeOwned,
@@ -1426,14 +1457,21 @@ impl Inner {
    async fn read_answer(&self, kind: i16, hash: i64) -> AnswerRow {
       let at = now_unix();
       let oldest = at - self.answers_for;
+      let probe = Probe::Answer {
+         kind,
+         key: hash,
+         max_age: self.answers_for,
+      };
       let started = Instant::now();
       match self
-         .read_one(|s| &s.answer, &[&kind, &hash, &oldest, &at])
+         .read_one(probe, |session| &session.answer, &[
+            &kind, &hash, &oldest, &at,
+         ])
          .await
       {
          Ok(Some(row)) => AnswerRow::Stored(row, started),
          Ok(None) => AnswerRow::Missing,
-         Err(()) => AnswerRow::Failed,
+         Err(_) => AnswerRow::Failed,
       }
    }
 
@@ -1450,11 +1488,13 @@ impl Inner {
       let started = Instant::now();
       let stored = self
          .read(
+            Probe::Batch,
             session
                .client
                .query(statement, &[&kind, &hashes, &oldest, &at]),
          )
-         .await?;
+         .await
+         .map_err(drop)?;
       for row in stored {
          let hash = row
             .try_get(2)
@@ -1540,46 +1580,69 @@ impl Inner {
          self.tally.add(counters.no_copy);
          return None;
       }
-      if age > good.seconds(fetched, self.answers_for) {
-         self.tally.add(counters.too_old);
-         return Some(KeptAnswer::Old(Stale {
-            key: key.to_owned(),
-            owner,
-            fetched,
-            body: body.to_vec(),
-            kind: PhantomData,
-         }));
+      if age <= good.seconds(fetched, self.answers_for)
+         && let (value, true) = self.decode_answer::<T>(key, owner, fetched, body)?
+      {
+         self.tally.add(counters.served);
+         return Some(KeptAnswer::Good(value));
       }
-      let value = self.decode_answer::<T>(key, owner, fetched, body)?;
-      self.tally.add(counters.served);
-      Some(KeptAnswer::Good(value))
+      self.tally.add(counters.too_old);
+      Some(KeptAnswer::Old(Stale {
+         key: key.to_owned(),
+         owner,
+         fetched,
+         body: body.to_vec(),
+         kind: PhantomData,
+      }))
    }
 
    /// Check the envelope and its owner at the point of use, including after
    /// an unsuccessful refresh. The key hash alone never authorizes a hit.
+   /// The flag says whether the stored fields are current.
    fn decode_answer<T: Answer>(
       &self,
       key: &str,
       owner: Option<i64>,
       fetched: i64,
       body: &[u8],
-   ) -> Option<T> {
+   ) -> Option<(T, bool)> {
       let counters = T::KIND.counters();
       let now = now_unix();
       if !(now - self.answers_for..=now).contains(&fetched) {
          return None;
       }
-      let Some(envelope) = unsqueeze::<Envelope<T::Row>>(body).filter(|row| row.key == key) else {
-         self.tally.add(name::INVALID_BODY);
-         self.tally.add(counters.no_copy);
-         return None;
+      let envelope = match unsqueeze::<Envelope<T::Row>>(body) {
+         Ok(row) if row.key == key => row,
+         other => {
+            // A genuine hash collision is a miss for this caller, but a
+            // perfectly usable answer for the other key. Keep that row.
+            let hash = number(key);
+            let corrupt = match other {
+               Ok(row) => number(&row.key) != hash,
+               Err(err) => err == UnpackError::Corrupt,
+            };
+            if corrupt {
+               self
+                  .repairs
+                  .invalid_answer(T::KIND.code(), hash, fetched, body);
+            }
+            self.tally.add(name::INVALID_BODY);
+            self.tally.add(counters.no_copy);
+            return None;
+         },
       };
       let about = envelope.owner.or(owner);
       if about.is_some_and(|account| self.closed_since(account, fetched, now)) {
          self.tally.add(counters.closed);
          return None;
       }
-      Some(T::from_row(envelope.value))
+      let value = T::from_row(envelope.value);
+      let current = envelope.revision == T::REVISION;
+      if !value.is_answer() || (!current && !value.usable_previous_revision(envelope.revision)) {
+         self.tally.add(counters.no_copy);
+         return None;
+      }
+      Some((value, current))
    }
 
    /// Whether X has shown `account` closed since `fetched`.
@@ -1624,11 +1687,13 @@ pub async fn run_writer(store: Weak<Inner>, mut queue: mpsc::Receiver<Arc<NewAns
                let keys: Vec<_> = batch.iter().map(|row| row.key).collect();
                let fetched: Vec<_> = batch.iter().map(|row| row.fetched).collect();
                let bodies: Vec<_> = batch.iter().map(|row| row.body.as_slice()).collect();
-               session
-                  .client
-                  .execute(INSERT, &[&kinds, &keys, &fetched, &bodies])
+               inner
+                  .repairs
+                  .write(Cache::Answers, &session.client, INSERT, &[
+                     &kinds, &keys, &fetched, &bodies,
+                  ])
                   .await
-                  .map_err(|error| error.to_string())
+                  .map_err(|error| describe(&error))
             },
             None => Err("no connection".to_owned()),
          };
@@ -1657,7 +1722,9 @@ pub async fn run_writer(store: Weak<Inner>, mut queue: mpsc::Receiver<Arc<NewAns
 
 /// The name of the answers table for the day `unix` falls in.
 fn day_name(unix: i64) -> String {
-   day_table(unix).name.replacen("first_pages_", "answers_", 1)
+   day_table(unix)
+      .name
+      .replacen("first_pages_", "answers_", 1)
 }
 
 /// Whether `table` is named as [`day_name`] names one. Only such a name is
@@ -1689,10 +1756,7 @@ pub async fn tend(client: &Client, now: i64) -> Result<(), tokio_postgres::Error
          client
             .batch_execute(&format!("DROP TABLE IF EXISTS {table}"))
             .await?;
-         tracing::info!(
-            table,
-            "page store dropped a day of answers older than a day"
-         );
+         tracing::info!(table, "page store dropped a day of answers older than a day");
       }
    }
    Ok(())
@@ -1780,8 +1844,10 @@ mod tests {
 
    #[test]
    fn a_post_s_id_says_when_it_was_written() {
-      // The low 22 bits (worker and sequence) do not affect the timestamp.
-      assert_eq!(posted(id_at(1_700_000_000) | 0x003F_FFFF), 1_700_000_000);
+      // https://x.com/NFLFilms/status/2130772765930119301
+      // 2026-12-09T21:13:09Z
+      let written = posted(2_130_772_765_930_119_301);
+      assert_eq!(written, 1_796_850_789);
       assert_eq!(posted(id_at(1_796_000_000)), 1_796_000_000);
       // An id from before ids carried the time: 2010, near enough.
       assert_eq!(posted(20), ID_EPOCH_MS / 1000);
@@ -1815,7 +1881,7 @@ mod tests {
 
    #[test]
    fn a_post_s_page_comes_back_from_its_row_as_it_went_in() {
-      let page = Conversation {
+      let mut page = Conversation {
          tweet:   post(9, "the post"),
          before:  Chain {
             content:  vec![post(7, "what it answers")],
@@ -1843,17 +1909,21 @@ mod tests {
             ..PaginatedResult::default()
          },
       };
+      page.tweet.stats.bookmarks = 110;
       let packed = squeeze_fast(&Envelope {
-         key:   "thread|9|Relevance|".to_owned(),
-         owner: page.owner(),
-         value: page.row(),
+         key:      "thread|9|Relevance|".to_owned(),
+         owner:    page.owner(),
+         revision: Conversation::REVISION,
+         value:    page.row(),
       })
       .unwrap();
       let envelope = unsqueeze::<Envelope<Thread>>(&packed.body).unwrap();
       assert_eq!(envelope.key, "thread|9|Relevance|");
       assert_eq!(envelope.owner, Some(77));
+      assert_eq!(envelope.revision, Conversation::REVISION);
       let back = Conversation::from_row(envelope.value);
       assert_eq!(back.tweet.text, "the post");
+      assert_eq!(back.tweet.stats.bookmarks, 110);
       assert_eq!(back.before.content[0].id, 7);
       assert!(back.before.has_more);
       assert_eq!(back.before.cursor.as_deref(), Some("up"));
@@ -1862,21 +1932,57 @@ mod tests {
          .replies
          .content
          .iter()
-         .map(|chain| {
-            chain
-               .content
-               .iter()
-               .map(|reply| reply.id)
-               .collect::<Vec<_>>()
-         })
+         .map(|chain| chain.content.iter().map(|reply| reply.id).collect::<Vec<_>>())
          .collect::<Vec<_>>();
       assert_eq!(replies, [vec![11, 12], vec![13]]);
-      assert_eq!(
-         back.replies.content[0].cursor.as_deref(),
-         Some("more of this")
-      );
+      assert_eq!(back.replies.content[0].cursor.as_deref(), Some("more of this"));
       assert_eq!(back.replies.bottom.as_deref(), Some("more replies"));
       assert!(back.replies.beginning);
+   }
+
+   #[test]
+   fn previews_are_not_answers_but_genuine_zero_counts_are() {
+      let mut page = Conversation {
+         tweet: post(9, "the post"),
+         ..Conversation::default()
+      };
+      assert!(page.tweet.is_answer());
+      assert!(page.is_answer());
+      page.tweet.syndicated = true;
+      assert!(!page.tweet.is_answer());
+      assert!(!page.is_answer());
+      page.tweet.stats.replies = 344;
+      page.tweet.stats.likes = 3821;
+      // In-flight sharing round-trips through the row type, not the envelope.
+      let bytes = serde_json::to_vec(&page.row()).unwrap();
+      let shared = Conversation::from_row(serde_json::from_slice(&bytes).unwrap());
+      assert!(shared.tweet.syndicated);
+      assert!(!shared.is_answer());
+   }
+
+   #[test]
+   fn only_proven_full_pre_upgrade_rows_can_cover_an_outage() {
+      let old: Envelope<Thread> = serde_json::from_str(
+         r#"{"key":"thread|9|Likes|","owner":77,"value":{
+            "tweet":{"id":9,"available":true,"stats":{"replies":344,"likes":3821}},
+            "before":{"content":[{"id":8}]}
+         }}"#,
+      )
+      .unwrap();
+      let mut page = Conversation::from_row(old.value);
+      assert_eq!(page.tweet.stats.bookmarks, 0);
+      assert_ne!(old.revision, Conversation::REVISION);
+      assert!(!page.tweet.usable_previous_revision(old.revision));
+      assert!(!page.usable_previous_revision(old.revision));
+      page.replies.content.push(Chain {
+         content: vec![post(10, "a reply")],
+         ..Chain::default()
+      });
+      assert!(page.usable_previous_revision(old.revision));
+      page.replies.content.clear();
+      page.tweet.stats.views = 185_114;
+      assert!(page.tweet.usable_previous_revision(old.revision));
+      assert!(page.usable_previous_revision(old.revision));
    }
 
    #[test]

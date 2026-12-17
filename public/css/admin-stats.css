@@ -2995,3 +2995,430 @@ ol.admin-timeline,
   font-weight: 600;
   line-height: 1.4;
 }
+
+/* ── Residential proxies ─────────────────────────────────────────────────── */
+
+.provider-row {
+  border: 1px solid var(--admin-border, #333);
+  border-radius: 8px;
+  margin: 0 0 16px;
+  padding: 12px 16px 4px;
+}
+
+.provider-row legend {
+  font-weight: 700;
+  padding: 0 6px;
+}
+
+/* ── Ads control panel (/admin/stats/ads) ────────────────────────────────── */
+
+.admin-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.admin-form-stack h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.admin-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.admin-format-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.admin-format-grid .provider-row {
+  margin: 0;
+  padding-bottom: 14px;
+}
+
+.admin-preset-row {
+  flex-wrap: wrap;
+}
+
+.admin-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.admin-form-stack textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--admin-border, #333);
+  border-radius: 8px;
+  background: var(--admin-panel, transparent);
+  color: var(--admin-fg-strong, inherit);
+  font-family: var(--admin-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.admin-code-output {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--admin-border, #333);
+  border-radius: 8px;
+  background: var(--admin-panel, transparent);
+  font-family: var(--admin-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── Recently imported accounts (/admin/stats/recent) ────────────────────── */
+
+.admin-batch-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.admin-recent-meta {
+  margin-top: 4px;
+}
+
+.admin-recent-batch-link {
+  text-decoration: none;
+}
+
+.admin-recent-batch-link:hover {
+  border-color: var(--admin-accent);
+  color: var(--admin-accent);
+}
+
+.admin-recent-proxy-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.admin-recent-proxy-link:hover {
+  color: var(--admin-accent);
+}
+
+.admin-recent-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+}
+
+.admin-recent-legend-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--admin-muted);
+  text-decoration: none;
+  font-weight: 550;
+}
+
+.admin-recent-legend-link:hover {
+  color: var(--admin-fg-strong);
+  text-decoration: underline;
+}
+
+.admin-recent-table td.admin-col-evidence {
+  max-width: 420px;
+}
+
+#recent-status {
+  margin: 0;
+}
+
+/* ── Search pacing interval presets & dynamic capacity estimator ──────────── */
+
+.pacing-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.pacing-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 680px;
+}
+
+.pacing-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  background: var(--admin-bg);
+}
+
+.pacing-presets-label {
+  color: var(--admin-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.pacing-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pacing-estimator {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px;
+  border: 1px solid var(--admin-border-strong);
+  border-left: 3px solid var(--admin-accent);
+  border-radius: 10px;
+  background: var(--admin-panel);
+}
+
+.pacing-estimator--active {
+  border-left-color: var(--admin-ok);
+}
+
+.pacing-estimator-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+
+.pacing-estimator-lead {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 240px;
+  flex: 1 1 300px;
+}
+
+.pacing-estimator-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--admin-fg-strong);
+}
+
+.pacing-estimator-headline {
+  margin: 0;
+  color: var(--admin-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pacing-estimator-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.pacing-estimator-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--admin-muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pacing-estimator-input input[type="number"] {
+  width: 108px;
+  min-height: 32px;
+  padding: 4px 10px;
+  background: var(--admin-bg);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pacing-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.pacing-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 13px 15px;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  background: var(--admin-surface);
+}
+
+.pacing-kpi--primary {
+  border-color: var(--admin-accent-border);
+  background: var(--admin-accent-bg);
+}
+
+.pacing-estimator--active .pacing-kpi--primary {
+  border-color: var(--admin-ok-border);
+  background: var(--admin-ok-bg);
+}
+
+.pacing-kpi-label {
+  color: var(--admin-muted);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.pacing-kpi-value {
+  color: var(--admin-fg-strong);
+  font-size: 22px;
+  font-weight: 750;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.pacing-kpi--primary .pacing-kpi-value {
+  color: var(--admin-accent);
+}
+
+.pacing-estimator--active .pacing-kpi--primary .pacing-kpi-value {
+  color: var(--admin-ok-fg);
+}
+
+.pacing-kpi-value--compact {
+  font-size: 17px;
+  padding-top: 3px;
+}
+
+.pacing-kpi-sub {
+  color: var(--admin-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.pacing-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 18px;
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--admin-border);
+}
+
+.pacing-meta-grid > div {
+  min-width: 0;
+}
+
+.pacing-meta-grid dt {
+  color: var(--admin-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.pacing-meta-grid dd {
+  margin: 4px 0 0;
+  color: var(--admin-fg);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.pacing-safety-note {
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--admin-border);
+  color: var(--admin-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+@media (max-width: 960px) {
+  .pacing-grid-3,
+  .pacing-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .pacing-meta-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .pacing-grid-2,
+  .pacing-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ── GraphQL request methods (/admin/stats/pacing) ───────────────────────── */
+
+/* A table inside a disclosure loses its frame; this one sits in a padded
+   form among other controls and keeps it. */
+.admin-details .method-table-wrap {
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+}
+
+/* Thirty-odd rows of one line each: tighter than a table of prose. */
+.method-table tbody th,
+.method-table tbody td {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  vertical-align: middle;
+}
+
+.method-table tbody th code {
+  font-size: 12.5px;
+}
+
+/* Each group is a <tbody>, whose last row drops its rule: the heading row of
+   the next group draws the line between them. */
+.method-table .method-group th {
+  padding: 7px 14px;
+  border-top: 1px solid var(--admin-border);
+  background: var(--admin-surface);
+  color: var(--admin-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.method-table tbody:first-of-type .method-group th {
+  border-top: 0;
+}
+
+.method-table .method-group:hover {
+  background: none;
+}
+
+.method-table select {
+  min-width: 86px;
+  min-height: 32px;
+  margin: 0;
+  padding: 4px 9px;
+  font-size: 13px;
+}

@@ -31,12 +31,12 @@ const TOGGLES: &[&str] = &[
 
 /// OpenAPI 3.1 document for `/api`. `origin` is this instance, with no path.
 pub fn document(origin: &str) -> Value {
-   json!({
+   let mut doc = json!({
       "openapi": "3.1.0",
       "info": {
          "title": "teapawt API",
          "version": env!("CARGO_PKG_VERSION"),
-         "description": "Compact JSON for search, profiles, posts, lists, communities, and follow graphs. A search pass is required: send the API key, the paid_search_pass cookie, or call from a whitelisted address. Empty fields are omitted. Post and user ids are strings. A search can answer with X's own response instead, unchanged, when it is called with format=raw."
+         "description": "Compact JSON for search, profiles, posts, replies, lists, communities, and follow graphs. A Search Pass is required: send the API key or call from a whitelisted address. HTTP reads also accept the paid_search_pass cookie. Empty fields are omitted. Post and user ids are strings. A search can answer with X's own response instead when called with format=raw."
       },
       "servers": [{ "url": origin }],
       "security": [
@@ -45,6 +45,26 @@ pub fn document(origin: &str) -> Value {
          { "cookieAuth": [] }
       ],
       "paths": {
+         "/api/ws": {
+            "get": {
+               "operationId": "openWebSocket",
+               "summary": "Upgrade to a Search Pass WebSocket",
+               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search requires a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. Global API maintenance disables the socket.",
+               "externalDocs": { "url": format!("{origin}/api#websocket") },
+               "x-websocket-operations": {},
+               "security": [{ "bearerAuth": [] }, { "apiKey": [] }],
+               "parameters": [],
+               "responses": {
+                  "101": { "description": "Switching Protocols. Handle control Pings with Pongs and reconnect with backoff if disconnected." },
+                  "400": { "$ref": "#/components/responses/Error" },
+                  "401": { "$ref": "#/components/responses/Error" },
+                  "403": { "$ref": "#/components/responses/Error" },
+                  "408": { "$ref": "#/components/responses/Error" },
+                  "429": { "$ref": "#/components/responses/Error" },
+                  "503": { "$ref": "#/components/responses/Error" }
+               }
+            }
+         },
          "/api/search": {
             "get": operation(
                "searchTimeline",
@@ -133,6 +153,16 @@ pub fn document(origin: &str) -> Value {
                "About this account. Fields are omitted when X did not send them.",
             )
          },
+         "/api/users/{username}/recommendations": {
+            "get": operation(
+               "recommendations",
+               "Recommended accounts",
+               "Accounts suggested alongside this profile. This result is not paginated.",
+               vec![username(), json!({ "$ref": "#/components/parameters/UserFields" })],
+               &["AccountPage"],
+               "Recommended profiles.",
+            )
+         },
          "/api/users/{username}/following": {
             "get": operation(
                "following",
@@ -177,10 +207,27 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "tweetDetail",
                "TweetDetail",
-               "One post.",
+               "Only the focal post. Use /api/tweets/{id}/replies for its replies.",
                with_fields(vec![snowflake("id", "Post id.")]),
                &["PostEnvelope"],
                "The post.",
+            )
+         },
+         "/api/tweets/{id}/replies": {
+            "get": operation(
+               "tweetReplies",
+               "Replies to a post",
+               "Ranked reply chains as a flat page, including nested replies but not the focal post, its ancestors or its thread continuation. Use in_reply_to_status_id for the parent. Pass meta.cursor back unchanged with the same ranking to continue.",
+               with_page(vec![
+                  snowflake("id", "Focal post id."),
+                  json!({
+                     "name": "ranking",
+                     "in": "query",
+                     "schema": { "type": "string", "enum": ["relevance", "recency", "likes"], "default": "relevance" }
+                  }),
+               ]),
+               &["PostPage"],
+               "One page of replies.",
             )
          },
          "/api/tweets": {
@@ -212,7 +259,14 @@ pub fn document(origin: &str) -> Value {
          }
       },
       "components": components(),
-   })
+   });
+   // OpenAPI describes the upgrade, not the message protocol. Link each
+   // socket command to the GET that defines its parameters and answer.
+   for (op, path) in super::api_read_paths() {
+      doc["paths"]["/api/ws"]["get"]["x-websocket-operations"][op] = Value::from(path);
+      doc["paths"][path]["get"]["x-websocket-op"] = Value::from(op);
+   }
+   doc
 }
 
 fn operation(
@@ -244,6 +298,7 @@ fn operation(
          "401": { "$ref": "#/components/responses/Error" },
          "403": { "$ref": "#/components/responses/Error" },
          "404": { "$ref": "#/components/responses/Error" },
+         "408": { "$ref": "#/components/responses/Error" },
          "429": { "$ref": "#/components/responses/Error" },
          "500": { "$ref": "#/components/responses/Error" },
          "503": { "$ref": "#/components/responses/Error" }
@@ -401,7 +456,8 @@ fn components() -> Value {
       "properties": {
          "result_count": { "type": "integer", "minimum": 0 },
          "cursor": { "type": "string" },
-         "query": { "type": "string", "description": "The search text sent upstream, after filters were applied." }
+         "query": { "type": "string", "description": "The search text after filters were applied." },
+         "notice": { "type": "string", "description": "Present when search returned a cached page during maintenance or an upstream outage." }
       }
    }));
    schemas.insert("PostPage".into(), page_schema("Post"));
@@ -428,11 +484,12 @@ fn components() -> Value {
       "Metrics".into(),
       json!({
          "type": "object",
-         "description": "A missing count is zero.",
+         "description": "Zero or unavailable counts are omitted.",
          "properties": {
             "replies": { "type": "integer" },
             "reposts": { "type": "integer" },
             "likes": { "type": "integer" },
+            "bookmarks": { "type": "integer" },
             "quotes": { "type": "integer" },
             "views": { "type": "integer" }
          }
@@ -591,7 +648,7 @@ fn components() -> Value {
       },
       "responses": {
          "Error": {
-            "description": "The call did not return results. code is pass_required (401), invalid (400), blocked (400), not_found (404), suspended (403), protected (403), upstream_forbidden (403), rate_limited (429), maintenance (503, /api/search only), unavailable (503), or error (500).",
+            "description": "The call did not return results. code is pass_required (401), invalid (400), blocked (400 or 403), not_found (404), suspended (403), protected (403), upstream_forbidden (403), timeout (408), rate_limited (429), maintenance (503, search or global API maintenance), unavailable (503), or error (500).",
             "headers": {
                "Retry-After": {
                   "description": "Seconds to wait before calling again. Sent with 429.",
@@ -754,6 +811,7 @@ mod tests {
       );
       let paths = doc["paths"].as_object().unwrap();
       for path in [
+         "/api/ws",
          "/api/search",
          "/api/lists/{id}/tweets",
          "/api/communities/{id}/tweets",
@@ -762,17 +820,52 @@ mod tests {
          "/api/users/{username}/tweets",
          "/api/users/{username}/with_replies",
          "/api/users/{username}/about",
+         "/api/users/{username}/recommendations",
          "/api/users/{username}/following",
          "/api/users/{username}/following/ids",
          "/api/users/{username}/friends",
          "/api/users/{username}/followers",
          "/api/tweets/{id}",
+         "/api/tweets/{id}/replies",
          "/api/tweets",
          "/api/tweets/{id}/retweeters",
       ] {
          assert!(paths.contains_key(path), "{path}");
          assert!(paths[path]["get"]["operationId"].is_string());
       }
+      let ws = &paths["/api/ws"]["get"];
+      assert!(ws["responses"]["101"].is_object());
+      assert_eq!(
+         ws["security"],
+         json!([{ "bearerAuth": [] }, { "apiKey": [] }])
+      );
+      let operations = ws["x-websocket-operations"].as_object().unwrap();
+      assert_eq!(operations.len(), 17);
+      assert_eq!(paths.len(), operations.len() + 1);
+      assert!(ws.get("x-websocket-op").is_none());
+      for (op, path) in operations {
+         let read = &paths[path.as_str().unwrap()]["get"];
+         assert_eq!(read["x-websocket-op"], op.as_str());
+         assert!(read["responses"]["200"].is_object());
+      }
+      let suggested = &paths["/api/users/{username}/recommendations"]["get"];
+      assert_eq!(parameter_names(suggested), ["username", "UserFields"]);
+      assert_eq!(
+         suggested["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+         "#/components/schemas/AccountPage"
+      );
+      let replies = &paths["/api/tweets/{id}/replies"]["get"];
+      assert_eq!(parameter_names(replies), [
+         "id",
+         "ranking",
+         "TweetFields",
+         "UserFields",
+         "Cursor"
+      ]);
+      assert_eq!(
+         replies["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+         "#/components/schemas/PostPage"
+      );
       let search = &paths["/api/search"]["get"]["parameters"];
       let names = search
          .as_array()

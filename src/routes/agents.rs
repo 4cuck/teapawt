@@ -580,9 +580,11 @@ The server card is at `/.well-known/mcp/server-card.json`.
 
 ## JSON API
 
-The JSON API under `/api` (including `/api/search`) requires a paid Search Pass API key, sent as \
-       `Authorization: Bearer` or `X-Api-Key`. Keys are made on `/search-pass`, and `/api` \
-       documents the calls.
+The JSON API under `/api` requires a paid Search Pass. Send a key as `Authorization: Bearer` \
+       or `X-Api-Key`, or use a whitelisted IP. `GET /api/tweets/{id}/replies` pages replies \
+       with `meta.cursor`. Every paid data GET also works on `/api/ws`; see `x-websocket-op` \
+       in `/api/openapi.json`. Configurable search maintenance requires an approved account's \
+       API key for both HTTP and WebSocket search. See `/api#websocket` for the protocol.
 ",
    )
 }
@@ -655,7 +657,7 @@ fn openapi_document(origin: &str) -> Value {
    doc["info"] = json!({
       "title": "teapawt",
       "version": VERSION,
-      "description": "Read-only X frontend. Paths under /api are the JSON API for paid Search Pass holders: search, profiles, posts, lists, communities, and follow graphs as compact JSON. They need a Search Pass: send the API key, the paid_search_pass cookie, or call from a whitelisted address. The public pages (profiles and posts only) and the MCP endpoint (get_profile and get_post) need no account, and a page is HTML or markdown with Accept: text/markdown. Public search is not available without a Search Pass."
+      "description": "Read-only X frontend. Paths under /api are the JSON API for paid Search Pass holders: search, profiles, posts, replies, lists, communities, and follow graphs. Send an API key or call from a whitelisted address. HTTP reads, but not WebSockets, also accept the paid_search_pass cookie. The public pages (profiles and posts only) and the MCP endpoint (get_profile and get_post) need no account, and a page is HTML or markdown with Accept: text/markdown. Public search is not available without a Search Pass."
    });
    doc["externalDocs"] = json!({
       "description": "JSON API documentation",
@@ -1101,13 +1103,17 @@ async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
             .into(),
       );
    }
-   let timeline = super::helpers::get_cached_search(state, query, None, "Latest")
+   let result = super::helpers::get_cached_search(state, query, None, "Latest")
       .await
       .map_err(brief)?;
    let origin = origin(state);
    let mut out = format!("# Search: {query}\n\n");
+   if let Some(notice) = result.notice {
+      out.push_str(notice.text());
+      out.push_str("\n\n");
+   }
    let mut count = 0;
-   for group in timeline.content {
+   for group in result.page.content {
       for tweet in group {
          if count == 12 {
             break;
@@ -1134,7 +1140,9 @@ async fn profile_text(state: &AppState, username: &str) -> Result<String, String
          }
          (stored.user, stored.page.into_timeline())
       },
-      crate::store::FirstPage::Stale { user, rail, last } if !user.protected && !user.suspended => {
+      crate::store::FirstPage::Stale { user, rail, last }
+         if !user.protected && !user.suspended =>
+      {
          match state.api.get_user_tweets(&user.id, None).await {
             Ok(timeline) => {
                state.store.keep_first_page(&user, &timeline, rail.as_ref());

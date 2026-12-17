@@ -51,6 +51,13 @@ use tokio_postgres::{
    Statement,
 };
 
+use super::repair::{
+   Probe,
+   Repairs,
+   describe,
+   id_block,
+};
+
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
 
 /// Where the table is, when [`load`] was told. It is kept beside the page
@@ -121,8 +128,9 @@ fn sender() -> &'static OnceLock<mpsc::UnboundedSender<(String, String)>> {
 /// A connection of its own for single rows. The one reading the table is
 /// busy with that until the last row.
 struct RowReader {
-   client: tokio_postgres::Client,
-   select: tokio_postgres::Statement,
+   client:  Client,
+   select:  Statement,
+   repairs: Repairs,
 }
 
 /// Set only while the table is being read. Once the maps hold every row, a
@@ -168,10 +176,25 @@ pub async fn from_table(username: &str) -> Option<String> {
    )
    .await
    .ok()?
+   .inspect_err(|err| {
+      reader.repairs.read_error(Probe::Ids, err);
+   })
    .ok()??;
-   let id = row.try_get::<_, &str>(0).ok()?.parse::<u64>().ok()?;
+   let id = cached_id(&key, row.try_get(0).ok()?, &reader.repairs)?;
    file_row(&key, id);
    Some(id.to_string())
+}
+
+/// Only a readable, malformed mapping is grounds for eviction. A timeout
+/// or a column type error says nothing about the contents of the row.
+fn cached_id(name: &str, id: &str, repairs: &Repairs) -> Option<u64> {
+   if !name.is_empty()
+      && let Ok(numeric) = id.parse::<u64>()
+   {
+      return Some(numeric);
+   }
+   repairs.invalid_id(name, id);
+   None
 }
 
 /// Keep a row read ahead of the table. A name learned from X since the start
@@ -248,16 +271,17 @@ pub async fn load(database: Option<String>) {
    // written once the writer starts.
    let (tx, rx) = mpsc::unbounded_channel();
    let _ = sender().set(tx);
+   let (repairs, worker) = Repairs::queue(url());
 
    // Single rows are answered beside the table read, until the maps hold
    // them all.
-   let reader = open_row_reader().await;
+   let reader = open_row_reader(repairs.clone()).await;
    if let Ok(mut slot) = row_reader().write() {
       *slot = reader;
    }
 
    let started = Instant::now();
-   let (names, ids, count) = read_table(&client).await;
+   let (names, ids, count) = read_table(&client, &repairs).await;
    adopt(names, ids);
    if let Ok(mut slot) = row_reader().write() {
       *slot = None;
@@ -267,17 +291,21 @@ pub async fn load(database: Option<String>) {
       secs = started.elapsed().as_secs_f32(),
       "loaded user ids from postgres"
    );
-   tokio::spawn(write_new_ids(client, rx));
+   tokio::spawn(worker);
+   tokio::spawn(write_new_ids(client, rx, repairs));
 }
 
 /// The connection single rows are read on while the table loads. Without one
 /// a name waits for the table as before.
-async fn open_row_reader() -> Option<Arc<RowReader>> {
+async fn open_row_reader(repairs: Repairs) -> Option<Arc<RowReader>> {
    let url = url();
    let (client, connection) = match tokio_postgres::connect(&url, NoTls).await {
       Ok(connected) => connected,
       Err(err) => {
-         tracing::warn!("user ids wait for the whole table, no second connection: {err}");
+         tracing::warn!(
+            "user ids wait for the whole table, no second connection: {}",
+            describe(&err)
+         );
          return None;
       },
    };
@@ -287,9 +315,18 @@ async fn open_row_reader() -> Option<Arc<RowReader>> {
       }
    });
    match client.prepare(SELECT_ONE).await {
-      Ok(select) => Some(Arc::new(RowReader { client, select })),
+      Ok(select) => {
+         Some(Arc::new(RowReader {
+            client,
+            select,
+            repairs,
+         }))
+      },
       Err(err) => {
-         tracing::warn!("user ids wait for the whole table, row read not prepared: {err}");
+         tracing::warn!(
+            "user ids wait for the whole table, row read not prepared: {}",
+            describe(&err)
+         );
          None
       },
    }
@@ -301,7 +338,7 @@ async fn connect() -> Option<tokio_postgres::Client> {
    let (client, connection) = match tokio_postgres::connect(&url, NoTls).await {
       Ok(connected) => connected,
       Err(err) => {
-         tracing::warn!("user ids staying in this process only: {err}");
+         tracing::warn!("user ids staying in this process only: {}", describe(&err));
          return None;
       },
    };
@@ -319,25 +356,30 @@ async fn connect() -> Option<tokio_postgres::Client> {
       )
       .await
    {
-      tracing::warn!("user id table was not created: {err}");
+      tracing::warn!("user id table was not created: {}", describe(&err));
       return None;
    }
    Some(client)
 }
 
 /// Every stored row, sharded the way the directory is.
-async fn read_table(client: &tokio_postgres::Client) -> (Vec<Names>, Vec<Ids>, usize) {
+async fn read_table(client: &Client, repairs: &Repairs) -> (Vec<Names>, Vec<Ids>, usize) {
    let mut table = Table::sized(row_estimate(client).await);
    read_in_order(client).await;
    let mut resume_at: Option<u64> = None;
    // Read on from the block after a damaged one. A block before the point
    // already reached would mean the server did not read in order.
-   while let Some(block) = table
-      .read(client, resume_at)
-      .await
-      .filter(|&damaged| resume_at.is_none_or(|from| damaged >= from))
-   {
-      if !table.step_over(block) {
+   while let Err(err) = table.read(client, resume_at, repairs).await {
+      tracing::warn!(
+         count = table.count,
+         "user ids were not all read: {}",
+         describe(&err)
+      );
+      repairs.read_error(Probe::Ids, &err);
+      let Some(block) = id_block(client, &err).await else {
+         break;
+      };
+      if resume_at.is_some_and(|from| block < from) || !table.step_over(block) {
          break;
       }
       resume_at = Some(block + 1);
@@ -400,56 +442,33 @@ impl Table {
       true
    }
 
-   /// Read the table from block `from` to its end, or from its start. When
-   /// a block the server could not read stops it, that block is returned.
-   async fn read(&mut self, client: &tokio_postgres::Client, from: Option<u64>) -> Option<u64> {
+   /// Read the table from block `from` to its end, or from its start.
+   async fn read(
+      &mut self,
+      client: &Client,
+      from: Option<u64>,
+      repairs: &Repairs,
+   ) -> Result<(), tokio_postgres::Error> {
       let query = from.map_or_else(
          || "SELECT username, id FROM user_ids".to_owned(),
          |block| format!("SELECT username, id FROM user_ids WHERE ctid >= '({block},0)'::tid"),
       );
-      let rows = match client.query_raw(&query, iter::empty::<&str>()).await {
-         Ok(rows) => rows,
-         Err(err) => {
-            tracing::warn!(count = self.count, "user ids were not read: {err}");
-            return None;
-         },
-      };
+      let rows = client.query_raw(&query, iter::empty::<&str>()).await?;
       let mut rows = pin!(rows);
       while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-         let row = match row {
-            Ok(row) => row,
-            Err(err) => {
-               tracing::warn!(count = self.count, "user ids were not all read: {err}");
-               return damaged_block(&err);
-            },
-         };
+         let row = row?;
          let (Ok(username), Ok(id)) = (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) else {
             continue;
          };
-         let Ok(id) = id.parse::<u64>() else {
+         let Some(id) = cached_id(username, id, repairs) else {
             continue;
          };
          self.names[name_shard(username)].insert(username.into(), id);
          self.ids[id_shard(id)].insert(id, username.into());
          self.count += 1;
       }
-      None
+      Ok(())
    }
-}
-
-/// The block Postgres says it could not read, from the error it gave.
-fn damaged_block(err: &tokio_postgres::Error) -> Option<u64> {
-   block_named_in(err.as_db_error()?.message())
-}
-
-/// The block number in `invalid page in block 543090 of relation "base/…"`.
-fn block_named_in(message: &str) -> Option<u64> {
-   message
-      .strip_prefix("invalid page in block ")?
-      .split(' ')
-      .next()?
-      .parse()
-      .ok()
 }
 
 /// Postgres's own count from its last analyze, which costs no table scan.
@@ -498,7 +517,10 @@ impl IdWriter {
             Some(writer)
          },
          Ok(Err(err)) => {
-            tracing::warn!("postgres user-id connection not reopened: {err}");
+            tracing::warn!(
+               "postgres user-id connection not reopened: {}",
+               describe(&err)
+            );
             None
          },
          Err(_) => {
@@ -510,17 +532,19 @@ impl IdWriter {
 
    /// Store every pending name. `false` when the connection closed first: the
    /// name it was on, and the names not sent yet, stay pending. A name the
-   /// server refused while the connection was still up is dropped, or the same
-   /// refusal would be sent again forever.
-   async fn store(&self, pending: &mut HashMap<String, String>) -> bool {
+   /// server refused because of physical damage goes to the repair worker.
+   /// Other refusals are dropped, or the same error would repeat forever.
+   async fn store(&self, pending: &mut HashMap<String, String>, repairs: &Repairs) -> bool {
       let mut names = take(pending).into_iter();
       while let Some((username, id)) = names.next() {
          if let Err(err) = self.client.execute(&self.upsert, &[&username, &id]).await {
-            tracing::warn!(username, "user id was not stored: {err}");
             if self.client.is_closed() {
                pending.insert(username, id);
                pending.extend(names);
                return false;
+            }
+            if !repairs.retry_id(&err, &username, &id) {
+               tracing::warn!(username, "user id was not stored: {}", describe(&err));
             }
          }
       }
@@ -534,11 +558,15 @@ impl IdWriter {
 /// from one crashed backend. The writer used to keep the closed client: after
 /// one such recovery every new id was logged and forgotten, until this
 /// process was restarted as well.
-async fn write_new_ids(client: Client, mut rx: mpsc::UnboundedReceiver<(String, String)>) {
+async fn write_new_ids(
+   client: Client,
+   mut rx: mpsc::UnboundedReceiver<(String, String)>,
+   repairs: Repairs,
+) {
    let mut writer = match IdWriter::prepare(client).await {
       Ok(writer) => Some(writer),
       Err(err) => {
-         tracing::warn!("user id writer not prepared: {err}");
+         tracing::warn!("user id writer not prepared: {}", describe(&err));
          None
       },
    };
@@ -569,7 +597,7 @@ async fn write_new_ids(client: Client, mut rx: mpsc::UnboundedReceiver<(String, 
          writer = IdWriter::reopen().await;
       }
       let sent = if let Some(ref current) = writer {
-         current.store(&mut pending).await
+         current.store(&mut pending, &repairs).await
       } else {
          false
       };
@@ -609,7 +637,7 @@ fn adopt(names: Vec<Names>, ids: Vec<Ids>) {
 #[cfg(test)]
 mod tests {
    use std::{
-      env,
+      collections::HashMap,
       iter,
       time::Duration,
    };
@@ -627,11 +655,12 @@ mod tests {
    };
 
    use super::{
+      IdWriter,
       Ids,
       Names,
+      Repairs,
       SHARDS,
       adopt,
-      block_named_in,
       connect,
       file_row,
       from_table,
@@ -643,13 +672,18 @@ mod tests {
       username_for,
       write_new_ids,
    };
+   use crate::cache::repair::tests::{
+      TURN,
+      damage,
+      isolated_url,
+   };
 
    #[tokio::test]
    #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket, entered as its \
                superuser"]
    async fn a_block_the_server_cannot_read_costs_only_the_names_on_it() {
-      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
-      assert!(url.starts_with("host=/tmp/teapot-runtime-test-"));
+      let _turn = TURN.lock().await;
+      let url = isolated_url();
       let (setup, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
       tokio::spawn(connection);
       setup
@@ -657,8 +691,7 @@ mod tests {
             "DROP TABLE IF EXISTS user_ids;
              CREATE TABLE user_ids (username text PRIMARY KEY, id text NOT NULL);
              INSERT INTO user_ids SELECT 'damagetest' || n, n::text FROM generate_series(1, 20000) \
-             AS n;
-             CREATE EXTENSION IF NOT EXISTS pg_buffercache;",
+             AS n;",
          )
          .await
          .unwrap();
@@ -673,28 +706,7 @@ mod tests {
          .unwrap()
          .get(0);
       assert!(on_the_block > 0);
-      let file: String = setup
-         .query_one(
-            "SELECT current_setting('data_directory') || '/' || pg_relation_filepath('user_ids')",
-            &[],
-         )
-         .await
-         .unwrap()
-         .get(0);
-      // The table written out and dropped from the server's memory, then
-      // seven wrong bytes put in the middle of block 5 of its file. The
-      // next read of that block comes from the file, and its checksum no
-      // longer holds.
-      let middle_of_block_five = 5 * 8192 + 4000;
-      setup
-         .batch_execute(&format!(
-            "CHECKPOINT;
-             SELECT pg_buffercache_evict_relation('user_ids'::regclass);
-             COPY (SELECT 1) TO PROGRAM 'printf damaged | dd of={file} bs=1 \
-             seek={middle_of_block_five} conv=notrunc status=none';"
-         ))
-         .await
-         .unwrap();
+      damage(&setup, "user_ids", 5).await;
       assert!(
          setup
             .query_one("SELECT count(*) FROM user_ids", &[])
@@ -704,26 +716,90 @@ mod tests {
       );
 
       let client = connect().await.unwrap();
-      let (names, _, count) = read_table(&client).await;
+      let (repairs, worker) = Repairs::queue(url);
+      let (names, _, count) = read_table(&client, &repairs).await;
 
       assert_eq!(i64::try_from(count).unwrap(), 20_000 - on_the_block);
       // The first name and the last are on blocks either side of it.
       for kept in ["damagetest1", "damagetest20000"] {
          assert!(names[name_shard(kept)].contains_key(kept), "{kept}");
       }
+
+      drop(repairs);
+      worker.await;
+      // A fresh, ordinary full scan can now read through the old fault.
+      let restored: i64 = setup
+         .query_one("SELECT count(*) FROM user_ids", &[])
+         .await
+         .unwrap()
+         .get(0);
+      assert_eq!(restored, 20_000 - on_the_block);
    }
 
-   #[test]
-   fn the_damaged_block_is_read_out_of_the_servers_complaint() {
+   #[tokio::test]
+   #[ignore = "requires a disposable local checksummed PostgreSQL 18 cluster"]
+   async fn a_failed_upsert_rebuilds_the_bad_index_and_retries_the_name() {
+      let _turn = TURN.lock().await;
+      let url = isolated_url();
+      let client = connect().await.unwrap();
+      client
+         .batch_execute("TRUNCATE user_ids; INSERT INTO user_ids VALUES ('existing', '42')")
+         .await
+         .unwrap();
+      let path = || client.query_one("SELECT pg_relation_filepath('user_ids_pkey')", &[]);
+      let original: String = path().await.unwrap().get(0);
+      damage(&client, "user_ids_pkey", 0).await;
+      let writer = IdWriter::prepare(connect().await.unwrap()).await.unwrap();
+      let (repairs, worker) = Repairs::queue(url);
+      let mut pending = HashMap::from([("newname".to_owned(), "43".to_owned())]);
+      assert!(writer.store(&mut pending, &repairs).await);
+      drop(repairs);
+      worker.await;
+      assert_ne!(original, path().await.unwrap().get::<_, &str>(0));
+      let rows = client
+         .query("SELECT id FROM user_ids ORDER BY id", &[])
+         .await
+         .unwrap();
       assert_eq!(
-         block_named_in("invalid page in block 543090 of relation \"base/344441908/443001107\""),
-         Some(543_090)
+         rows
+            .iter()
+            .map(|row| row.get::<_, &str>(0))
+            .collect::<Vec<_>>(),
+         ["42", "43"]
       );
-      assert_eq!(
-         block_named_in("canceling statement due to statement timeout"),
-         None
-      );
-      assert_eq!(block_named_in("invalid page in block  of relation"), None);
+   }
+
+   #[tokio::test]
+   #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn malformed_ids_are_evicted_unless_already_replaced() {
+      let _turn = TURN.lock().await;
+      let url = isolated_url();
+      let client = connect().await.unwrap();
+      client
+         .batch_execute(
+            "TRUNCATE user_ids;
+             INSERT INTO user_ids VALUES ('broken', 'no'), ('fresh', 'bad'), ('', '10'), ('ok', \
+             '42')",
+         )
+         .await
+         .unwrap();
+      let (repairs, worker) = Repairs::queue(url);
+      let (names, _, count) = read_table(&client, &repairs).await;
+      assert_eq!(count, 1);
+      assert_eq!(names[name_shard("ok")]["ok"], 42);
+      client
+         .execute("UPDATE user_ids SET id = '43' WHERE username = 'fresh'", &[
+         ])
+         .await
+         .unwrap();
+      drop(repairs);
+      worker.await;
+      let rows = client
+         .query("SELECT id FROM user_ids ORDER BY id", &[])
+         .await
+         .unwrap();
+      let ids: Vec<&str> = rows.iter().map(|row| row.get(0)).collect();
+      assert_eq!(ids, ["42", "43"]);
    }
 
    #[test]
@@ -784,11 +860,13 @@ mod tests {
    #[tokio::test]
    #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket"]
    async fn a_closed_connection_is_reopened_and_the_id_is_stored() {
-      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
-      assert!(url.starts_with("host=/tmp/teapot-runtime-test-"));
+      let _turn = TURN.lock().await;
+      let url = isolated_url();
       let client = connect().await.unwrap();
       let (tx, rx) = mpsc::unbounded_channel();
-      tokio::spawn(write_new_ids(client, rx));
+      let (repairs, worker) = Repairs::queue(url.clone());
+      tokio::spawn(worker);
+      tokio::spawn(write_new_ids(client, rx, repairs));
       let (checker, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
       tokio::spawn(connection);
       let writer = other_backend(&checker).await;

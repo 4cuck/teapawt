@@ -53,6 +53,8 @@ struct Stored {
    #[serde(default, skip_serializing_if = "Option::is_none")]
    maintenance_public_search: Option<bool>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
+   maintenance_cache_only:    Option<bool>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
    api_maintenance:           Option<bool>,
    #[serde(default)]
    maintenance_api_accounts:  BTreeSet<i64>,
@@ -63,6 +65,7 @@ impl Stored {
       Self {
          mode,
          maintenance_public_search: None,
+         maintenance_cache_only: None,
          api_maintenance: None,
          maintenance_api_accounts: BTreeSet::new(),
       }
@@ -75,6 +78,10 @@ impl Stored {
 pub struct SearchAccess {
    pub mode:                      SearchGateMode,
    pub maintenance_public_search: bool,
+   /// Whether free searches must come from the cache or the community-search
+   /// fallback. Already gated on `BrowserMaintenance`, so callers need not
+   /// re-check the mode.
+   pub maintenance_cache_only:    bool,
    pub maintenance_api_allowed:   bool,
    pub api_maintenance:           bool,
 }
@@ -204,6 +211,7 @@ pub struct SearchGateStatus {
    /// Whether `[turnstile]` has both keys configured.
    pub keys:                      bool,
    pub maintenance_public_search: bool,
+   pub maintenance_cache_only:    bool,
    pub api_maintenance:           bool,
    pub maintenance_api_accounts:  BTreeSet<i64>,
 }
@@ -238,6 +246,7 @@ struct Live {
 struct Inner {
    file_mode:            SearchGateMode,
    file_public_search:   bool,
+   file_cache_only:      bool,
    file_api_maintenance: bool,
    keys:                 bool,
    store:                Arc<dyn Store>,
@@ -270,12 +279,14 @@ impl SearchGate {
    pub async fn open(
       file_mode: SearchGateMode,
       file_public_search: bool,
+      file_cache_only: bool,
       file_api_maintenance: bool,
       keys: bool,
    ) -> Self {
       let gate = Self::assemble(
          file_mode,
          file_public_search,
+         file_cache_only,
          file_api_maintenance,
          keys,
          Arc::new(PgStore::new()),
@@ -289,6 +300,7 @@ impl SearchGate {
    fn assemble(
       file_mode: SearchGateMode,
       file_public_search: bool,
+      file_cache_only: bool,
       file_api_maintenance: bool,
       keys: bool,
       store: Arc<dyn Store>,
@@ -297,6 +309,7 @@ impl SearchGate {
          inner: Arc::new(Inner {
             file_mode,
             file_public_search,
+            file_cache_only,
             file_api_maintenance,
             keys,
             store,
@@ -390,6 +403,8 @@ impl SearchGate {
       SearchAccess {
          mode,
          maintenance_public_search: self.public_search(&live.settings),
+         maintenance_cache_only: mode == SearchGateMode::BrowserMaintenance
+            && self.cache_only(&live.settings),
          maintenance_api_allowed: !api_maintenance
             && mode == SearchGateMode::BrowserMaintenance
             && key_owner.is_some_and(|id| live.settings.maintenance_api_accounts.contains(&id)),
@@ -421,6 +436,12 @@ impl SearchGate {
          .unwrap_or(self.inner.file_public_search)
    }
 
+   fn cache_only(&self, settings: &Stored) -> bool {
+      settings
+         .maintenance_cache_only
+         .unwrap_or(self.inner.file_cache_only)
+   }
+
    /// Full status snapshot for admin views and APIs.
    #[must_use]
    pub fn status(&self) -> SearchGateStatus {
@@ -437,6 +458,7 @@ impl SearchGate {
          store_error:               live.store_error.clone(),
          keys:                      self.inner.keys,
          maintenance_public_search: self.public_search(&live.settings),
+         maintenance_cache_only:    self.cache_only(&live.settings),
          api_maintenance:           self.api_maintenance_for(&live.settings),
          maintenance_api_accounts:  live.settings.maintenance_api_accounts.clone(),
       }
@@ -468,6 +490,14 @@ impl SearchGate {
          .update(|settings| settings.maintenance_public_search = Some(allow))
          .await?;
       tracing::info!(allow, "maintenance public search updated");
+      Ok(())
+   }
+
+   pub async fn set_maintenance_cache_only(&self, enabled: bool) -> Result<(), String> {
+      self
+         .update(|settings| settings.maintenance_cache_only = Some(enabled))
+         .await?;
+      tracing::info!(enabled, "maintenance cache-only search updated");
       Ok(())
    }
 
@@ -543,13 +573,7 @@ impl SearchGate {
 
    #[cfg(test)]
    pub(crate) fn for_tests(mode: SearchGateMode) -> Self {
-      Self::assemble(
-         mode,
-         true,
-         false,
-         true,
-         Arc::new(tests::MemStore::default()),
-      )
+      Self::assemble(mode, true, false, false, true, Arc::new(tests::MemStore::default()))
    }
 }
 
@@ -584,7 +608,7 @@ mod tests {
    #[tokio::test]
    async fn saves_switches_and_resets_live_without_restart() {
       let store = Arc::new(MemStore::default());
-      let gate = SearchGate::assemble(SearchGateMode::PassOnly, true, false, true, store.clone());
+      let gate = SearchGate::assemble(SearchGateMode::PassOnly, true, false, false, true, store.clone());
       assert_eq!(gate.effective_mode(), SearchGateMode::PassOnly);
       assert!(gate.status().saved_at.is_none());
 
@@ -593,8 +617,7 @@ mod tests {
       assert!(gate.status().saved_at.is_some());
 
       // A fresh instance reading the same store picks up the saved override.
-      let restarted =
-         SearchGate::assemble(SearchGateMode::PassOnly, true, false, true, store.clone());
+      let restarted = SearchGate::assemble(SearchGateMode::PassOnly, true, false, false, true, store.clone());
       restarted.restore().await;
       assert_eq!(restarted.effective_mode(), SearchGateMode::Off);
 
@@ -606,7 +629,7 @@ mod tests {
    #[tokio::test]
    async fn turnstile_mode_requires_keys_while_pass_only_and_off_do_not() {
       let store = Arc::new(MemStore::default());
-      let gate = SearchGate::assemble(SearchGateMode::Turnstile, true, false, false, store);
+      let gate = SearchGate::assemble(SearchGateMode::Turnstile, true, false, false, false, store);
       // Without keys, configured Turnstile degrades safely to Off.
       assert_eq!(gate.effective_mode(), SearchGateMode::Off);
       assert_eq!(gate.status().configured_mode, SearchGateMode::Turnstile);
@@ -634,10 +657,16 @@ mod tests {
       let store = Arc::new(MemStore::default());
       let legacy = serde_json::json!({ "mode": "browser_maintenance" });
       store.save(&legacy, 1).await.unwrap();
-      let gate = SearchGate::assemble(SearchGateMode::Off, true, false, true, store.clone());
+      let gate = SearchGate::assemble(SearchGateMode::Off, true, false, false, true, store.clone());
       gate.restore().await;
       assert!(gate.access(None).maintenance_public_search);
       assert!(!gate.access(Some(10)).maintenance_api_allowed);
+      // Cache-only defaults off and is gated on browser maintenance (the mode
+      // the legacy row restored); turning it on takes effect at once.
+      assert!(!gate.access(None).maintenance_cache_only);
+      gate.set_maintenance_cache_only(true).await.unwrap();
+      assert!(gate.access(None).maintenance_cache_only);
+      assert!(gate.status().maintenance_cache_only);
 
       let (public, api) = tokio::join!(
          gate.set_maintenance_public_search(false),
@@ -653,10 +682,12 @@ mod tests {
       gate.save(SearchGateMode::AdminOnly).await.unwrap();
       assert!(!gate.access(Some(10)).maintenance_api_allowed);
       gate.save(SearchGateMode::BrowserMaintenance).await.unwrap();
-      let restarted = SearchGate::assemble(SearchGateMode::Off, true, false, true, store);
+      let restarted = SearchGate::assemble(SearchGateMode::Off, true, false, false, true, store);
       restarted.restore().await;
       assert!(!restarted.access(None).maintenance_public_search);
       assert!(restarted.access(Some(10)).maintenance_api_allowed);
+      // The degraded-search toggle also survives the restart.
+      assert!(restarted.access(None).maintenance_cache_only);
       restarted
          .set_maintenance_api_account(10, false)
          .await

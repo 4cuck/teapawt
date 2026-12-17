@@ -71,6 +71,45 @@ impl SellerError {
       matches!(self, Self::Api { code, .. } if code == "INSUFFICIENT_STOCK" || code == "STOCK_CHANGED")
    }
 
+   /// The seller refused the attached coupon code (expired, exhausted,
+   /// inactive, wrong scope, …). Nothing was charged, so the same order can be
+   /// retried without a coupon under a fresh idempotency key.
+   #[must_use]
+   pub fn is_coupon_error(&self) -> bool {
+      let Self::Api {
+         status,
+         code,
+         message,
+         ..
+      } = self
+      else {
+         return false;
+      };
+      if !matches!(*status, 400 | 404 | 409 | 422) {
+         return false;
+      }
+      let upper = code.to_ascii_uppercase();
+      if upper.contains("COUPON") || upper.contains("PROMO") || upper.contains("DISCOUNT") {
+         return true;
+      }
+      let lower = message.to_ascii_lowercase();
+      if lower.contains("coupon") || lower.contains("promo") {
+         return true;
+      }
+      // On an unrecognised HTTP 400 (none of the documented cart/key errors),
+      // retrying without the coupon is still safe because nothing was charged.
+      *status == 400
+         && !matches!(
+            upper.as_str(),
+            "INVALID_IDEMPOTENCY_KEY"
+               | "EMPTY_CART"
+               | "MIN_QTY"
+               | "MAX_QTY"
+               | "ADJUSTED_BELOW_MIN"
+               | "ADJUSTED_ABOVE_MAX"
+         )
+   }
+
    /// The key was refused, or the account banned. No call will work until
    /// the operator acts.
    #[must_use]
@@ -158,13 +197,15 @@ pub trait Seller: Send + Sync + 'static {
    fn download<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<String, SellerError>>;
 }
 
-/// The JSON body of an order for `quantity` of `line`.
+/// The JSON body of an order for `quantity` of `line`, with an optional
+/// seller `couponCode`.
 ///
 /// The price goes back as the seller wrote it in the stock list: an order
 /// whose price differs is refused as `STOCK_CHANGED`.
 #[must_use]
-pub fn order_body(line: &StockLine, quantity: u32) -> String {
-   serde_json::json!({
+pub fn order_body(line: &StockLine, quantity: u32, coupon_code: Option<&str>) -> String {
+   let coupon = coupon_code.map(str::trim).filter(|code| !code.is_empty());
+   let mut body = serde_json::json!({
       "cart": [{
          "platform": line.key.platform,
          "formatLabel": line.key.format_label,
@@ -172,8 +213,27 @@ pub fn order_body(line: &StockLine, quantity: u32) -> String {
          "unitPriceUsd": line.price_json,
          "quantity": quantity,
       }]
-   })
-   .to_string()
+   });
+   if let Some(code) = coupon
+      && let Some(object) = body.as_object_mut()
+   {
+      object.insert("couponCode".to_owned(), Value::String(code.to_owned()));
+   }
+   body.to_string()
+}
+
+/// The `couponCode` carried by a stored order body, if any.
+#[must_use]
+pub fn order_coupon(body: &str) -> Option<String> {
+   serde_json::from_str::<Value>(body)
+      .ok()
+      .and_then(|value| {
+         value["couponCode"]
+            .as_str()
+            .map(str::trim)
+            .map(str::to_owned)
+      })
+      .filter(|code| !code.is_empty())
 }
 
 /// A seller order id: 24 hex digits. Checked before one is put in a path.
@@ -528,7 +588,7 @@ mod tests {
    #[test]
    fn an_order_carries_the_stock_line_and_its_price_unchanged() {
       let stock = parse_stock(&json(STOCK)).unwrap();
-      let body = json(&order_body(&stock[1], 100));
+      let body = json(&order_body(&stock[1], 100, None));
       assert_eq!(
          body,
          serde_json::json!({"cart": [{
@@ -539,13 +599,22 @@ mod tests {
             "quantity": 100
          }]})
       );
+      assert_eq!(order_coupon(&order_body(&stock[1], 100, None)), None);
+      assert_eq!(order_coupon(&order_body(&stock[1], 100, Some("  "))), None);
       // The same line and quantity always make the same bytes, which is what
       // lets a repeat of the request be recognised as one.
-      assert_eq!(order_body(&stock[1], 100), order_body(&stock[1], 100));
       assert_eq!(
-         json(&order_body(&stock[0], 7))["cart"][0]["unitPriceUsd"],
+         order_body(&stock[1], 100, None),
+         order_body(&stock[1], 100, None)
+      );
+      assert_eq!(
+         json(&order_body(&stock[0], 7, None))["cart"][0]["unitPriceUsd"],
          serde_json::json!(0.0048)
       );
+      // When a coupon is set it goes in top-level `couponCode`.
+      let with_coupon = order_body(&stock[1], 100, Some("  B0N10 "));
+      assert_eq!(json(&with_coupon)["couponCode"], serde_json::json!("B0N10"));
+      assert_eq!(order_coupon(&with_coupon).as_deref(), Some("B0N10"));
    }
 
    #[test]
@@ -617,6 +686,45 @@ mod tests {
       }
       assert!(api_error(401, None, b"").is_refused_key());
       assert!(api_error(403, None, b"{}").is_refused_key());
+
+      // Documented and future coupon refusals: nothing was charged, safe to
+      // retry without a coupon under a new key.
+      let bad_coupon = api_error(
+         400,
+         None,
+         br#"{"success":false,"errorCode":"COUPON_INVALID","message":"Coupon expired."}"#,
+      );
+      assert!(bad_coupon.is_coupon_error());
+      assert!(!bad_coupon.leaves_order_in_doubt());
+      assert!(!bad_coupon.is_stock_race());
+      assert!(
+         api_error(
+            400,
+            None,
+            br#"{"success":false,"errorCode":"PROMO_EXPIRED","message":"Expired."}"#,
+         )
+         .is_coupon_error()
+      );
+      assert!(
+         api_error(
+            409,
+            None,
+            br#"{"success":false,"errorCode":"COUPON_EXHAUSTED","message":"Used up."}"#,
+         )
+         .is_coupon_error()
+      );
+      // Cart/key/balance/stock/auth/server errors are never blamed on a coupon.
+      for non_coupon in [
+         sold_out,
+         api_error(400, None, br#"{"errorCode":"EMPTY_CART"}"#),
+         api_error(400, None, br#"{"errorCode":"MIN_QTY"}"#),
+         api_error(409, None, br#"{"errorCode":"INSUFFICIENT_BALANCE"}"#),
+         api_error(401, None, br#"{"errorCode":"UNAUTHORIZED"}"#),
+         api_error(500, None, br#"{"errorCode":"COUPON_INVALID"}"#),
+         SellerError::Transport("timed out".to_owned()),
+      ] {
+         assert!(!non_coupon.is_coupon_error(), "{non_coupon}");
+      }
 
       // No clear answer: the same request is sent again, under the same key.
       let in_progress = api_error(
@@ -821,7 +929,7 @@ mod tests {
          assert_eq!(stock.len(), 2);
 
          // An order: the key, the content type and the body, as written.
-         let body = order_body(&stock[1], 50);
+         let body = order_body(&stock[1], 50, None);
          let placed = seller.place("tp-0123456789abcdef", &body).await.unwrap();
          assert_eq!(placed.order.id, ORDER);
          assert!(placed.order.download_ready);

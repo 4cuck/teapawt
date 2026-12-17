@@ -75,8 +75,27 @@ apiProxy = ""
 socksProxiesFile   = ""
 sessionProxiesFile = "session-proxies.json"
 
+# The IANA time zone every account says its browser is in. X's web client
+# sends it as a `timezone` header on every call, so set it to where your exit
+# IPs are (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones).
+# Empty sends no such header.
+timezone = "America/New_York"
+
+# For exits that are not all in one place, residential proxies above all: ask
+# each exit once, through itself, where it is, and have the accounts that
+# leave through it say that zone instead. `timezone` is what an account says
+# when its exit cannot be asked. The lookup sees the exit's address and
+# nothing of the account; it has to answer an IANA zone as plain text, or
+# JSON with it under `timezone`.
+timezoneFromExit = false
+timezoneLookup   = "https://get.geojs.io/v1/ip/geo.json"
+
 # Enable this if cookie-based auth is failing
 disableTid = false
+
+# Send SearchTimeline as POST instead of the web client's GET. Default false
+# (GET) matches real desktop browsers; set true only if X stops answering GET.
+searchUsePost = false
 
 # Read about-account data from X-Posed's public cache before asking X, saving a
 # call on the scarcest rate-limit tier. Discloses the usernames being viewed to
@@ -95,17 +114,16 @@ kagiTokenFile = ""
 [gifTranscoding]
 # Transcode Twitter GIF MP4s to actual GIF format for Discord inline playback
 # Modes: "local" (default, ffmpeg on server), "off", "external" (URL rewrite)
+# The CDN can cache the response. Teapot does not retain media files.
 mode = "local"
-# Cache directory for transcoded GIFs (local mode only)
-cacheDir = "./cache/gif"
-# Maximum cache size in MB (local mode only)
-cacheMaxMb = 512
 # External transcoding domain (external mode only, e.g. "gif.example.com")
 externalDomain = ""
 
 # Donation checkouts. Leave these empty in git. Set them here on the server, or
-# with STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, NOWPAYMENTS_API_KEY,
-# NOWPAYMENTS_IPN_SECRET, LZT_ACCESS_TOKEN, LZT_MERCHANT_ID, and LZT_SECRET_KEY.
+# with STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, PAYGATE_API_ENDPOINT,
+# PAYGATE_CHECKOUT_DOMAIN, PAYGATE_WALLET_EVM (plus optional PAYGATE_WALLET_BTC,
+# PAYGATE_WALLET_LTC, PAYGATE_WALLET_XMR, PAYGATE_WALLET_SOLANA, etc.),
+# LZT_ACCESS_TOKEN, LZT_MERCHANT_ID, and LZT_SECRET_KEY.
 # Never commit live keys.
 [donations]
 ledgerFile = "donations.json"
@@ -116,9 +134,38 @@ goalCents = 45000
 secretKey = ""
 webhookSecret = ""
 
-[donations.nowpayments]
-apiKey = ""
-ipnSecret = ""
+# PayGate.to Crypto (Hosted Multi-Coin) and Card Gateway (pay.php).
+# Shared api.paygate.to / checkout.paygate.to no longer accept requests:
+# generate a free dedicated API endpoint at
+# https://paygate.to/white-label-api-custom-domain-guide/#dedicated-endpoint
+# and point your checkout subdomain (e.g. checkout.<domain> via teapot's
+# built-in reverse proxy behind Cloudflare Tunnel/nginx, or a Worker) at it.
+[donations.paygate]
+apiEndpoint = ""
+checkoutDomain = ""
+cards = true
+addFees = true
+cardEmail = ""
+# Self-custodial EVM (0x...) wallet: covers Polygon, ERC-20, BEP-20, Arbitrum,
+# Optimism, Base, AVAX-C, Linea, and Monad for crypto, and Polygon USDC for cards.
+evm = ""
+# Optional non-EVM payout wallets for Hosted Multi-Coin crypto checkout.
+# Leave any empty to hide that network on the checkout page.
+btc = ""
+bitcoincash = ""
+xmr = ""
+ltc = ""
+doge = ""
+solana = ""
+zec = ""
+trc20 = ""
+ton = ""
+xrp = ""
+
+# Optional per-checkout-domain dedicated API endpoints (overrides apiEndpoint
+# for each matching checkout.<domain> host).
+# [donations.paygate.endpoints]
+# "checkout.example.com" = "api-example-1a2b3c4d5e6f7a8b9c0d1e2f.paygate.to"
 
 [donations.lzt]
 accessToken = ""
@@ -135,7 +182,7 @@ siteKey = ""
 secretKey = ""
 
 # Search gate: controls who may run searches (/search, /hashtag/*, /*/search,
-# quote search, search RSS, /api/search, and agent search).
+# quote search, search RSS, /api/search, WebSocket search, and agent search).
 # Modes:
 #   "pass_only"  — only active search-pass holders may search (free users blocked)
 #   "turnstile"  — free visitors solve a 5-minute Cloudflare Turnstile checkbox
@@ -143,8 +190,12 @@ secretKey = ""
 #   "admin_only" — maintenance mode: only authenticated administrators may search
 #   "browser_maintenance" — browser search requires Turnstile (10 minutes
 #      with an active Search Pass, 5 minutes for public users if allowed).
-#      Search RSS and agent search are disabled. The search API only accepts
-#      keys from accounts approved in the admin panel.
+#      Search RSS and agent search are disabled. Both /api/search and the
+#      WebSocket search operation require an active, approved account's key.
+# /api/ws supports every paid JSON read with a Search Pass key or whitelisted
+# IP. IP alone never qualifies for a maintenance search approval. Admin-only
+# mode pauses WebSocket search for everyone. All non-search reads remain
+# available unless apiMaintenance is true.
 # When mode is omitted, falls back to [turnstile] search. Live changes and API
 # approvals are saved in Postgres over this file until reset. See
 # /admin/stats/search-gate/maintenance.
@@ -152,6 +203,233 @@ secretKey = ""
 mode = "pass_only"
 # Set to false to block public browser search during configurable maintenance.
 maintenancePublicSearch = true
+# In browser_maintenance only, stop free searches from spending live
+# SearchTimeline calls: serve the page store first (e.g. a page a Search Pass
+# holder just populated), then fall back to the global community post search
+# through the suspended view pool so visitors still get limited results.
+# Search Pass holders keep searching live, which warms the cache. Requires
+# pageStore.enabled, serve, and answerHours > 0 for cache hits; the fallback
+# also needs at least one suspended view account. Raw (format=raw) API search
+# and a total miss with no suspended account return 503. This is the starting
+# value; toggle it live on /admin/stats/search-gate/maintenance (saved in
+# Postgres over this file until reset).
+maintenanceCacheOnly = false
+# Disable all WebSockets and limit HTTP API access to administrators.
+apiMaintenance = false
+
+# Per-account pacing, UTC daily caps, and warm-up ramp for SearchTimeline.
+# Disabled by default (`enabled = false`) so smaller pools are never throttled
+# unexpectedly. Can be toggled and tuned live without a restart on
+# /admin/stats/pacing; saved changes are stored in Postgres over this section
+# until reset. Set dailyCap = 0 to leave daily caps off even when enabled.
+# For large pools (e.g. 20k search accounts) to minimize suspension risk, set
+# minIntervalSecs = 180 (1 search / 3 min) or 300 (1 search / 5 min) — jittered
+# uniformly in [1.0x, 1.4x] — and warmupDays = 0 if you want full pace at once.
+[searchPacing]
+enabled = false
+# "get" (50/15m), "post" (187/15m), or "both" (187 POST + 50 GET = 237/15m)
+requestMode = "get"
+minIntervalSecs = 15
+dailyCap = 0
+warmupDays = 7
+warmupStartFraction = 0.15
+
+# The verb cookie accounts send each GraphQL query with, by operation name:
+# `post` lists the queries sent as a POST, `both` the ones sent both ways (one
+# call as a POST, the next as a GET), and every query on neither list goes out
+# as a GET, which is what X's own web client sends. A name on both lists goes
+# out both ways. SearchTimeline is not set here: its verb is requestMode
+# above. Can be changed live without a restart on /admin/stats/pacing, which
+# lists every operation; saved changes are stored in Postgres over this
+# section until reset. A name that is no operation is ignored with a warning.
+#
+# X answers these queries either way and counts the two verbs against separate
+# 15-minute windows per account, so a query sent both ways has the calls of
+# both: an account with nothing left one way is still used the other way, and
+# is not asked the way that is spent. As measured on 2026-12-15: a few queries
+# have a POST window of their own, the size of their GET window (TweetDetail
+# 300, UserWithProfileTweetsAndRepliesQueryV2 500, UserOriginalsTimeline 250,
+# ListLatestTweetsTimeline 500, among others). Every other query draws its
+# POSTs from ONE window of 187 calls shared by all of them, where its GET has
+# a window to itself (often 500), so several of those sent as a POST spend the
+# same 187 calls, which post translation draws on as well.
+# /admin/stats/pacing shows which is which.
+#
+# Left out, the lists are the ones below: on 2026-12-01 X answered the GET of
+# ListLatestTweetsTimeline with an empty 404 and answered its POST.
+[graphqlMethods]
+post = [ "ListLatestTweetsTimeline" ]
+both = []
+
+# What is done with an account X keeps refusing a query. X refuses with a bare
+# 429 (no rate-limit window, no body), and the account sits that query out:
+# two minutes at first, twice as long for each refusal in a row, up to
+# maxRestMins. "In a row" means X has answered the account nothing for that
+# query in between; one answer and the next refusal is the first again. Can be
+# changed live without a restart on /admin/stats/pacing; saved changes are
+# stored in Postgres over this section until reset.
+#
+# maxRestMins (15 to 1440): X refuses some accounts a query every time they
+# come back, for hours or for good, and each return costs a call and a
+# visitor's retry. As measured on 2026-12-16 with 15 minutes as the longest
+# rest, 1,173 suspended accounts X refused UserResultByIdQuery every time drew
+# 99% of that query's bare 429s. A rest longer than 15 minutes, X's own
+# window, is for an account X refuses while it answers the others: while X is
+# refusing a query to half or more of the accounts of a pool, none of them
+# rests longer than 15 minutes for it.
+#
+# moveEnabled: an account refused moveAfter times in a row (2 to 20) is taken
+# out of its pool and tried at the other kind of work. viewCleanTo is where a
+# working (not suspended) view account goes: "search-pass", "search" (the
+# public search pool), or "off". It is moved for a query only a working
+# account is asked (TweetDetail, the profile timelines, lists, communities),
+# never if X has already refused it search, and it has to pass the search
+# check before a visitor's search is handed to it. searchPassTo and searchTo
+# are where a search-pass and a public search account go when X refuses them
+# SearchTimeline: "view-clean" or "off". Left where they are, to rest:
+# suspended accounts (X does not let them search) and the view-pass pool.
+#
+# minStayHours (1 to 168): an account stays where it was moved to at least
+# this long, so one X refuses everywhere is not passed back and forth.
+# maxMovesPerHour (1 to 1000): no more accounts than this are moved in any
+# hour. Nothing is moved either while X is refusing a query to half or more of
+# a pool: that is X or the query, not the account.
+[refusedAccounts]
+maxRestMins = 120
+moveEnabled = true
+moveAfter = 6
+viewCleanTo = "search-pass"
+searchPassTo = "view-clean"
+searchTo = "view-clean"
+minStayHours = 12
+maxMovesPerHour = 30
+
+# Search-only residential proxy pool. View accounts, media, and scripts stay on
+# socksProxiesFile. Each search account is assigned a random enabled provider
+# and a max-lifetime sticky session on startup or import, and automatically
+# fails over to another provider if its provider is kicked for bad credentials
+# or bandwidth drain. Live changes are managed on /admin/stats/proxies and saved
+# in Postgres over this section until reset.
+#
+# Supported kinds: "proxyrack", "iproyal", "iproyal_reseller", "brightdata",
+# "goproxy", "dataimpulse". Sessions are generated per provider at its
+# documented maximum lifetime (IPRoyal 7d, IPRoyal Reseller 7d, Proxyrack
+# 300m, GoProxy 60m, DataImpulse 24h, Bright Data unlimited while active),
+# always targeting the US / New York for the best response times. Proxyrack
+# sessions never include udp=true, and both Proxyrack entries ship disabled.
+# Fill in username/password (or manage providers live on
+# /admin/stats/proxies, where passwords are never displayed).
+[residentialProxies]
+enabled = false
+providers = [ ]
+
+# [[residentialProxies.providers]]
+# id = "proxyrack-unmetered"
+# name = "Proxyrack Unmetered Residential"
+# kind = "proxyrack"
+# enabled = false
+# host = "unmetered.residential.proxyrack.net"
+# port = 10001
+# username = ""
+# password = ""
+# country = "US"
+# city = "NewYork"
+# sessionTtlMinutes = 300
+
+# [[residentialProxies.providers]]
+# id = "proxyrack-global-rotating"
+# name = "Proxyrack Global Rotating"
+# kind = "proxyrack"
+# enabled = false
+# host = "global.rotating.proxyrack.net"
+# port = 9000
+# username = ""
+# password = ""
+# country = "US"
+# sessionTtlMinutes = 300
+
+# [[residentialProxies.providers]]
+# id = "iproyal"
+# name = "IPRoyal Residential"
+# kind = "iproyal"
+# enabled = true
+# host = "geo.iproyal.com"
+# port = 12321
+# username = ""
+# password = ""
+# country = "us"
+# state = "newyork"
+# sessionTtlMinutes = 10080
+
+# [[residentialProxies.providers]]
+# id = "iproyal-x-proxiess"
+# name = "IPRoyal (x.proxiess)"
+# kind = "iproyal_reseller"
+# enabled = true
+# host = "iproyal.x.proxiess.com"
+# port = 12321
+# username = ""
+# password = ""
+# country = "us"
+# state = "newyork"
+# sessionTtlMinutes = 10080
+
+# [[residentialProxies.providers]]
+# id = "brightdata"
+# name = "Bright Data"
+# kind = "brightdata"
+# enabled = true
+# host = "brd.superproxy.io"
+# port = 33335
+# username = "brd-customer-<id>-zone-<zone>"
+# password = ""
+# country = "us"
+# state = "newyork"
+# sessionTtlMinutes = 0
+
+# [[residentialProxies.providers]]
+# id = "goproxy"
+# name = "GoProxy Residential"
+# kind = "goproxy"
+# enabled = true
+# host = "proxy.goproxy.com"
+# port = 30000
+# username = "customer-<id>"
+# password = ""
+# country = "US"
+# state = "NewYork"
+# sessionTtlMinutes = 60
+
+# [[residentialProxies.providers]]
+# id = "dataimpulse"
+# name = "DataImpulse Residential"
+# kind = "dataimpulse"
+# enabled = true
+# host = "gw.dataimpulse.com"
+# port = 10000
+# stickyPortMax = 20000
+# username = ""
+# password = ""
+# country = "us"
+# state = "newyork"
+# sessionTtlMinutes = 1440
+
+# Grok Plus linking. Imported Grok Plus / SuperGrok cookie exports (an x.ai
+# `sso` session) are attached to a healthy, non-suspended X search account over
+# that account's residential exit, using the Google Chrome browser profile.
+# A linked X account becomes a paid Grok subscriber, which raises its rate
+# limits and lowers its chance of a scraping suspension. Import Grok cookie
+# exports on /admin/import with the "Grok" pool selected; outcomes are shown on
+# /admin/stats/grok. The clientId, endpoints and GraphQL query ids default to
+# the values X currently ships and only need overriding when X rotates them.
+[grokLink]
+enabled = true
+# clientId = "003a0060-e9ce-4916-a44a-040902539af3"
+# authorizeUrl = "https://auth.x.ai/oauth2/authorize"
+# redirectUri = "https://x.com/i/premium_sign_up"
+# scope = "openid profile email"
+# linkQueryId = "41xngLLE9hOB2vZKJSRjqQ"
+# jwtQueryId = "DIW0leeI6-dvMzdOMJki4w"
 
 # Paid search pass at /search-pass: skips the checkbox for signed-in browsers and
 # whitelisted IP addresses. Paid through the [donations] providers and stored in
@@ -219,6 +497,54 @@ passMinutes = 60
 [autobuy]
 apiKey  = "" # tsa_live_...
 baseUrl = "" # the seller's address without a path, e.g. "http://203.0.113.7:5000"
+
+# Temporary ad settings.
+# Ads load through the uncached /.ads/loader.js endpoint so Cloudflare's HTML
+# cache keeps protecting X account quota while signed-in Search Pass holders,
+# whitelisted IPs, admins, and bots never load or see any ads. /search-pass*,
+# /donate*, /admin*, /settings*, /contact, /about, embeds, RSS, and JSON API
+# pages never include the ad loader. Manage presets, per-format toggles,
+# cooldowns, pacing, per-domain tag IDs, and reports live without a restart on
+# /admin/stats/ads (saved in Postgres over this section until reset).
+# Keep the API key, script host, API addresses, and verification meta name in
+# the gitignored config or ADS_API_KEY. Leave them empty here.
+[ads]
+enabled = false
+apiKey = ""
+subId = ""
+scriptBaseUrl = ""
+contentLockerUrl = ""
+urlEncryptorUrl = ""
+reportsUrl = ""
+verificationMetaName = ""
+inPagePush = true
+inPagePushCooldownMins = 0
+inPagePushTagId = 0
+interstitial = false
+interstitialCooldownMins = 10
+interstitialTagId = 0
+lightbox = false
+lightboxCooldownMins = 15
+lightboxTagId = 0
+pop = true
+antiAdblockPop = false
+antiAdblockScript = ""
+popCooldownMins = 0
+popTagId = 0
+delayPageViews = 0
+heavyDelaySecs = 2
+adsOnHome = true
+heavyOnHome = true
+scriptTag = ""
+sidebarLeftHtml = ""
+sidebarRightHtml = ""
+footerHtml = ""
+smartLinkUrl = ""
+showSupportRail = true
+supportRailCooldownMins = 60
+showMobileBar = true
+mobileBarCooldownMins = 60
+verificationMeta = ""
 
 # The page store: each profile's first page of posts, kept in a Postgres
 # database of its own (TEAPOT_STORE_DATABASE_URL, by default the `teapot_cache`

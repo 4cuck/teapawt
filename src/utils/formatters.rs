@@ -10,7 +10,10 @@ use percent_encoding::{
 };
 use regex::Regex;
 
-use crate::config::Config;
+use crate::{
+   config::Config,
+   types::TweetStats,
+};
 
 // Pre-compiled regexes for URL replacement (twitter/x.com)
 static X_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -479,25 +482,19 @@ pub const fn scale_dimensions_for_embed(width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Format engagement metrics for oEmbed `author_name` field.
-pub fn format_engagement_text(likes: i64, retweets: i64, replies: i64, views: i64) -> String {
-   let mut parts = Vec::new();
-   if replies > 0 {
-      parts.push(format!("\u{1F4AC} {}", abbreviate_number(replies)));
-   }
-   if retweets > 0 {
-      parts.push(format!("\u{1F501} {}", abbreviate_number(retweets)));
-   }
-   if likes > 0 {
-      parts.push(format!("\u{2764}\u{FE0F} {}", abbreviate_number(likes)));
-   }
-   if views > 0 {
-      parts.push(format!("\u{1F441}\u{FE0F} {}", abbreviate_number(views)));
-   }
-   if parts.is_empty() {
-      String::new()
-   } else {
-      parts.join("   ")
-   }
+pub fn format_engagement_text(stats: &TweetStats) -> String {
+   [
+      ("💬", stats.replies),
+      ("🔁", stats.retweets),
+      ("❤️", stats.likes),
+      ("🔖", stats.bookmarks),
+      ("👁️", stats.views),
+   ]
+   .into_iter()
+   .filter(|&(_, count)| count > 0)
+   .map(|(icon, count)| format!("{icon} {}", abbreviate_number(count)))
+   .collect::<Vec<_>>()
+   .join("   ")
 }
 
 /// Format video duration from milliseconds to "MM:SS" or "HH:MM:SS".

@@ -104,6 +104,8 @@ pub(crate) fn figures(snapshot: Option<&Snapshot>) -> Markup {
             div class="import-stat-card" { dt { "Total" } dd { (snapshot.stats.total) } }
             div class="import-stat-card" { dt { "Search" } dd { (snapshot.stats.search) } }
             div class="import-stat-card" { dt { "search-pass" } dd { (snapshot.stats.search_pass) } }
+            div class="import-stat-card" { dt { "View-clean" } dd { (snapshot.stats.view_clean) } }
+            div class="import-stat-card" { dt { "View-pass" } dd { (snapshot.stats.view_pass) } }
             div class="import-stat-card" { dt { "View" } dd { (snapshot.stats.view) } }
             @if snapshot.stats.ct0_dead > 0 {
                div class="import-stat-card" { dt { "Stale ct0" } dd { (snapshot.stats.ct0_dead) } }
@@ -168,7 +170,12 @@ pub(crate) fn admin(
    max_lines: usize,
    notice: Option<&AdminNotice>,
 ) -> Markup {
-   let selected = AccountPool::parse(selected_pool).unwrap_or(AccountPool::View);
+   let is_grok = selected_pool.trim() == "grok";
+   let is_view_clean = selected_pool.trim() == "view-clean";
+   let selected = (!is_grok && !is_view_clean)
+      .then(|| AccountPool::parse(selected_pool))
+      .flatten()
+      .unwrap_or(AccountPool::View);
    page(theme, "Import accounts", false, html! {
       section class="import-form-section" {
          h2 { "New batch" }
@@ -189,9 +196,12 @@ pub(crate) fn admin(
             div class="import-field" {
                label for="import-pool" { "Pool" }
                select id="import-pool" name="pool" required {
-                  option value="view" selected[selected == AccountPool::View] { "View" }
-                  option value="search" selected[selected == AccountPool::Search] { "Search" }
-                  option value="search-pass" selected[selected == AccountPool::SearchPass] { "Search-pass" }
+                  option value="view-clean" selected[is_view_clean] { "View-clean (non-suspended)" }
+                  option value="view-pass" selected[!is_grok && !is_view_clean && selected == AccountPool::ViewPass] { "View-pass (search-pass only)" }
+                  option value="view" selected[!is_grok && !is_view_clean && selected == AccountPool::View] { "View" }
+                  option value="search" selected[!is_grok && !is_view_clean && selected == AccountPool::Search] { "Search" }
+                  option value="search-pass" selected[!is_grok && !is_view_clean && selected == AccountPool::SearchPass] { "Search-pass" }
+                  option value="grok" selected[is_grok] { "Grok (premium link)" }
                }
             }
             div class="import-field" {
@@ -200,7 +210,13 @@ pub(crate) fn admin(
                   "Paste a colon-, pipe-, or dash-delimited account export, a Netscape cookie file, "
                   "a JSON cookie export, or one Cookie header per line. Records missing "
                   code { "auth_token" } " are skipped. A record with no "
-                  code { "ct0" } " is kept; the settings write collects one from X. Up to "
+                  code { "ct0" } " is kept; the settings write collects one from X. For the "
+                  strong { "Grok" }
+                  " pool, paste a Grok cookie export (the "
+                  code { "grok.json" }
+                  " from a logged-in Grok Plus browser, with its "
+                  code { "x.ai" }
+                  " " code { "sso" } " cookie); it is attached to a healthy X account automatically. Up to "
                   (max_lines) " lines and 256 KiB. Not shown after submit."
                }
                textarea id="import-accounts" name="accounts" rows="12" maxlength=(max_chars)
@@ -211,6 +227,7 @@ pub(crate) fn admin(
       }
       nav class="import-nav-row" aria-label="Import navigation" {
          a href=(PUBLIC_PATH) { "← Public inventory" }
+         a href="/admin/stats/recent" { "Recently imported →" }
          a href="/admin/stats" { "Admin stats →" }
       }
    })
@@ -232,9 +249,14 @@ mod tests {
    #[test]
    fn admin_form_preserves_selected_pool_and_dashboard_gates_admin_link() {
       let default_form = admin("Teapot", "token", "view", 1024, 10, None).into_string();
+      assert!(default_form.contains("<option value=\"view-clean\">View-clean (non-suspended)</option>"));
       assert!(default_form.contains("<option value=\"view\" selected>View</option>"));
       assert!(default_form.contains("<option value=\"search\">Search</option>"));
       assert!(default_form.contains("<option value=\"search-pass\">Search-pass</option>"));
+
+      let clean_form = admin("Teapot", "token", "view-clean", 1024, 10, None).into_string();
+      assert!(clean_form.contains("<option value=\"view-clean\" selected>View-clean (non-suspended)</option>"));
+      assert!(clean_form.contains("<option value=\"view\">View</option>"));
 
       let search_form = admin("Teapot", "token", "search", 1024, 10, None).into_string();
       assert!(search_form.contains("<option value=\"view\">View</option>"));

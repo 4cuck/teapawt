@@ -656,4 +656,45 @@ mod tests {
       );
       client.shutdown().await;
    }
+
+   #[tokio::test]
+   #[ignore = "live direct QUIC/H3 wire alignment check against grok.com, x.com, and browserleaks"]
+   async fn chrome_quic_wire_alignment_direct() {
+      let report = koon_core::verify::verify("chrome158-windows", None)
+         .await
+         .expect("verify");
+      assert_eq!(
+         report.outcome,
+         koon_core::verify::Outcome::Match,
+         "{report:?}"
+      );
+
+      let client = Client::builder(Chrome::version(158, Os::Windows).expect("chrome 158"))
+         .ip_version(IpVersion::V4)
+         .follow_redirects(false)
+         .cookie_jar(false)
+         .alt_svc_h3("grok.com", 443, 443)
+         .alt_svc_h3("x.com", 443, 443)
+         .alt_svc_h3("api.x.com", 443, 443)
+         .timeout(Duration::from_secs(15))
+         .build()
+         .expect("client");
+
+      // 1. Cold H3 to grok.com (seeds network_rtt immediately on handshake).
+      let g1 = client.get("https://grok.com/").await.expect("cold grok");
+      assert_eq!(g1.version, "h3");
+
+      // 2. Cold H3 to a second host (x.com) while grok.com stays pooled:
+      //    must carry google_initial_rtt (0x3127) from network_rtt.
+      let x1 = client.get("https://x.com/").await.expect("cold x.com");
+      assert_eq!(x1.version, "h3");
+
+      // 3. Close pooled connections and resume x.com via 0-RTT.
+      client.close();
+      let x2 = client.get("https://x.com/").await.expect("resumed x.com");
+      assert_eq!(x2.version, "h3");
+      assert!(x2.tls_resumed, "expected TLS resumption on x.com H3");
+
+      client.shutdown().await;
+   }
 }

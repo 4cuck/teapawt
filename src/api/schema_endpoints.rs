@@ -24,6 +24,44 @@ pub struct ApiError {
    pub path:    Vec<serde_json::Value>,
 }
 
+// ── ProfileSpotlightsQuery ──
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProfileSpotlightsData {
+   pub user_result_by_screen_name: Option<ProfileSpotlightWrapper>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProfileSpotlightWrapper {
+   pub id:     Option<String>,
+   pub result: Option<ProfileSpotlightUser>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProfileSpotlightUser {
+   pub id: Option<String>,
+}
+
+impl ProfileSpotlightsData {
+   /// Extract the numeric user id from base64-encoded `"User:<id>"` or
+   /// `"UserResults:<id>"`.
+   pub fn rest_id(&self) -> Option<String> {
+      let wrapper = self.user_result_by_screen_name.as_ref()?;
+      let raw = wrapper
+         .result
+         .as_ref()
+         .and_then(|user| user.id.as_deref())
+         .or(wrapper.id.as_deref())?;
+      let decoded = data_encoding::BASE64.decode(raw.as_bytes()).ok()?;
+      let text = std::str::from_utf8(&decoded).ok()?;
+      let (_, id) = text.split_once(':')?;
+      (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then(|| id.to_owned())
+   }
+}
+
 // ── X Spaces ──
 
 #[derive(Deserialize, Default)]
@@ -542,4 +580,18 @@ pub struct ArticleMediaInfo {
 #[serde(default)]
 pub struct ArticleMediaVariant {
    pub url: Option<String>,
+}
+
+// ── Sidebar user recommendations (works on suspended view accounts) ──
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SidebarUserRecommendationsData {
+   pub sidebar_user_recommendations: Vec<SidebarUserRecommendation>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SidebarUserRecommendation {
+   pub user_results: Option<NestedResult<UserData>>,
 }

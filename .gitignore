@@ -23,11 +23,13 @@
 !config/
 !config/teapot.example.toml
 
-# Offline page-store recovery and the Teapot-only Nginx policy
+# Offline page-store recovery and Teapot proxy configuration
 !ops/
 !ops/rebuild_page_store.py
 !ops/test_rebuild_page_store.py
 !ops/teapot-cache-policy.conf
+!ops/teapot-websocket.conf
+!ops/teapot-websocket-ingress.yml
 
 # Session example
 !sessions.example.jsonl
@@ -51,11 +53,12 @@ web-bot-auth.pkcs8
 # Source
 !src/
 !src/**
+!tests/
+!tests/infiniteScroll.html
 
-# Only the patch built from this repository belongs under vendor/.
+# Patched crates, see [patch.crates-io] in Cargo.toml
 !vendor/
-!vendor/xitter-txid/
-!vendor/xitter-txid/**
+!vendor/**
 
 # Static assets
 !public/
@@ -75,11 +78,3 @@ web-bot-auth.pkcs8
 /chrome-net-export-log_*.json
 /*.har
 /*.ipa
-
-# Never track local keys or environment files in source or asset trees.
-.env
-.env.*
-*.pem
-*.pkcs8
-*.p12
-*.key

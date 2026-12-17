@@ -1,20 +1,27 @@
 //! First pages of profiles, kept in Postgres and served from it.
 //!
-//! Readers often follow links from a profile to individual posts. A single
-//! snapshot can answer requests for the profile, a post on it, and that
-//! post's retweeters. [`super::judge`] decides when reuse is safe. Other
-//! responses are stored separately in [`answers`].
+//! A day of this instance is a long tail: seventeen million different
+//! profiles and forty million different posts, nearly all asked for once.
+//! Keeping every post would not have answered them. Four in five post pages
+//! are for a post nobody had asked for in the week before. But nine in ten
+//! post pages are for an account whose first page was served in that week:
+//! crawlers follow the links on it. Each first-page snapshot can answer
+//! the profile again, a post that was on it, and that post's retweeters.
+//! [`super::judge`] says when. Other responses are stored separately in
+//! [`answers`].
 //!
-//! Rows are only ever inserted. A day's rows share a table, and when the
+//! Healthy rows are append-only. A day's rows share a table, and when the
 //! store passes its disk allowance the oldest day's table is dropped whole.
-//! This avoids the table bloat caused by rewriting large snapshots in place.
+//! The exception is a damaged copy, evicted by [`crate::cache::repair`].
 //!
-//! Use a separate Postgres cluster and volume for the store. If the cluster
-//! becomes unavailable, requests skip the store while it reconnects.
+//! The store has its own Postgres cluster, on its own volume. Nothing it
+//! writes lands on the system disk, and when that cluster is away the store
+//! is simply off: it is tried again, and pages come from X meanwhile.
 
 // Beside this file, and a part of this module: it uses the connections,
 // the counters and the day tables here.
-#[path = "answers.rs"] mod answers;
+#[path = "answers.rs"]
+mod answers;
 
 use std::{
    env,
@@ -104,13 +111,22 @@ use super::{
    name,
    pack::{
       Page,
+      UnpackError,
       squeeze_fast,
       unsqueeze,
    },
 };
 use crate::{
    api,
-   cache::ids,
+   cache::{
+      ids,
+      repair::{
+         Cache,
+         Probe,
+         Repairs,
+         describe,
+      },
+   },
    config::PageStoreConfig,
    error::Error,
    types::{
@@ -248,6 +264,7 @@ pub struct PageStore(Option<Arc<Inner>>);
 struct Inner {
    readers:     Vec<Arc<Link>>,
    writer:      Arc<Link>,
+   repairs:     Repairs,
    /// Which reader the next lookup goes to.
    turn:        AtomicUsize,
    rows:        mpsc::Sender<NewRow>,
@@ -317,6 +334,12 @@ struct NewRow {
    body:    Vec<u8>,
 }
 
+#[derive(Debug)]
+enum ReadFailure {
+   Unavailable,
+   Damaged,
+}
+
 /// The newest stored page for an account, as its row holds it.
 struct Stored {
    fetched: i64,
@@ -327,20 +350,30 @@ struct Stored {
 
 impl Stored {
    /// From a row of [`LOOKUP`].
-   fn read(row: &Row, user_id: i64) -> Result<Self, tokio_postgres::Error> {
+   fn read(row: &Row, user_id: i64, repairs: &Repairs) -> Result<Self, tokio_postgres::Error> {
+      let fetched = row.try_get(0)?;
+      let body = row.try_get(4)?;
+      let page = Self::unpack(body, user_id);
+      if matches!(page, Err(UnpackError::Corrupt)) {
+         repairs.invalid_page(user_id, fetched, body);
+      }
       Ok(Self {
-         fetched: row.try_get(0)?,
-         counts:  Counts {
+         fetched,
+         counts: Counts {
             pinned: row.try_get(1)?,
             posts:  row.try_get(2)?,
             media:  row.try_get(3)?,
          },
-         page:    Self::unpack(row.try_get(4)?, user_id),
+         page: page.ok(),
       })
    }
 
-   fn unpack(body: &[u8], owner: i64) -> Option<Page> {
-      Page::unpack(body).filter(|page| page.user.id.parse::<i64>() == Ok(owner))
+   fn unpack(body: &[u8], owner: i64) -> Result<Page, UnpackError> {
+      let page = Page::unpack(body)?;
+      if page.user.id.parse::<i64>() != Ok(owner) {
+         return Err(UnpackError::Corrupt);
+      }
+      Ok(page)
    }
 }
 
@@ -356,6 +389,13 @@ pub struct Kept {
    counts:  Counts,
    /// When the page was read from X, in Unix seconds.
    fetched: i64,
+}
+
+impl Kept {
+   /// The cursor for the page after this one, when the stored page has one.
+   pub fn bottom_cursor(&self) -> Option<&str> {
+      self.page.bottom.as_deref()
+   }
 }
 
 /// What the store makes of a profile's first page once X's account record
@@ -537,9 +577,12 @@ impl PageStore {
       .collect();
       let (rows, queue) = mpsc::channel(QUEUE);
       let (kept_answers, answers_queue) = answers::WriteQueue::new(QUEUE);
+      let (repairs, worker) = Repairs::queue(url.to_owned());
+      tokio::spawn(worker);
       let inner = Arc::new(Inner {
          readers,
          writer,
+         repairs,
          turn: AtomicUsize::new(0),
          rows,
          tally: Tally::default(),
@@ -558,7 +601,10 @@ impl PageStore {
          negative: NegativeCache::default(),
       });
       tokio::spawn(run_writer(Arc::downgrade(&inner), queue));
-      tokio::spawn(answers::run_writer(Arc::downgrade(&inner), answers_queue));
+      tokio::spawn(answers::run_writer(
+         Arc::downgrade(&inner),
+         answers_queue,
+      ));
       tokio::spawn(run_upkeep(Arc::downgrade(&inner)));
       Self(Some(inner))
    }
@@ -1181,6 +1227,7 @@ fn x_did_not_answer(error: &Error) -> bool {
       Error::RateLimited
          | Error::IpThrottled
          | Error::TransientUpstream
+         | Error::SearchTimelineFailed
          | Error::Http(_)
          | Error::SessionRejected(_)
          | Error::AccountRefused
@@ -1250,7 +1297,7 @@ impl Inner {
       }) {
          return None;
       }
-      let Some(user) = unsqueeze::<User>(&body) else {
+      let Ok(user) = unsqueeze::<User>(&body) else {
          self.hot.invalidate(key);
          self.tally.add(name::INVALID_BODY);
          return None;
@@ -1431,8 +1478,16 @@ impl Inner {
             return;
          }
       }
-      let Ok(stored) = self.lookup(user_id, now).await else {
-         return;
+      let stored = match self.lookup(user_id, now).await {
+         Ok(stored) => stored,
+         // Don't let one unreadable snapshot in a large old day prevent
+         // this account from ever getting a fresh copy in today's table.
+         Err(ReadFailure::Damaged) => {
+            self.tally.add(name::REPLACED);
+            self.keep_async(user_id, counts, live, now).await;
+            return;
+         },
+         Err(ReadFailure::Unavailable) => return,
       };
       let Some(stored) = stored else {
          self.tally.add(name::NEW);
@@ -1488,34 +1543,47 @@ impl Inner {
    /// One timeout budget per lookup, even for a whole batch of keys.
    async fn read<T>(
       &self,
+      probe: Probe,
       query: impl Future<Output = Result<T, tokio_postgres::Error>>,
-   ) -> Result<T, ()> {
+   ) -> Result<T, ReadFailure> {
       timeout(LOOKUP_PATIENCE, query)
          .await
-         .map_err(|_| self.tally.sorted(name::LOOKUP_FAILED, "timeout"))?
-         .map_err(|_| self.tally.sorted(name::LOOKUP_FAILED, "query"))
+         .map_err(|_| {
+            self.tally.sorted(name::LOOKUP_FAILED, "timeout");
+            ReadFailure::Unavailable
+         })?
+         .map_err(|err| {
+            tracing::debug!(cache = ?probe.cache(), "cache lookup failed: {}", describe(&err));
+            self.tally.sorted(name::LOOKUP_FAILED, "query");
+            if self.repairs.read_error(probe, &err) {
+               ReadFailure::Damaged
+            } else {
+               ReadFailure::Unavailable
+            }
+         })
    }
 
    async fn read_one(
       &self,
+      probe: Probe,
       statement: fn(&Session) -> &Statement,
       params: &[&(dyn ToSql + Sync)],
-   ) -> Result<Option<Row>, ()> {
-      let session = self.reader()?;
+   ) -> Result<Option<Row>, ReadFailure> {
+      let session = self.reader().map_err(|()| ReadFailure::Unavailable)?;
       self
-         .read(session.client.query_opt(statement(&session), params))
+         .read(probe, session.client.query_opt(statement(&session), params))
          .await
    }
 
    /// The newest stored page for `user_id` at `now`.
-   async fn lookup(&self, user_id: i64, now: i64) -> Result<Option<Stored>, ()> {
+   async fn lookup(&self, user_id: i64, now: i64) -> Result<Option<Stored>, ReadFailure> {
       let key = Key::Page(user_id);
       if let Some(Hit {
          fetched,
          value: Value::Page { counts, body, .. },
       }) = self.hot.get(key, now)
       {
-         if let Some(page) = Stored::unpack(&body, user_id) {
+         if let Ok(page) = Stored::unpack(&body, user_id) {
             self.tally.add(name::RAM_PAGE);
             return Ok(Some(Stored {
                fetched,
@@ -1528,19 +1596,22 @@ impl Inner {
       }
       let started = Instant::now();
       let Some(row) = self
-         .read_one(|session| &session.lookup, &[&user_id, &now])
+         .read_one(Probe::Page(user_id), |session| &session.lookup, &[
+            &user_id, &now,
+         ])
          .await?
       else {
          self.hot.put(key, now, now, Value::NoPage, started);
          return Ok(None);
       };
-      let stored =
-         Stored::read(&row, user_id).map_err(|_| self.tally.sorted(name::LOOKUP_FAILED, "row"))?;
+      let invalid = |_| {
+         self.tally.sorted(name::LOOKUP_FAILED, "row");
+         ReadFailure::Unavailable
+      };
+      let stored = Stored::read(&row, user_id, &self.repairs).map_err(invalid)?;
       if let Some(page) = &stored.page {
          if self.hot.enabled() {
-            let body: &[u8] = row
-               .try_get(4)
-               .map_err(|_| self.tally.sorted(name::LOOKUP_FAILED, "row"))?;
+            let body: &[u8] = row.try_get(4).map_err(invalid)?;
             let value = Value::Page {
                counts:   stored.counts,
                has_rail: page.rail.is_some(),
@@ -1601,9 +1672,9 @@ impl Inner {
       let rows = batch.user_ids.len() as u64;
       let outcome = match self.writer.session() {
          Some(session) => {
-            session
-               .client
-               .execute(INSERT, &[
+            self
+               .repairs
+               .write(Cache::Pages, &session.client, INSERT, &[
                   &batch.user_ids,
                   &batch.fetched,
                   &batch.pinned,
@@ -1612,7 +1683,7 @@ impl Inner {
                   &batch.bodies,
                ])
                .await
-               .map_err(|error| error.to_string())
+               .map_err(|error| describe(&error))
          },
          None => Err("no connection".to_owned()),
       };
@@ -1665,7 +1736,10 @@ impl Inner {
          )
          .await
       {
-         tracing::warn!("page store did not record a minute of its counts: {error}");
+         tracing::warn!(
+            "page store did not record a minute of its counts: {}",
+            describe(&error)
+         );
       }
    }
 
@@ -1678,7 +1752,7 @@ impl Inner {
       match self.tend(&session.client, now).await {
          Ok(()) => true,
          Err(error) => {
-            tracing::warn!("page store upkeep did not finish: {error}");
+            tracing::warn!("page store upkeep did not finish: {}", describe(&error));
             false
          },
       }
@@ -1875,7 +1949,7 @@ async fn open(url: &str, writer: bool) -> Result<(Session, JoinHandle<()>), Stri
    let (client, connection) = timeout(OPEN_PATIENCE, tokio_postgres::connect(url, NoTls))
       .await
       .map_err(|_| "no answer".to_owned())?
-      .map_err(|error| error.to_string())?;
+      .map_err(|error| describe(&error))?;
    // A connection answers nothing until it is driven.
    let driver = tokio::spawn(async move {
       let _ = connection.await;
@@ -1906,7 +1980,7 @@ async fn open(url: &str, writer: bool) -> Result<(Session, JoinHandle<()>), Stri
       },
       Err(error) => {
          driver.abort();
-         Err(error.to_string())
+         Err(describe(&error))
       },
    }
 }
@@ -1969,7 +2043,11 @@ async fn run_upkeep(store: Weak<Inner>) {
          })
          .await;
          let (words, neg) = left.unwrap_or((0, 0));
-         tracing::debug!(words, neg, "page store forgot what X said long ago");
+         tracing::debug!(
+            words,
+            neg,
+            "page store forgot what X said long ago"
+         );
       }
    }
 }
@@ -1981,10 +2059,13 @@ mod tests {
    use tokio::sync::Mutex;
 
    use super::*;
-   use crate::types::{
-      AccountContext,
-      GalleryPhoto,
-      TweetStats,
+   use crate::{
+      cache::repair::damaged_body,
+      types::{
+         AccountContext,
+         GalleryPhoto,
+         TweetStats,
+      },
    };
 
    #[test]
@@ -2191,6 +2272,142 @@ mod tests {
 
    #[tokio::test]
    #[ignore = "requires TEAPOT_STORE_TEST_DATABASE_URL, a Postgres database that may be emptied"]
+   async fn damaged_copies_are_evicted_without_losing_other_versions_or_replacements() {
+      let Some(url) = scratch() else { return };
+      let _turn = TURN.lock().await;
+      let checker = emptied(&url).await;
+      let store = opened_answers(&url, HOUR).await;
+      let inner = store.0.as_deref().unwrap();
+      let now = now_unix();
+      day_made(&checker, now - 1).await;
+      let page = Page::new(&owner(401, 1), &Timeline::default(), None);
+      let valid = page.pack().unwrap().body;
+      let mut damaged = valid.clone();
+      *damaged.last_mut().unwrap() ^= 1;
+      let mut unknown = valid.clone();
+      unknown[0] = 2;
+      checker
+         .execute(
+            "INSERT INTO first_pages VALUES
+               (401, $1, 0, 1, 0, $2), (401, $3, 0, 1, 0, $4), (402, $3, 0, 1, 0, $5)",
+            &[&(now - 1), &valid, &now, &damaged, &unknown],
+         )
+         .await
+         .unwrap();
+      // A delayed cleanup of replaced bytes under the very same primary
+      // key must not remove the good row. Unknown formats also survive.
+      inner.repairs.invalid_page(401, now - 1, &damaged);
+      for id in [401, 402] {
+         assert!(inner.lookup(id, now).await.unwrap().unwrap().page.is_none());
+      }
+
+      for (key, id) in [("tweet|41", 41), ("tweet|42", 42)] {
+         store.keep_answer(key, None, &post(401, id, 0, 0, DAY));
+         counted(&store, &[name::ANSWERS_WRITTEN]).await;
+      }
+      checker
+         .execute(
+            "UPDATE answers SET body = set_byte(body, length(body) - 1,
+                                                get_byte(body, length(body) - 1) # 1)",
+            &[],
+         )
+         .await
+         .unwrap();
+      let requests = [
+         ("tweet|41", None, GoodFor::Seconds(HOUR)),
+         ("tweet|42", None, GoodFor::Seconds(-1)),
+      ];
+      let mut hits = store.answers_batch::<Tweet>(&requests).await;
+      assert!(matches!(hits.next(), Some(None)));
+      let Some(Some(KeptAnswer::Old(old))) = hits.next() else {
+         return fail("a stale answer must not be unpacked before fallback");
+      };
+      assert!(
+         store
+            .answer_instead(Some(old), &Error::TransientUpstream)
+            .is_none()
+      );
+
+      timeout(Duration::from_secs(5), async {
+         loop {
+            let row = checker
+               .query_one(
+                  "SELECT (SELECT count(*) FROM first_pages), (SELECT count(*) FROM answers)",
+                  &[],
+               )
+               .await
+               .unwrap();
+            if (row.get::<_, i64>(0), row.get::<_, i64>(1)) == (2, 0) {
+               break;
+            }
+            sleep(Duration::from_millis(20)).await;
+         }
+      })
+      .await
+      .unwrap();
+      let older = inner.lookup(401, now).await.unwrap().unwrap();
+      assert_eq!(older.fetched, now - 1);
+      assert!(older.page.is_some());
+      assert!(inner.lookup(402, now).await.unwrap().is_some());
+      store.keep_answer("tweet|41", None, &post(401, 41, 0, 0, DAY));
+      counted(&store, &[name::ANSWERS_WRITTEN]).await;
+      assert!(matches!(
+         store
+            .answer::<Tweet>("tweet|41", None, GoodFor::Seconds(HOUR))
+            .await,
+         Some(KeptAnswer::Good(_))
+      ));
+   }
+
+   #[tokio::test]
+   #[ignore = "requires a disposable local checksummed PostgreSQL 18 store"]
+   async fn a_fresh_profile_supersedes_an_unreadable_snapshot_even_without_a_rewrite() {
+      let Some(url) = scratch().filter(|url| url.starts_with("host=/tmp/teapot-runtime-test-"))
+      else {
+         return;
+      };
+      let _turn = TURN.lock().await;
+      let mut checker = emptied(&url).await;
+      let store = opened(&url, i64::MAX, true).await;
+      let inner = store.0.as_deref().unwrap();
+      let now = now_unix();
+      let old = day_table(now - DAY).name;
+      day_made(&checker, now - DAY).await;
+      checker
+         .batch_execute(&format!(
+            "ALTER TABLE {old} ALTER COLUMN body SET STORAGE EXTERNAL;
+             INSERT INTO first_pages VALUES (403, {}, 0, 1, 0, repeat('x',32768)::bytea)",
+            now - DAY
+         ))
+         .await
+         .unwrap();
+      let _ = damaged_body(&checker, &old).await;
+
+      // Allow reads but prevent maintenance on the damaged leaf while
+      // the writer compares the fresh page and commits it to today's leaf.
+      let guard = checker.transaction().await.unwrap();
+      guard
+         .batch_execute(&format!("LOCK TABLE ONLY {old} IN ROW EXCLUSIVE MODE"))
+         .await
+         .unwrap();
+      assert!(matches!(
+         inner.lookup(403, now).await,
+         Err(ReadFailure::Damaged)
+      ));
+      let owner = owner(403, 2);
+      let posts = timeline(vec![post(403, 43, 0, 0, DAY)]);
+      inner
+         .keep_if_new(403, Page::new(&owner, &posts, None), now)
+         .await;
+      counted(&store, &[name::REPLACED, name::WRITTEN]).await;
+      let stored = inner.lookup(403, now).await.unwrap().unwrap();
+      assert_eq!(stored.fetched, now);
+      assert_eq!(stored.page.unwrap().user.tweets, 2);
+      guard.rollback().await.unwrap();
+   }
+
+   #[tokio::test]
+   #[ignore = "requires TEAPOT_STORE_TEST_DATABASE_URL, a Postgres database that may be emptied"]
    async fn compare_warm_header_read_cost_and_database_turns() {
       let Some(url) = scratch() else { return };
       let _turn = TURN.lock().await;
@@ -2202,8 +2419,7 @@ mod tests {
       let cached = connected(
          PageStore::start(&url, i64::MAX, true, 0, DAY, false, 8),
          &url,
-      )
-      .await;
+      ).await;
       for (label, store, expected) in [("postgres", &plain, 500), ("memory", &cached, 0)] {
          let inner = store.0.as_deref().unwrap();
          assert_eq!(store.account(&user.username).await.unwrap().tweets, 25);
@@ -3200,10 +3416,7 @@ mod tests {
       assert_eq!(newest.counts.posts, 101);
       assert_eq!(newest.fetched, later + 120);
       // The same prepared lookup can still read the earlier snapshot.
-      assert_eq!(
-         inner.lookup(105, later).await.unwrap().unwrap().fetched,
-         read
-      );
+      assert_eq!(inner.lookup(105, later).await.unwrap().unwrap().fetched, read);
       let rows: i64 = checker
          .query_one("SELECT count(*) FROM first_pages WHERE user_id = 105", &[])
          .await
@@ -3431,16 +3644,15 @@ mod tests {
             .is_none()
       );
 
-      // fetch_answer serves fresh, stores on miss, and falls back to Old on X
-      // failure.
+      // fetch_answer serves fresh, stores on miss, and falls back to Old on X failure.
       let list = crate::types::List {
          id: "99".to_owned(),
          name: "Tech".to_owned(),
          ..crate::types::List::default()
       };
       let fetched = store
-         .fetch_answer("list_meta|99", None, GoodFor::Seconds(3600), || {
-            async { Ok(list.clone()) }
+         .fetch_answer("list_meta|99", None, GoodFor::Seconds(3600), || async {
+            Ok(list.clone())
          })
          .await
          .unwrap();
@@ -3464,8 +3676,7 @@ mod tests {
       let ancient_table = day.name.replacen("first_pages_", "answers_", 1);
       checker
          .batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS {ancient_table} PARTITION OF answers FOR VALUES FROM ({}) \
-             TO ({})",
+            "CREATE TABLE IF NOT EXISTS {ancient_table} PARTITION OF answers FOR VALUES FROM ({}) TO ({})",
             day.start, day.end
          ))
          .await
@@ -3473,8 +3684,7 @@ mod tests {
       assert!(inner.upkeep(now_unix()).await);
       let remaining: Vec<String> = checker
          .query(
-            "SELECT child.relname FROM pg_inherits JOIN pg_class AS child ON child.oid = \
-             pg_inherits.inhrelid WHERE pg_inherits.inhparent = 'answers'::regclass",
+            "SELECT child.relname FROM pg_inherits JOIN pg_class AS child ON child.oid = pg_inherits.inhrelid WHERE pg_inherits.inhparent = 'answers'::regclass",
             &[],
          )
          .await
@@ -3483,6 +3693,73 @@ mod tests {
          .map(|row| row.get(0))
          .collect();
       assert!(!remaining.contains(&ancient_table), "{remaining:?}");
+   }
+
+   #[tokio::test]
+   #[ignore = "requires TEAPOT_STORE_TEST_DATABASE_URL, a Postgres database that may be emptied"]
+   async fn old_threads_are_refreshed_and_only_full_copies_survive_a_failed_refresh() {
+      let Some(url) = scratch() else {
+         return;
+      };
+      let _turn = TURN.lock().await;
+      let checker = emptied(&url).await;
+      let store = opened_answers(&url, DAY).await;
+      let key = "thread|420|Likes|";
+      let good = GoodFor::Post(420);
+      let mut page = crate::types::Conversation {
+         tweet: post(210, 420, 360, 740, DAY),
+         ..crate::types::Conversation::default()
+      };
+      page.tweet.stats.bookmarks = 110;
+      page.tweet.stats.views = 184_854;
+      page.replies.content.push(crate::types::Chain {
+         content: vec![post(211, 421, 0, 0, DAY)],
+         ..crate::types::Chain::default()
+      });
+      store.keep_answer(key, None, &page);
+      counted(&store, &[name::ANSWERS_WRITTEN]).await;
+      let refresh = |good| {
+         store.fetch_answer::<crate::types::Conversation, _, _>(key, None, good, || {
+            async { Err(Error::NoSessions) }
+         })
+      };
+      let stale = refresh(GoodFor::Seconds(-1)).await.unwrap();
+      assert_eq!(stale.replies.content[0].content[0].id, 421);
+      assert_eq!(stale.tweet.stats.bookmarks, 110);
+
+      // A previous build wrote both full and partial results with no revision.
+      let mut legacy = serde_json::json!({"key":key, "owner":210, "value":page.row()});
+      legacy["value"]["tweet"]["stats"]
+         .as_object_mut()
+         .unwrap()
+         .remove("bookmarks");
+      let body = squeeze_fast(&legacy).unwrap().body;
+      checker
+         .execute("UPDATE answers SET body = $1", &[&body])
+         .await
+         .unwrap();
+      assert!(matches!(
+         store
+            .answer::<crate::types::Conversation>(key, None, good)
+            .await,
+         Some(KeptAnswer::Old(_))
+      ));
+      let old = refresh(good).await.unwrap();
+      assert_eq!(old.tweet.stats.retweets, 740);
+      assert_eq!(old.replies.content.len(), 1);
+
+      legacy["value"]["replies"]["content"] = serde_json::json!([]);
+      legacy["value"]["tweet"]["stats"] = serde_json::json!({"replies":344, "likes":3821});
+      let body = squeeze_fast(&legacy).unwrap().body;
+      checker
+         .execute("UPDATE answers SET body = $1", &[&body])
+         .await
+         .unwrap();
+      assert!(matches!(refresh(good).await, Err(Error::NoSessions)));
+      assert!(matches!(
+         refresh(GoodFor::Seconds(-1)).await,
+         Err(Error::NoSessions)
+      ));
    }
 
    #[tokio::test]
@@ -3618,26 +3895,13 @@ mod tests {
       }
       let key = "tweet|902";
       let request = (key, None, GoodFor::Post(902));
-      let requests = [
-         request,
-         request,
-         request,
-         ("unused", None, GoodFor::Post(903)),
-      ];
+      let requests = [request, request, request, ("unused", None, GoodFor::Post(903))];
       let mut hits = store.answers_batch::<Tweet>(&requests).await;
       let mut refresh = || {
-         store.fetch_after_lookup(
-            key,
-            None,
-            hits.next().unwrap(),
-            |_| true,
-            || {
-               async {
-                  tokio::task::yield_now().await;
-                  Err(Error::TweetNotFound("gone".to_owned()))
-               }
-            },
-         )
+         store.fetch_after_lookup(key, None, hits.next().unwrap(), |_| true, || async {
+            tokio::task::yield_now().await;
+            Err(Error::TweetNotFound("gone".to_owned()))
+         })
       };
       let (first, follower) = tokio::join!(refresh(), refresh());
       for result in [first, follower, refresh().await] {
@@ -3697,11 +3961,7 @@ mod tests {
       let mut hits = store.answers_batch::<Tweet>(&queued).await;
       assert!(matches!(hits.next(), Some(Some(KeptAnswer::Good(t))) if t.id == 900));
       drop(hits);
-      assert!(
-         store
-            .pending_answer::<Tweet>("missing", None, good)
-            .is_none()
-      );
+      assert!(store.pending_answer::<Tweet>("missing", None, good).is_none());
       assert_eq!(inner.turn.load(Ordering::Relaxed), turn);
       assert_eq!(inner.tally.take()[name::PENDING_HIT], 1);
 

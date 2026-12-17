@@ -20,11 +20,15 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::settings::Settings;
+use super::settings::{
+   Destination,
+   Settings,
+};
 use crate::api::auth::{
    SEARCH_BUDGET_CALLS,
    SEARCH_BUDGET_MINUTES,
    SearchCapacity,
+   ViewCleanCapacity,
 };
 
 /// Slack for sums of prices held as `f64`: a thousandth of a cent.
@@ -162,6 +166,7 @@ pub struct Reading<'a> {
    pub now:              i64,
    pub settings:         &'a Settings,
    pub capacity:         SearchCapacity,
+   pub view_capacity:    ViewCleanCapacity,
    /// When the ceiling was first seen under the threshold, if it still is.
    pub below_since:      Option<i64>,
    /// When the last order was placed, whatever became of it.
@@ -195,22 +200,42 @@ pub fn accounts_for(per_minute: u32) -> u64 {
       .div_ceil(u64::from(SEARCH_BUDGET_CALLS))
 }
 
-/// Accounts to buy so the pools hold enough for the target. Every account
-/// still in a search pool counts, usable this minute or not.
+/// Accounts to buy so the active destination pools hold enough for the target.
 #[must_use]
-pub fn shortfall(settings: &Settings, capacity: SearchCapacity) -> u32 {
-   let wanted = accounts_for(settings.target_per_minute);
-   let owned = u64::try_from(capacity.owned()).unwrap_or(u64::MAX);
-   u32::try_from(wanted.saturating_sub(owned)).unwrap_or(u32::MAX)
+pub fn shortfall(
+   settings: &Settings,
+   capacity: SearchCapacity,
+   view_capacity: ViewCleanCapacity,
+) -> u32 {
+   match settings.destination {
+      Destination::Search => {
+         let wanted = accounts_for(settings.target_per_minute);
+         let owned = u64::try_from(capacity.owned()).unwrap_or(u64::MAX);
+         u32::try_from(wanted.saturating_sub(owned)).unwrap_or(u32::MAX)
+      },
+      Destination::View => {
+         let wanted = u64::from(settings.view_target_accounts);
+         let owned = u64::try_from(view_capacity.total()).unwrap_or(u64::MAX);
+         u32::try_from(wanted.saturating_sub(owned)).unwrap_or(u32::MAX)
+      },
+   }
 }
 
-/// Whether the ceiling is under the threshold. Worked out in whole calls, so
-/// 600 accounts are exactly 2000 a minute and not a rounding error short.
+/// Whether the active destination pools are under their buy-below threshold.
 #[must_use]
-pub fn below_threshold(settings: &Settings, capacity: SearchCapacity) -> bool {
-   let ready = u64::try_from(capacity.ready()).unwrap_or(u64::MAX);
-   ready.saturating_mul(u64::from(SEARCH_BUDGET_CALLS))
-      < u64::from(settings.threshold_per_minute) * u64::from(SEARCH_BUDGET_MINUTES)
+pub fn below_threshold(
+   settings: &Settings,
+   capacity: SearchCapacity,
+   view_capacity: ViewCleanCapacity,
+) -> bool {
+   match settings.destination {
+      Destination::Search => {
+         let ready = u64::try_from(capacity.ready()).unwrap_or(u64::MAX);
+         ready.saturating_mul(u64::from(SEARCH_BUDGET_CALLS))
+            < u64::from(settings.threshold_per_minute) * u64::from(SEARCH_BUDGET_MINUTES)
+      },
+      Destination::View => view_capacity.total() < settings.view_threshold_accounts as usize,
+   }
 }
 
 /// What the wallet and the daily budget still allow, in dollars.
@@ -339,7 +364,7 @@ pub fn next_order(
 #[must_use]
 pub fn decide(reading: &Reading<'_>) -> Decision {
    let settings = reading.settings;
-   if !below_threshold(settings, reading.capacity) {
+   if !below_threshold(settings, reading.capacity, reading.view_capacity) {
       return Decision::Hold(Hold::Healthy);
    }
    let needed_seconds = i64::from(settings.sustain_minutes) * 60;
@@ -352,7 +377,7 @@ pub fn decide(reading: &Reading<'_>) -> Decision {
          needed_seconds,
       });
    }
-   let short = shortfall(settings, reading.capacity);
+   let short = shortfall(settings, reading.capacity, reading.view_capacity);
    if short == 0 {
       return Decision::Hold(Hold::Covered);
    }
@@ -540,6 +565,7 @@ mod tests {
             now,
             settings: &self.settings,
             capacity: self.capacity,
+            view_capacity: ViewCleanCapacity::default(),
             below_since: self.below_since,
             last_order_at: self.last_order_at,
             cooldown_seconds: cooldown_seconds(&self.settings, self.failed_streak),
@@ -568,15 +594,26 @@ mod tests {
       assert_eq!(accounts_for(2001), 601);
       assert_eq!(accounts_for(2300), 690);
       assert_eq!(accounts_for(0), 0);
-      assert!(below_threshold(&Settings::default(), pools(599, 0, 0)));
-      assert!(!below_threshold(&Settings::default(), pools(600, 0, 0)));
+      assert!(below_threshold(
+         &Settings::default(),
+         pools(599, 0, 0),
+         ViewCleanCapacity::default()
+      ));
+      assert!(!below_threshold(
+         &Settings::default(),
+         pools(600, 0, 0),
+         ViewCleanCapacity::default()
+      ));
    }
 
    #[test]
    fn under_the_threshold_it_buys_what_the_pools_are_short_of_the_target() {
       let scene = Scene::new();
       // 690 accounts make 2300 a minute; the pools hold 240 + 182.
-      assert_eq!(shortfall(&scene.settings, scene.capacity), 268);
+      assert_eq!(
+         shortfall(&scene.settings, scene.capacity, ViewCleanCapacity::default()),
+         268
+      );
       let decision = scene.decide();
       assert_eq!(bought(&decision), (268, 268));
       let Decision::Buy { order, .. } = decision else {

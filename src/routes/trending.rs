@@ -151,7 +151,7 @@ fn story_page(state: &AppState, prefs: &Prefs, story: &TrendStory, has_cursor: b
       .map(|cursor| more_url(&story.id, &story.timeline_id, cursor));
    let content = explore_view::render_trend_story(story, &state.config, prefs, more.as_deref());
    let scroll = html! {
-       script src="/js/infiniteScroll.js?teapawt=7" defer {}
+       script src=(layout::INFINITE_SCROLL_JS) defer {}
    };
    let mut markup = layout::PageLayout::new(&state.config, &title, content)
       .description(description)
@@ -186,11 +186,9 @@ async fn load_story_header(state: &AppState, id: &str) -> Result<TrendStory> {
    let header_key = store_keys::trend_header(id);
    state
       .store
-      .fetch_answer(&header_key, None, good, || {
-         async {
-            let data = state.api.ai_trend(id).await?;
-            Ok(api::parse_trend_story(id, &data))
-         }
+      .fetch_answer(&header_key, None, good, || async {
+         let data = state.api.ai_trend(id).await?;
+         Ok(api::parse_trend_story(id, &data))
       })
       .await
 }
@@ -265,20 +263,18 @@ async fn load_timeline(state: &AppState, timeline_id: &str, cursor: Option<&str>
    });
    let timeline = state
       .store
-      .fetch_answer(&key, None, good, || {
-         async {
-            let data = state.api.timeline_by_id_at(timeline_id, cursor).await?;
-            let mut parsed = api::timeline_posts(&data);
-            if parsed.bottom.as_deref() == cursor {
-               parsed.bottom = None;
-            }
-            warm_story_tweets(state, &parsed.tweets);
-            Ok(Timeline {
-               content: parsed.tweets.into_iter().map(|tweet| vec![tweet]).collect(),
-               bottom: parsed.bottom,
-               ..Timeline::default()
-            })
+      .fetch_answer(&key, None, good, || async {
+         let data = state.api.timeline_by_id_at(timeline_id, cursor).await?;
+         let mut parsed = api::timeline_posts(&data);
+         if parsed.bottom.as_deref() == cursor {
+            parsed.bottom = None;
          }
+         warm_story_tweets(state, &parsed.tweets);
+         Ok(Timeline {
+            content: parsed.tweets.into_iter().map(|tweet| vec![tweet]).collect(),
+            bottom: parsed.bottom,
+            ..Timeline::default()
+         })
       })
       .await?;
    Ok(Page {

@@ -64,6 +64,14 @@ pub struct Packed {
    pub json: usize,
 }
 
+/// A different build may still be able to read an unfamiliar format or
+/// schema. Only evidence of damage should cost the stored copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnpackError {
+   Unsupported,
+   Corrupt,
+}
+
 impl Page {
    pub fn new(user: &User, timeline: &Timeline, rail: Option<&PhotoRail>) -> Self {
       Self {
@@ -113,8 +121,7 @@ impl Page {
       squeeze(self)
    }
 
-   /// `None` for a body in another format, or one that is not a page.
-   pub fn unpack(body: &[u8]) -> Option<Self> {
+   pub fn unpack(body: &[u8]) -> Result<Self, UnpackError> {
       unsqueeze(body)
    }
 }
@@ -150,21 +157,34 @@ fn squeeze_at<T: Serialize>(value: &T, level: i32) -> Option<Packed> {
    })
 }
 
-/// What [`squeeze`] packed. `None` for a body in another format, or one that
-/// does not unpack to a `T`.
-pub fn unsqueeze<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
-   let (&format, frame) = body.split_first()?;
+/// What [`squeeze`] packed. Distinguish a broken frame or JSON document
+/// from intact data that this version of `T` does not understand.
+pub fn unsqueeze<T>(body: &[u8]) -> Result<T, UnpackError>
+where
+   T: DeserializeOwned,
+{
+   let (&format, frame) = body.split_first().ok_or(UnpackError::Corrupt)?;
    if format != JSON_ZSTD {
-      return None;
+      return Err(UnpackError::Unsupported);
    }
    // The frame records the size it unpacks to, so the buffer is that size
    // and not the largest a page could be.
-   let size = usize::try_from(get_frame_content_size(frame).ok()??).ok()?;
+   let size = get_frame_content_size(frame)
+      .ok()
+      .flatten()
+      .and_then(|size| usize::try_from(size).ok())
+      .ok_or(UnpackError::Corrupt)?;
    if size > LARGEST {
-      return None;
+      return Err(UnpackError::Unsupported);
    }
-   let json = decompress(frame, size).ok()?;
-   serde_json::from_slice(&json).ok()
+   let json = decompress(frame, size).map_err(|_| UnpackError::Corrupt)?;
+   serde_json::from_slice(&json).map_err(|err| {
+      if err.is_data() {
+         UnpackError::Unsupported
+      } else {
+         UnpackError::Corrupt
+      }
+   })
 }
 
 #[cfg(test)]
@@ -295,9 +315,16 @@ mod tests {
    fn a_body_in_another_format_is_no_page() {
       let mut body = page().pack().unwrap().body;
       body[0] = 2;
-      assert!(Page::unpack(&body).is_none());
-      assert!(Page::unpack(&[]).is_none());
-      assert!(Page::unpack(&[JSON_ZSTD, 1, 2, 3]).is_none());
+      assert!(matches!(Page::unpack(&body), Err(UnpackError::Unsupported)));
+      assert!(matches!(
+         Page::unpack(&squeeze(&42).unwrap().body),
+         Err(UnpackError::Unsupported)
+      ));
+      assert!(matches!(Page::unpack(&[]), Err(UnpackError::Corrupt)));
+      assert!(matches!(
+         Page::unpack(&[JSON_ZSTD, 1, 2, 3]),
+         Err(UnpackError::Corrupt)
+      ));
    }
 
    #[test]
@@ -310,7 +337,7 @@ mod tests {
          for bit in 0..8 {
             let mut wrong = body.clone();
             wrong[at] ^= 1 << bit;
-            if let Some(read) = Page::unpack(&wrong) {
+            if let Ok(read) = Page::unpack(&wrong) {
                assert_eq!(
                   serde_json::to_vec(&read).unwrap(),
                   packed,
@@ -324,6 +351,9 @@ mod tests {
    #[test]
    fn a_body_cut_short_is_no_page() {
       let body = page().pack().unwrap().body;
-      assert!(Page::unpack(&body[..body.len() / 2]).is_none());
+      assert!(matches!(
+         Page::unpack(&body[..body.len() / 2]),
+         Err(UnpackError::Corrupt)
+      ));
    }
 }

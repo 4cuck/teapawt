@@ -55,15 +55,13 @@ pub async fn sports_games(state: &AppState) -> Vec<ScheduledGame> {
    let key = store_keys::nfl_schedule();
    match state
       .store
-      .fetch_answer(key, None, GoodFor::Seconds(FIRST_PAGE_FOR), || {
-         async {
-            let data = state.api.nfl_schedule().await?;
-            let games = api::parse_nfl_schedule(&data);
-            if games.is_empty() {
-               tracing::debug!(shape = %api::json_skeleton(&data), "nfl schedule had no games");
-            }
-            Ok(games)
+      .fetch_answer(key, None, GoodFor::Seconds(FIRST_PAGE_FOR), || async {
+         let data = state.api.nfl_schedule().await?;
+         let games = api::parse_nfl_schedule(&data);
+         if games.is_empty() {
+            tracing::debug!(shape = %api::json_skeleton(&data), "nfl schedule had no games");
          }
+         Ok(games)
       })
       .await
    {

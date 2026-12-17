@@ -97,36 +97,66 @@ pub async fn client_middleware(
       }
    }
    let is_get_or_head = matches!(*request.method(), Method::GET | Method::HEAD);
+   let path = request.uri().path().to_owned();
+   if is_get_or_head
+      && let Some((body, content_type)) = state.ads.verification_file(&path)
+   {
+      return (
+         StatusCode::OK,
+         [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300")),
+         ],
+         body,
+      )
+         .into_response();
+   }
    let origin =
       crate::utils::host::origin_from_headers(request.headers(), state.config.url_prefix());
+   let host = crate::utils::host::host_label(&origin).to_owned();
+   let ad_ctx = state.ads.page_context(&path, &host);
+   let needs_ad_csp = !crate::ads::is_exempt_path(&path) && state.ads.has_external_ads(&host);
    let client = budget::client_from(peer.ip(), request.headers(), &state.trusted_proxies);
    let jar = CookieJar::from_headers(request.headers());
    let presented = crate::passes::presented_api_key(request.headers())
       .and_then(|key| state.passes.accept_key_account(&key));
    let mut response = crate::utils::host::scope(origin, async move {
-      budget::CLIENT
-         .scope(client, async move {
-            let run = async move {
-               let has_pass = state.passes.admits(&jar);
-               budget::SEARCH_PASS.scope(has_pass, next.run(request)).await
-            };
-            if let Some(account_id) = presented {
-               crate::passes::scope_presented(account_id, run).await
-            } else {
-               run.await
-            }
-         })
-         .await
+      crate::ads::scope_page_context(ad_ctx, async move {
+         budget::CLIENT
+            .scope(client, async move {
+               let run = async move {
+                  let has_pass = state.passes.admits(&jar);
+                  budget::SEARCH_PASS.scope(has_pass, next.run(request)).await
+               };
+               if let Some(account_id) = presented {
+                  crate::passes::scope_presented(account_id, run).await
+               } else {
+                  run.await
+               }
+            })
+            .await
+      })
+      .await
    })
    .await;
+   if needs_ad_csp
+      && response.status().is_success()
+      && response
+         .headers()
+         .get(header::CONTENT_TYPE)
+         .and_then(|value| value.to_str().ok())
+         .is_some_and(|kind| kind.starts_with("text/html"))
+      && let Ok(policy) = HeaderValue::from_str(&super::helpers::ad_content_security_policy())
+   {
+      response
+         .headers_mut()
+         .insert(header::CONTENT_SECURITY_POLICY, policy);
+   }
    if guarded_search {
       // Neither a checked browser's results nor its prompt may be served to
       // other visitors by a cache that honors the origin's headers.
       super::import::no_store(response.headers_mut());
-   } else if !response
-      .headers()
-      .contains_key("cloudflare-cdn-cache-control")
-   {
+   } else if !response.headers().contains_key("cloudflare-cdn-cache-control") {
       let private_or_cookie = response.headers().contains_key(header::SET_COOKIE)
          || response
             .headers()
@@ -134,7 +164,9 @@ pub async fn client_middleware(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|cc| {
                let lower = cc.to_ascii_lowercase();
-               lower.contains("no-store") || lower.contains("private") || lower.contains("no-cache")
+               lower.contains("no-store")
+                  || lower.contains("private")
+                  || lower.contains("no-cache")
             });
       if private_or_cookie {
          // Mirror private/no-store into Cloudflare-CDN-Cache-Control so an

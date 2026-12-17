@@ -10,7 +10,11 @@ use super::{
 };
 use crate::{
    routes::AccountData,
-   types::SessionKind,
+   types::{
+      POST_PREFIX,
+      SHARED_WINDOW_KEY,
+      SessionKind,
+   },
 };
 
 pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Markup {
@@ -32,7 +36,9 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
    frame(theme, &heading, "account", Some(id), html! {
       header class="admin-page-header" {
          div class="admin-breadcrumbs" {
-            a class="admin-text-link" href="/admin/stats/out" { "← Out / unverified" }
+            a class="admin-text-link" href="/admin/stats/recent" { "← Recently imported" }
+            span class="admin-muted" { "·" }
+            a class="admin-text-link" href="/admin/stats/out" { "Out / unverified" }
             span class="admin-muted" { "·" }
             a class="admin-text-link" href="/admin/stats/restrictions" { "Restriction log" }
          }
@@ -45,6 +51,7 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
          @let quarantined = matches!(acct.pool, "ct0_dead" | "rejected");
          @let in_search = acct.pool == "search";
          @let in_search_pass = acct.pool == "search-pass";
+         @let in_view_pass = acct.pool == "view-pass";
          @let in_clean_view = acct.pool == "view" && !acct.demoted_from_search;
          @let is_cookie = acct.kind == SessionKind::Cookie;
          section class="admin-stats-panel admin-actions-card" data-session=(id) {
@@ -90,6 +97,16 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
                   disabled[in_search_pass || quarantined]
                {
                   "Move to Search-Pass Pool"
+               }
+               button
+                  id="move-pool-view-pass"
+                  class="admin-btn"
+                  type="button"
+                  data-session=(id)
+                  data-pool="view-pass"
+                  disabled[in_view_pass || quarantined]
+               {
+                  "Move to View-Pass Pool"
                }
                button
                   id="move-pool-view"
@@ -284,13 +301,13 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
                            th scope="col" { "Endpoint" }
                            th scope="col" { "Remaining" }
                            th scope="col" { "Limit" }
-                           th scope="col" { "Window resets (UTC)" }
+                           th scope="col" { "Window resets (local)" }
                         }
                      }
                      tbody {
                         @for (endpoint, limit) in &acct.rate_limits {
                            tr {
-                              th scope="row" { (endpoint) }
+                              th scope="row" { (window_label(endpoint)) }
                               td { (limit.remaining) }
                               td { (limit.limit) }
                               td class="admin-col-time" { (minute_label(limit.reset)) }
@@ -333,8 +350,8 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
                            th scope="col" { "With results" }
                            th scope="col" { "Empty %" }
                            th scope="col" { "RL switches" }
-                           th scope="col" { "Last empty (UTC)" }
-                           th scope="col" { "Last with results (UTC)" }
+                           th scope="col" { "Last empty (local)" }
+                           th scope="col" { "Last with results (local)" }
                         }
                      }
                      tbody {
@@ -464,6 +481,27 @@ fn bad_flag(label: &str, active: bool) -> Markup {
    html! { span class=(class_name) { (label) ": " (state) } }
 }
 
+/// How a window's key reads in the table. X counts a query's `GET` and its
+/// `POST` apart, so each has a row: the endpoint as it is for the `GET`, and
+/// marked for the `POST`. One row is no single call's: the window X keeps
+/// for every call that has none of its own.
+fn window_label(key: &str) -> Markup {
+   html! {
+      @if key == SHARED_WINDOW_KEY {
+         span class="admin-badge admin-badge--neutral" { "Shared" }
+         " window "
+         span class="admin-muted" {
+            "(every POST without a window of its own, and post translation)"
+         }
+      } @else if let Some(endpoint) = key.strip_prefix(POST_PREFIX) {
+         span class="admin-badge admin-badge--neutral" { "POST" }
+         " " (endpoint)
+      } @else {
+         (key)
+      }
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use std::collections::BTreeMap;
@@ -523,5 +561,18 @@ mod tests {
       assert!(markup.contains("Resurrect CT0"));
       assert!(markup.contains("Copy Cookie-Editor JSON"));
       assert!(markup.contains("href=\"/admin/stats/out\""));
+   }
+
+   #[test]
+   fn a_window_is_labelled_by_its_verb_and_the_shared_one_as_no_single_calls() {
+      // A GET's window reads as its endpoint, as it always has.
+      assert_eq!(window_label("x/TweetDetail").into_string(), "x/TweetDetail");
+      let post = window_label("post:x/TweetDetail").into_string();
+      assert!(post.ends_with(">POST</span> x/TweetDetail"), "{post}");
+      // The shared window is named for what it is, not by its key.
+      let shared = window_label(SHARED_WINDOW_KEY).into_string();
+      assert!(shared.contains(">Shared</span> window"), "{shared}");
+      assert!(shared.contains("post translation"), "{shared}");
+      assert!(!shared.contains(SHARED_WINDOW_KEY), "{shared}");
    }
 }

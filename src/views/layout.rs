@@ -15,7 +15,8 @@ use crate::{
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt12";
 pub const CLEAN_CSS: &str = "/css/clean.css?teapawt56";
-pub const FONTELLO_CSS: &str = "/css/fontello.css";
+pub const FONTELLO_CSS: &str = "/css/fontello.css?teapawt1";
+pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=9";
 
 pub(crate) fn theme_stylesheet(theme: &str) -> Option<String> {
    let name = theme.to_lowercase().replace(' ', "_");
@@ -46,9 +47,10 @@ pub struct PageLayout<'a> {
    referer:     &'a str,
    og_image:    &'a str,
    og_type:     &'a str,
-   theme_color: &'a str,
-   head_extra:  Option<&'a Markup>,
-   custom_og:   bool,
+   theme_color:  &'a str,
+   head_extra:   Option<&'a Markup>,
+   custom_og:    bool,
+   suppress_ads: bool,
 }
 
 impl<'a> PageLayout<'a> {
@@ -67,6 +69,7 @@ impl<'a> PageLayout<'a> {
          theme_color: "#1F1F1F",
          head_extra: None,
          custom_og: false,
+         suppress_ads: false,
       }
    }
 
@@ -133,6 +136,12 @@ impl<'a> PageLayout<'a> {
       self
    }
 
+   /// Suppress the uncached ad loader script on this page regardless of route.
+   pub const fn no_ads(mut self) -> Self {
+      self.suppress_ads = true;
+      self
+   }
+
    pub fn render(self) -> Markup {
       let (infinite_scroll, theme, sticky_nav, use_twemoji, font_size, hls_playback) = self
          .prefs
@@ -156,6 +165,8 @@ impl<'a> PageLayout<'a> {
       let body_class = if sticky_nav { "fixed-nav" } else { "" };
 
       let theme_href = theme.and_then(theme_stylesheet);
+      let ad_ctx = crate::ads::current_page_context();
+      let include_ad_loader = !self.suppress_ads && ad_ctx.include_loader;
       let mask_icon_color = if self.custom_og {
          self.theme_color
       } else {
@@ -264,6 +275,15 @@ impl<'a> PageLayout<'a> {
                       (extra)
                   }
 
+                  // Optional site-ownership verification meta tag. The name comes
+                  // from the gitignored ads config.
+                  @if let (Some(meta_name), Some(meta_token)) = (
+                      ad_ctx.verification_meta_name.as_deref(),
+                      ad_ctx.verification_meta.as_deref(),
+                  ) {
+                      meta name=(meta_name) content=(meta_token);
+                  }
+
                   // Link to original x.com URL (navbar "Open in X" uses the same value)
                   @if !self.canonical.is_empty() {
                       link rel="alternate" href=(self.canonical) title="View on X";
@@ -275,8 +295,11 @@ impl<'a> PageLayout<'a> {
                   script src="/js/site.js?teapawt=2" defer="" {}
                   script src="/js/threadContext.js" defer="" {}
                   script src="/js/imageLightbox.js" defer="" {}
+                  @if include_ad_loader {
+                      script src="/.ads/loader.js" defer="" data-cfasync="false" {}
+                  }
                   @if infinite_scroll {
-                      script src="/js/infiniteScroll.js?teapawt=7" defer="" {}
+                      script src=(INFINITE_SCROLL_JS) defer="" {}
                   }
                   @if hls_playback {
                       script src="/js/hls.min.js" defer="" {}
@@ -369,6 +392,7 @@ pub fn render_error(config: &Config, title: &str, message: &str) -> Markup {
        }
    })
    .description(message)
+   .no_ads()
    .render()
 }
 

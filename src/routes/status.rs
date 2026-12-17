@@ -57,6 +57,7 @@ use crate::{
       keys as store_keys,
    },
    types::{
+      Chain,
       Conversation,
       PaginatedResult,
       Prefs,
@@ -65,6 +66,7 @@ use crate::{
    views::{
       embed,
       layout,
+      search::with_notice,
       timeline::{
          render_timeline_with_prefs,
          render_to_top_with_focus,
@@ -231,6 +233,35 @@ async fn prefer_post<P, T>(
    }
 }
 
+#[derive(Clone, Copy)]
+enum ThreadView {
+   /// A cursor may need the first page for its header or a dead end.
+   Status,
+   /// The requested page only, including feeds and embeds.
+   Post,
+   /// A preview cannot answer a request for replies (API and scroll).
+   Replies,
+}
+
+pub(super) async fn reply_page(
+   state: &AppState,
+   id: &str,
+   cursor: Option<&str>,
+   sort: &'static str,
+) -> Result<PaginatedResult<Chain>> {
+   let (page, _) = fetch_conversation(state, id, cursor, sort, None, ThreadView::Replies).await?;
+   Ok(page.replies)
+}
+
+pub(super) async fn first_page(
+   state: &AppState,
+   id: &str,
+   sort: &'static str,
+) -> Result<Conversation> {
+   let (page, _) = fetch_conversation(state, id, None, sort, None, ThreadView::Post).await?;
+   Ok(page)
+}
+
 /// Return the page to enrich and whether to render it as paginated replies.
 /// Probe both cursor and first-page keys together. A cold cursor normally
 /// omits the focal post, so keep the two existing fetches concurrent.
@@ -240,7 +271,7 @@ async fn fetch_conversation(
    cursor: Option<&str>,
    sort: &'static str,
    username: Option<&str>,
-   recover_first: bool,
+   view: ThreadView,
 ) -> Result<(Conversation, bool)> {
    let owner = username
       .and_then(ids::get)
@@ -253,13 +284,15 @@ async fn fetch_conversation(
          GoodFor::Seconds(LATER_PAGE_FOR),
       ));
    }
-   if cursor.is_none() || recover_first {
+   if cursor.is_none() || matches!(view, ThreadView::Status) {
       let good = helpers::numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
       requests.push((store_keys::thread(id, sort, None), owner, good));
    }
 
    let lookup = state.store.answers_batch::<Conversation>(&requests);
-   let mut answers = if let Some(handle) = username.filter(|_| cursor.is_none()) {
+   let mut answers = if let Some(handle) =
+      username.filter(|_| cursor.is_none() && matches!(view, ThreadView::Status))
+   {
       match prefer_post(state.store.post_alone(handle, id), lookup).await {
          ControlFlow::Break(served) => {
             if let Some(audit) = served.audit {
@@ -279,13 +312,23 @@ async fn fetch_conversation(
 
    // The large network future is only allocated when the lookup misses.
    let mut fetch = |key, after| {
-      state.store.fetch_after_lookup(
+      let detail = state.store.fetch_after_lookup(
          key,
          owner,
          answers.next().flatten(),
          |_| true,
          move || Box::pin(state.api.get_conversation(id, after, sort)),
-      )
+      );
+      async move {
+         // Only after the store has tried a still-usable older TweetDetail.
+         // A preview must never replace that row or look like zero replies.
+         match detail.await {
+            Err(err) if after.is_none() && !matches!(view, ThreadView::Replies) => {
+               Box::pin(helpers::syndication_fallback(state, id, err)).await
+            },
+            result => result,
+         }
+      }
    };
    let page = fetch(&requests[0].0, cursor);
    if let Some(first) = requests.get(1) {
@@ -366,8 +409,12 @@ async fn render_status(
    let is_scroll = query.scroll.as_ref().is_some_and(|val| val == "true");
    // An empty cursor names the first-page key, not a second page to recover.
    let cursor = query.cursor.as_deref().filter(|value| !value.is_empty());
-   let conv_result =
-      fetch_conversation(&state, &id, cursor, sort, Some(&username), !is_scroll).await;
+   let view = if is_scroll {
+      ThreadView::Replies
+   } else {
+      ThreadView::Status
+   };
+   let conv_result = fetch_conversation(&state, &id, cursor, sort, Some(&username), view).await;
 
    match conv_result {
       Ok((mut conversation, render_cursor)) => {
@@ -596,6 +643,10 @@ fn render_conversation(
                            sort_key,
                        ))
                    }
+               } @else if tweet.syndicated && !prefs.hide_replies {
+                   div class="timeline-none" role="status" id="r" {
+                       "Replies and some counts are temporarily unavailable. Reload to try again."
+                   }
                }
            }
 
@@ -607,11 +658,12 @@ fn render_conversation(
 
    let markup = embed::render_status_page(tweet, &content, prefs, config, username, id, unfurl);
    let mut response = Html(markup.into_string()).into_response();
-   if unfurl.discord {
+   if unfurl.discord || tweet.syndicated {
       // Discord gets a stripped `<head>` without `og:type` or `og:image`
       // (it reads media from `/api/v1/statuses/{id}`). Keep that copy out of
       // shared caches so another reader — notably Apple Messages — is never
-      // served it in place of the full metadata.
+      // served it in place of the full metadata. A syndication preview also
+      // needs the next request to try for the complete post again.
       super::import::no_store(response.headers_mut());
    }
    response
@@ -647,8 +699,8 @@ async fn status_by_id(
 
    // Fetch the conversation directly and render the tweet page inline instead of
    // redirecting, matching X.com behaviour.
-   let conv_result =
-      fetch_conversation(&state, &id, query.cursor.as_deref(), sort, None, false).await;
+   let cursor = query.cursor.as_deref().filter(|value| !value.is_empty());
+   let conv_result = fetch_conversation(&state, &id, cursor, sort, None, ThreadView::Post).await;
 
    match conv_result {
       Ok((mut conversation, has_cursor)) => {
@@ -994,30 +1046,35 @@ async fn quotes(
       return Ok(response);
    }
 
-   let timeline =
-      helpers::get_cached_search(&state, &search_query, query.cursor.as_deref(), "Latest").await?;
+   let helpers::SearchPage { page: timeline, notice } =
+      match helpers::get_cached_search(&state, &search_query, query.cursor.as_deref(), "Latest").await {
+         Ok(results) => results,
+         Err(err) => return Ok(helpers::api_error_titled(&state.config, &err, "Search Error")),
+      };
 
    let mut groups = timeline.content;
    let empty = groups.iter().all(Vec::is_empty);
-   helpers::enrich_tweet_groups(&state, &mut groups).await;
+   if notice.is_none() {
+      helpers::enrich_tweet_groups(&state, &mut groups).await;
+   }
    for group in &groups {
       helpers::remember_tweets(&state, group);
    }
    let cursor = timeline.bottom.as_deref();
    let base_url = format!("/{username}/status/{id}/quotes");
 
-   // Return only the timeline HTML fragment for a scroll request
+   let feed = render_timeline_with_prefs(
+      &groups,
+      &state.config,
+      cursor,
+      Some(&base_url),
+      &prefs,
+      None,
+   );
+   let feed = with_notice(feed, notice);
    if is_scroll {
-      let fragment = render_timeline_with_prefs(
-         &groups,
-         &state.config,
-         cursor,
-         Some(&base_url),
-         &prefs,
-         None,
-      );
       return Ok(admin_stats::search_result(
-         Html(fragment.into_string()).into_response(),
+         Html(feed.into_string()).into_response(),
          empty,
       ));
    }
@@ -1025,7 +1082,7 @@ async fn quotes(
    let content = html! {
        div class="timeline-container" {
            (engagement_tabs(&username, &id, "quotes"))
-           (render_timeline_with_prefs(&groups, &state.config, cursor, Some(&base_url), &prefs, None))
+           (feed)
        }
    };
 
@@ -1220,19 +1277,11 @@ mod tests {
       let mut replies = Conversation::default();
       replies.replies.content.push(Chain::default());
       assert!(matches!(
-         cursor_with_first(
-            future::ready(Ok(replies)),
-            future::ready(Err(Error::UpstreamForbidden))
-         )
-         .await,
+         cursor_with_first(future::ready(Ok(replies)), future::ready(Err(Error::UpstreamForbidden))).await,
          Err(Error::UpstreamForbidden)
       ));
       assert!(matches!(
-         cursor_with_first(
-            future::pending(),
-            future::ready(Err(Error::UpstreamForbidden))
-         )
-         .await,
+         cursor_with_first(future::pending(), future::ready(Err(Error::UpstreamForbidden))).await,
          Err(Error::UpstreamForbidden)
       ));
    }
@@ -1303,5 +1352,85 @@ mod tests {
       );
       assert!(generic.headers().get(header::CACHE_CONTROL).is_none());
       assert!(generic.headers().get("cdn-cache-control").is_none());
+   }
+
+   fn status_response(conv: &Conversation, prefs: &Prefs) -> Response {
+      let mut response = render_conversation(
+         conv,
+         false,
+         "author",
+         "420",
+         prefs,
+         &Config::for_tests(),
+         "likes",
+         embed::Unfurl::default(),
+      );
+      helpers::set_edge_ttl(&mut response, 300);
+      response
+   }
+
+   async fn html_body(response: Response) -> String {
+      let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+         .await
+         .unwrap();
+      String::from_utf8(body.to_vec()).unwrap()
+   }
+
+   #[tokio::test]
+   async fn a_preview_explains_missing_replies_and_cannot_be_cached_at_the_edge() {
+      let mut page = sample_conversation();
+      page.tweet.syndicated = true;
+      page.tweet.stats.replies = 344;
+      let response = status_response(&page, &Prefs::default());
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+      assert_eq!(response.headers()["cdn-cache-control"], "no-store");
+      assert_eq!(
+         response.headers()["cloudflare-cdn-cache-control"],
+         "no-store"
+      );
+      let html = html_body(response).await;
+      assert!(html.contains("Replies and some counts are temporarily unavailable"));
+      assert!(!html.contains("icon-bookmark"));
+      assert!(!html.contains("/420/retweets"));
+   }
+
+   #[tokio::test]
+   async fn a_full_thread_shows_replies_and_counts_respecting_preferences() {
+      let mut page = sample_conversation();
+      page.tweet.stats.replies = 360;
+      page.tweet.stats.retweets = 740;
+      page.tweet.stats.views = 184_854;
+      page.tweet.stats.bookmarks = 1_110;
+      page.replies.content.push(Chain {
+         content: vec![Tweet {
+            id: 421,
+            text: "A visible reply".into(),
+            ..page.tweet.clone()
+         }],
+         ..Chain::default()
+      });
+      let mut prefs = Prefs::default();
+      let response = status_response(&page, &prefs);
+      assert_eq!(
+         response.headers()["cloudflare-cdn-cache-control"],
+         "max-age=300"
+      );
+      let html = html_body(response).await;
+      assert!(html.contains("A visible reply"));
+      assert!(html.contains("/author/status/420/retweets"));
+      assert!(html.contains(" 740</div>") && html.contains(" 184,854</div>"));
+      assert!(html.contains("icon-bookmark") && html.contains(" 1,110</div>"));
+      assert!(!html.contains("temporarily unavailable"));
+
+      prefs.hide_tweet_stats = true;
+      let hidden = html_body(status_response(&page, &prefs)).await;
+      assert!(hidden.contains("reply-sort"));
+      assert!(!hidden.contains("icon-bookmark"));
+      prefs.hide_replies = true;
+      let hidden = html_body(status_response(&page, &prefs)).await;
+      assert!(!hidden.contains("A visible reply"));
    }
 }

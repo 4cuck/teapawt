@@ -36,6 +36,7 @@ use tokio::{
 use crate::{
    AppState,
    api::{
+      ApiClient,
       OpenProfile,
       parse_tweets_by_ids,
    },
@@ -45,7 +46,9 @@ use crate::{
       Error,
       Result,
    },
+   stats::DegradedEvent,
    store::{
+      Answer,
       Audit,
       FIRST_PAGE_FOR,
       FirstPage,
@@ -53,6 +56,7 @@ use crate::{
       KeptAnswer,
       LATER_PAGE_FOR,
       Page,
+      PageStore,
       SEARCH_FIRST_FOR,
       keys as store_keys,
       posted,
@@ -69,8 +73,12 @@ use crate::{
       Tweet,
       Tweets,
       User,
+      valid_timeline_cursor,
    },
-   views::layout,
+   views::{
+      layout,
+      search::SearchNotice,
+   },
 };
 
 /// Default Cloudflare edge TTL (seconds) for cacheable HTML/RSS pages.
@@ -266,6 +274,15 @@ pub async fn first_page_from_store(state: &AppState, username: &str) -> Result<F
    let Some(found) = state.store.profile(username).await else {
       return Ok(FirstPage::Unknown);
    };
+   // A page stored from the replies query hands its cursor to the wrong
+   // timeline, and scrolling then repeats the first page. Chrome's profile
+   // timeline tags the cursor `originals:`.
+   if found
+      .bottom_cursor()
+      .is_some_and(|cursor| !cursor.starts_with("originals:"))
+   {
+      return Ok(FirstPage::Unknown);
+   }
    let kept = match state.store.unasked(found) {
       Ok(served) => return Ok(served),
       Err(asked_about) => asked_about,
@@ -274,6 +291,44 @@ pub async fn first_page_from_store(state: &AppState, username: &str) -> Result<F
       Ok(user) => Ok(state.store.judge(kept, user)),
       Err(err) => state.store.without_record(kept, &err).ok_or(err),
    }
+}
+
+/// A repeated cursor can mean a replay of page one. Do not keep such a
+/// response for a day, or reuse one already stored by a previous build.
+/// The page may still contain new posts, so discard only the looping link.
+pub(super) async fn cached_profile_cursor(
+   state: &AppState,
+   user_id: &str,
+   cursor: &str,
+) -> Result<Timeline> {
+   if !valid_timeline_cursor(cursor) {
+      return Ok(Timeline::default());
+   }
+   let key = store_keys::profile_cursor(user_id, cursor);
+   let owner = numeric_owner(user_id);
+   let repeats = |page: &Timeline| page.bottom.as_deref() == Some(cursor);
+   let cached = state
+      .store
+      .answer::<Timeline>(&key, owner, GoodFor::Seconds(LATER_PAGE_FOR))
+      .await
+      .filter(|answer| !matches!(answer, KeptAnswer::Good(page) if repeats(page)));
+   let mut page = state
+      .store
+      .fetch_after_lookup(
+         &key,
+         owner,
+         cached,
+         |page| !repeats(page),
+         || state.api.get_user_tweets(user_id, Some(cursor)),
+      )
+      .await?;
+   if repeats(&page) {
+      page.bottom = None;
+   }
+   // A stored continuation can still be the first page, or point back at it.
+   // Either one is served again for a day unless it is cut down here.
+   page.confine_to_cursor(cursor);
+   Ok(page)
 }
 
 /// Put a profile that was just served from the page store to X, beside the
@@ -595,11 +650,7 @@ pub async fn apply_cached_account_context(state: &AppState, user: &mut User) {
    let key = store_keys::about(&username);
    if let Some(KeptAnswer::Good(context)) = state
       .store
-      .answer::<AccountContext>(
-         &key,
-         numeric_owner(&user.id),
-         GoodFor::Seconds(LATER_PAGE_FOR),
-      )
+      .answer::<AccountContext>(&key, numeric_owner(&user.id), GoodFor::Seconds(LATER_PAGE_FOR))
       .await
    {
       apply_context_to_user(user, &context);
@@ -616,13 +667,7 @@ pub async fn account_contexts(
    let mut missing = Vec::new();
    let requests = usernames
       .iter()
-      .map(|name| {
-         (
-            store_keys::about(name),
-            None,
-            GoodFor::Seconds(LATER_PAGE_FOR),
-         )
-      })
+      .map(|name| (store_keys::about(name), None, GoodFor::Seconds(LATER_PAGE_FOR)))
       .collect::<Vec<_>>();
    let answers = state.store.answers_batch::<AccountContext>(&requests).await;
    for (username, answer) in usernames.iter().zip(answers) {
@@ -783,6 +828,27 @@ async fn community_contexts(
    }
 }
 
+/// A last resort after the store has tried its full copies. Concurrent readers
+/// can share this preview, but it must not become a cached tweet or thread.
+pub(super) async fn syndication_fallback(
+   state: &AppState,
+   id: &str,
+   error: Error,
+) -> Result<Conversation> {
+   if !ApiClient::pool_unavailable(&error) {
+      return Err(error);
+   }
+   let key = format!("flight|preview|{id}");
+   state
+      .store
+      .coalesce(&key, || {
+         async { Ok(state.api.fetch_syndication_conversation(id).await?.row()) }
+      })
+      .await
+      .map(Conversation::from_row)
+      .map_err(|_| error)
+}
+
 /// Fetch one tweet, checking Postgres (`tweet` or kept `Conversation`) first,
 /// with singleflight coalescing and short-TTL negative caching on misses.
 pub async fn get_cached_tweet(state: &AppState, id: &str) -> Result<Tweet> {
@@ -794,18 +860,25 @@ pub async fn get_cached_tweet(state: &AppState, id: &str) -> Result<Tweet> {
    }
    let threads =
       ["Likes", "Relevance"].map(|sort| (store_keys::thread(id, sort, None), None, good));
-   for thread in state.store.answers_batch::<Conversation>(&threads).await {
-      if let Some(KeptAnswer::Good(conv)) = thread
-         && conv.tweet.available
-         && conv.tweet.id > 0
-      {
-         return Ok(conv.tweet);
+   let mut old_threads = Vec::new();
+   for thread in state
+      .store
+      .answers_batch::<Conversation>(&threads)
+      .await
+      .flatten()
+   {
+      match thread {
+         KeptAnswer::Good(conv) if conv.tweet.available && conv.tweet.id > 0 => {
+            return Ok(conv.tweet);
+         },
+         KeptAnswer::Old(old) => old_threads.push(old),
+         KeptAnswer::Good(_) => {},
       }
    }
    // A concurrent fetch may have handed off to the writer during the
    // thread read and already released its singleflight slot.
    let answer = state.store.pending_answer(&key, None, good).or(answer);
-   state
+   let fetched = state
       .store
       .fetch_after_lookup(
          &key,
@@ -814,7 +887,21 @@ pub async fn get_cached_tweet(state: &AppState, id: &str) -> Result<Tweet> {
          |_| true,
          || Box::pin(state.api.get_tweet(id)),
       )
-      .await
+      .await;
+   match fetched {
+      Ok(tweet) => Ok(tweet),
+      Err(err) => {
+         for old in old_threads {
+            if let Some(conv) = state.store.answer_instead(Some(old), &err)
+               && conv.tweet.available
+               && conv.tweet.id > 0
+            {
+               return Ok(conv.tweet);
+            }
+         }
+         Ok(Box::pin(syndication_fallback(state, id, err)).await?.tweet)
+      },
+   }
 }
 
 /// Fetch a batch of tweets by ID, serving cached tweets from Postgres `answers`
@@ -898,80 +985,192 @@ pub async fn get_cached_tweets_batch(state: &AppState, ids: &[String]) -> Result
 /// Paginated search cursor TTL (10 minutes; cursor positions barely move).
 const SEARCH_CURSOR_TTL: i64 = 10 * 60;
 
-/// Search posts (page 1 and cursor pages) through Postgres `answers`, with
-/// singleflight coalescing, short-TTL negative caching, and stale-on-error
-/// fallback. Empty pages are never stored so an upstream hiccup is never
-/// cached.
-pub async fn get_cached_search(
+/// The notice applies to this delivery only, never to the stored page.
+pub(super) struct SearchPage<T> {
+   pub page:   PaginatedResult<T>,
+   pub notice: Option<SearchNotice>,
+}
+
+/// A free, admitted search that must not spend a live `SearchTimeline` call.
+///
+/// Only during configurable maintenance with the cache-only option on, and
+/// only for callers without a Search Pass: a Search Pass holder still searches
+/// live, which is what keeps the cache warm for everyone else.
+pub(super) fn cache_only_search(state: &AppState) -> bool {
+   state.search_gate.access(None).maintenance_cache_only && !crate::api::budget::has_search_pass()
+}
+
+/// Count how one free search was answered, for the maintenance dashboard.
+pub(super) fn note_degraded_search(state: &AppState, event: DegradedEvent) {
+   if let Some(stats) = &state.stats {
+      stats.degraded_search(event);
+   }
+}
+
+/// Called after admission. A maintenance lookup still uses the exact tab,
+/// query and cursor and is bounded by the store's rolling `answerHours`.
+async fn search_page<T, Fut>(
+   state: &AppState,
+   key: &str,
+   cursor: Option<&str>,
+   fetch: impl FnOnce() -> Fut,
+) -> Result<SearchPage<T>>
+where
+   PaginatedResult<T>: Answer,
+   Fut: Future<Output = Result<PaginatedResult<T>>>,
+{
+   let cache_only = cache_only_search(state);
+   let good = GoodFor::Seconds(if cache_only {
+      LATER_PAGE_FOR
+   } else if cursor.is_some() {
+      SEARCH_CURSOR_TTL
+   } else {
+      SEARCH_FIRST_FOR
+   });
+   let answer = state.store.answer(key, None, good).await;
+   let page = search_after_lookup(&state.store, key, cache_only, answer, fetch).await;
+   // People and Lists have no community search to fall back on: a free
+   // search for them is answered from a stored page or not at all.
+   if cache_only {
+      note_degraded_search(state, match page {
+         Ok(_) => DegradedEvent::LiveCache,
+         Err(_) => DegradedEvent::Unavailable,
+      });
+   }
+   page
+}
+
+async fn search_after_lookup<T, Fut>(
+   store: &PageStore,
+   key: &str,
+   cache_only: bool,
+   answer: Option<KeptAnswer<PaginatedResult<T>>>,
+   fetch: impl FnOnce() -> Fut,
+) -> Result<SearchPage<T>>
+where
+   PaginatedResult<T>: Answer,
+   Fut: Future<Output = Result<PaginatedResult<T>>>,
+{
+   let old = match answer {
+      Some(KeptAnswer::Good(page)) => {
+         return Ok(SearchPage {
+            page,
+            notice: cache_only.then_some(SearchNotice::Cached),
+         });
+      },
+      _ if cache_only => return Err(Error::SearchCacheMiss),
+      Some(KeptAnswer::Old(old)) => Some(old),
+      None => None,
+   };
+
+   // Keep the stale handle here so the caller can distinguish a successful
+   // refresh from a fallback. The store still decides which errors qualify.
+   let fresh = store
+      .fetch_after_lookup(
+         key,
+         None,
+         None,
+         |page: &PaginatedResult<T>| !page.content.is_empty() && page.is_answer(),
+         fetch,
+      )
+      .await;
+   match fresh {
+      Ok(page) => Ok(SearchPage { page, notice: None }),
+      Err(err) => Ok(SearchPage {
+         page:   store.answer_instead(old, &err).ok_or(err)?,
+         notice: Some(SearchNotice::Stale),
+      }),
+   }
+}
+
+pub(super) async fn get_cached_search(
    state: &AppState,
    query: &str,
    cursor: Option<&str>,
    product: &str,
-) -> Result<Timeline> {
+) -> Result<SearchPage<Tweets>> {
    let key = store_keys::search(query, product, cursor);
-   let good = GoodFor::Seconds(if cursor.is_some() {
-      SEARCH_CURSOR_TTL
+   if cache_only_search(state) {
+      // Serve a real page first — e.g. one a Search Pass holder just populated
+      // for this exact query, tab, and cursor.
+      if let Some(KeptAnswer::Good(page)) = state
+         .store
+         .answer::<Timeline>(&key, None, GoodFor::Seconds(LATER_PAGE_FOR))
+         .await
+      {
+         note_degraded_search(state, DegradedEvent::LiveCache);
+         return Ok(SearchPage {
+            page,
+            notice: Some(SearchNotice::Cached),
+         });
+      }
+      // No cached page: fall back to the global community search, served by
+      // the suspended view pool, so the visitor still gets limited results.
+      let page = global_communities_fallback(state, query, cursor, product).await;
+      note_degraded_search(state, match page {
+         Ok(_) => DegradedEvent::Fallback,
+         Err(_) => DegradedEvent::Unavailable,
+      });
+      return page;
+   }
+   search_page(state, &key, cursor, || state.api.search(query, cursor, product)).await
+}
+
+/// The degraded fallback for a free search miss: the global community post
+/// search through suspended accounts, cached under its own key so repeated
+/// free searches share it without ever masquerading as the real search cache.
+async fn global_communities_fallback(
+   state: &AppState,
+   query: &str,
+   cursor: Option<&str>,
+   product: &str,
+) -> Result<SearchPage<Tweets>> {
+   let latest = product != "Top";
+   let fallback_product = if latest {
+      "GlobalCommunitiesLatest"
    } else {
-      SEARCH_FIRST_FOR
-   });
-   state
+      "GlobalCommunities"
+   };
+   let key = store_keys::search(query, fallback_product, cursor);
+   let page = state
       .store
       .fetch_answer_if(
          &key,
          None,
-         good,
+         GoodFor::Seconds(SEARCH_CURSOR_TTL),
          |tl: &Timeline| tl.content.iter().any(|group| !group.is_empty()),
-         || state.api.search(query, cursor, product),
+         || state.api.global_communities_search(query, cursor, latest),
       )
-      .await
+      .await;
+   match page {
+      Ok(page) if page.content.iter().any(|group| !group.is_empty()) => Ok(SearchPage {
+         page,
+         notice: Some(SearchNotice::Degraded),
+      }),
+      // No cache, no suspended account, or an empty/failed fallback: the
+      // visitor gets the maintenance notice rather than a blank page.
+      _ => Err(Error::SearchCacheMiss),
+   }
 }
 
 /// Search users (page 1 and cursor pages) through Postgres `answers`.
-pub async fn get_cached_search_users(
+pub(super) async fn get_cached_search_users(
    state: &AppState,
    query: &str,
    cursor: Option<&str>,
-) -> Result<PaginatedResult<User>> {
+) -> Result<SearchPage<User>> {
    let key = store_keys::search_users(query, cursor);
-   let good = GoodFor::Seconds(if cursor.is_some() {
-      SEARCH_CURSOR_TTL
-   } else {
-      SEARCH_FIRST_FOR
-   });
-   state
-      .store
-      .fetch_answer_if(
-         &key,
-         None,
-         good,
-         |res: &PaginatedResult<User>| !res.content.is_empty(),
-         || state.api.search_users(query, cursor),
-      )
-      .await
+   search_page(state, &key, cursor, || state.api.search_users(query, cursor)).await
 }
 
 /// Search Twitter lists (page 1 and cursor pages) through Postgres `answers`.
-pub async fn get_cached_search_lists(
+pub(super) async fn get_cached_search_lists(
    state: &AppState,
    query: &str,
    cursor: Option<&str>,
-) -> Result<PaginatedResult<List>> {
+) -> Result<SearchPage<List>> {
    let key = store_keys::search_lists(query, cursor);
-   let good = GoodFor::Seconds(if cursor.is_some() {
-      SEARCH_CURSOR_TTL
-   } else {
-      SEARCH_FIRST_FOR
-   });
-   state
-      .store
-      .fetch_answer_if(
-         &key,
-         None,
-         good,
-         |res: &PaginatedResult<List>| !res.content.is_empty(),
-         || state.api.search_lists(query, cursor),
-      )
-      .await
+   search_page(state, &key, cursor, || state.api.search_lists(query, cursor)).await
 }
 
 /// Translate a tweet once per backend and keep the result in Postgres.
@@ -1090,6 +1289,26 @@ pub fn content_security_policy(frame_ancestors: &str) -> String {
    )
 }
 
+/// Content-Security-Policy applied only to non-exempt public HTML pages while
+/// external third-party ad tags are enabled. `/search-pass*`, `/donate*`,
+/// `/admin*`, `/settings*`, `/embed/*`, and error pages always keep the strict
+/// policy above.
+///
+/// The ad network's New-Tab / PopUnder and In-Page Push scripts open new tabs using
+/// `<form target="_blank" action="https://...">` and use `data:` workers;
+/// restricting `form-action` to our own domains blocks the new-tab form and
+/// forces fallback popup windows.
+#[must_use]
+pub fn ad_content_security_policy() -> String {
+   "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data: https:; \
+    style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; media-src 'self' \
+    blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss:; frame-src https: \
+    data: blob:; child-src 'self' blob: data: https:; worker-src 'self' blob: data: https:; \
+    object-src 'none'; manifest-src 'self'; form-action 'self' https:; base-uri 'self'; \
+    frame-ancestors 'none'"
+      .to_owned()
+}
+
 /// One page of an account list (followers, following, community members),
 /// charged to the caller's list-page budget. A page X did not answer is not
 /// charged, so a failure upstream does not also cost the reader a page.
@@ -1128,6 +1347,7 @@ pub fn api_error_titled(config: &Config, err: &Error, generic: &str) -> Response
    if matches!(
       err,
       Error::TransientUpstream | Error::SearchRefused | Error::SearchTimelineFailed
+         | Error::SearchCacheMiss
    ) {
       tracing::trace!(error = ?err, "upstream empty");
    } else if status.is_server_error() {
@@ -1146,7 +1366,11 @@ pub fn api_error_titled(config: &Config, err: &Error, generic: &str) -> Response
    )
       .into_response();
    err.set_response_headers(&mut response);
-   response
+   if matches!(err, Error::SearchCacheMiss) {
+      super::search_gate::denied(response)
+   } else {
+      response
+   }
 }
 
 fn classify_error<'a>(err: &'a Error, generic: &'a str) -> (StatusCode, &'a str, &'a str) {
@@ -1212,6 +1436,18 @@ mod tests {
       HeaderValue::from_str(&embed).expect("the policy is a valid header value");
    }
 
+   #[test]
+   fn ad_policy_is_a_valid_header_and_locks_down_forms_and_framing() {
+      let policy = super::ad_content_security_policy();
+      HeaderValue::from_str(&policy).expect("the ad policy is a valid header value");
+      assert!(policy.contains("script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data: https:;"));
+      assert!(policy.contains("worker-src 'self' blob: data: https:;"));
+      assert!(policy.contains("form-action 'self' https:;"));
+      assert!(policy.contains("object-src 'none';"));
+      assert!(policy.contains("base-uri 'self';"));
+      assert!(policy.ends_with("frame-ancestors 'none'"));
+   }
+
    async fn rail_after(millis: u64) -> PhotoRail {
       sleep(Duration::from_millis(millis)).await;
       vec![GalleryPhoto {
@@ -1266,8 +1502,7 @@ mod tests {
          response::IntoResponse as _,
       };
 
-      // Cacheable 200 gets Cloudflare-CDN-Cache-Control without altering
-      // Cache-Control.
+      // Cacheable 200 gets Cloudflare-CDN-Cache-Control without altering Cache-Control.
       let mut ok = (StatusCode::OK, "hi").into_response();
       super::set_edge_ttl(&mut ok, 300);
       assert_eq!(ok.headers()["cloudflare-cdn-cache-control"], "max-age=300");
@@ -1280,22 +1515,14 @@ mod tests {
       // Skips non-200, Set-Cookie, and private/no-store responses.
       let mut not_found = (StatusCode::NOT_FOUND, "missing").into_response();
       super::set_edge_ttl(&mut not_found, 120);
-      assert!(
-         !not_found
-            .headers()
-            .contains_key("cloudflare-cdn-cache-control")
-      );
+      assert!(!not_found.headers().contains_key("cloudflare-cdn-cache-control"));
 
       let mut with_cookie = (StatusCode::OK, "hi").into_response();
       with_cookie
          .headers_mut()
          .insert(header::SET_COOKIE, HeaderValue::from_static("a=1"));
       super::set_edge_ttl(&mut with_cookie, 120);
-      assert!(
-         !with_cookie
-            .headers()
-            .contains_key("cloudflare-cdn-cache-control")
-      );
+      assert!(!with_cookie.headers().contains_key("cloudflare-cdn-cache-control"));
 
       let mut private = (
          StatusCode::OK,
@@ -1304,11 +1531,7 @@ mod tests {
       )
          .into_response();
       super::set_edge_ttl(&mut private, 120);
-      assert!(
-         !private
-            .headers()
-            .contains_key("cloudflare-cdn-cache-control")
-      );
+      assert!(!private.headers().contains_key("cloudflare-cdn-cache-control"));
    }
 
    #[test]

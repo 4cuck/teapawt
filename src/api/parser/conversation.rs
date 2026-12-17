@@ -314,6 +314,49 @@ mod tests {
    use super::*;
    use crate::types::User;
 
+   #[test]
+   fn tweet_detail_keeps_reply_chains_and_public_engagement_counts() {
+      // Reduced from the WhiteHouse TweetDetail response. Views are a string
+      // outside legacy; bookmark_count is a number, not the viewer's flag.
+      let data: ConversationData = serde_json::from_str(
+         r#"{"threaded_conversation_with_injections_v2":{"instructions":[{
+            "type":"TimelineAddEntries","entries":[
+               {"entryId":"tweet-2132583279027204322","content":{"itemContent":{
+                  "tweet_results":{"result":{
+                     "__typename":"Tweet","rest_id":"2132583279027204322",
+                     "legacy":{"reply_count":360,"retweet_count":740,"favorite_count":3932,
+                               "quote_count":50,"bookmark_count":110,"bookmarked":false},
+                     "views":{"count":"184854"}
+                  }}
+               }}},
+               {"entryId":"conversationthread-123","content":{"items":[{
+                  "entryId":"conversationthread-123-tweet-123","item":{"itemContent":{
+                     "tweet_results":{"result":{"rest_id":"123",
+                        "legacy":{"in_reply_to_status_id_str":"2132583279027204322"}
+                     }}
+                  }}
+               }]}}
+            ]
+         }]}}"#,
+      )
+      .unwrap();
+      let page = parse_conversation(&data, "2132583279027204322", false).unwrap();
+      assert!(!page.tweet.syndicated);
+      let stats = &page.tweet.stats;
+      assert_eq!(
+         (stats.replies, stats.retweets, stats.quotes),
+         (360, 740, 50)
+      );
+      assert_eq!(
+         (stats.likes, stats.views, stats.bookmarks),
+         (3932, 184_854, 110)
+      );
+      assert_eq!(page.replies.content.len(), 1);
+      let reply = &page.replies.content[0].content[0];
+      assert_eq!(reply.reply_id, page.tweet.id);
+      assert_eq!(reply.stats.bookmarks, 0);
+   }
+
    /// A post in the conversation that post 10 opened.
    fn post(id: i64, author: &str, reply_id: i64) -> Tweet {
       Tweet {

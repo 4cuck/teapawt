@@ -72,8 +72,15 @@ pub fn render_search_page(
            div class="landing-copy" {
                span class="landing-kicker" { "Private by default" }
                h1 id="landing-title" { "Find what people are talking about." }
+               @let ads_active = crate::ads::current_page_context().include_loader;
                @if paid_search_only {
-                   p { "Browse public profiles and posts without ads, tracking, or an account. Search requires a Search Pass." }
+                   @if ads_active {
+                       p { "Browse public profiles and posts without an X account. Search requires a Search Pass (which also removes temporary ads)." }
+                   } @else {
+                       p { "Browse public profiles and posts without ads, tracking, or an account. Search requires a Search Pass." }
+                   }
+               } @else if ads_active {
+                   p { "Search public posts without an X account." }
                } @else {
                    p { "Search public posts without ads, tracking, or an account." }
                }
@@ -516,6 +523,82 @@ pub fn render_search_panel_with_action(
    }
 }
 
+/// Why a page of search results is not a fresh, complete answer from X.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchNotice {
+   /// Degraded search is on, and nothing has been searched for yet.
+   Maintenance,
+   /// A page an earlier live search stored, served during maintenance.
+   Cached,
+   /// Community-search results, served during maintenance.
+   Degraded,
+   /// A stored page, served because X failed just now. Not part of degraded
+   /// search: a Search Pass holder can be shown one too.
+   Stale,
+}
+
+impl SearchNotice {
+   /// The reason in plain words, the same on every surface that carries it:
+   /// the page, a feed's description, an agent's answer, and the API's
+   /// `meta.notice`. Every degraded answer says that it is temporary and
+   /// only for searches made without a Search Pass.
+   #[must_use]
+   pub const fn text(self) -> &'static str {
+      match self {
+         Self::Maintenance => {
+            "Search is in maintenance, so free searches show cached or limited community-search \
+             results for now. This is temporary and applies only to free searches: Search Pass \
+             holders get full, live results."
+         },
+         Self::Cached => {
+            "Search is in maintenance, so these are cached results and may be incomplete or out of \
+             date. This is temporary and applies only to free searches: Search Pass holders get \
+             full, live results."
+         },
+         Self::Degraded => {
+            "Search is in maintenance, so these are limited community-search results and may be \
+             incomplete. This is temporary and applies only to free searches: Search Pass holders \
+             get full, live results."
+         },
+         Self::Stale => {
+            "Live search is temporarily unavailable. These cached results may be incomplete or out \
+             of date."
+         },
+      }
+   }
+
+   /// Whether a Search Pass would have been given the full answer.
+   #[must_use]
+   pub const fn free_only(self) -> bool {
+      !matches!(self, Self::Stale)
+   }
+}
+
+/// A warning can first arrive on a later page. Scroll fragments carry it
+/// beside the timeline so it cannot be counted as another post.
+pub fn with_notice(content: Markup, notice: Option<SearchNotice>) -> Markup {
+   let Some(notice) = notice else {
+      return content;
+   };
+   html! {
+       aside class="home-announce search-notice" role="status" {
+           @if notice.free_only() {
+               strong { "Limited results for free searches" }
+               p { (notice.text()) }
+               p {
+                   a href="/search-pass" { "Get a Search Pass" }
+                   " · "
+                   a href="/search-pass/login" { "Log in" }
+               }
+           } @else {
+               strong { "Limited search results" }
+               p { (notice.text()) }
+           }
+       }
+       (content)
+   }
+}
+
 /// Notice for visitors who do not meet the active maintenance policy.
 pub fn render_search_maintenance(paid_only: bool) -> Markup {
    html! {
@@ -658,10 +741,51 @@ fn gen_search_checkbox(name: &str, label: &str, checked: bool) -> Markup {
 
 #[cfg(test)]
 mod tests {
+   use maud::html;
+
    use super::{
       SearchFilters,
+      SearchNotice,
       render_search_panel_with_action,
+      with_notice,
    };
+
+   #[test]
+   fn every_degraded_notice_says_it_is_temporary_and_only_for_free_searches() {
+      let promise = "This is temporary and applies only to free searches: Search Pass holders get \
+                     full, live results.";
+      for notice in [
+         SearchNotice::Maintenance,
+         SearchNotice::Cached,
+         SearchNotice::Degraded,
+      ] {
+         assert!(notice.free_only(), "{notice:?}");
+         assert!(notice.text().ends_with(promise), "{notice:?}");
+         let page = with_notice(html! { p { "results" } }, Some(notice)).into_string();
+         assert!(page.contains(r#"class="home-announce search-notice""#), "{page}");
+         assert!(page.contains("Limited results for free searches"), "{page}");
+         assert!(page.contains(promise), "{page}");
+         assert!(
+            page.contains(r#"<a href="/search-pass">Get a Search Pass</a>"#),
+            "{page}"
+         );
+         assert!(page.ends_with("<p>results</p>"), "{page}");
+      }
+
+      // A stored page shown because X failed can reach a Search Pass holder
+      // too, so it promises nothing about one.
+      let stale = SearchNotice::Stale;
+      assert!(!stale.free_only());
+      assert!(!stale.text().contains("Search Pass"));
+      let page = with_notice(html! { p { "results" } }, Some(stale)).into_string();
+      assert!(page.contains("Limited search results"), "{page}");
+      assert!(!page.contains("/search-pass"), "{page}");
+
+      assert_eq!(
+         with_notice(html! { p { "results" } }, None).into_string(),
+         "<p>results</p>"
+      );
+   }
 
    fn checkbox_is_checked(html: &str, name: &str) -> bool {
       let needle = format!("name=\"{name}\"");

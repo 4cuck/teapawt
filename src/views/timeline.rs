@@ -12,6 +12,7 @@ use crate::{
       TimelineKind,
       Tweet,
       Tweets,
+      valid_timeline_cursor,
    },
    utils::formatters,
    views::renderutils::{
@@ -207,11 +208,9 @@ fn render_timeline_full(
    view: &str,
    empty: &'static str,
 ) -> Markup {
-   let load_more_url = match (cursor, base_url) {
-      (Some(cur), Some(base)) => Some(formatters::cursor_url(base, cur)),
-      (Some(cur), None) => Some(formatters::cursor_url("", cur)),
-      _ => None,
-   };
+   let load_more_url = cursor
+      .filter(|value| valid_timeline_cursor(value))
+      .map(|cur| formatters::cursor_url(base_url.unwrap_or_default(), cur));
 
    // Get pinned tweet ID to avoid duplicates
    let pinned_id = pinned.map(|tweet| tweet.id);
@@ -495,6 +494,18 @@ pub fn render_list_header(list: &List, active_tab: &str, config: &Config, proxy:
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn only_an_actual_continuation_gets_a_profile_pager() {
+      let config = Config::for_tests();
+      let fragment = |cursor| render_timeline(&[], &config, cursor, Some("/OpenAI")).into_string();
+      for end in [None, Some(""), Some(" "), Some("0")] {
+         assert!(!fragment(end).contains("show-more"));
+      }
+      // Filtering an entire page of replies must not discard its next cursor.
+      let html = fragment(Some("A+/="));
+      assert!(html.contains(r#"href="/OpenAI?cursor=A%2B%2F%3D""#));
+   }
 
    #[test]
    fn highlights_sort_and_pagination_stay_on_the_selected_feed() {

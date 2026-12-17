@@ -49,6 +49,11 @@ use crate::{
       self,
       PayError,
    },
+   paygate,
+   paygate_ledger::{
+      NewInvoice,
+      PayGateLedger,
+   },
 };
 
 /// Cloudflare skips its cache on search paths only when the Cookie header
@@ -169,6 +174,7 @@ pub struct NewOrder<'a> {
 pub struct Order {
    pub id:           String,
    pub provider:     String,
+   pub cents:        i64,
    pub email:        String,
    pub account_id:   Option<i64>,
    pub renewal:      bool,
@@ -322,6 +328,17 @@ pub fn presented_api_key(headers: &HeaderMap) -> Option<String> {
       .into_iter()
       .chain(named)
       .find_map(secret::canonical_api_key)
+}
+
+/// Long-lived connections retain only the key's lookup digest, never the
+/// token or a permanent grant. A new lookup sees revocations and expiry.
+#[derive(Clone)]
+pub(crate) struct ApiKeyHash(String);
+
+impl ApiKeyHash {
+   pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
+      presented_api_key(headers).map(|key| Self(secret::digest(&key)))
+   }
 }
 
 impl Index {
@@ -493,12 +510,15 @@ impl PassStore {
    #[must_use]
    pub fn accept_key_account(&self, key: &str) -> Option<i64> {
       let canonical = secret::canonical_api_key(key)?;
-      let hash = secret::digest(&canonical);
+      self.key_owner(&ApiKeyHash(secret::digest(&canonical)))
+   }
+
+   pub(crate) fn key_owner(&self, hash: &ApiKeyHash) -> Option<i64> {
       self
          .index
          .read()
          .unwrap_or_else(PoisonError::into_inner)
-         .key_account(&hash, now())
+         .key_account(&hash.0, now())
    }
 
    /// Whether `key` belongs to a pass that is still paid up.
@@ -536,12 +556,15 @@ impl PassStore {
    /// [`admits`](Self::admits) for callers that send no cookies: an API key
    /// or a whitelisted address.
    pub fn admits_address(&self) -> bool {
-      holds_key()
-         || self
-            .index
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .address_active(now())
+      holds_key() || self.whitelisted()
+   }
+
+   pub(crate) fn whitelisted(&self) -> bool {
+      self
+         .index
+         .read()
+         .unwrap_or_else(PoisonError::into_inner)
+         .address_active(now())
    }
 
    /// The account this browser is signed in to, paid up or not.
@@ -673,11 +696,13 @@ impl PassStore {
       provider: &str,
       email: &str,
       origin: &str,
+      paygate_ledger: &PayGateLedger,
    ) -> Result<String, PassError> {
       let cents = self.price_cents();
       let keys = &self.config.donations;
       let back = format!("{origin}/search-pass/return?order={order_id}");
       let cancel = format!("{origin}/search-pass?note=canceled");
+      let callback_origin = self.config.url_prefix().trim_end_matches('/');
       match provider {
          "stripe" => {
             let (url, session) = pay::checkout(
@@ -700,17 +725,137 @@ impl PassStore {
                .await?;
             Ok(url)
          },
-         "nowpayments" => {
-            Ok(donations::nowpayments_invoice(
-               &keys.nowpayments.api_key,
-               order_id,
+         "paygate_crypto" => {
+            let callback = format!("{callback_origin}/search-pass/paygate/callback?order={order_id}");
+            let return_path = format!("/search-pass/return?order={order_id}");
+            let checkout = match paygate::crypto_checkout(
+               &keys.paygate,
                cents,
-               DESCRIPTION,
-               &format!("{origin}/search-pass/nowpayments/ipn"),
-               &back,
-               &cancel,
+               origin,
+               &callback,
+               Some(&return_path),
             )
-            .await?)
+            .await
+            {
+               Ok(checkout) => checkout,
+               Err(err) => {
+                  let checkout_domain =
+                     paygate::checkout_domain_for_origin(&keys.paygate, origin).unwrap_or_default();
+                  paygate_ledger
+                     .record_failed(
+                        &NewInvoice {
+                           id:              order_id,
+                           kind:            "search_pass",
+                           provider:        "paygate_crypto",
+                           requested_cents: cents,
+                           checkout_domain: &checkout_domain,
+                           origin,
+                           email,
+                           ipn_token:       "",
+                           address_in:      "",
+                        },
+                        &err.0,
+                     )
+                     .await;
+                  return Err(err.into());
+               },
+            };
+            paygate_ledger
+               .record_created(&NewInvoice {
+                  id:              order_id,
+                  kind:            "search_pass",
+                  provider:        "paygate_crypto",
+                  requested_cents: cents,
+                  checkout_domain: &checkout.checkout_domain,
+                  origin,
+                  email,
+                  ipn_token:       &checkout.ipn_token,
+                  address_in:      &checkout.address_in,
+               })
+               .await;
+            if !checkout.ipn_token.is_empty() {
+               self
+                  .with(async |db| {
+                     db.execute("UPDATE pass_orders SET checkout_ref = $2 WHERE id = $1", &[
+                        &order_id,
+                        &checkout.ipn_token,
+                     ])
+                     .await?;
+                     Ok(())
+                  })
+                  .await?;
+            }
+            Ok(checkout.url)
+         },
+         "paygate_card" => {
+            let callback = format!("{callback_origin}/search-pass/paygate/callback?order={order_id}");
+            let return_path = format!("/search-pass/return?order={order_id}");
+            let card_email = paygate::resolved_card_email(
+               email,
+               &keys.paygate,
+               &self.config.contact.email,
+               &self.config.server.hostname,
+            );
+            let checkout = match paygate::card_checkout(
+               &keys.paygate,
+               cents,
+               &card_email,
+               origin,
+               &callback,
+               Some(&return_path),
+            )
+            .await
+               {
+                  Ok(checkout) => checkout,
+                  Err(err) => {
+                     let checkout_domain =
+                        paygate::checkout_domain_for_origin(&keys.paygate, origin)
+                           .unwrap_or_default();
+                     paygate_ledger
+                        .record_failed(
+                           &NewInvoice {
+                              id:              order_id,
+                              kind:            "search_pass",
+                              provider:        "paygate_card",
+                              requested_cents: cents,
+                              checkout_domain: &checkout_domain,
+                              origin,
+                              email,
+                              ipn_token:       "",
+                              address_in:      "",
+                           },
+                           &err.0,
+                        )
+                        .await;
+                     return Err(err.into());
+                  },
+               };
+            paygate_ledger
+               .record_created(&NewInvoice {
+                  id:              order_id,
+                  kind:            "search_pass",
+                  provider:        "paygate_card",
+                  requested_cents: cents,
+                  checkout_domain: &checkout.checkout_domain,
+                  origin,
+                  email,
+                  ipn_token:       &checkout.ipn_token,
+                  address_in:      &checkout.address_in,
+               })
+               .await;
+            if !checkout.ipn_token.is_empty() {
+               self
+                  .with(async |db| {
+                     db.execute("UPDATE pass_orders SET checkout_ref = $2 WHERE id = $1", &[
+                        &order_id,
+                        &checkout.ipn_token,
+                     ])
+                     .await?;
+                     Ok(())
+                  })
+                  .await?;
+            }
+            Ok(checkout.url)
          },
          "lzt" => {
             Ok(donations::lzt_invoice(
@@ -732,7 +877,7 @@ impl PassStore {
          .with(async |db| {
             Ok(db
                .query_opt(
-                  "SELECT provider, email, account_id, renewal, checkout_ref, status FROM \
+                  "SELECT provider, cents, email, account_id, renewal, checkout_ref, status FROM \
                    pass_orders WHERE id = $1",
                   &[&id],
                )
@@ -743,11 +888,12 @@ impl PassStore {
          Order {
             id:           id.to_owned(),
             provider:     row.get(0),
-            email:        row.get(1),
-            account_id:   row.get(2),
-            renewal:      row.get(3),
-            checkout_ref: row.get(4),
-            paid:         row.get::<_, &str>(5) == "paid",
+            cents:        row.get(1),
+            email:        row.get(2),
+            account_id:   row.get(3),
+            renewal:      row.get(4),
+            checkout_ref: row.get(5),
+            paid:         row.get::<_, &str>(6) == "paid",
          }
       }))
    }
@@ -786,7 +932,8 @@ impl PassStore {
          },
          "lzt" => {
             match donations::lzt_paid_invoice(&keys.lzt.access_token, &order.id).await {
-               Ok(Some((cents, reference))) => {
+               Ok(Some((converted, reference))) => {
+                  let cents = donations::lzt_settle_cents(order.cents, converted);
                   self
                      .settle(
                         &Payment {
@@ -1637,6 +1784,17 @@ impl PassStore {
    #[cfg(test)]
    pub(crate) fn test_token() -> String {
       secret::token()
+   }
+
+   #[cfg(test)]
+   pub(crate) fn set_test_key(&self, key: &str, owner: Option<i64>) {
+      let mut index = self.index.write().unwrap();
+      let hash = secret::digest(key);
+      if let Some(id) = owner {
+         index.keys.insert(hash, id);
+      } else {
+         index.keys.remove(&hash);
+      }
    }
 }
 

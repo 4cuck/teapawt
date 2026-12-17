@@ -108,11 +108,12 @@ impl TryFrom<&TweetData> for Tweet {
 
       // Parse stats
       let stats = TweetStats {
-         replies:  legacy.reply_count,
-         retweets: legacy.retweet_count,
-         likes:    legacy.favorite_count,
-         quotes:   legacy.quote_count,
-         views:    raw
+         replies:   legacy.reply_count,
+         retweets:  legacy.retweet_count,
+         likes:     legacy.favorite_count,
+         bookmarks: legacy.bookmark_count.unwrap_or_default(),
+         quotes:    legacy.quote_count,
+         views:     raw
             .views
             .as_ref()
             .and_then(|views| views.count.as_ref())
@@ -529,6 +530,7 @@ impl TryFrom<&TweetData> for Tweet {
          location,
          source: raw.source.clone().unwrap_or_default(),
          stats,
+         syndicated: false,
          retweet,
          attribution: media_attribution,
          media_tags: Vec::new(),

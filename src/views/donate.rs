@@ -19,12 +19,14 @@ pub fn donate_drive_banner(progress: &MonthProgress) -> Markup {
 pub fn render_donate_page(
    progress: &MonthProgress,
    stripe: bool,
+   paygate_card: bool,
    crypto: bool,
    lzt: bool,
    message: Option<&str>,
    canceled: bool,
 ) -> Markup {
-   let any = stripe || crypto || lzt;
+   let any = stripe || paygate_card || crypto || lzt;
+   let both_cards = stripe && paygate_card;
    html! {
        div class="overlay-panel donate-page" {
            h1 { "Donate" }
@@ -50,10 +52,17 @@ pub fn render_donate_page(
                        autocomplete="off" required placeholder="25.00" value="25";
                    div class="donate-methods" {
                        @if stripe {
-                           button type="submit" name="provider" value="stripe" { "Card" }
+                           button type="submit" name="provider" value="stripe" {
+                               (if both_cards { "Card (Stripe)" } else { "Card" })
+                           }
+                       }
+                       @if paygate_card {
+                           button type="submit" name="provider" value="paygate_card" {
+                               (if both_cards { "PayPal / Card (PayGate)" } else { "PayPal / Card" })
+                           }
                        }
                        @if crypto {
-                           button type="submit" name="provider" value="nowpayments" { "Crypto" }
+                           button type="submit" name="provider" value="paygate_crypto" { "Crypto" }
                        }
                        @if lzt {
                            button type="submit" name="provider" value="lzt" { "LZT Market" }
@@ -61,7 +70,9 @@ pub fn render_donate_page(
                    }
                }
                p class="donate-note" {
-                   "Card payments go through Stripe. Crypto goes through NOWPayments. "
+                   "Want to pay with PayPal, Apple Pay, or Google Pay? Use PayGate "
+                   "(Stripe is card-only and does not support PayPal; $2 minimum on PayGate). "
+                   "Crypto goes through PayGate (BTC, SOL, XMR, LTC, USDC, and more). "
                    "LZT Market uses a balance on that site. "
                    "The minimum is $1 and the maximum is $10,000."
                }
@@ -97,7 +108,7 @@ pub fn render_thanks(confirmed: bool, provider: &str) -> Markup {
            h1 { "Thank you" }
            @if confirmed {
                p { "Your donation was received. It keeps xitter.cf online." }
-           } @else if provider == "nowpayments" {
+           } @else if provider == "paygate_crypto" {
                p { "If the crypto payment has been sent, it shows up here after the network confirms it." }
            } @else {
                p { "If the payment went through, it will show up in a moment. You can close this page." }

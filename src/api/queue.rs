@@ -9,9 +9,15 @@ use std::{
    cmp::Reverse,
    collections::HashMap,
    fmt::Write as _,
+   mem,
    sync::Mutex,
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
+
+use crate::types::operation_name;
 
 /// Waits kept per operation between reports. A busy operation is sampled,
 /// not stored whole.
@@ -37,6 +43,23 @@ pub enum Outcome {
 /// An operation whose leases waited this often gets a pool breakdown in the
 /// report, showing whether its accounts were busy, resting or spent.
 const CROWDED_PERCENT: u64 = 5;
+
+/// How long an operation with no quota left stays quiet in the log after
+/// saying so. The calls turned away meanwhile are counted, and the next line
+/// carries the count.
+///
+/// Each of them used to write the line itself. On 2026-12-08, with no account
+/// left that had `UserByScreenName` quota, the 2,745 calls turned away in the
+/// three seconds from 17:34:15 wrote 2,745 identical warnings, each after a
+/// pass over all 9,087 accounts to describe the pool.
+const DRY_EVERY: Duration = Duration::from_secs(10);
+
+/// When an operation last said it was out of quota, and the calls turned away
+/// since that said nothing.
+struct Dry {
+   said:  Instant,
+   quiet: u64,
+}
 
 #[derive(Default)]
 struct Operation {
@@ -119,14 +142,12 @@ fn percentile(samples: &mut [u32], percent: usize) -> u32 {
    *samples.select_nth_unstable(rank).1
 }
 
-/// Operation name without the query id.
-fn operation_name(endpoint: &str) -> &str {
-   endpoint.rsplit_once('/').map_or(endpoint, |(_, name)| name)
-}
-
 #[derive(Default)]
 pub struct AccountQueue {
    operations: Mutex<HashMap<String, Operation>>,
+   /// By operation name. Kept apart from `operations`, which every report
+   /// empties.
+   dry:        Mutex<HashMap<String, Dry>>,
 }
 
 impl AccountQueue {
@@ -137,6 +158,39 @@ impl AccountQueue {
    /// X refused an account this call with a bare 429 and it now rests.
    pub fn note_rest(&self, endpoint: &str) {
       self.with(endpoint, |operation| operation.rested += 1);
+   }
+
+   /// A call to `endpoint` was turned away because no account had quota for
+   /// it. `Some` when the log should say so: the first time, and once every
+   /// [`DRY_EVERY`] for as long as it keeps happening. It carries how many
+   /// calls were turned away since the last line without one of their own.
+   pub fn note_dry(&self, endpoint: &str) -> Option<u64> {
+      self.note_dry_at(endpoint, Instant::now())
+   }
+
+   /// [`Self::note_dry`] by the caller's clock.
+   pub(super) fn note_dry_at(&self, endpoint: &str, now: Instant) -> Option<u64> {
+      let Ok(mut dry) = self.dry.lock() else {
+         return None;
+      };
+      let name = operation_name(endpoint);
+      match dry.get_mut(name) {
+         Some(spell) if now.saturating_duration_since(spell.said) < DRY_EVERY => {
+            spell.quiet += 1;
+            None
+         },
+         Some(spell) => {
+            spell.said = now;
+            Some(mem::take(&mut spell.quiet))
+         },
+         None => {
+            dry.insert(name.to_owned(), Dry {
+               said:  now,
+               quiet: 0,
+            });
+            Some(0)
+         },
+      }
    }
 
    fn with(&self, endpoint: &str, update: impl FnOnce(&mut Operation)) {
@@ -206,6 +260,17 @@ mod tests {
    use super::*;
 
    #[test]
+   fn stream_status_has_a_name_in_the_minute_report() {
+      let queue = AccountQueue::default();
+      queue.record(
+         crate::api::endpoints::LIVE_VIDEO_STREAM_PATH,
+         Duration::ZERO,
+         Outcome::Leased,
+      );
+      assert!(queue.report().lines[0].starts_with("LiveVideoStreamStatus: 1 leased"));
+   }
+
+   #[test]
    fn reports_waits_and_refusals_per_operation_then_resets() {
       let queue = AccountQueue::default();
       for millis in [0, 1, 2, 300, 900] {
@@ -257,5 +322,54 @@ mod tests {
       let op = &operations["UserMedia"];
       assert_eq!(op.ring.len(), WINDOW);
       assert_eq!(op.leased, (WINDOW * 3) as u64);
+   }
+
+   /// A pool with no quota left turns away every call that reaches it, a
+   /// thousand a second in a flood. The first says so and the rest are
+   /// counted, until the wait is over and the next one says how many.
+   #[test]
+   fn an_operation_out_of_quota_says_so_once_and_counts_the_rest() {
+      let queue = AccountQueue::default();
+      let start = Instant::now();
+      assert_eq!(queue.note_dry_at("q1/UserByScreenName", start), Some(0));
+      // The same operation under another query id is the same pool.
+      for millis in 1..=2_744 {
+         let at = start + Duration::from_millis(millis);
+         assert_eq!(queue.note_dry_at("q2/UserByScreenName", at), None);
+      }
+
+      // Another operation running dry meanwhile speaks for itself.
+      let later = start + Duration::from_secs(3);
+      assert_eq!(queue.note_dry_at("q1/TweetDetail", later), Some(0));
+      assert_eq!(queue.note_dry_at("q1/UserByScreenName", later), None);
+
+      // Still dry after the wait: said again, with what went unsaid.
+      let again = start + DRY_EVERY;
+      assert_eq!(queue.note_dry_at("q1/UserByScreenName", again), Some(2_745));
+      // The count starts over, and so does the wait.
+      let after = again + Duration::from_secs(1);
+      assert_eq!(queue.note_dry_at("q1/UserByScreenName", after), None);
+      assert_eq!(
+         queue.note_dry_at("q1/UserByScreenName", again + DRY_EVERY),
+         Some(1)
+      );
+
+      // A pool that ran dry long ago and does again says so at once.
+      let next_day = again + Duration::from_hours(24);
+      assert_eq!(queue.note_dry_at("q1/UserByScreenName", next_day), Some(0));
+   }
+
+   #[test]
+   fn the_minute_report_does_not_let_a_dry_operation_speak_again() {
+      let queue = AccountQueue::default();
+      let start = Instant::now();
+      queue.record("q/UserTweets", Duration::ZERO, Outcome::Spent);
+      assert_eq!(queue.note_dry_at("q/UserTweets", start), Some(0));
+
+      // The report empties what it counted. The wait is not part of that.
+      assert_eq!(queue.report().lines.len(), 1);
+      queue.record("q/UserTweets", Duration::ZERO, Outcome::Spent);
+      let soon = start + Duration::from_secs(1);
+      assert_eq!(queue.note_dry_at("q/UserTweets", soon), None);
    }
 }

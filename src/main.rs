@@ -1,5 +1,6 @@
 mod account_repair;
 mod accounts;
+mod ads;
 mod api;
 mod autobuy;
 mod cache;
@@ -7,10 +8,18 @@ mod config;
 mod donations;
 mod error;
 mod gate;
+mod graphql_methods;
+mod grok_pool;
 mod passes;
+mod paygate;
+mod paygate_ledger;
 mod pressure;
+mod refused_accounts;
+mod residential_proxies;
 mod routes;
 mod search_gate;
+mod search_pacing;
+mod view_pacing;
 mod stats;
 mod store;
 mod transcode;
@@ -105,6 +114,7 @@ pub struct AppState {
    /// Peers permitted to name a different caller through forwarding headers.
    pub trusted_proxies:     Arc<[IpAddr]>,
    pub donations:           Arc<donations::DonationLedger>,
+   pub paygate_ledger:      paygate_ledger::PayGateLedger,
    pub passes:              Arc<passes::PassStore>,
    /// Buys X accounts when the search pools run low. Inert without a
    /// configured seller.
@@ -117,6 +127,31 @@ pub struct AppState {
    /// or `off`): `[searchGate]` with what was saved in the admin panel laid
    /// over it.
    pub search_gate:         search_gate::SearchGate,
+   /// Live per-account `SearchTimeline` pacing, daily caps, and warm-up ramp:
+   /// `[searchPacing]` with what was saved on `/admin/stats/pacing` laid over
+   /// it.
+   pub search_pacing:       search_pacing::SearchPacing,
+   /// Live per-account view-clean pacing, daily caps, and warm-up ramp:
+   /// `[viewPacing]` with what was saved on `/admin/stats/pacing` laid over it.
+   pub view_pacing:         view_pacing::ViewPacing,
+   /// The GraphQL queries cookie sessions send as a `POST` rather than a
+   /// `GET`: `[graphqlMethods]` with what was saved on `/admin/stats/pacing`
+   /// laid over it. The API client reads the same set on every request.
+   pub graphql_methods:     graphql_methods::GraphqlMethods,
+   /// What is done with an account X keeps refusing: `[refusedAccounts]`
+   /// with what was saved on `/admin/stats/pacing` laid over it. The account
+   /// pool reads the same settings at every refusal.
+   pub refused_accounts:    refused_accounts::RefusedAccounts,
+   /// Search-only residential proxy pool: `[residentialProxies]` with what
+   /// was saved on `/admin/stats/proxies` laid over it.
+   pub residential_proxies: residential_proxies::ResidentialProxies,
+   /// Pool of imported Grok Plus accounts and their attach state. Each is
+   /// linked to a healthy X search account to raise its limits and lower its
+   /// suspension rate.
+   pub grok_pool:           grok_pool::GrokPool,
+   /// Temporary, non-intrusive ad settings, live-editable at
+   /// `/admin/stats/ads`.
+   pub ads:                 ads::AdsStore,
    /// PostgreSQL page store: profile first pages (`first_pages`, checked
    /// against X's account record or served unasked when fresh/quiet) and
    /// short-lived answers (`answers`: post threads, retweeters, tabs, cursor
@@ -229,8 +264,9 @@ async fn main() -> eyre::Result<()> {
       Ok(_) => {},
       Err(err) => tracing::warn!("account repair did not run: {err}"),
    }
-   let sessions =
-      SessionPool::from_store(accounts.clone(), config.config.max_concurrent_reqs).await?;
+   let sessions = SessionPool::from_store(accounts.clone(), config.config.max_concurrent_reqs)
+      .await?
+      .with_search_pacing(config.search_pacing);
 
    // With a page store, the ids are kept in its database: both are copies of
    // what X says, on the volume set aside for them.
@@ -261,6 +297,11 @@ async fn main() -> eyre::Result<()> {
       },
    };
 
+   // Search-only residential proxies: file settings first, then any saved
+   // admin override, assignments, and provider kick state from Postgres.
+   let residential_proxies =
+      residential_proxies::ResidentialProxies::open(config.residential_proxies.clone()).await;
+
    // Initialize API client
    let mut api = ApiClient::new(
       &config,
@@ -268,10 +309,17 @@ async fn main() -> eyre::Result<()> {
       proxies,
       fallback_proxies,
       accounts.clone(),
+      residential_proxies.clone(),
    )
    .await?
    .with_telemetry(stats.clone());
+   // Every search account holds a random provider + max-lifetime sticky
+   // session from the start; new accounts are assigned as they are imported.
+   residential_proxies.ensure_assignments(&api.sessions.search_session_ids());
    api.sessions.set_telemetry(stats.clone());
+   // Before any account is handed a call: the zone it says is its exit's
+   // from the first one. Nothing is asked unless `timezoneFromExit` is set.
+   api.learn_exit_zones().await;
    api.spawn_tid_warmup();
    api.spawn_filter_sync();
    api.spawn_search_check();
@@ -287,16 +335,8 @@ async fn main() -> eyre::Result<()> {
       http_client = http_client.with_primary_proxies(exits);
    }
    let gif_transcoder = if config.gif_transcoding.mode == GifTranscodingMode::Local {
-      match GifTranscoder::new(http_client.clone(), config.gif_transcoding.clone()).await {
-         Ok(transcoder) => {
-            tracing::info!("GIF transcoder enabled (local mode)");
-            Some(Arc::new(transcoder))
-         },
-         Err(err) => {
-            tracing::error!("Failed to initialize GIF transcoder: {err}");
-            None
-         },
-      }
+      tracing::info!("GIF transcoder enabled (local mode)");
+      Some(Arc::new(GifTranscoder::new(http_client.clone())))
    } else {
       if config.gif_transcoding.mode == GifTranscodingMode::External {
          tracing::info!(
@@ -338,10 +378,40 @@ async fn main() -> eyre::Result<()> {
    let search_gate = search_gate::SearchGate::open(
       config.search_gate.resolve(&config.turnstile),
       config.search_gate.maintenance_public_search.unwrap_or(true),
+      config.search_gate.maintenance_cache_only,
       config.search_gate.api_maintenance.unwrap_or(false),
       config.turnstile.configured(),
    )
    .await;
+
+   let search_pacing =
+      search_pacing::SearchPacing::open(config.search_pacing, api.sessions.clone()).await;
+   let view_pacing =
+      view_pacing::ViewPacing::open(config.view_pacing, api.sessions.clone()).await;
+   // The verb an operator chose for each GraphQL query, over the file's. Read
+   // before a visitor's first request is taken; until then the file's stands.
+   let graphql_methods =
+      graphql_methods::GraphqlMethods::open(&config.graphql_methods, api.request_methods().clone())
+         .await;
+   // How long an account X keeps refusing rests, and whether it is moved to
+   // the other pool. Until this is read the pool rests as it always did and
+   // moves nothing.
+   let refused_accounts =
+      refused_accounts::RefusedAccounts::open(config.refused_accounts, api.sessions.clone()).await;
+
+   // Pool of imported Grok Plus accounts. Each imported account is linked to
+   // a healthy X search account by the background attach worker.
+   let grok_pool = grok_pool::GrokPool::open(config.grok_link.enabled).await;
+   api::spawn_grok_worker(api.clone(), grok_pool.clone());
+
+   // Temporary ad settings (Postgres overrides `[ads]`).
+   let ads = ads::AdsStore::open(config.ads.clone()).await;
+
+   // Persistent PostgreSQL ledger of PayGate invoices and payouts for
+   // `/admin/stats/paygate`.
+   let paygate_ledger = paygate_ledger::PayGateLedger::open();
+   paygate_ledger.init().await;
+   let paygate_ledger_proxy = paygate_ledger.clone();
 
    // First pages of profiles, in a Postgres cluster of their own. It is not
    // waited for: no page depends on it, and it connects when that cluster
@@ -362,10 +432,18 @@ async fn main() -> eyre::Result<()> {
       translation_limiter: Arc::new(translation::TranslationLimiter::new()),
       trusted_proxies: trusted_proxies.into(),
       donations: donations::DonationLedger::open(&config.donations.ledger_file),
+      paygate_ledger,
       passes,
       autobuy,
       gate,
       search_gate,
+      search_pacing,
+      view_pacing,
+      graphql_methods,
+      refused_accounts,
+      residential_proxies,
+      grok_pool,
+      ads,
       store,
    };
 
@@ -445,10 +523,16 @@ async fn main() -> eyre::Result<()> {
    // Start server
    tracing::info!("Listening on {addr}");
    // `/user/` and `/user/status/id/` are the same pages as the slash-free paths.
+   // `checkout.<domain>` requests are intercepted before teapot's CSP, anti-DDoS,
+   // and path normalization layers and reverse-proxied to PayGate's endpoint.
    axum::serve(
       listener,
       ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(
-         NormalizePathLayer::trim_trailing_slash().layer(app),
+         paygate::CheckoutProxyService::new(
+            Arc::clone(&config),
+            paygate_ledger_proxy,
+            NormalizePathLayer::trim_trailing_slash().layer(app),
+         ),
       ),
    )
    .await?;

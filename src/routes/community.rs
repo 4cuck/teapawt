@@ -460,8 +460,7 @@ async fn render_users(
    };
    if query.is_scroll() {
       let users = page.await?;
-      let mut response =
-         Html(users_markup(state, &prefs, &users, &base).into_string()).into_response();
+      let mut response = Html(users_markup(state, &prefs, &users, &base).into_string()).into_response();
       if cursor.is_some() {
          helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
       }

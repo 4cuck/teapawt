@@ -40,6 +40,15 @@
   content: "\e800";
 }
 
+/* The bundled font has no bookmark glyph. */
+.icon-bookmark:before {
+  content: "";
+  height: 1em;
+  vertical-align: -0.1em;
+  background: currentColor;
+  clip-path: polygon(15% 0, 85% 0, 85% 100%, 50% 75%, 15% 100%);
+}
+
 /* '' */
 .icon-heart:before {
   content: "\e801";

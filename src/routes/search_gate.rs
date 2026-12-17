@@ -284,6 +284,7 @@ fn maintenance_page(state: &AppState, prefs: &Prefs, referer: &str, paid_only: b
       .description("Search is temporarily in maintenance mode.")
       .prefs(prefs)
       .referer(referer)
+      .no_ads()
       .render();
    denied(
       (
@@ -306,6 +307,7 @@ pub fn pass_required(state: &AppState, prefs: &Prefs, referer: &str) -> Response
       .description("Search requires an active Search Pass subscription.")
       .prefs(prefs)
       .referer(referer)
+      .no_ads()
       .render();
    denied(
       (
@@ -334,6 +336,7 @@ fn challenge(
    let markup = layout::PageLayout::new(&state.config, "Confirm this search", content)
       .prefs(prefs)
       .referer(prompt.resume)
+      .no_ads()
       .render();
    // 403, not 200. Cloudflare caches this status for search and does not
    // mix it with the finished results.
@@ -584,7 +587,7 @@ mod tests {
 
    #[test]
    fn browser_clearance_is_bound_to_the_caller_and_pass_tier() {
-      let key = "test-only";
+      let key = "0123456789abcdef0123456789abcdef";
       let paid = Check::Browser {
          client: "192.0.2.1",
          paid:   true,

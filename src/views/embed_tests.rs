@@ -20,7 +20,7 @@ use crate::{
 
 fn test_config() -> Config {
    Config {
-      server:          ServerConfig {
+      server:              ServerConfig {
          hostname:             "teapot.test".to_owned(),
          title:                "teapot".to_owned(),
          address:              "127.0.0.1".to_owned(),
@@ -30,12 +30,12 @@ fn test_config() -> Config {
          http_max_connections: 100,
          static_dir:           "./public".to_owned(),
       },
-      cache:           CacheConfig {
+      cache:               CacheConfig {
          list_minutes: 120,
          rss_minutes:  10,
          max_entries:  50_000,
       },
-      config:          AppConfig {
+      config:              AppConfig {
          hmac_key:                "0123456789abcdef0123456789abcdef".to_owned(),
          indexnow_key:            String::new(),
          base64_media:            true,
@@ -53,7 +53,11 @@ fn test_config() -> Config {
          socks_proxies_file:      String::new(),
          fallback_proxies_file:   String::new(),
          session_proxies_file:    String::new(),
+         timezone:                "America/New_York".to_owned(),
+         timezone_from_exit:      false,
+         timezone_lookup:         String::new(),
          disable_tid:             false,
+         search_use_post:         false,
          search_clearance:        false,
          x_posed_community_cache: false,
          max_concurrent_reqs:     2,
@@ -62,17 +66,24 @@ fn test_config() -> Config {
          kagi_token:              String::new(),
          kagi_token_file:         String::new(),
       },
-      preferences:     PreferencesConfig::default(),
-      gif_transcoding: GifTranscodingConfig::default(),
-      donations:       crate::config::DonationsConfig::default(),
-      turnstile:       crate::config::TurnstileConfig::default(),
-      search_gate:     crate::config::SearchGateConfig::default(),
-      pass:            crate::config::PassConfig::default(),
-      page_store:      crate::config::PageStoreConfig::default(),
-      anti_ddos:       crate::config::AntiDdosConfig::default(),
-      contact:         crate::config::ContactConfig::default(),
-      autobuy:         crate::config::AutobuyConfig::default(),
-      url_prefix:      "https://teapot.test".to_owned(),
+      preferences:         PreferencesConfig::default(),
+      gif_transcoding:     GifTranscodingConfig::default(),
+      donations:           crate::config::DonationsConfig::default(),
+      turnstile:           crate::config::TurnstileConfig::default(),
+      search_gate:         crate::config::SearchGateConfig::default(),
+      search_pacing:       crate::config::SearchPacingConfig::disabled(),
+      residential_proxies: crate::config::ResidentialProxiesConfig::default(),
+      grok_link:           crate::config::GrokLinkConfig::default(),
+      pass:                crate::config::PassConfig::default(),
+      ads:                 crate::config::AdsConfig::default(),
+      page_store:          crate::config::PageStoreConfig::default(),
+      anti_ddos:           crate::config::AntiDdosConfig::default(),
+      contact:             crate::config::ContactConfig::default(),
+      autobuy:             crate::config::AutobuyConfig::default(),
+      view_pacing:         Default::default(),
+      graphql_methods:     Default::default(),
+      refused_accounts:    Default::default(),
+      url_prefix:          "https://teapot.test".to_owned(),
    }
 }
 
@@ -604,9 +615,11 @@ fn activity_payload_preserves_every_gif_in_all_transcoding_modes() {
 fn player_oembed_duplicates_engagement_in_provider() {
    let mut tweet = quoted_video_tweet();
    tweet.stats.views = 1_200;
+   tweet.stats.bookmarks = 110;
    let html = render_tweet_embed(&tweet, &test_config(), true, &Prefs::default()).into_string();
 
    assert!(html.contains("&amp;provider="));
+   assert!(html.contains(&formatters::url_encode("🔖 110")));
    assert!(html.contains(r#"property="twitter:card" content="player""#));
    assert!(!html.contains(r#"property="og:video""#));
 }
@@ -1116,6 +1129,7 @@ fn activity_payload_matches_discord_mastodon_shape() {
    tweet.stats.retweets = 3;
    tweet.stats.likes = 4;
    tweet.stats.views = 5;
+   tweet.stats.bookmarks = 6;
    tweet.lang = "en".to_owned();
    tweet.photos.extend([
       Photo {
@@ -1149,6 +1163,7 @@ fn activity_payload_matches_discord_mastodon_shape() {
    assert!(activity.content.contains("hello<br>︀︀world<br><br><b>"));
    assert!(activity.content.contains("in_reply_to=404"));
    assert!(activity.content.contains("tweet_id=404"));
+   assert!(activity.content.contains("🔖 6"));
    assert_eq!(activity.account.avatar, activity.account.avatar_static);
    assert_eq!(activity.account.url, "https://x.com/photos");
    assert_eq!(activity.account.uri, "https://x.com/photos");

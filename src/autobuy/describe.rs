@@ -15,10 +15,16 @@ use super::{
       Decision,
       Hold,
    },
-   settings::Settings,
+   settings::{
+      Destination,
+      Settings,
+   },
 };
 use crate::{
-   api::auth::SearchCapacity,
+   api::auth::{
+      SearchCapacity,
+      ViewCleanCapacity,
+   },
    utils::formatters::format_with_commas,
 };
 
@@ -156,15 +162,42 @@ pub fn decision(
    decision: &Decision,
    settings: &Settings,
    capacity: SearchCapacity,
+   view_capacity: ViewCleanCapacity,
    lagging: Option<u64>,
    seller_error: Option<&str>,
 ) -> (Tone, String, String) {
    let ceiling = whole(capacity.calls_per_minute());
    let threshold = format_with_commas(i64::from(settings.threshold_per_minute));
    let target = format_with_commas(i64::from(settings.target_per_minute));
-   let short = plan::shortfall(settings, capacity);
-   let under =
-      format!("The search budget ceiling is {ceiling}/min, under the {threshold}/min threshold");
+   let short = plan::shortfall(settings, capacity, view_capacity);
+   let (under, healthy_msg, target_label) = match settings.destination {
+      Destination::Search => (
+         format!("The search budget ceiling is {ceiling}/min, under the {threshold}/min threshold"),
+         format!(
+            "The search budget ceiling is {ceiling}/min, at or over the {threshold}/min \
+             threshold. Nothing to buy."
+         ),
+         format!("the {target}/min target"),
+      ),
+      Destination::View => {
+         let held = format_with_commas(view_capacity.total() as i64);
+         let pub_clean = format_with_commas(view_capacity.public_ready as i64);
+         let pass_clean = format_with_commas(view_capacity.pass_ready as i64);
+         let v_thresh = format_with_commas(i64::from(settings.view_threshold_accounts));
+         let v_target = format_with_commas(i64::from(settings.view_target_accounts));
+         (
+            format!(
+               "The view-clean pools hold {held} clean accounts ({pub_clean} view-clean · \
+                {pass_clean} view-pass), under the {v_thresh} threshold"
+            ),
+            format!(
+               "The view-clean pools hold {held} clean accounts ({pub_clean} view-clean · \
+                {pass_clean} view-pass), at or over the {v_thresh} threshold. Nothing to buy."
+            ),
+            format!("the {v_target}-account target"),
+         )
+      },
+   };
 
    let (tone, state, text) = match decision {
       Decision::Buy { order, want } => {
@@ -183,16 +216,7 @@ pub fn decision(
       },
       Decision::Hold(hold) => {
          match hold {
-            Hold::Healthy => {
-               (
-                  Tone::Ok,
-                  "Healthy",
-                  format!(
-                     "The search budget ceiling is {ceiling}/min, at or over the {threshold}/min \
-                      threshold. Nothing to buy."
-                  ),
-               )
-            },
+            Hold::Healthy => (Tone::Ok, "Healthy", healthy_msg),
             Hold::Sustaining {
                below_seconds,
                needed_seconds,
@@ -245,7 +269,7 @@ pub fn decision(
                   Tone::Warn,
                   "Cooling down",
                   format!(
-                     "{under}, and the pools are {} short of the {target}/min target. The next \
+                     "{under}, and the pools are {} short of {target_label}. The next \
                       round of orders can start in {}.",
                      plural(u64::from(short), "account", "accounts"),
                      span(*remaining_seconds)
@@ -268,7 +292,7 @@ pub fn decision(
                   Tone::Warn,
                   "Waiting for stock",
                   format!(
-                     "{under}. The pools are {} short of the {target}/min target and the seller \
+                     "{under}. The pools are {} short of {target_label} and the seller \
                       has no X accounts in stock. An order goes out as soon as it does.",
                      plural(u64::from(short), "account", "accounts")
                   ),
@@ -422,6 +446,7 @@ mod tests {
          now: 10_000,
          settings,
          capacity,
+         view_capacity: ViewCleanCapacity::default(),
          below_since: Some(0),
          last_order_at: None,
          cooldown_seconds: 300,
@@ -434,6 +459,7 @@ mod tests {
          &plan::decide(&reading),
          settings,
          capacity,
+         ViewCleanCapacity::default(),
          Some(0),
          Some("could not connect"),
       )
@@ -532,6 +558,7 @@ mod tests {
       let mut order = NewOrder {
          now:             1_000,
          trigger:         Trigger::Auto,
+         destination:     Destination::Search,
          trial:           false,
          line:            LineKey::new("web", "v2", "x"),
          unit_price_usd:  0.02,

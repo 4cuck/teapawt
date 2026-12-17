@@ -77,6 +77,7 @@ pub use self::{
       accounts_for,
    },
    settings::{
+      Destination,
       Settings,
       SettingsInput,
       X_PLATFORMS,
@@ -104,7 +105,10 @@ use crate::{
    accounts::AccountStore,
    api::{
       ApiClient,
-      auth::SearchCapacity,
+      auth::{
+         SearchCapacity,
+         ViewCleanCapacity,
+      },
    },
    config::AutobuyConfig,
 };
@@ -210,10 +214,11 @@ pub struct Panel {
    /// What was seen and what happens next.
    pub headline:     String,
    /// When the last round of orders ended, and what it did.
-   pub last_round:   Option<(i64, String)>,
-   pub capacity:     SearchCapacity,
+   pub last_round:    Option<(i64, String)>,
+   pub capacity:      SearchCapacity,
+   pub view_capacity: ViewCleanCapacity,
    /// Accounts the pools are short of the target.
-   pub shortfall:    u32,
+   pub shortfall:     u32,
    /// Since when the ceiling has been under the threshold.
    pub below_since:  Option<i64>,
    pub checked_at:   Option<i64>,
@@ -248,6 +253,7 @@ impl Panel {
          },
          last_round: None,
          capacity: SearchCapacity::default(),
+         view_capacity: ViewCleanCapacity::default(),
          shortfall: 0,
          below_since: None,
          checked_at: None,
@@ -280,8 +286,9 @@ impl Panel {
 struct Shared {
    settings:   RwLock<Settings>,
    panel:      RwLock<Panel>,
-   /// Accounts an operator asked to buy, taken by the next look.
-   manual:     Mutex<Option<u32>>,
+   /// Accounts an operator asked to buy, with optional destination override,
+   /// taken by the next look.
+   manual:     Mutex<Option<(u32, Option<Destination>)>>,
    wake:       Notify,
    /// Looks begun, and the number of the last one finished.
    begun:      AtomicU64,
@@ -347,7 +354,7 @@ impl Shared {
       panel.headline = headline;
    }
 
-   fn take_manual(&self) -> Option<u32> {
+   fn take_manual(&self) -> Option<(u32, Option<Destination>)> {
       self
          .manual
          .lock()
@@ -472,6 +479,7 @@ impl AutoBuy {
          daily_budget_usd = settings.daily_budget_usd,
          max_unit_price_usd = settings.max_unit_price_usd,
          public_share_percent = settings.public_share_percent,
+         coupon_code = %settings.coupon_code,
          "account auto-buy settings changed"
       );
       Ok(())
@@ -492,10 +500,21 @@ impl AutoBuy {
          .is_ok_and(|seen| seen.is_ok())
    }
 
-   /// Ask for `quantity` accounts to be bought now, whatever the ceiling,
-   /// within the price cap, the daily budget and the wallet. `Ok(true)` once
-   /// the round has run; `Ok(false)` when it is still running.
+   /// Ask for `quantity` accounts to be bought now into the currently configured
+   /// destination pools.
    pub async fn buy_now(&self, quantity: u32, patience: Duration) -> Result<bool, String> {
+      self.buy_now_for(quantity, None, patience).await
+   }
+
+   /// Ask for `quantity` accounts to be bought now into `destination` (or the
+   /// configured destination when `None`), whatever the ceiling, within the
+   /// price cap, daily budget, and wallet reserve.
+   pub async fn buy_now_for(
+      &self,
+      quantity: u32,
+      destination: Option<Destination>,
+      patience: Duration,
+   ) -> Result<bool, String> {
       self.ledger()?;
       if quantity == 0 || quantity > MANUAL_MAX {
          return Err(format!("Ask for between 1 and {MANUAL_MAX} accounts."));
@@ -504,8 +523,12 @@ impl AutoBuy {
          .shared
          .manual
          .lock()
-         .unwrap_or_else(PoisonError::into_inner) = Some(quantity);
-      tracing::info!(quantity, "manual account purchase requested");
+         .unwrap_or_else(PoisonError::into_inner) = Some((quantity, destination));
+      tracing::info!(
+         quantity,
+         destination = destination.map(Destination::as_str).unwrap_or("default"),
+         "manual account purchase requested"
+      );
       Ok(self.check_now(patience).await)
    }
 
@@ -544,6 +567,15 @@ impl AutoBuy {
    /// the next look creates it with the seller and carries it to the pools.
    /// Returns a line for the operator about what was queued.
    pub async fn submit_logins(&self, text: &str, patience: Duration) -> Result<String, String> {
+      self.submit_logins_for(text, None, patience).await
+   }
+
+   pub async fn submit_logins_for(
+      &self,
+      text: &str,
+      destination: Option<Destination>,
+      patience: Duration,
+   ) -> Result<String, String> {
       let ledger = self.ledger()?;
       let lines = login::clean_lines(text);
       if lines.is_empty() {
@@ -567,12 +599,14 @@ impl AutoBuy {
       }
       let count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
       let settings = self.shared.settings();
+      let dest = destination.unwrap_or(settings.destination);
       let new = NewLoginJob {
          now:                  unix_now(),
          idempotency_key:      new_key("tpl"),
          lines:                lines.join("\n"),
          line_count:           count,
          public_share_percent: settings.public_share_percent,
+         destination:          dest,
       };
       let job = ledger
          .open_login_job(new)

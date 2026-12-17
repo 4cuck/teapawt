@@ -72,6 +72,7 @@ use crate::{
       AccountPool,
       Prefs,
       operation_name,
+      window_key,
    },
    utils::host::current_origin,
    views::admin_stats::{
@@ -498,6 +499,8 @@ struct ApiMaintenanceUpdateResponse {
 
 #[derive(Deserialize)]
 struct PoolTransferRequest {
+   #[serde(default)]
+   from:  Option<String>,
    to:    String,
    count: usize,
 }
@@ -511,6 +514,8 @@ struct PoolTransferResponse {
    to:                &'static str,
    search_after:      usize,
    search_pass_after: usize,
+   view_clean_after:  usize,
+   view_pass_after:   usize,
    message:           String,
 }
 
@@ -749,13 +754,20 @@ async fn build_search_account_rows(
             })
             .unwrap_or("view")
             .to_owned();
-         let search_limit = current.and_then(|acct| {
-            acct
+         let (search_remaining, search_limit) = current.map_or((None, None), |acct| {
+            let active: Vec<&crate::types::RateLimit> = acct
                .rate_limits
                .iter()
                .filter(|(api, rate)| operation_name(api) == "SearchTimeline" && rate.reset > now)
-               .max_by_key(|(_, rate)| rate.reset)
                .map(|(_, rate)| rate)
+               .collect();
+            if active.is_empty() {
+               (None, None)
+            } else {
+               let rem: i32 = active.iter().map(|rate| rate.remaining).sum();
+               let lim: i32 = active.iter().map(|rate| rate.limit).sum();
+               (Some(rem), Some(lim))
+            }
          });
          let empty = summary
             .empty
@@ -779,8 +791,8 @@ async fn build_search_account_rows(
             non_empty: summary.non_empty,
             rate_limited: summary.rate_limited,
             empty_streak: current.map_or(0, |acct| acct.search_empty_streak),
-            remaining: search_limit.map(|rate| rate.remaining),
-            limit: search_limit.map(|rate| rate.limit),
+            remaining: search_remaining,
+            limit: search_limit,
             last_empty_unix,
             last_non_empty_unix: summary.last_non_empty_unix,
          }
@@ -874,18 +886,21 @@ fn active_restriction(
       Restriction::ProfileBanned => account.profile_banned,
       Restriction::SettingsRejected => account.filters_failed,
       Restriction::RateLimited => {
+         // The window the call was counted in: for a POST X counts with
+         // others, the one they share, not a window of the call's own.
          account.globally_limited
             || account
                .rate_limits
-               .get(&event.endpoint)
+               .get(window_key(&event.endpoint))
                .is_some_and(|limit| limit.remaining <= 0 && limit.reset > now)
       },
       Restriction::OperationRefused | Restriction::SearchRested => {
          account.refused_operations.contains_key(&event.endpoint)
       },
       // A reinstatement is history by definition: the verdict it cleared is
-      // gone, so it can never be "still active".
-      Restriction::Reinstated => false,
+      // gone, so it can never be "still active". So is a move: the account is
+      // where it was sent, with nothing held against it there.
+      Restriction::Reinstated | Restriction::Moved => false,
       Restriction::SearchEmptyStreak => account.search_empty_streak >= SEARCH_EMPTY_STREAK_ALERT,
    }
 }
@@ -1652,14 +1667,14 @@ async fn set_pool(
    let Ok(payload) = serde_json::from_slice::<PoolUpdateRequest>(&body) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Expected JSON {\"pool\": \"search\" | \"search-pass\" | \"view\"}.",
+         "Expected JSON {\"pool\": \"search\" | \"search-pass\" | \"view\" | \"view-pass\"}.",
       )
          .into_response();
    };
    let Some(target_pool) = AccountPool::parse(&payload.pool) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Pool must be \"search\", \"search-pass\", or \"view\".",
+         "Pool must be \"search\", \"search-pass\", \"view\", \"view-clean\", or \"view-pass\".",
       )
          .into_response();
    };
@@ -1854,7 +1869,8 @@ async fn move_search_pool(
    let Ok(payload) = serde_json::from_slice::<PoolTransferRequest>(&body) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Expected JSON {\"to\": \"search\" | \"search-pass\", \"count\": <positive integer>}.",
+         "Expected JSON {\"to\": \"search\" | \"search-pass\" | \"view-clean\" | \"view-pass\", \
+          \"count\": <positive integer>}.",
       )
          .into_response();
    };
@@ -1865,31 +1881,53 @@ async fn move_search_pool(
       )
          .into_response();
    }
-   let (from, to) = match AccountPool::parse(&payload.to) {
-      Some(AccountPool::Search) => (AccountPool::SearchPass, AccountPool::Search),
-      Some(AccountPool::SearchPass) => (AccountPool::Search, AccountPool::SearchPass),
-      _ => {
-         return (
-            StatusCode::BAD_REQUEST,
-            "Destination pool must be \"search\" or \"search-pass\".",
-         )
-            .into_response();
+   let Some(to) = AccountPool::parse(&payload.to) else {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Destination pool must be \"search\", \"search-pass\", \"view-clean\", or \"view-pass\".",
+      )
+         .into_response();
+   };
+   let from = match payload.from.as_deref() {
+      Some(raw) => match AccountPool::parse(raw) {
+         Some(pool) => pool,
+         None => {
+            return (
+               StatusCode::BAD_REQUEST,
+               "Source pool must be \"search\", \"search-pass\", \"view-clean\", or \"view-pass\".",
+            )
+               .into_response();
+         },
+      },
+      None => match to {
+         AccountPool::Search => AccountPool::SearchPass,
+         AccountPool::SearchPass => AccountPool::Search,
+         AccountPool::ViewPass => AccountPool::View,
+         AccountPool::View => AccountPool::ViewPass,
       },
    };
+   if from == to {
+      return (
+         StatusCode::BAD_REQUEST,
+         "Source and destination pools must be different.",
+      )
+         .into_response();
+   }
    match state
       .api
       .sessions
-      .move_search_pool_accounts(from, to, payload.count)
+      .move_pool_accounts(from, to, payload.count)
       .await
    {
       Ok(summary) => {
-         if summary.moved > 0 {
+         if summary.moved > 0 && to.is_search() {
             state.api.wake_search_check();
          }
-         let dest_label = if to == AccountPool::Search {
-            "public search"
-         } else {
-            "search-pass"
+         let dest_label = match to {
+            AccountPool::Search => "public search",
+            AccountPool::SearchPass => "search-pass",
+            AccountPool::View => "public view-clean",
+            AccountPool::ViewPass => "view-pass (search-pass only)",
          };
          let noun = if summary.moved == 1 {
             "account"
@@ -1898,13 +1936,19 @@ async fn move_search_pool(
          };
          let message = if summary.moved == 0 {
             format!(
-               "No active accounts were available in {} to move.",
+               "No eligible active accounts were available in {} to move.",
                summary.from
             )
          } else {
             format!(
-               "Moved {} {noun} from {} to {dest_label} (now {} public search · {} search-pass).",
-               summary.moved, summary.from, summary.search_after, summary.search_pass_after
+               "Moved {} {noun} from {} to {dest_label} (now {} search · {} search-pass · {} \
+                view-clean · {} view-pass).",
+               summary.moved,
+               summary.from,
+               summary.search_after,
+               summary.search_pass_after,
+               summary.view_clean_after,
+               summary.view_pass_after
             )
          };
          Json(PoolTransferResponse {
@@ -1915,6 +1959,8 @@ async fn move_search_pool(
             to: summary.to,
             search_after: summary.search_after,
             search_pass_after: summary.search_pass_after,
+            view_clean_after: summary.view_clean_after,
+            view_pass_after: summary.view_pass_after,
             message,
          })
          .into_response()
@@ -2235,6 +2281,16 @@ mod tests {
       assert!(!active_restriction(&empty_event, &account, 1_000));
       account.search_empty_streak = SEARCH_EMPTY_STREAK_ALERT;
       assert!(active_restriction(&empty_event, &account, 1_000));
+
+      // A move to the other pool is history the moment it is made: the
+      // account is where it was sent, with nothing held against it there.
+      let moved = AccountEvent::new(
+         7,
+         Restriction::Moved,
+         "xOhkmRac04YFZmOzU9PJHg/TweetDetail",
+         "X refused it TweetDetail 6 times in a row; moved from view-clean to search-pass",
+      );
+      assert!(!active_restriction(&moved, &account, 1_000));
    }
 
    #[tokio::test]

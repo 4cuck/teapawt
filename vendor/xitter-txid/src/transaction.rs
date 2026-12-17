@@ -2,6 +2,10 @@
 
 use std::{
    iter,
+   sync::atomic::{
+      AtomicU64,
+      Ordering,
+   },
    time::{
       SystemTime,
       UNIX_EPOCH,
@@ -49,6 +53,7 @@ const MIN_FRAME_VALUES: usize = 11;
 ///
 /// Holds cryptographic material extracted from X's homepage and JavaScript
 /// files. Create one with [`new`](Self::new).
+#[derive(Clone)]
 #[expect(
    clippy::module_name_repetitions,
    reason = "ClientTransaction is what X's own client calls this"
@@ -79,15 +84,72 @@ impl ClientTransaction {
       // number as a row and dropping it from the key reads the wrong frame.
       // X answers the id that produces with an empty 404.
       let key_bytes_indices = Self::parse_indices(ondemand_js)?;
+      Self::from_indices(home_page_html, &key_bytes_indices)
+   }
+
+   /// Creates a client from pre-fetched HTML and previously extracted key byte
+   /// indices, avoiding re-fetching and re-parsing the static signing chunk for
+   /// every account on the same X web build.
+   ///
+   /// # Errors
+   ///
+   /// Fails if the HTML lacks the verification meta tag or animation frames, or
+   /// if the indices are empty / out of bounds.
+   #[inline]
+   pub fn from_indices(home_page_html: &str, key_bytes_indices: &[usize]) -> Result<Self, Error> {
       let key = Self::verification_key(home_page_html)?;
       let key_bytes = Self::decode_key(&key)?;
       let animation_key =
-         Self::compute_animation_key(&key_bytes, home_page_html, &key_bytes_indices)?;
+         Self::compute_animation_key(&key_bytes, home_page_html, key_bytes_indices)?;
 
       Ok(Self {
          key_bytes,
          animation_key,
       })
+   }
+
+   /// Extracts `(e[N], 16)` key byte indices from a signing chunk.
+   ///
+   /// # Errors
+   ///
+   /// Fails if no key byte indices are found in the script.
+   #[inline]
+   pub fn parse_key_indices(ondemand_js: &str) -> Result<Vec<usize>, Error> {
+      Self::parse_indices(ondemand_js)
+   }
+
+   /// True when `home_page_html` looks like X's logged-out shell rather than a
+   /// signed-in app page.
+   #[inline]
+   #[must_use]
+   pub fn is_logged_out_html(home_page_html: &str) -> bool {
+      home_page_html.contains("entry-client-logged-out")
+         || Self::verification_key(home_page_html).is_err()
+   }
+
+   /// Extracts absolute `abs.twimg.com` script and modulepreload URLs linked by
+   /// the homepage HTML (used when X serves a hashed `x-web` build without a
+   /// named `ondemand.s` manifest entry).
+   #[inline]
+   #[must_use]
+   pub fn extract_script_urls(home_page_html: &str) -> Vec<String> {
+      let mut urls = Vec::new();
+      let mut rest = home_page_html;
+      let prefix = "https://abs.twimg.com/";
+      while let Some(pos) = rest.find(prefix) {
+         let after = &rest[pos..];
+         let end = after
+            .find(['"', '\'', '<', '>', ' ', '\t', '\r', '\n'])
+            .unwrap_or(after.len());
+         let candidate = &after[..end];
+         let is_js = candidate.len() >= 3
+            && candidate[candidate.len() - 3..].eq_ignore_ascii_case(".js");
+         if is_js && !urls.iter().any(|existing| existing == candidate) {
+            urls.push(candidate.to_owned());
+         }
+         rest = &after[end.max(prefix.len())..];
+      }
+      urls
    }
 
    /// Extracts the ondemand.s.*.js URL from homepage HTML.
@@ -134,12 +196,23 @@ impl ClientTransaction {
    #[inline]
    #[must_use]
    pub fn generate_transaction_id(&self, method: &str, path: &str) -> String {
-      let time = Self::current_time();
+      self.generate_transaction_id_at(method, path, Self::current_time())
+   }
+
+   /// Generates a transaction ID for an API request at an explicit X-epoch
+   /// timestamp (`seconds since 2023-05-01T00:00:00Z`).
+   ///
+   /// Uses a fresh per-call XOR mask byte (matching X's `Math.floor(Math.random() * 256)`)
+   /// so consecutive calls never emit an identical `x-client-transaction-id`
+   /// string.
+   #[inline]
+   #[must_use]
+   pub fn generate_transaction_id_at(&self, method: &str, path: &str, time: u32) -> String {
       let hash_input = format!("{method}!{path}!{time}{HASH_SALT}{}", self.animation_key);
       let hash_result = Hash::hash(hash_input.as_bytes());
 
       let time_bytes = time.to_le_bytes();
-      let random_byte = hash_result[16];
+      let random_byte = Self::next_random_byte(hash_result[16]);
 
       let mut bytes = Vec::with_capacity(self.key_bytes.len() + 4 + 16 + 1);
       bytes.extend_from_slice(&self.key_bytes);
@@ -153,13 +226,32 @@ impl ClientTransaction {
       base64_encode(&encoded).trim_end_matches('=').to_owned()
    }
 
-   /// Seconds since X's epoch, the timestamp every ID embeds.
-   fn current_time() -> u32 {
+   /// Seconds since X's epoch (`2023-05-01T00:00:00Z`), the timestamp every ID
+   /// embeds.
+   #[inline]
+   #[must_use]
+   pub fn current_time() -> u32 {
       SystemTime::now()
          .duration_since(UNIX_EPOCH)
          .map_or(0, |duration| {
             u32::try_from(duration.as_secs().saturating_sub(X_EPOCH)).unwrap_or(u32::MAX)
          })
+   }
+
+   /// Distinct XOR mask byte per call (matching X's random 0..=255 prefix).
+   fn next_random_byte(entropy: u8) -> u8 {
+      static COUNTER: AtomicU64 = AtomicU64::new(1);
+      let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+      let nanos = SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+         .map_or(0, |duration| u64::from(duration.subsec_nanos()));
+      let mut state = seq
+         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+         ^ nanos.rotate_left(17)
+         ^ u64::from(entropy);
+      state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      ((state ^ (state >> 31)) & 0xFF) as u8
    }
 
    /// The alphanumeric value of the `: "value"` pair that `after_key` opens.
@@ -215,7 +307,7 @@ impl ClientTransaction {
       let mut indices = Vec::new();
       let bytes = ondemand_js.as_bytes();
 
-      for idx in 0..bytes.len().saturating_sub(10) {
+      for idx in 0..bytes.len().saturating_sub(8) {
          if bytes.get(idx) == Some(&b'(') && bytes.get(idx + 2) == Some(&b'[') {
             let start = idx + 3;
             let mut end = start;
@@ -283,16 +375,21 @@ impl ClientTransaction {
       base64_decode(key).map_err(Error::from)
    }
 
-   /// Path data from each `loading-x-anim` SVG frame.
+   /// Path data from each `loading-x-anim-{N}` SVG frame.
    fn animation_frames(html: &str) -> Vec<String> {
       let mut frames = Vec::new();
       let mut search_pos = 0;
 
       while let Some(pos) = html
          .get(search_pos..)
-         .and_then(|slice| slice.find("id=\"loading-x-anim"))
+         .and_then(|slice| slice.find("id=\"loading-x-anim-"))
       {
          let abs_pos = search_pos + pos;
+         let id_digit = html.as_bytes().get(abs_pos + "id=\"loading-x-anim-".len());
+         if !id_digit.is_some_and(u8::is_ascii_digit) {
+            search_pos = abs_pos + "id=\"loading-x-anim-".len();
+            continue;
+         }
 
          let Some(svg_content) = html
             .get(abs_pos..)
@@ -574,5 +671,38 @@ mod tests {
    fn indices_missing() {
       let js = "no indices here";
       ClientTransaction::parse_indices(js).unwrap_err();
+   }
+
+   #[test]
+   fn indices_at_end_of_script_and_logged_out_and_script_urls() {
+      let js = "let a=t;x=(a[3], 16);y=(a[7], 16);z=(a[1], 16)";
+      assert_eq!(ClientTransaction::parse_key_indices(js).unwrap(), vec![3, 7, 1]);
+
+      assert!(ClientTransaction::is_logged_out_html(
+         r#"<html><script src="https://abs.twimg.com/x-web/entry-client-logged-out-1.js"></script></html>"#
+      ));
+      assert!(ClientTransaction::is_logged_out_html("<html>no meta</html>"));
+      assert!(!ClientTransaction::is_logged_out_html(
+         r#"<html><meta name="twitter-site-verification" content="abc"/></html>"#
+      ));
+
+      let html = r#"<script src="https://abs.twimg.com/x-web/x-web/entry-client-Ab1.js"></script><link rel="modulepreload" href="https://abs.twimg.com/x-web/x-web/assets/A.js"><script src="https://abs.twimg.com/x-web/x-web/entry-client-Ab1.js"></script><link href="https://abs.twimg.com/style.css">"#;
+      assert_eq!(ClientTransaction::extract_script_urls(html), vec![
+         "https://abs.twimg.com/x-web/x-web/entry-client-Ab1.js".to_owned(),
+         "https://abs.twimg.com/x-web/x-web/assets/A.js".to_owned(),
+      ]);
+
+      // Skip wrapper/style ids (`loading-x-anim-css`, `loading-x-anim-svgs`) so
+      // `loading-x-anim-0..3` are never shifted off by one.
+      let svg_html = concat!(
+         r#"<style id="loading-x-anim-css"></style>"#,
+         r#"<div id="loading-x-anim-svgs"><svg><path d="M1 2C3 4"/></svg></div>"#,
+         r#"<svg id="loading-x-anim-0"><path d="M0 0 0 0C1 2 3 4"/></svg>"#,
+         r#"<svg id="loading-x-anim-1"><path d="M0 0 0 0C5 6 7 8"/></svg>"#,
+      );
+      assert_eq!(ClientTransaction::animation_frames(svg_html), vec![
+         "M0 0 0 0C1 2 3 4".to_owned(),
+         "M0 0 0 0C5 6 7 8".to_owned(),
+      ]);
    }
 }

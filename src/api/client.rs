@@ -7,6 +7,11 @@ use std::{
    sync::{
       Arc,
       Mutex as StdMutex,
+      atomic::{
+         AtomicU64,
+         AtomicUsize,
+         Ordering,
+      },
    },
    time::{
       Duration,
@@ -44,6 +49,7 @@ use super::{
    },
    cookies::Jar,
    endpoints,
+   exit_limits,
    http::{
       Egress,
       HttpClient,
@@ -55,9 +61,14 @@ use super::{
       self,
       Event,
    },
+   methods::{
+      RequestMethods,
+      Verb,
+   },
    operations::Operations,
    parser,
    timeline_route::TimelineRoutes,
+   timezone::Timezones,
 };
 use crate::{
    accounts::AccountStore,
@@ -68,6 +79,7 @@ use crate::{
          ApiError,
          AudioSpace,
          AudioSpaceData,
+         SidebarUserRecommendationsData,
          AudioSpaceMetadata,
          AudioSpaceParticipant,
          BroadcastMetadata,
@@ -81,6 +93,7 @@ use crate::{
          ListMembersData,
          ListTimelineData,
          LiveStreamStatus,
+         ProfileSpotlightsData,
          RetweetersData,
          SearchTimelineData,
          TweetData,
@@ -96,6 +109,12 @@ use crate::{
       TwitterError,
    },
    pressure::Pressure,
+   residential_proxies::{
+      ResidentialProxies,
+      SearchOutcome,
+      classify_http_fault,
+      classify_transport_fault,
+   },
    types::{
       AccountContext,
       Article,
@@ -103,6 +122,7 @@ use crate::{
       Conversation,
       EditHistory,
       List,
+      POST_PREFIX,
       PaginatedResult,
       PhotoRail,
       Profile,
@@ -113,6 +133,8 @@ use crate::{
       User,
       is_community_op,
       is_list_op,
+      is_suspended_closed_profile_op,
+      key_for,
       operation_name,
    },
    utils::formatters,
@@ -137,6 +159,128 @@ fn ip_throttle(body: &str, account_window: bool) -> bool {
    body.is_empty() || body.starts_with('<')
 }
 
+/// Count an answer that asks its client to hold back, and say what it asked
+/// once a minute.
+///
+/// X's web client obeys a `backoff-policy` header on any answer: `backoff`
+/// holds every call to that host for up to ten seconds, `serial-duration`
+/// has them go one at a time for up to ten minutes, `serial-delay` apart.
+/// It is the only thing in the client that slows it down; a 429 it only
+/// shows the reader. No answer recorded here has carried one, so nothing
+/// obeys it yet. This is how it would be known that X has started to ask.
+fn note_backoff_asked(
+   headers: &axum::http::HeaderMap,
+   status: axum::http::StatusCode,
+   endpoint: &str,
+) {
+   static LAST_SAID: AtomicU64 = AtomicU64::new(0);
+   let Some(policy) = headers.get("backoff-policy") else {
+      return;
+   };
+   log_events::note(Event::BackoffAsked);
+   let now = time::OffsetDateTime::now_utc()
+      .unix_timestamp()
+      .unsigned_abs();
+   let last = LAST_SAID.load(Ordering::Relaxed);
+   if now.saturating_sub(last) >= 60
+      && LAST_SAID
+         .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+         .is_ok()
+   {
+      tracing::warn!(
+         operation = operation_name(endpoint),
+         status = status.as_u16(),
+         policy = policy.to_str().unwrap_or("<not text>"),
+         "X asked its client to back off, which the web client obeys and this does not yet"
+      );
+   }
+}
+
+/// How long an exit is given to say where it is.
+const EXIT_ZONE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the first call through an exit waits for it to say where it is
+/// before it goes out saying the configured zone. A lookup through a healthy
+/// proxy answers in well under a second.
+const FIRST_ZONE_WAIT: Duration = Duration::from_secs(4);
+
+/// The most that is read of what an exit answers. A zone, or a few fields of
+/// JSON around one, is a few hundred bytes.
+const EXIT_ZONE_ANSWER: usize = 16 * 1024;
+
+/// What an exit is known by where its time zone is kept: the proxy and the
+/// login it is reached with, which for a residential provider names the one
+/// session, or the server's own address.
+fn exit_name(egress: &Egress) -> String {
+   egress.proxy.as_ref().map_or_else(
+      || "direct".to_owned(),
+      |proxy| {
+         format!(
+            "{}:{}:{}",
+            proxy.host,
+            proxy.port,
+            proxy.username.as_deref().unwrap_or_default()
+         )
+      },
+   )
+}
+
+/// What `lookup` answers when it is asked through `egress`: where that exit
+/// is, as the lookup puts it. `None` when it could not be asked in time or
+/// answered an error.
+async fn what_exit_says(lookups: &HttpClient, lookup: &str, egress: &Egress) -> Option<String> {
+   // Asked as a page a person opened, not as a call from x.com.
+   let mut page = header::HeaderMap::new();
+   if let Some(accept) = super::browser::profile_header(egress.session, "accept")
+      && let Ok(accept) = header::HeaderValue::from_str(&accept)
+   {
+      page.insert(header::ACCEPT, accept);
+   }
+   page.insert(
+      "sec-fetch-dest",
+      header::HeaderValue::from_static("document"),
+   );
+   page.insert(
+      "sec-fetch-mode",
+      header::HeaderValue::from_static("navigate"),
+   );
+   let asked = async {
+      let response = lookups.get_on(lookup, &page, Some(egress)).await.ok()?;
+      if !response.status().is_success() {
+         return None;
+      }
+      let body = response.bytes_limited(EXIT_ZONE_ANSWER).await.ok()?;
+      String::from_utf8(body.into()).ok()
+   };
+   timeout(EXIT_ZONE_TIMEOUT, asked).await.ok().flatten()
+}
+
+/// What a refusal says to wait, as X's edge writes it: whole seconds.
+fn retry_after(headers: &axum::http::HeaderMap) -> Option<Duration> {
+   headers
+      .get(header::RETRY_AFTER)?
+      .to_str()
+      .ok()?
+      .trim()
+      .parse()
+      .ok()
+      .map(Duration::from_secs)
+}
+
+/// Whether a 429 that carries no account window is the edge's rate limit
+/// on a visitor: Cloudflare's "Error 1015, you are being rate limited"
+/// page, or any such 429 that says how long to wait. An empty one that says
+/// nothing is left to be read as it was.
+///
+/// It is never X refusing the account ([`exit_limits`]). On 2026-12-16
+/// every one of these met with an idle account was that page; the account
+/// was answered the same call through three other exits at once, and at
+/// once through the same exit when the call left out Cloudflare's clearance
+/// cookie.
+fn edge_ban(body: &str, waits: Option<Duration>) -> bool {
+   waits.is_some() || body.trim_start().starts_with('<')
+}
+
 /// A search spends a `SearchTimeline` call and is never served from cache.
 const SEARCH_COST: f64 = 2.0;
 /// First try plus this many replacements when the account itself is rejected
@@ -156,9 +300,8 @@ const LATENCY_REPORT_EVERY: Duration = Duration::from_secs(60);
 const EXIT_RANK_EVERY: Duration = Duration::from_secs(15);
 const ACCOUNT_RECONCILE_EVERY: Duration = Duration::from_secs(10);
 
-/// An answer about the thing asked for, which a second account would give
-/// too. Anything else is the account or the path, and the other copy of a
-/// hedged call is still worth waiting for.
+/// An answer about the thing asked for, or a refusal that must not be
+/// followed by another attempt.
 const fn settles_the_call(err: &Error) -> bool {
    matches!(
       err,
@@ -178,6 +321,19 @@ fn is_gateway_blip(message: &str) -> bool {
    message.starts_with("Status 502")
       || message.starts_with("Status 503")
       || message.starts_with("Status 504")
+}
+
+/// True when a `SearchTimeline` error is a transport, network, proxy, timeout,
+/// or response-stream failure that should rotate to a fresh untried search
+/// account instead of failing immediately or reusing the same account.
+fn is_search_account_retryable_error(err: &Error) -> bool {
+   match err {
+      Error::Http(_) | Error::Io(_) => true,
+      Error::Internal(message) => {
+         !message.starts_with("invalid ") && !message.starts_with("graphql ")
+      },
+      _ => false,
+   }
 }
 
 /// The `rawQuery` inside a SearchTimeline variables string, trimmed so a
@@ -243,6 +399,10 @@ struct WireOp<'a> {
    path:             WireStr<'a>,
    features:         WireStr<'a>,
    encoded_features: WireStr<'a>,
+   /// The request goes out as a `POST`. Read once for the whole call: the
+   /// transaction id is signed with the verb and refusals are kept by it, so
+   /// a choice saved while a call is in flight must not change it midway.
+   post:             bool,
 }
 
 fn graphql_get_url(
@@ -271,7 +431,7 @@ fn graphql_get_url(
    url.push_str(path);
    url.push_str("?variables=");
    for chunk in form_urlencoded::byte_serialize(variables.as_bytes()) {
-      url.push_str(chunk);
+      url.push_str(as_the_web_client_writes(chunk));
    }
    url.push_str("&features=");
    url.push_str(encoded_features);
@@ -280,6 +440,29 @@ fn graphql_get_url(
       url.push_str(toggles);
    }
    url
+}
+
+/// One piece of a form-encoded value, as the web client writes it in a
+/// request's query.
+///
+/// The web client writes its query with `encodeURIComponent`, and the
+/// browser's URL then escapes the apostrophe. A form's encoding differs from
+/// that in five characters. A space is `%20` where a form writes `+`: a
+/// search for `lol memes` is `lol%20memes` in the Chrome recordings. Only a
+/// space comes out of the serializer as `+`; a plus sign in the text is
+/// already `%2B`. And `!`, `~`, `(` and `)` are left as they are, where a
+/// form escapes them: a search for `(from:nasa) launch!` goes out with its
+/// brackets. It is the rule the search page's own address is written by
+/// (`endpoints::search_referer`).
+fn as_the_web_client_writes(chunk: &str) -> &str {
+   match chunk {
+      "+" => "%20",
+      "%21" => "!",
+      "%7E" => "~",
+      "%28" => "(",
+      "%29" => ")",
+      other => other,
+   }
 }
 
 fn validate_json_object<'a>(field: &str, input: &'a str) -> Result<&'a str> {
@@ -326,53 +509,281 @@ fn graphql_post_body(
    Ok(Bytes::from(out))
 }
 
-/// Whether `endpoint` goes out as a POST with its variables in the body.
+/// How much of a call's variables a log line repeats.
+const LOGGED_VARIABLES_CHARS: usize = 400;
+
+/// A call's variables as a log line shows them: the first of them, with a
+/// character that does not print written out as its escape. One X will not
+/// take in a body is likely to be one that does not show otherwise.
+fn logged_variables(variables: &str) -> String {
+   let mut shown = String::with_capacity(variables.len().min(LOGGED_VARIABLES_CHARS * 2));
+   for (index, shown_char) in variables.chars().enumerate() {
+      if index == LOGGED_VARIABLES_CHARS {
+         shown.push('…');
+         break;
+      }
+      let hidden = shown_char.is_control()
+         || (shown_char.is_whitespace() && shown_char != ' ')
+         || matches!(
+            shown_char,
+            '\u{ad}'
+               | '\u{200b}'..='\u{200f}'
+               | '\u{202a}'..='\u{202e}'
+               | '\u{2060}'..='\u{2064}'
+               | '\u{feff}'
+               | '\u{fff9}'..='\u{ffff}'
+         );
+      if hidden {
+         shown.extend(shown_char.escape_unicode());
+      } else {
+         shown.push(shown_char);
+      }
+   }
+   shown
+}
+
+/// The key a `POST` of `endpoint` is asked for and counted under.
+fn post_key(endpoint: &str) -> String {
+   format!("{POST_PREFIX}{endpoint}")
+}
+
+/// Whether a call made under the key `endpoint` goes out as a POST with its
+/// variables in the body.
 ///
-/// X's web client sends a query as a GET unless the call asks for a POST, and
-/// X no longer answers the GET for these two from a cookie session.
-/// `SearchTimeline` is refused at X's edge. `ListLatestTweetsTimeline` comes
-/// back as an empty 404: on 2026-12-01 each of 17 accounts got one, with a
-/// transaction id and without, and each of the 17 was answered the same call
-/// as a POST. An empty 404 is also what an account X refuses gets, so the
-/// call went to a second account, got the same, and the list page said "X
-/// did not return a result". A list's header and members are still answered
-/// as GETs.
+/// The key says. X counts a query's `GET` and its `POST` against separate
+/// 15-minute windows, so a `POST` is asked for under the endpoint with
+/// [`POST_PREFIX`] in front, which keeps its window apart from the `GET`'s
+/// in the pool, and that prefix is the verb. [`query_order`] puts it there
+/// for the queries an operator set to `POST` or to both on
+/// `/admin/stats/pacing`, and the search request mode does for
+/// `SearchTimeline` ([`endpoints::GRAPH_SEARCH_TIMELINE_POST`]). The
+/// prefix is dropped again before the path is sent.
+///
+/// Only a cookie session posts. An OAuth session signs its query string.
 fn sends_post(kind: SessionKind, endpoint: &str) -> bool {
-   kind == SessionKind::Cookie
-      && matches!(
-         operation_name(endpoint),
-         "SearchTimeline" | "ListLatestTweetsTimeline"
-      )
+   kind == SessionKind::Cookie && endpoint.starts_with(POST_PREFIX)
+}
+
+/// The key a call to `endpoint` is made under, and the key to go on to when
+/// no account is left for the first or X answered it nothing.
+///
+/// A `GET` is asked for under the endpoint and a `POST` under the endpoint
+/// with [`POST_PREFIX`] in front: X counts them against separate windows,
+/// and the pool keeps them under the two keys. A query set to one verb has
+/// that key and no other. One set to both takes them in turn, with the
+/// other to fall back on, so each window carries half its calls. While the
+/// pool has no account left for one of the two, every call starts on the
+/// other: asked for first, the spent one would be turned away, and counted
+/// and logged as a call out of quota, before the call went out the way that
+/// still has room.
+async fn query_order<'a>(
+   methods: &RequestMethods,
+   sessions: &SessionPool,
+   endpoint: &'a str,
+) -> (Cow<'a, str>, Option<Cow<'a, str>>) {
+   // A caller that already chose the `POST` key is sent as it asked.
+   if endpoint.starts_with(POST_PREFIX) {
+      return (Cow::Borrowed(endpoint), None);
+   }
+   let name = operation_name(endpoint);
+   match methods.verb(name) {
+      Verb::Get => (Cow::Borrowed(endpoint), None),
+      Verb::Post => (Cow::Owned(post_key(endpoint)), None),
+      Verb::Both => {
+         let post = post_key(endpoint);
+         let get_has = sessions.has_budget(endpoint).await;
+         let post_has = sessions.has_budget(&post).await;
+         let post_first = match (get_has, post_has) {
+            (true, false) => false,
+            (false, true) => true,
+            // Either would do, or neither will: the turn decides.
+            (true, true) | (false, false) => methods.post_turn(name),
+         };
+         if post_first {
+            (Cow::Owned(post), Some(Cow::Borrowed(endpoint)))
+         } else {
+            (Cow::Borrowed(endpoint), Some(Cow::Owned(post)))
+         }
+      },
+   }
+}
+
+#[cfg(test)]
+mod order_tests {
+   use super::*;
+   use crate::api::methods::{
+      Budget,
+      Verbs,
+   };
+
+   fn account(id: i64) -> crate::types::Session {
+      crate::types::Session {
+         id,
+         username: format!("view_{id}"),
+         kind: SessionKind::Cookie,
+         auth_token: format!("a{id}"),
+         ct0: format!("c{id}"),
+         ..crate::types::Session::default()
+      }
+   }
+
+   /// A pool of two view accounts, and the verbs its calls go by.
+   async fn pool() -> (SessionPool, RequestMethods) {
+      let pool = SessionPool::empty_for_pacing_tests();
+      assert_eq!(pool.append_sessions(vec![account(1), account(2)]).await, 2);
+      let methods = pool.request_methods().clone();
+      (pool, methods)
+   }
+
+   /// The keys of one call, as owned strings.
+   async fn order(
+      methods: &RequestMethods,
+      pool: &SessionPool,
+      endpoint: &str,
+   ) -> (String, Option<String>) {
+      let (first, second) = query_order(methods, pool, endpoint).await;
+      (first.into_owned(), second.map(Cow::into_owned))
+   }
+
+   #[tokio::test]
+   async fn a_query_set_to_one_verb_has_one_key() {
+      let (pool, methods) = pool().await;
+      let get = endpoints::GRAPH_TWEET_DETAIL;
+      let post = post_key(get);
+
+      methods.set(Verbs::all(Verb::Get));
+      assert_eq!(order(&methods, &pool, get).await, (get.to_owned(), None));
+      methods.set(Verbs::all(Verb::Post));
+      assert_eq!(order(&methods, &pool, get).await, (post.clone(), None));
+      // Asked for under the POST key already, it is not prefixed again.
+      assert_eq!(order(&methods, &pool, &post).await, (post.clone(), None));
+      methods.set(Verbs::all(Verb::Get));
+      assert_eq!(order(&methods, &pool, &post).await, (post, None));
+      // A query that is no operation here goes as it always did.
+      methods.set(Verbs::all(Verb::Both));
+      let other = "someId/NotListed";
+      assert_eq!(
+         order(&methods, &pool, other).await,
+         (other.to_owned(), None)
+      );
+   }
+
+   #[tokio::test]
+   async fn a_query_sent_both_ways_takes_turns_and_falls_back_on_the_other() {
+      let (pool, methods) = pool().await;
+      methods.set(Verbs::all(Verb::Both));
+      let get = endpoints::GRAPH_TWEET_DETAIL;
+      let post = post_key(get);
+      let post_first = (post.clone(), Some(get.to_owned()));
+      let get_first = (get.to_owned(), Some(post.clone()));
+
+      // Every account has both windows: the POST, then the GET, in turn.
+      for _ in 0..3 {
+         assert_eq!(order(&methods, &pool, get).await, post_first);
+         assert_eq!(order(&methods, &pool, get).await, get_first);
+      }
+      // Another query's turns are its own.
+      let other = endpoints::GRAPH_FOLLOWERS;
+      assert_eq!(
+         order(&methods, &pool, other).await,
+         (post_key(other), Some(other.to_owned()))
+      );
+      assert_eq!(order(&methods, &pool, get).await, post_first);
+      assert_eq!(order(&methods, &pool, get).await, get_first);
+   }
+
+   /// With no account left to post from, a call that started on the `POST`
+   /// would be turned away and counted as out of quota before it went out
+   /// as the `GET` that still has room. Every call starts on the `GET`.
+   #[tokio::test]
+   async fn every_call_starts_on_the_verb_that_still_has_an_account() {
+      let (pool, methods) = pool().await;
+      methods.set(Verbs::all(Verb::Both));
+      let get = endpoints::GRAPH_TWEET_DETAIL;
+      let post = post_key(get);
+      let post_first = (post.clone(), Some(get.to_owned()));
+      let get_first = (get.to_owned(), Some(post.clone()));
+      let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
+
+      // Both accounts have spent the POST window. The pool has not been
+      // read for it yet, so the first call still reads it and finds out.
+      for id in [1, 2] {
+         pool.update_session_limit(id, &post, 300, 0, reset).await;
+      }
+      for _ in 0..4 {
+         assert_eq!(order(&methods, &pool, get).await, get_first);
+      }
+      assert_eq!(methods.budget("TweetDetail", true), Budget::Seen(false));
+      assert_eq!(methods.budget("TweetDetail", false), Budget::Seen(true));
+
+      // The other way about, read from a call that was turned away: the
+      // GET has no account left, as the caller found when it asked.
+      methods.note_budget("TweetDetail", false, false);
+      methods.note_budget("TweetDetail", true, true);
+      for _ in 0..4 {
+         assert_eq!(order(&methods, &pool, get).await, post_first);
+      }
+      // Neither has an account: the turn decides, and the caller is told
+      // what the pool tells it.
+      methods.note_budget("TweetDetail", true, false);
+      let neither = [
+         order(&methods, &pool, get).await,
+         order(&methods, &pool, get).await,
+      ];
+      assert!(neither.contains(&post_first) && neither.contains(&get_first));
+
+      // A query on the shared window is turned to its GET by what another
+      // query spent of it.
+      let media = endpoints::GRAPH_USER_MEDIA_V2;
+      for id in [1, 2] {
+         pool
+            .update_session_limit(id, &post_key(endpoints::GRAPH_RETWEETERS), 187, 0, reset)
+            .await;
+      }
+      for _ in 0..3 {
+         assert_eq!(
+            order(&methods, &pool, media).await,
+            (media.to_owned(), Some(post_key(media)))
+         );
+      }
+   }
 }
 
 #[cfg(test)]
 #[test]
-fn search_and_a_lists_posts_are_posted_and_the_rest_are_gets() {
-   for posted in [
+fn a_call_is_posted_when_its_key_says_so_and_only_from_a_cookie_session() {
+   for endpoint in [
+      endpoints::GRAPH_LIST_TWEETS,
+      endpoints::GRAPH_TWEET_DETAIL,
+      endpoints::GRAPH_USER_BY_ID,
+      endpoints::GRAPH_COMMUNITY,
       endpoints::GRAPH_SEARCH_TIMELINE,
       endpoints::GRAPH_SEARCH_LISTS,
-      endpoints::GRAPH_LIST_TWEETS,
-      // The id X's web client ships now is the same operation.
-      "UMc_lPEeKz_WiKSY8ZT7yw/ListLatestTweetsTimeline",
+      // Whatever id the operation is sent under.
+      "someLiveId/TweetDetail",
    ] {
-      assert!(sends_post(SessionKind::Cookie, posted), "{posted}");
-      // Only a cookie session posts. An OAuth session signs its query string.
-      assert!(!sends_post(SessionKind::OAuth, posted), "{posted}");
+      // Asked for under its endpoint, it is a GET.
+      assert!(!sends_post(SessionKind::Cookie, endpoint), "{endpoint}");
+      assert!(!sends_post(SessionKind::OAuth, endpoint), "{endpoint}");
+      // Under the POST key it is a POST, and the two keys are two windows.
+      let post = post_key(endpoint);
+      assert!(sends_post(SessionKind::Cookie, &post), "{post}");
+      assert_eq!(operation_name(&post), operation_name(endpoint));
+      assert_eq!(post.strip_prefix(POST_PREFIX), Some(endpoint));
+      // Only a cookie session posts. An OAuth session signs its query
+      // string, and is counted against the GET's window.
+      assert!(!sends_post(SessionKind::OAuth, &post), "{post}");
+      assert_eq!(key_for(&post, SessionKind::OAuth), endpoint);
    }
-   for get in [
-      endpoints::GRAPH_LIST_BY_ID,
-      endpoints::GRAPH_LIST_BY_SLUG,
-      endpoints::GRAPH_LIST_MEMBERS,
-      endpoints::GRAPH_USER_TWEETS,
-      endpoints::GRAPH_USER,
-      endpoints::GRAPH_TWEET_DETAIL,
-      endpoints::GRAPH_COMMUNITY,
-      endpoints::GRAPH_COMMUNITY_TWEETS,
-      endpoints::GRAPH_FOLLOWERS,
-   ] {
-      assert!(!sends_post(SessionKind::Cookie, get), "{get}");
-      assert!(!sends_post(SessionKind::OAuth, get), "{get}");
-   }
+   // The search query's POST key is made the same way.
+   assert_eq!(
+      post_key(endpoints::GRAPH_SEARCH_TIMELINE),
+      endpoints::GRAPH_SEARCH_TIMELINE_POST
+   );
+   assert!(sends_post(
+      SessionKind::Cookie,
+      endpoints::GRAPH_SEARCH_TIMELINE_POST
+   ));
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -672,6 +1083,16 @@ const SEARCH_CURSOR_REFUSED: &str = "X does not know that cursor. It is not one 
 /// How much of X's own wording about a refused search is passed on.
 const SEARCH_REFUSAL_DETAIL_CHARS: usize = 160;
 
+/// Closed-gate token X returns on `SearchTimeline` when the requesting cookie
+/// account is suspended into read-only mode.
+const SUSPENDED_SEARCH_GATE: &str = "LatestTabSrpDenySuspendedUsers";
+
+/// True when X's `SearchTimeline` error explicitly identifies the requesting
+/// account as suspended (no corroboration or canary needed).
+fn is_suspended_search_gate(message: &str) -> bool {
+   message.contains(SUSPENDED_SEARCH_GATE)
+}
+
 /// What to tell the caller when X refused a search as a bad request: a cursor
 /// it does not know, or a query it will not run. `None` for a failure that is
 /// X's own or the account's.
@@ -937,11 +1358,7 @@ fn log_upstream(body: &str) -> String {
       return format!("HTML error page, {} bytes", body.len());
    }
    if body.len() > 240 {
-      return format!(
-         "{} bytes: {}",
-         body.len(),
-         &body[..body.floor_char_boundary(240)]
-      );
+      return format!("{} bytes: {}", body.len(), &body[..240.min(body.len())]);
    }
    body.to_owned()
 }
@@ -1076,6 +1493,8 @@ fn refusal_probe(endpoint: &str) -> SuspensionProbe {
       SuspensionProbe::Communities
    } else if is_list_op(name) {
       SuspensionProbe::Lists
+   } else if is_suspended_closed_profile_op(name) {
+      SuspensionProbe::ProfileTimeline
    } else {
       SuspensionProbe::Data
    }
@@ -1112,12 +1531,33 @@ fn a_refused_community_call_is_told_from_a_refused_read() {
    ] {
       assert_eq!(refusal_probe(list), SuspensionProbe::Lists, "{list}");
    }
-   for read in [
+   for profile_op in [
       endpoints::GRAPH_USER_TWEETS,
       endpoints::GRAPH_USER,
+      endpoints::GRAPH_USER_TWEETS_AND_REPLIES,
+      endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
+      endpoints::GRAPH_USER_ORIGINALS,
+      endpoints::GRAPH_USER_REPLIES,
+      endpoints::GRAPH_USER_MEDIA,
       endpoints::GRAPH_TWEET_DETAIL,
-      endpoints::GRAPH_SEARCH_TIMELINE,
+      endpoints::GRAPH_TWEETS_BY_IDS,
       endpoints::GRAPH_FOLLOWERS,
+      endpoints::GRAPH_FOLLOWING,
+      endpoints::GRAPH_GENERIC_TIMELINE,
+   ] {
+      assert_eq!(
+         refusal_probe(profile_op),
+         SuspensionProbe::ProfileTimeline,
+         "{profile_op}"
+      );
+   }
+   for read in [
+      endpoints::GRAPH_USER_BY_ID,
+      endpoints::GRAPH_PROFILE_SPOTLIGHTS,
+      endpoints::GRAPH_USER_MEDIA_V2,
+      endpoints::GRAPH_USER_REPOSTS,
+      endpoints::GRAPH_RETWEETERS,
+      endpoints::GRAPH_SEARCH_TIMELINE,
       endpoints::GRAPH_AUDIO_SPACE,
    ] {
       assert_eq!(refusal_probe(read), SuspensionProbe::Data, "{read}");
@@ -1164,19 +1604,6 @@ pub(super) enum InflightAnswer {
    Pending,
    Body(Bytes),
    Forbidden,
-}
-
-impl InflightAnswer {
-   async fn wait(mut rx: watch::Receiver<Self>) -> Result<Option<Bytes>> {
-      if rx.changed().await.is_err() {
-         return Ok(None);
-      }
-      match &*rx.borrow_and_update() {
-         Self::Forbidden => Err(Error::UpstreamForbidden),
-         Self::Body(bytes) => Ok(Some(bytes.clone())),
-         Self::Pending => Ok(None),
-      }
-   }
 }
 
 type InflightShard = StdMutex<HashMap<String, watch::Sender<InflightAnswer>>>;
@@ -1266,14 +1693,25 @@ impl InflightTicket {
       match self {
          Self::Leader(guard) => {
             let result = request.await;
-            guard.complete(&result);
+            match &result {
+               Ok((_, bytes)) => guard.complete(InflightAnswer::Body(bytes.clone())),
+               Err(Error::UpstreamForbidden) => guard.complete(InflightAnswer::Forbidden),
+               Err(_) => {},
+            }
             result
          },
-         Self::Follower(rx) => {
-            if let Some(bytes) = InflightAnswer::wait(rx).await?
-               && let Ok(parsed) = ApiClient::parse_coalesced(&bytes)
-            {
-               return Ok((parsed, bytes));
+         Self::Follower(mut rx) => {
+            if rx.changed().await.is_ok() {
+               let answer = rx.borrow_and_update().clone();
+               match answer {
+                  InflightAnswer::Forbidden => return Err(Error::UpstreamForbidden),
+                  InflightAnswer::Body(bytes) => {
+                     if let Ok(parsed) = ApiClient::parse_coalesced(&bytes) {
+                        return Ok((parsed, bytes));
+                     }
+                  },
+                  InflightAnswer::Pending => {},
+               }
             }
             request.await
          },
@@ -1289,12 +1727,7 @@ pub(super) struct InflightGuard {
 }
 
 impl InflightGuard {
-   fn complete<T>(mut self, result: &Result<(T, Bytes)>) {
-      let answer = match result {
-         Ok((_, bytes)) => InflightAnswer::Body(bytes.clone()),
-         Err(Error::UpstreamForbidden) => InflightAnswer::Forbidden,
-         Err(_) => return,
-      };
+   fn complete(mut self, answer: InflightAnswer) {
       self.coalescer.remove_at(self.shard_index, &self.key);
       if let Some(tx) = self.tx.take() {
          let _ = tx.send(answer);
@@ -1341,12 +1774,35 @@ pub struct ApiClient {
    /// Set when accounts arrive through `/import`, so their filters are turned
    /// off as soon as they are in the pool instead of on the next rescan.
    pub(crate) filter_wakeup:       Arc<tokio::sync::Notify>,
-   /// Set when accounts arrive through `/import` or move into the search pool,
-   /// so unverified search accounts are checked right away instead of waiting
-   /// for the next periodic scan.
+   /// Set when accounts arrive through `/import` or an operator moves some
+   /// into a search pool, so unverified search accounts are checked right
+   /// away instead of waiting for the next periodic scan. An account the pool
+   /// itself moves there is checked alone, as it arrives
+   /// ([`SessionPool::search_arrivals`]).
    pub(crate) search_check_wakeup: Arc<tokio::sync::Notify>,
    /// Wakes the account reconciliation task immediately after `/import`.
    reconcile_wakeup:               Arc<tokio::sync::Notify>,
+   /// Weighted round-robin counter splitting `SearchRequestMode::Both`
+   /// traffic across X's separate POST (187/15m) and GET (50/15m) buckets.
+   search_method_rr:               Arc<AtomicUsize>,
+   /// The verb a cookie session sends each query as: `[graphqlMethods]` to
+   /// begin with, then whatever an operator saved on `/admin/stats/pacing`.
+   /// The pool holds the same handle.
+   methods:                        RequestMethods,
+   /// Search-only residential proxy pool. Search accounts leave through
+   /// their assigned provider's sticky session; everything else keeps the
+   /// SOCKS5 exits.
+   residential:                    ResidentialProxies,
+   /// The time zone each account says its browser is in, in the `timezone`
+   /// header X's web client sends on every call.
+   timezones:                      Timezones,
+   /// Asks an exit where it is, where that is what the accounts say. A
+   /// client of its own: it holds no account's cookies, so none is shown to
+   /// what is asked, and it knows no pool of exits, so an answer from a
+   /// lookup can never park one or be sent again through another.
+   lookups:                        HttpClient,
+   /// Settings for linking imported Grok Plus accounts to X accounts.
+   pub(crate) grok_link_config:    crate::config::GrokLinkConfig,
 }
 
 impl ApiClient {
@@ -1358,6 +1814,7 @@ impl ApiClient {
       proxies: Option<ProxyPool>,
       fallback_proxies: Vec<ProxyConfig>,
       accounts: AccountStore,
+      residential: ResidentialProxies,
    ) -> Result<Self> {
       // Direct first, on the server's own address. apiProxy is only the
       // residential exit used after an HTML 429.
@@ -1408,6 +1865,18 @@ impl ApiClient {
       let filter_wakeup = Arc::new(tokio::sync::Notify::new());
       let search_check_wakeup = Arc::new(tokio::sync::Notify::new());
       let reconcile_wakeup = Arc::new(tokio::sync::Notify::new());
+      // One handle on the verbs, held with the pool that reports by them.
+      // The file's choice to begin with: `graphql_methods` puts the one an
+      // operator saved in force before the first request is served.
+      let methods = sessions.request_methods().clone();
+      methods.set(config.graphql_methods.verbs());
+      // X's edge bans an exit, not an account. The pool is told how many
+      // exits there are and which each account leaves through, before the
+      // first call is handed out.
+      sessions
+         .exit_limits()
+         .set_exits(proxies.as_ref().map_or(1, |pool| pool.ports().len()));
+      Self::assign_exits(&sessions, proxies.as_deref());
       Self::spawn_account_reconcile(
          accounts,
          sessions.clone(),
@@ -1415,6 +1884,8 @@ impl ApiClient {
          Arc::clone(&filter_wakeup),
          Arc::clone(&search_check_wakeup),
          Arc::clone(&reconcile_wakeup),
+         residential.clone(),
+         proxies.clone(),
       );
 
       Ok(Self {
@@ -1443,7 +1914,149 @@ impl ApiClient {
          filter_wakeup,
          search_check_wakeup,
          reconcile_wakeup,
+         search_method_rr: Arc::new(AtomicUsize::new(0)),
+         methods,
+         residential,
+         timezones: Timezones::new(
+            &config.config.timezone,
+            config.config.timezone_from_exit,
+            &config.config.timezone_lookup,
+         )
+         .map_err(Error::InvalidConfig)?,
+         lookups: HttpClient::new("", "", Purpose::Api),
+         grok_link_config: config.grok_link.clone(),
       })
+   }
+
+   /// The `timezone` header this account's calls carry, as X's web client
+   /// sends it: the configured zone, or, where exits are asked where they
+   /// are, the zone of the exit the account's work leaves through.
+   ///
+   /// A browser's zone does not follow its address from one call to the
+   /// next, so an account says one zone on all it does: a search account
+   /// that of the residential session its searches leave through, any other
+   /// that of the exit it is pinned to. The first call through an exit
+   /// waits a moment for it to say where it is; one that does not answer
+   /// in that time has the configured zone said for it.
+   pub(super) async fn timezone_header(&self, session_id: i64) -> Option<header::HeaderValue> {
+      if !self.timezones.from_exit() {
+         return self.timezones.configured();
+      }
+      let residential = self
+         .sessions
+         .is_search_session(session_id)
+         .then(|| self.residential.proxy_for_account(session_id))
+         .flatten();
+      let egress = residential.map_or_else(
+         || self.egress_for_id(session_id),
+         |proxy| {
+            Egress {
+               session: session_id,
+               proxy:   Some(proxy),
+            }
+         },
+      );
+      let exit = exit_name(&egress);
+      if let Some(zone) = self.timezones.settled(&exit) {
+         return Some(zone);
+      }
+      if self.timezones.should_ask(&exit) {
+         self.ask_where(exit.clone(), egress);
+      }
+      self
+         .timezones
+         .first_answer(&exit, FIRST_ZONE_WAIT)
+         .await;
+      self.timezones.header(&exit)
+   }
+
+   /// Ask one exit, through itself, where it is, and keep its zone. It is
+   /// asked off the path of the call that found it unasked, so the asking
+   /// outlives that call.
+   fn ask_where(&self, exit: String, egress: Egress) {
+      let (zones, lookups) = (self.timezones.clone(), self.lookups.clone());
+      tokio::spawn(async move {
+         let answer = what_exit_says(&lookups, zones.lookup(), &egress).await;
+         // Its host and port only: a residential exit's name is its login.
+         let (host, port) = egress
+            .proxy
+            .as_ref()
+            .map_or(("direct", 0), |proxy| (proxy.host.as_str(), proxy.port));
+         match zones.answered(&exit, answer.as_deref()) {
+            Some(zone) => {
+               tracing::info!(
+                  host,
+                  port,
+                  zone,
+                  "an exit said where it is; its accounts say that time zone"
+               );
+            },
+            None => {
+               tracing::warn!(
+                  host,
+                  port,
+                  fallback = zones
+                     .header(&exit)
+                     .as_ref()
+                     .and_then(|zone| zone.to_str().ok())
+                     .unwrap_or_default(),
+                  "an exit could not be asked where it is; its accounts say the zone they said, \
+                   and it is asked again later"
+               );
+            },
+         }
+      });
+   }
+
+   /// Ask every exit of the pool where it is, and wait a moment for what
+   /// they answer, before the accounts on them are handed calls. Nothing is
+   /// asked, and nothing waited for, where every account says the
+   /// configured zone.
+   pub async fn learn_exit_zones(&self) {
+      if !self.timezones.from_exit() {
+         return;
+      }
+      let exits = self
+         .proxies
+         .as_ref()
+         .map_or_else(|| vec![None], |pool| pool.all().into_iter().map(Some).collect());
+      let mut asked = Vec::with_capacity(exits.len());
+      for proxy in exits {
+         let egress = Egress { session: 0, proxy };
+         let exit = exit_name(&egress);
+         if self.timezones.should_ask(&exit) {
+            self.ask_where(exit.clone(), egress);
+         }
+         asked.push(exit);
+      }
+      let _ = timeout(FIRST_ZONE_WAIT * 2, async {
+         for exit in &asked {
+            self.timezones.first_answer(exit, FIRST_ZONE_WAIT * 2).await;
+         }
+      })
+      .await;
+      let answered = asked
+         .iter()
+         .filter(|exit| self.timezones.settled(exit).is_some())
+         .count();
+      tracing::info!(
+         exits = asked.len(),
+         answered,
+         lookup = self.timezones.lookup(),
+         "exits asked where they are, for the time zone their accounts say"
+      );
+   }
+
+   /// The search-only residential proxy pool, for startup assignment.
+   #[must_use]
+   pub fn residential(&self) -> &ResidentialProxies {
+      &self.residential
+   }
+
+   /// The verb each GraphQL query goes out as, for the page that sets it.
+   #[must_use]
+   pub const fn request_methods(&self) -> &RequestMethods {
+      &self.methods
    }
 
    pub(crate) fn with_telemetry(mut self, telemetry: Option<crate::stats::StatsStore>) -> Self {
@@ -1488,6 +2101,7 @@ impl ApiClient {
       };
       let info = super::clearance::ClientInfo {
          user_agent,
+         accept: super::browser::profile_header(session.id, "accept").unwrap_or_default(),
          sec_ch_ua: super::browser::profile_header(session.id, "sec-ch-ua").unwrap_or_default(),
          sec_ch_ua_platform: super::browser::profile_header(session.id, "sec-ch-ua-platform")
             .unwrap_or_else(|| super::browser::sec_ch_ua_platform(identity.os)),
@@ -1501,7 +2115,9 @@ impl ApiClient {
          return;
       }
       self.clearance.record_attempt();
-      let egress = self.egress_for(session);
+      // The clearance cookie is minted for a search, so it leaves through
+      // the same residential exit the search itself will use.
+      let egress = self.egress_for_search(session);
       let target = super::clearance::ClearanceTarget::x_com();
       match super::clearance::solve(&self.client, &egress, &info, &target).await {
          Ok(_cookie) => {
@@ -1588,6 +2204,26 @@ impl ApiClient {
       self.search_check_wakeup.notify_one();
    }
 
+   /// Tell the pool which exit each account leaves through, by the exit's
+   /// place among the pool's ports. With no pool there is one address, and
+   /// every account's exit is the first, as the pool takes it to be.
+   fn assign_exits(pool: &SessionPool, proxies: Option<&ProxyPool>) {
+      let Some(proxies) = proxies else {
+         return;
+      };
+      let ports = proxies.ports();
+      pool.assign_exits(|id| {
+         ports
+            .binary_search(&proxies.port_for(id))
+            .ok()
+            .and_then(|at| u16::try_from(at).ok())
+      });
+   }
+
+   #[expect(
+      clippy::too_many_arguments,
+      reason = "the reconcile task owns a handle on each thing an imported account is added to"
+   )]
    fn spawn_account_reconcile(
       store: AccountStore,
       pool: SessionPool,
@@ -1595,6 +2231,8 @@ impl ApiClient {
       filter_wakeup: Arc<tokio::sync::Notify>,
       search_check_wakeup: Arc<tokio::sync::Notify>,
       reconcile_wakeup: Arc<tokio::sync::Notify>,
+      residential: ResidentialProxies,
+      proxies: Option<Arc<ProxyPool>>,
    ) {
       tokio::spawn(async move {
          let mut every = interval(ACCOUNT_RECONCILE_EVERY);
@@ -1605,10 +2243,12 @@ impl ApiClient {
                _ = every.tick() => {},
                () = reconcile_wakeup.notified() => {},
             }
-            match Self::reconcile_accounts(&store, &pool, &cookies).await {
+            match Self::reconcile_accounts(&store, &pool, &cookies, &residential).await {
                Ok(0) => {},
                Ok(added) => {
                   tracing::info!(added, "added imported accounts to the live pool");
+                  // The new accounts' exits, before they are handed a call.
+                  Self::assign_exits(&pool, proxies.as_deref());
                   // New accounts hide NSFW media until their settings are
                   // written, and new search accounts need verification before
                   // serving visitors, so both background workers are woken.
@@ -1625,6 +2265,7 @@ impl ApiClient {
       store: &AccountStore,
       pool: &SessionPool,
       cookies: &Jar,
+      residential: &ResidentialProxies,
    ) -> Result<usize> {
       // Inventory is append-only. Avoid fetching credentials and cookies at
       // steady state; a count increase is enough to trigger an append pass.
@@ -1640,12 +2281,23 @@ impl ApiClient {
       if new.is_empty() {
          return Ok(0);
       }
+      // New search accounts get a random residential provider and a fresh
+      // max-lifetime sticky session before their first search.
+      let new_search_ids: Vec<i64> = new
+         .iter()
+         .filter(|session| crate::types::AccountPool::from_stored(&session.pool).is_search())
+         .map(|session| session.id)
+         .collect();
       cookies
          .seed_imports(&new, store.load_cookies().await?)
          .await;
       // ProxyPool's immutable legacy pins and deterministic mappings are
       // already defined for these ids. No lease can see an unbound slot.
-      Ok(pool.append_sessions(new).await)
+      let added = pool.append_sessions(new).await;
+      if added > 0 {
+         residential.ensure_assignments(&new_search_ids);
+      }
+      Ok(added)
    }
 
    /// Warm the transaction ID client and live GraphQL query IDs in the
@@ -1678,6 +2330,9 @@ impl ApiClient {
             }
             for line in api.sessions.queue_report().await {
                tracing::info!("account queue {line}");
+            }
+            for line in api.sessions.exit_limits().report(exit_limits::now_ms()) {
+               tracing::info!("exit limits {line}");
             }
             let eligible_accounts = api.user_timeline_accounts().await;
             let report = api.timeline_routes.report(eligible_accounts);
@@ -1805,8 +2460,31 @@ impl ApiClient {
       }
    }
 
-   pub(crate) async fn bearer_and_tid(&self, api_path: &str) -> (&'static str, Option<String>) {
-      self.bearer_and_tid_for("GET", api_path).await
+   /// The browser and proxy a `SearchTimeline` call for this session goes
+   /// out as. Search accounts are routed through their assigned residential
+   /// provider's sticky session; when residential proxies are off or no
+   /// provider is usable, search keeps the SOCKS5 exit.
+   pub(crate) fn egress_for_search(&self, session: &SessionLease) -> Egress {
+      match self.residential.proxy_for_account(session.id) {
+         Some(proxy) => {
+            Egress {
+               session: session.id,
+               proxy:   Some(proxy),
+            }
+         },
+         None => self.egress_for(session),
+      }
+   }
+
+   pub(crate) async fn bearer_and_tid(
+      &self,
+      session_id: i64,
+      strict_per_session: bool,
+      api_path: &str,
+   ) -> (&'static str, Option<String>) {
+      self
+         .bearer_and_tid_for(session_id, strict_per_session, "GET", api_path)
+         .await
    }
 
    /// Same as [`Self::bearer_and_tid`], with the method the request goes out
@@ -1814,6 +2492,8 @@ impl ApiClient {
    /// the GET variant is refused with a bodyless 404 or a bare code 34.
    pub(crate) async fn bearer_and_tid_for(
       &self,
+      session_id: i64,
+      strict_per_session: bool,
       method: &str,
       api_path: &str,
    ) -> (&'static str, Option<String>) {
@@ -1822,7 +2502,7 @@ impl ApiClient {
       }
       self
          .tid
-         .generate_for(method, api_path)
+         .generate_for_session(session_id, strict_per_session, method, api_path)
          .await
          .map_or((endpoints::BEARER_TOKEN_NO_TID, None), |tid| {
             (endpoints::BEARER_TOKEN, Some(tid))
@@ -1916,11 +2596,47 @@ impl ApiClient {
          .map(|(data, _)| data)
    }
 
+   /// Primary and optional spillover `SearchTimeline` rate-limit bucket key
+   /// for the live [`crate::types::SearchRequestMode`].
+   ///
+   /// In `Both` mode, X maintains two separate 15-minute windows per account
+   /// (50 on POST, 50 on GET). Requests alternate 1:1 with immediate spillover
+   /// to the other bucket whenever the primary bucket is spent or busy.
+   fn search_endpoint_order(&self) -> (&'static str, Option<&'static str>) {
+      match self.sessions.search_pacing().effective_request_mode() {
+         crate::types::SearchRequestMode::Get => (endpoints::GRAPH_SEARCH_TIMELINE, None),
+         crate::types::SearchRequestMode::Post => (endpoints::GRAPH_SEARCH_TIMELINE_POST, None),
+         crate::types::SearchRequestMode::Both => {
+            if self.search_method_rr.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+               (
+                  endpoints::GRAPH_SEARCH_TIMELINE_POST,
+                  Some(endpoints::GRAPH_SEARCH_TIMELINE),
+               )
+            } else {
+               (
+                  endpoints::GRAPH_SEARCH_TIMELINE,
+                  Some(endpoints::GRAPH_SEARCH_TIMELINE_POST),
+               )
+            }
+         },
+      }
+   }
+
+   /// Bucket key used by operator probes and `search_check`.
+   pub(super) fn search_probe_endpoint(&self) -> &'static str {
+      match self.sessions.search_pacing().effective_request_mode() {
+         crate::types::SearchRequestMode::Post => endpoints::GRAPH_SEARCH_TIMELINE_POST,
+         crate::types::SearchRequestMode::Get | crate::types::SearchRequestMode::Both => {
+            endpoints::GRAPH_SEARCH_TIMELINE
+         },
+      }
+   }
+
    /// [`graphql_request`](Self::graphql_request), and the body the answer was
    /// read from: what X sent, byte for byte, with only its compression undone.
    ///
    /// A caller that joined a request already in flight gets that request's
-   /// body, which is the one its answer was read from too.
+   /// successful body or the denial alone, never a refusal body.
    async fn graphql_answer<T>(
       &self,
       endpoint: &str,
@@ -1941,20 +2657,125 @@ impl ApiClient {
       };
       self
          .join_or_lead(key)
-         .resolve(async {
-            let session = self.charged_session(endpoint, None).await?;
+         .resolve(self.fetch_graphql_answer(endpoint, variables, features, field_toggles))
+         .await
+   }
+
+   /// The key in force for a call that is made on one named account and has
+   /// no second try: `endpoint` for a `GET`, its `POST` key for a `POST`,
+   /// and each in turn for a query that goes out both ways.
+   pub(super) fn query_key<'a>(&self, endpoint: &'a str) -> Cow<'a, str> {
+      let name = operation_name(endpoint);
+      let post = match self.methods.verb(name) {
+         Verb::Get => false,
+         Verb::Post => true,
+         Verb::Both => self.methods.post_turn(name),
+      };
+      if post && !endpoint.starts_with(POST_PREFIX) {
+         Cow::Owned(post_key(endpoint))
+      } else {
+         Cow::Borrowed(endpoint)
+      }
+   }
+
+   async fn fetch_graphql_answer<T: DeserializeOwned>(
+      &self,
+      endpoint: &str,
+      variables: &str,
+      features: &str,
+      field_toggles: Option<&str>,
+   ) -> Result<(T, Bytes)> {
+      let is_search = endpoint.ends_with("/SearchTimeline");
+      // The key the call is made under, and the one to go on to: the search
+      // query's from its request mode, any other query's from its verb.
+      let (first, second) = if is_search {
+         let (first, second) = self.search_endpoint_order();
+         (Cow::Borrowed(first), second.map(Cow::Borrowed))
+      } else {
+         query_order(&self.methods, &self.sessions, endpoint).await
+      };
+      let mut primary: &str = &first;
+      let mut secondary: Option<&str> = second.as_deref();
+
+      let mut tried_ids = Vec::new();
+      let leased = match secondary {
+         // A query sent both ways costs its caller the same either way, and
+         // takes whichever verb has an account free now: it does not wait in
+         // line one way while an account sits idle the other way. Where the
+         // pool has no account left for the first, that is noted, and the
+         // call goes on to the other below.
+         Some(other) if !is_search => {
+            match self.charge(primary).await {
+               Ok(()) => {
+                  let (key, leased) = self.sessions.acquire_either(primary, other).await;
+                  if leased.is_err() {
+                     self.refund(primary).await;
+                  } else if key != primary {
+                     (primary, secondary) = (other, Some(primary));
+                  }
+                  leased
+               },
+               Err(err) => Err(err),
+            }
+         },
+         _ => self.charged_session(primary, None).await,
+      };
+      let outcome = match leased {
+         Ok(session) => {
             self
-               .graphql_request_with_session(
+               .graphql_request_with_session_excluding(
                   session,
-                  endpoint,
+                  primary,
                   variables,
                   features,
                   field_toggles,
                   None,
+                  &mut tried_ids,
                )
                .await
-         })
-         .await
+         },
+         Err(err) => Err(err),
+      };
+
+      match outcome {
+         Err(err)
+            if secondary.is_some()
+               && (matches!(
+                  err,
+                  Error::RateLimited | Error::TransientUpstream | Error::NoSessions
+               ) || (is_search && is_search_account_retryable_error(&err))) =>
+         {
+            let fallback = secondary.expect("checked is_some");
+            // Never reuse any account that was already attempted on `primary`.
+            let mut spare = self
+               .charged_session_where(fallback, None, |id| !tried_ids.contains(&id))
+               .await;
+            // Search does not go back to an account that failed it. Any other
+            // query's two verbs are two windows at X, so where the pool has
+            // no account left untried, one that had nothing left the first
+            // way, or answered nothing, is still asked the other way.
+            if !is_search && !tried_ids.is_empty() && matches!(spare, Err(Error::NoSessions)) {
+               spare = self.charged_session(fallback, None).await;
+            }
+            let session = match spare {
+               Ok(session) => session,
+               Err(Error::NoSessions) if !matches!(err, Error::NoSessions) => return Err(err),
+               Err(fallback_err) => return Err(fallback_err),
+            };
+            self
+               .graphql_request_with_session_excluding(
+                  session,
+                  fallback,
+                  variables,
+                  features,
+                  field_toggles,
+                  None,
+                  &mut tried_ids,
+               )
+               .await
+         },
+         other => other,
+      }
    }
 
    /// `retry_kind` pins the replacement when the caller picked the endpoint and
@@ -1972,9 +2793,42 @@ impl ApiClient {
    where
       T: DeserializeOwned,
    {
+      let mut tried_ids = Vec::new();
+      self
+         .graphql_request_with_session_excluding(
+            session,
+            endpoint,
+            variables,
+            features,
+            field_toggles,
+            retry_kind,
+            &mut tried_ids,
+         )
+         .await
+   }
+
+   #[expect(
+      clippy::too_many_arguments,
+      reason = "internal retry driver shares `tried_ids` across primary and spillover search buckets"
+   )]
+   async fn graphql_request_with_session_excluding<T>(
+      &self,
+      session: SessionLease,
+      endpoint: &str,
+      variables: &str,
+      features: &str,
+      field_toggles: Option<&str>,
+      retry_kind: Option<SessionKind>,
+      tried_ids: &mut Vec<i64>,
+   ) -> Result<(T, bytes::Bytes)>
+   where
+      T: DeserializeOwned,
+   {
       let is_search = endpoint.ends_with("/SearchTimeline");
       let is_tweet_search = is_search && is_tweet_search_variables(variables);
-      let mut tried_ids = vec![session.id];
+      if !tried_ids.contains(&session.id) {
+         tried_ids.push(session.id);
+      }
       let mut bad_ports = Vec::new();
       let mut failed_search_sessions = Vec::new();
       let (answered_on, mut last) = self
@@ -1992,6 +2846,7 @@ impl ApiClient {
       // Quota failures, ambiguous search 404s, and SearchTimeline backend
       // failures may walk up to RATE_LIMIT_REPLACEMENTS distinct fallback
       // accounts. Other errors keep their smaller limits inside the match.
+      // Every failed account is recorded in `tried_ids` so it is never reused.
       for replacement in 0..RATE_LIMIT_REPLACEMENTS {
          let (session_id, session_kind) = {
             let current = session.as_ref().expect("active lease during retry loop");
@@ -2025,23 +2880,43 @@ impl ApiClient {
                session_kind == SessionKind::Cookie
                   && self
                      .sessions
-                     .has_unlimited_excluding(endpoint, retry_kind, &tried_ids)
+                     .has_unlimited_excluding(endpoint, retry_kind, tried_ids)
                      .await
             },
             Err(Error::TransientUpstream) => {
-               replacement == 0 && session_kind == SessionKind::Cookie
+               session_kind == SessionKind::Cookie
+                  && (replacement == 0 || (is_search && replacement < GRAPHQL_REPLACEMENTS))
             },
             // A 502/503/504 is the edge dropping the stream, not this account's
-            // quota. Try one other session. Do not mark the first as refused:
-            // that path is for an account X answers with an empty 404.
-            Err(Error::TwitterApi(message)) if is_gateway_blip(message) && replacement == 0 => true,
-            // Headers never arrived, so the pooled connection is the thing
-            // that stalled. Another account is pinned to another exit.
-            Err(Error::Internal(message))
-               if message == "API headers stalled" && replacement == 0 =>
+            // quota. Try another untried session. Do not mark the first as
+            // refused: that path is for an account X answers with an empty 404.
+            Err(Error::TwitterApi(message))
+               if is_gateway_blip(message)
+                  && (replacement == 0 || (is_search && replacement < GRAPHQL_REPLACEMENTS)) =>
             {
                true
             },
+            // Headers never arrived, so the pooled connection is the thing
+            // that stalled. Another account is pinned to another exit.
+            Err(Error::Internal(message))
+               if message == "API headers stalled"
+                  && (replacement == 0 || (is_search && replacement < GRAPHQL_REPLACEMENTS)) =>
+            {
+               true
+            },
+            // Any network/transport/proxy/timeout/stream error on search
+            // rotates straight to a different untried account instead of
+            // retrying the failed account.
+            Err(err)
+               if is_search
+                  && replacement < GRAPHQL_REPLACEMENTS
+                  && is_search_account_retryable_error(err) =>
+            {
+               true
+            },
+            // On SearchTimeline, 403 code 64 means the requesting search
+            // account was suspended (not a user profile); move to another.
+            Err(Error::UserSuspended(_)) if is_search && replacement < GRAPHQL_REPLACEMENTS => true,
             // The exit IP was blocked. Keep moving to other accounts, which are
             // pinned to other exits, instead of handing the 429 to the visitor.
             Err(Error::IpThrottled) => true,
@@ -2052,7 +2927,7 @@ impl ApiClient {
             Err(Error::RateLimited) => {
                self
                   .sessions
-                  .has_unlimited_excluding(endpoint, retry_kind, &tried_ids)
+                  .has_unlimited_excluding(endpoint, retry_kind, tried_ids)
                   .await
             },
             _ => false,
@@ -2119,6 +2994,9 @@ impl ApiClient {
                return Err(err);
             },
          };
+         if !tried_ids.contains(&next.id) {
+            tried_ids.push(next.id);
+         }
          let (answered_on, next_last) = self
             .hedged_attempt(
                next,
@@ -2156,43 +3034,65 @@ impl ApiClient {
 
       // An ambiguous search 404 quarantines its account. Only generic
       // transient failures can retry after refreshing the operation ID.
-      if let Some(ref current) = session {
-         if current.kind == SessionKind::Cookie && matches!(last, Err(Error::TransientUpstream)) {
-            let before = self
-               .wire_operation(current, endpoint, features)
-               .path
-               .as_str()
-               .to_owned();
-            self.tid.recheck_operations().await;
-            let after = self
-               .wire_operation(current, endpoint, features)
-               .path
-               .as_str()
-               .to_owned();
-            if after != before {
-               tracing::info!(
-                  from = %before,
-                  to = %after,
-                  "X answered nothing for a retired query id; sending under the new one"
-               );
+      // For `SearchTimeline`, never reuse the account that just failed: drop
+      // its lease and acquire a fresh untried account under the new query id.
+      if let Some(current) = session.as_ref()
+         && current.kind == SessionKind::Cookie
+         && matches!(last, Err(Error::TransientUpstream))
+      {
+         let before = self
+            .wire_operation(current, endpoint, features)
+            .path
+            .as_str()
+            .to_owned();
+         self.tid.recheck_operations().await;
+         let after = self
+            .wire_operation(current, endpoint, features)
+            .path
+            .as_str()
+            .to_owned();
+         if after != before {
+            tracing::info!(
+               from = %before,
+               to = %after,
+               "X answered nothing for a retired query id; sending under the new one"
+            );
+            if is_search {
+               drop(session.take());
+               if let Ok(fresh) = self
+                  .sessions
+                  .acquire_where(endpoint, retry_kind, |id| !tried_ids.contains(&id))
+                  .await
+               {
+                  if !tried_ids.contains(&fresh.id) {
+                     tried_ids.push(fresh.id);
+                  }
+                  last = self
+                     .graphql_request_inner(&fresh, endpoint, variables, features, field_toggles)
+                     .await;
+                  session = Some(fresh);
+               }
+            } else {
                last = self
                   .graphql_request_inner(current, endpoint, variables, features, field_toggles)
                   .await;
             }
          }
+      }
 
-         if let Ok((_, ref bytes)) = last {
-            if is_search {
-               if is_tweet_search {
-                  let non_empty = !search_answer_is_empty(bytes);
-                  self.sessions.record_tweet_search_ok(current.id, non_empty);
-                  if non_empty {
-                     self.sessions.mark_verified(current.id, endpoint).await;
-                  }
+      if let Some(ref current) = session
+         && let Ok((_, ref bytes)) = last
+      {
+         if is_search {
+            if is_tweet_search {
+               let non_empty = !search_answer_is_empty(bytes);
+               self.sessions.record_tweet_search_ok(current.id, non_empty);
+               if non_empty {
+                  self.sessions.mark_verified(current.id, endpoint).await;
                }
-            } else {
-               self.sessions.mark_verified(current.id, endpoint).await;
             }
+         } else {
+            self.sessions.mark_verified(current.id, endpoint).await;
          }
       }
       last
@@ -2288,6 +3188,8 @@ impl ApiClient {
       self.latency.hedged(endpoint);
       let mut second =
          Box::pin(self.timed_attempt(spare, endpoint, variables, features, field_toggles));
+      // A refusal from either copy is final, even if the other copy has
+      // already returned a retryable failure.
       let outcome = tokio::select! {
          done = &mut first => {
             if done.1.as_ref().is_err_and(|err| !settles_the_call(err)) {
@@ -2319,7 +3221,7 @@ impl ApiClient {
       outcome
    }
 
-   /// One attempt that hands its lease back, timing the ones X answers.
+   /// One attempt. Report both successful and failed elapsed times.
    async fn timed_attempt<T>(
       &self,
       session: SessionLease,
@@ -2335,10 +3237,31 @@ impl ApiClient {
       let result = self
          .graphql_request_inner(&session, endpoint, variables, features, field_toggles)
          .await;
+      let elapsed = started.elapsed();
       if result.is_ok() {
          self
             .latency
-            .record(endpoint, started.elapsed(), self.pinned_port(session.id));
+            .record(endpoint, elapsed, self.pinned_port(session.id));
+      } else {
+         self.latency.failed(endpoint, elapsed);
+      }
+      if endpoint.ends_with("/SearchTimeline") {
+         // Per-provider response times, health, and suspension rates for
+         // /admin/stats/proxies. Only attempts that actually went out
+         // through a residential binding are counted (record_result is a
+         // no-op for unbound accounts).
+         let (outcome, error) = match &result {
+            Ok(_) => (SearchOutcome::Success, None),
+            Err(Error::RateLimited) => (SearchOutcome::RateLimited, None),
+            Err(Error::UpstreamForbidden) => (SearchOutcome::Failure, None),
+            Err(Error::UserSuspended(_) | Error::AccountRefused) => {
+               (SearchOutcome::Suspended, None)
+            },
+            Err(err) => (SearchOutcome::Failure, Some(err.to_string())),
+         };
+         self
+            .residential
+            .record_result(session.id, elapsed, outcome, error);
       }
       (session, result)
    }
@@ -2356,6 +3279,25 @@ impl ApiClient {
    ) -> Result<SessionLease> {
       self.charge(endpoint).await?;
       match self.sessions.acquire(endpoint, kind).await {
+         Ok(session) => Ok(session),
+         Err(err) => {
+            self.refund(endpoint).await;
+            Err(err)
+         },
+      }
+   }
+
+   /// Same as [`Self::charged_session`], restricting acquisition to sessions
+   /// accepted by `accept` (e.g. excluding accounts already tried on a primary
+   /// search bucket before spilling over).
+   async fn charged_session_where(
+      &self,
+      endpoint: &str,
+      kind: Option<SessionKind>,
+      accept: impl Fn(i64) -> bool + Send,
+   ) -> Result<SessionLease> {
+      self.charge(endpoint).await?;
+      match self.sessions.acquire_where(endpoint, kind, accept).await {
          Ok(session) => Ok(session),
          Err(err) => {
             self.refund(endpoint).await;
@@ -2431,9 +3373,11 @@ impl ApiClient {
       }
    }
 
-   /// Every budget a call to `endpoint` is charged against.
+   /// Every budget a call to `endpoint` is charged against, whichever verb
+   /// its key is for.
    fn budgets_for(&self, endpoint: &str) -> impl Iterator<Item = &ClientBudget> {
-      let list_page = endpoint == endpoints::GRAPH_RETWEETERS;
+      let list_page =
+         endpoint.strip_prefix(POST_PREFIX).unwrap_or(endpoint) == endpoints::GRAPH_RETWEETERS;
       iter::once(&self.budget).chain(list_page.then_some(&self.list_budget))
    }
 
@@ -2499,9 +3443,13 @@ impl ApiClient {
    where
       T: DeserializeOwned,
    {
+      // The key this session spends, as the pool read it when it was leased:
+      // an OAuth session sends a `GET` whatever the call was asked under.
+      let endpoint = key_for(endpoint, session.kind);
+      let is_search = endpoint.ends_with("/SearchTimeline");
       // Search rides a cf_clearance cookie. Mint one for this session first
       // (no-op once it has a fresh one, or once the breaker has tripped).
-      if endpoint.ends_with("/SearchTimeline") {
+      if is_search {
          self.ensure_search_clearance(session).await;
       }
       let sent_tid = self.tid_enabled && session.kind == SessionKind::Cookie;
@@ -2510,12 +3458,30 @@ impl ApiClient {
       // POST endpoints carry the method in the TID signature; key the refusal
       // cache on the actual method so a stale GET entry never suppresses a TID
       // on a POST request.
-      let use_post = sends_post(session.kind, endpoint);
-      let method = if use_post { "POST" } else { "GET" };
+      let method = if wire.post { "POST" } else { "GET" };
       let refused = sent_tid && self.tid.is_refused(method, &path).await;
       let mut result = self
          .graphql_attempt(session, endpoint, &wire, variables, field_toggles, !refused)
          .await;
+
+      // Never replay a failed `SearchTimeline` call on the same account.
+      // Neither an invalid query nor an unclassified access denial says
+      // anything about the account's health.
+      if is_search {
+         if let Err(ref err) = result
+            && !matches!(err, Error::InvalidUrl(_) | Error::UpstreamForbidden)
+         {
+            let rest_secs = if matches!(err, Error::SearchTimelineFailed) {
+               super::auth::SEARCH_UNCORROBORATED_FAIL_REST_SECS
+            } else {
+               super::auth::SEARCH_FAILURE_REST_SECS
+            };
+            self
+               .sessions
+               .rest_search_failure(session.id, endpoint, rest_secs);
+         }
+         return result;
+      }
 
       if sent_tid && matches!(result, Err(Error::TransientUpstream)) {
          if refused {
@@ -2524,20 +3490,14 @@ impl ApiClient {
          result = self
             .graphql_attempt(session, endpoint, &wire, variables, field_toggles, refused)
             .await;
-         // A search without the transaction id comes back as a parsed page with
-         // no posts, which is a success here, for the same query that returns
-         // posts when the id is sent. Remembering that as "X refuses the id"
-         // made every later search go out without one, and those came back as
-         // empty 404s from accounts that search fine in a browser.
-         let search = endpoint.ends_with("SearchTimeline");
-         if result.is_ok() && !refused && !search && self.tid.note_refused(method, &path).await {
+         if result.is_ok() && !refused && self.tid.note_refused(method, &path).await {
             tracing::info!(
                endpoint,
                "X answers this call without a transaction id and refuses one"
             );
          }
          if let Err(ref err) = result
-            && !matches!(err, Error::TransientUpstream)
+            && !matches!(err, Error::TransientUpstream | Error::UpstreamForbidden)
          {
             tracing::warn!(
                session_id = session.id,
@@ -2550,23 +3510,26 @@ impl ApiClient {
       result
    }
 
-   /// The `id/Name` path and features to send for `endpoint`. A cookie
-   /// session is the web client, so it sends the web client's current id and
-   /// features once they have been read; until then, and for OAuth sessions,
-   /// the compiled ones go out.
+   /// The `id/Name` path and features to send for `endpoint`, and the verb
+   /// to send them with. A cookie session is the web client, so it sends the
+   /// web client's current id and features once they have been read; until
+   /// then, and for OAuth sessions, the compiled ones go out.
    fn wire_operation<'a>(
       &self,
       session: &SessionLease,
       endpoint: &'a str,
       features: &'a str,
    ) -> WireOp<'a> {
+      let post = sends_post(session.kind, endpoint);
+      let wire_endpoint = endpoint.strip_prefix(POST_PREFIX).unwrap_or(endpoint);
       if session.kind == SessionKind::Cookie
-         && let Some(live) = self.operations.resolve(endpoint)
+         && let Some(live) = self.operations.resolve(wire_endpoint)
       {
          return WireOp {
-            path:             WireStr::Shared(live.path),
-            features:         WireStr::Shared(live.features),
+            path: WireStr::Shared(live.path),
+            features: WireStr::Shared(live.features),
             encoded_features: WireStr::Shared(live.encoded_features),
+            post,
          };
       }
       let encoded_features = match endpoints::encoded_features(features) {
@@ -2574,14 +3537,15 @@ impl ApiClient {
          Cow::Owned(value) => WireStr::Owned(value),
       };
       WireOp {
-         path: WireStr::Borrowed(endpoint),
+         path: WireStr::Borrowed(wire_endpoint),
          features: WireStr::Borrowed(features),
          encoded_features,
+         post,
       }
    }
 
    /// One request. `endpoint` keys the session's rate-limit bookkeeping and
-   /// stays the compiled name; `wire` is what goes in the URL.
+   /// stays the compiled name; `wire` is what goes in the URL, and the verb.
    async fn graphql_attempt<T>(
       &self,
       session: &SessionLease,
@@ -2601,8 +3565,7 @@ impl ApiClient {
          SessionKind::Cookie => endpoints::GRAPHQL_URL,
       };
 
-      // X answers these to a cookie session as a POST and not as a GET.
-      let use_post = sends_post(session.kind, endpoint);
+      let use_post = wire.post;
       let method = if use_post { "POST" } else { "GET" };
 
       let (url, body) = if use_post {
@@ -2622,7 +3585,7 @@ impl ApiClient {
             Bytes::new(),
          )
       };
-      let headers = self
+      let headers = match self
          .graphql_headers(
             session,
             method,
@@ -2633,37 +3596,70 @@ impl ApiClient {
             field_toggles,
             with_tid,
          )
-         .await?;
+         .await
+      {
+         Ok(headers) => headers,
+         Err(Error::NoTransactionId) => {
+            self.sessions.refund_if_metered(session, endpoint).await;
+            self.sessions.rest_search_failure(session.id, endpoint, 60);
+            return Err(Error::SearchRefused);
+         },
+         Err(err) => return Err(err),
+      };
 
-      let response = if use_post {
-         match self
-            .client
-            .post_on(&url, &headers, body, Some(&self.egress_for(session)))
-            .await
-         {
-            Ok(response) => response,
-            Err(err) => {
-               self.sessions.refund_if_metered(session, endpoint).await;
-               return Err(err);
-            },
-         }
+      let is_search = endpoint.ends_with("/SearchTimeline");
+      // SearchTimeline leaves through the account's residential provider;
+      // every other call keeps the SOCKS5 exit.
+      let egress = if is_search {
+         self.egress_for_search(session)
       } else {
-         match self
-            .client
-            .get_on_with_deadline(
-               &url,
-               &headers,
-               Some(&self.egress_for(session)),
-               Some(self.latency.header_deadline(endpoint)),
-            )
-            .await
-         {
-            Ok(response) => response,
-            Err(err) => {
-               self.sessions.refund_if_metered(session, endpoint).await;
-               return Err(err);
-            },
+         self.egress_for(session)
+      };
+      let transport_fault = |err: &Error| -> Option<crate::residential_proxies::ProxyFault> {
+         if is_search && self.residential.enabled() {
+            classify_transport_fault(&err.to_string())
+         } else {
+            None
          }
+      };
+      // The header budget applies to either verb. SearchTimeline is never
+      // replayed by the HTTP layer, whichever verb it goes out as: an account
+      // that failed a search is not asked again. Any other query is replayed
+      // on a stall or a dropped connection as a POST just as it is as a GET.
+      // It reads and changes nothing, so the verb an operator chose for it
+      // does not cost it the second connection.
+      let deadline = Some(self.latency.header_deadline(endpoint));
+      let sent = if use_post && is_search {
+         self
+            .client
+            .post_once_on_with_deadline(&url, &headers, body, Some(&egress), deadline)
+            .await
+      } else if use_post {
+         self
+            .client
+            .post_query_on_with_deadline(&url, &headers, body, Some(&egress), deadline)
+            .await
+      } else if is_search {
+         self
+            .client
+            .get_once_on_with_deadline(&url, &headers, Some(&egress), deadline)
+            .await
+      } else {
+         self
+            .client
+            .get_on_with_deadline(&url, &headers, Some(&egress), deadline)
+            .await
+      };
+      let response = match sent {
+         Ok(response) => response,
+         Err(err) => {
+            self.sessions.refund_if_metered(session, endpoint).await;
+            if let Some(fault) = transport_fault(&err) {
+               self.residential.note_fault(session.id, fault);
+               return Err(Error::TransientUpstream);
+            }
+            return Err(err);
+         },
       };
       let (bytes, response_limits) = self
          .account_response_inner(session, endpoint, Some((path, variables)), response)
@@ -2745,6 +3741,39 @@ impl ApiClient {
                "X refused this search as a bad request"
             );
             return Err(Error::InvalidUrl(reason));
+         }
+         // X explicitly named the account as suspended via the search gate.
+         // Mark it suspended and move it to the view pool immediately instead
+         // of resting and re-failing it multiple times; the retry loop rotates
+         // straight to another search account.
+         if is_suspended_search_gate(message) {
+            tracing::info!(
+               session_id = session.id,
+               session_user = %session.username,
+               proxy_port = self.pinned_port(session.id).unwrap_or(0),
+               query = search_query_of(variables),
+               error = message,
+               "X refused search via suspended-users gate; marking account suspended"
+            );
+            self.sessions.record_event(
+               crate::stats::AccountEvent::new(
+                  session.id,
+                  crate::stats::Restriction::Suspended,
+                  endpoint,
+                  "SearchTimeline refused by suspended-users gate (LatestTabSrpDenySuspendedUsers)",
+               )
+               .upstream(200, Some(-1)),
+            );
+            self
+               .sessions
+               .note_suspended(
+                  session.id,
+                  SuspensionProbe::SearchGate,
+                  None,
+                  "SearchTimeline refused by suspended-users gate (LatestTabSrpDenySuspendedUsers)",
+               )
+               .await;
+            return Err(Error::AccountRefused);
          }
          tracing::info!(
             session_id = session.id,
@@ -2873,6 +3902,11 @@ impl ApiClient {
                .await;
          }
       }
+      // X answered this account the query, so whatever it refused it before
+      // it is not refusing it now. Noted here and not on the status line: a
+      // search that comes back empty with nothing left in its window is a
+      // 200 too, and is one more refusal.
+      self.sessions.note_answered(session.id, endpoint);
       Ok((data, bytes))
    }
 
@@ -2888,6 +3922,7 @@ impl ApiClient {
       let (bytes, limits) = self
          .account_response_inner(session, endpoint, None, response)
          .await?;
+      self.sessions.note_answered(session.id, endpoint);
       Ok((bytes, limits.limit_recorded))
    }
 
@@ -2898,6 +3933,7 @@ impl ApiClient {
       graphql_request: Option<(&str, &str)>,
       response: super::http::Response,
    ) -> Result<(bytes::Bytes, ResponseLimits)> {
+      note_backoff_asked(response.headers(), response.status(), endpoint);
       let response_limits = if let Some(remaining) =
          response.headers().get("x-rate-limit-remaining")
          && let Ok(remaining_str) = remaining.to_str()
@@ -2921,6 +3957,23 @@ impl ApiClient {
             .sessions
             .update_session_limit(session.id, endpoint, limit, remaining_val, reset)
             .await;
+         // The pool keeps one window for the `POST`s X counts together, by
+         // a list of which those are. The size X names gives a query away
+         // when it is no longer counted where the list has it.
+         if graphql_request.is_some()
+            && sends_post(session.kind, endpoint)
+            && let Some(expected) = self
+               .methods
+               .unexpected_post_window(operation_name(endpoint), limit)
+         {
+            tracing::warn!(
+               operation = operation_name(endpoint),
+               limit,
+               expected,
+               "X counted this POST against a window of another size than the one listed for it; \
+                its window may be kept with the wrong queries until api::methods is corrected"
+            );
+         }
          ResponseLimits {
             limit_recorded:   remaining_val <= 0
                && reset > time::OffsetDateTime::now_utc().unix_timestamp(),
@@ -2939,6 +3992,9 @@ impl ApiClient {
          // skipped the other accounts that still had budget and returned
          // 429 to the visitor.
          let account_window = account_rate_window(response.headers());
+         // How long the edge says an address is banned, when that is what
+         // this turns out to be.
+         let waits = retry_after(response.headers());
          // A csrf rejection carries the replacement token in its own
          // `set-cookie`, read here before the body is taken.
          let fresh_ct0 = response
@@ -2953,11 +4009,6 @@ impl ApiClient {
             .ok()
             .and_then(|bytes| String::from_utf8(bytes.into()).ok())
             .unwrap_or_default();
-         let shown = if status == axum::http::StatusCode::FORBIDDEN {
-            "Upstream denied access".to_owned()
-         } else {
-            log_upstream(&body)
-         };
 
          if cloudflare_ip_ban(status, &body) {
             let ray = cloudflare_ray(&body);
@@ -2980,8 +4031,65 @@ impl ApiClient {
             return Err(Error::IpThrottled);
          }
 
+         // A residential provider answering for a search with bad
+         // credentials (407) or a drained bandwidth quota is kicked out of
+         // rotation and its accounts are rebound to another provider. The
+         // account itself is not at fault, so the spend is refunded and the
+         // search retries on another account.
+         if endpoint.ends_with("/SearchTimeline")
+            && self.residential.enabled()
+            && self.residential.provider_for_account(session.id).is_some()
+            && let Some(fault) = classify_http_fault(status.as_u16(), &body)
+         {
+            tracing::warn!(
+               session_id = session.id,
+               status = status.as_u16(),
+               fault = fault.label(),
+               "residential proxy provider failed a search; kicking it out of rotation"
+            );
+            self.residential.note_fault(session.id, fault);
+            self.sessions.refund_if_metered(session, endpoint).await;
+            self.sessions.disarm_meter(session);
+            return Err(Error::TransientUpstream);
+         }
+
          if status.as_u16() == 429 {
             if ip_throttle(&body, account_window) {
+               // Cloudflare's rate-limit page, which says how long it lasts.
+               // The edge is refusing a visitor this query, not X the
+               // account ([`exit_limits`]): the account is given the call
+               // back and sits the query out for the time the page says,
+               // with nothing held against it, and the caller sends the
+               // call again on an account that leaves through another exit.
+               //
+               // Search is left as it was. It leaves through exits of its
+               // own, and its accounts are rested by what a search did.
+               if !endpoint.ends_with("/SearchTimeline")
+                  && edge_ban(&body, waits)
+                  && let Some(exit) = self.sessions.exit_of(session.id)
+                  && let Some(ban) = self
+                     .sessions
+                     .exit_limits()
+                     .query(operation_name(endpoint))
+                     .banned(exit, waits, exit_limits::now_ms())
+               {
+                  if ban.news {
+                     tracing::debug!(
+                        port = self.pinned_port(session.id).unwrap_or_default(),
+                        operation = operation_name(endpoint),
+                        secs = ban.secs,
+                        sent_in_ten_secs = ban.in_ten_secs,
+                        sent_in_a_minute = ban.in_a_minute,
+                        "the edge answered this exit with its rate-limit page for the query"
+                     );
+                  }
+                  log_events::note(Event::Edge429);
+                  self
+                     .sessions
+                     .sit_out_edge_ban(session.id, endpoint, ban.secs);
+                  self.sessions.refund_if_metered(session, endpoint).await;
+                  return Err(Error::IpThrottled);
+               }
                // A bare 429 while the exit is still being served is X
                // refusing this account the call. Refunded, it stayed the
                // fullest account and was picked again about a thousand
@@ -3020,6 +4128,7 @@ impl ApiClient {
                self.sessions.refund_if_metered(session, endpoint).await;
                return Err(Error::IpThrottled);
             }
+            let shown = log_upstream(&body);
             log_events::note(Event::Account429);
             tracing::debug!(
                session_id = session.id,
@@ -3073,6 +4182,7 @@ impl ApiClient {
          // one healthy account for every protected account an API client
          // asks about, so it is passed on as what it is.
          if status.as_u16() == 401 && target_not_authorized(&body) {
+            let shown = log_upstream(&body);
             tracing::debug!(
                session_id = session.id,
                endpoint,
@@ -3084,6 +4194,7 @@ impl ApiClient {
          if status.as_u16() == 401
             || (status.as_u16() == 403 && twitter_error_code(&body) == Some(326))
          {
+            let shown = log_upstream(&body);
             tracing::error!(
                session_id = session.id,
                session_user = %session.username,
@@ -3164,6 +4275,7 @@ impl ApiClient {
                   .upstream(status.as_u16(), code),
                );
             }
+            let shown = log_upstream(&body);
             tracing::debug!(
                session_id = session.id,
                session_user = %session.username,
@@ -3175,14 +4287,23 @@ impl ApiClient {
                SuspensionProbe::Settings => "Settings write refused (code 64)",
                SuspensionProbe::Communities => "Community call refused (code 64)",
                SuspensionProbe::Lists => "List call refused (code 64)",
+               SuspensionProbe::ProfileTimeline => "Profile/timeline call refused (code 64)",
                // `None` restriction: the event above already recorded it.
                SuspensionProbe::Data => "Account suspended",
+               SuspensionProbe::SearchGate => "SearchTimeline refused by suspended-users gate",
             };
             self
                .sessions
                .note_suspended(session.id, probe, None, evidence)
                .await;
-            if matches!(probe, SuspensionProbe::Communities | SuspensionProbe::Lists) {
+            // HTTP 403 code 64 is ALWAYS X refusing *our* requesting session
+            // ("Your account is suspended and is not permitted to access this
+            // feature"), never the target profile or post the visitor opened.
+            // Settings probes still report `UserSuspended` to the filter-sync
+            // and admin probe callers; every data/community/list/search call
+            // returns `AccountRefused` so the retry loop rotates straight to a
+            // healthy account instead of showing a live profile as suspended.
+            if probe != SuspensionProbe::Settings {
                return Err(Error::AccountRefused);
             }
             return Err(Error::UserSuspended(format!("Status {status}: {shown}")));
@@ -3208,6 +4329,7 @@ impl ApiClient {
                      "search came back as an empty 404"
                   );
                   log_events::note(Event::SearchEmpty);
+                  self.tid.invalidate_session(session.id);
                   self.sessions.record_search_404(session.id).await;
                   self.sessions.refund_if_metered(session, endpoint).await;
                   return Err(Error::SearchRefused);
@@ -3226,6 +4348,7 @@ impl ApiClient {
                self.sessions.disarm_meter(session);
                return Err(Error::AccountSettingsNotFound);
             }
+            let shown = log_upstream(&body);
             tracing::warn!(
                session_id = session.id,
                session_user = %session.username,
@@ -3255,7 +4378,12 @@ impl ApiClient {
             );
             // The gateway reset this stream. Drop the HTTP/2 session so the
             // next call from this account does not wait on it again.
-            self.client.retire(Some(&self.egress_for(session)));
+            let egress = if endpoint.ends_with("/SearchTimeline") {
+               self.egress_for_search(session)
+            } else {
+               self.egress_for(session)
+            };
+            self.client.retire(Some(&egress));
          } else if status.is_server_error() {
             tracing::error!(
                session_id = session.id,
@@ -3263,10 +4391,18 @@ impl ApiClient {
                "API request failed: {status} - {shown}"
             );
          } else {
+            // X refused the request itself, and says neither which call it
+            // was nor what it asked. `400 invalid JSON body` came back for
+            // POSTs alone, 282 times in a day, in bursts across several
+            // queries, and this line named only the account that drew it.
+            let asked = graphql_request.map_or("", |(_, variables)| variables);
             tracing::warn!(
                session_id = session.id,
                session_user = %session.username,
-               "API request failed: {status} - {shown}"
+               endpoint,
+               variables = %logged_variables(asked),
+               "API request failed: {status} - {}",
+               shown.trim_end()
             );
          }
 
@@ -3291,7 +4427,7 @@ impl ApiClient {
    ) -> Result<header::HeaderMap> {
       let mut headers = header::HeaderMap::new();
 
-      match session.kind {
+      let transaction_id = match session.kind {
          SessionKind::OAuth => {
             let auth_url = format!("{base_url}/{endpoint}");
             let mut oauth_params = vec![("variables", variables), ("features", features)];
@@ -3311,14 +4447,30 @@ impl ApiClient {
                   .parse()
                   .map_err(|_| Error::Internal("invalid OAuth header value".into()))?,
             );
+            None
          },
          SessionKind::Cookie => {
             let api_path = format!("/i/api/graphql/{endpoint}");
+            let strict_tid =
+               endpoint.ends_with("/SearchTimeline") || self.sessions.is_search_session(session.id);
             let (bearer, tid) = if with_tid {
-               self.bearer_and_tid_for(method, &api_path).await
+               self
+                  .bearer_and_tid_for(session.id, strict_tid, method, &api_path)
+                  .await
             } else {
                (endpoints::BEARER_TOKEN_NO_TID, None)
             };
+            // Never send an unsigned SearchTimeline request when TID is
+            // enabled: X answers TID-less searches with empty pages or 404s.
+            // Signal the caller so it refunds/rests under the canonical
+            // endpoint key and rotates to another search account.
+            if self.tid_enabled
+               && with_tid
+               && endpoint.ends_with("/SearchTimeline")
+               && tid.is_none()
+            {
+               return Err(Error::NoTransactionId);
+            }
 
             headers.insert(
                header::AUTHORIZATION,
@@ -3348,11 +4500,6 @@ impl ApiClient {
             // Client hints, fetch metadata and the user agent come from the
             // session's browser profile; setting them here would contradict it.
 
-            if let Some(tid) = tid
-               && let Ok(val) = tid.parse()
-            {
-               headers.insert("x-client-transaction-id", val);
-            }
             if let Some(referer) = endpoints::search_referer(endpoint, variables)
                .or_else(|| endpoints::explore_referer(endpoint, variables))
                .or_else(|| endpoints::trend_referer(endpoint, variables))
@@ -3361,18 +4508,34 @@ impl ApiClient {
             {
                headers.insert(header::REFERER, val);
             }
+            tid
          },
-      }
+      };
 
-      // Common headers
-      headers.insert(
-         "x-twitter-active-user",
-         header::HeaderValue::from_static("yes"),
-      );
+      // Common headers, in the order X's web client sets them: language,
+      // active user, then the transaction id. Chromium sends its own order
+      // whatever this one is, but Firefox sends a page's headers as the page
+      // set them.
       headers.insert(
          "x-twitter-client-language",
          header::HeaderValue::from_static("en"),
       );
+      headers.insert(
+         "x-twitter-active-user",
+         header::HeaderValue::from_static("yes"),
+      );
+      if let Some(tid) = transaction_id
+         && let Ok(val) = tid.parse()
+      {
+         headers.insert("x-client-transaction-id", val);
+      }
+      // The web client's own, set after the transaction id. An OAuth
+      // session is no browser and says no time zone.
+      if session.kind == SessionKind::Cookie
+         && let Some(zone) = self.timezone_header(session.id).await
+      {
+         headers.insert("timezone", zone);
+      }
 
       Ok(headers)
    }
@@ -3385,7 +4548,7 @@ impl ApiClient {
          .charged_session(session_key, Some(SessionKind::Cookie))
          .await?;
 
-      let (bearer, tid) = self.bearer_and_tid(api_path).await;
+      let (bearer, tid) = self.bearer_and_tid(session.id, false, api_path).await;
       let mut headers = header::HeaderMap::new();
       headers.insert(
          header::AUTHORIZATION,
@@ -3401,22 +4564,23 @@ impl ApiClient {
          .ct0(session.id)
          .unwrap_or_else(|| session.ct0.clone());
       install_csrf(&mut headers, &session.auth_token, &ct0)?;
+      // No Origin: every URL this is called with is a GET on x.com itself,
+      // and a browser sends none with a same-origin GET.
       headers.insert(
-         header::ORIGIN,
-         header::HeaderValue::from_static("https://x.com"),
+         "x-twitter-client-language",
+         header::HeaderValue::from_static("en"),
       );
       headers.insert(
          "x-twitter-active-user",
          header::HeaderValue::from_static("yes"),
       );
-      headers.insert(
-         "x-twitter-client-language",
-         header::HeaderValue::from_static("en"),
-      );
       if let Some(tid) = tid
          && let Ok(value) = tid.parse()
       {
          headers.insert("x-client-transaction-id", value);
+      }
+      if let Some(zone) = self.timezone_header(session.id).await {
+         headers.insert("timezone", zone);
       }
 
       let response = self
@@ -3469,8 +4633,69 @@ mod tests {
    }
 
    #[test]
-   fn graphql_get_url_matches_form_urlencoded_serializer() {
-      let variables = r##"{"rawQuery":"cats & dogs #かんぱに","count":20}"##;
+   fn the_variables_a_refused_call_is_logged_with_show_what_does_not_print() {
+      // As they are, where everything prints.
+      let plain = r##"{"rawQuery":"#かんぱに lol","count":20}"##;
+      assert_eq!(logged_variables(plain), plain);
+      // What a terminal would not show is written out.
+      assert_eq!(
+         logged_variables("{\"screen_name\":\"a\u{200b}b\u{feff}\tc\u{a0}d\"}"),
+         r#"{"screen_name":"a\u{200b}b\u{feff}\u{9}c\u{a0}d"}"#
+      );
+      // A JSON escape is already text, and stays what it is.
+      assert_eq!(logged_variables(r#"{"q":"\u0000"}"#), r#"{"q":"\u0000"}"#);
+      // No more than the first of them.
+      let long = "x".repeat(LOGGED_VARIABLES_CHARS + 50);
+      let shown = logged_variables(&long);
+      assert_eq!(shown.chars().count(), LOGGED_VARIABLES_CHARS + 1);
+      assert!(shown.ends_with('…'));
+      assert_eq!(
+         logged_variables(&"x".repeat(LOGGED_VARIABLES_CHARS)).len(),
+         LOGGED_VARIABLES_CHARS
+      );
+      assert_eq!(logged_variables(""), "");
+   }
+
+   #[test]
+   fn a_search_url_is_the_one_chrome_sends() {
+      let url = graphql_get_url(
+         endpoints::GRAPHQL_URL,
+         "vLHjqbDv7TPFMBkIIO1nOA/SearchTimeline",
+         &endpoints::search_vars("lol memes", None, "Top"),
+         "FEATURES",
+         None,
+      );
+      // A Chrome search for `lol memes`, as recorded, up to its features: the
+      // keys in the web client's order and the space as `%20`.
+      assert_eq!(
+         url,
+         "https://x.com/i/api/graphql/vLHjqbDv7TPFMBkIIO1nOA/SearchTimeline?variables=%7B%22rawQuery%22%3A%22lol%20memes%22%2C%22count%22%3A20%2C%22querySource%22%3A%22typed_query%22%2C%22product%22%3A%22Top%22%2C%22withGrokTranslatedBio%22%3Atrue%2C%22withQuickPromoteEligibilityTweetFields%22%3Afalse%7D&features=FEATURES"
+      );
+   }
+
+   #[test]
+   fn graphql_get_url_is_form_encoded_but_for_what_the_web_client_leaves_alone() {
+      // What `encodeURIComponent` leaves as it is, a browser's URL sends as
+      // it is, but for the apostrophe.
+      let brackets = graphql_get_url(
+         endpoints::GRAPHQL_URL,
+         endpoints::GRAPH_SEARCH_TIMELINE,
+         r#"{"rawQuery":"(from:nasa) it's a launch! ~now *-_. 100% a+b"}"#,
+         "%7B%7D",
+         None,
+      );
+      assert_eq!(
+         brackets
+            .split_once("?variables=")
+            .unwrap()
+            .1
+            .strip_suffix("&features=%7B%7D")
+            .unwrap(),
+         "%7B%22rawQuery%22%3A%22(from%3Anasa)%20it%27s%20a%20launch!%20~now%20*-_.%20100%25%20a%\
+          2Bb%22%7D"
+      );
+
+      let variables = r#"{"rawQuery":"cats & dogs #かんぱに c++","count":20}"#;
       let features = endpoints::GQL_FEATURES;
       let encoded_features = endpoints::encoded_features(features);
       for toggles in [
@@ -3491,13 +4716,18 @@ mod tests {
          if let Some(raw_toggles) = toggles {
             qs.append_pair("fieldToggles", raw_toggles);
          }
+         // What a form serializes, with the space as the web client writes
+         // it. Every `+` in a form's output is a space: a plus sign in the
+         // text comes out as `%2B`.
          let expected = format!(
             "{}/{}?{}",
             endpoints::GRAPHQL_URL,
             endpoints::GRAPH_TWEET_DETAIL,
-            qs.finish()
+            qs.finish().replace('+', "%20")
          );
          assert_eq!(built, expected);
+         assert!(built.contains("cats%20%26%20dogs"), "{built}");
+         assert!(built.contains("c%2B%2B"), "{built}");
       }
    }
 
@@ -3548,14 +4778,15 @@ mod tests {
             .duplicates,
          1
       );
+      let residential = crate::residential_proxies::ResidentialProxies::for_tests();
       assert_eq!(
-         ApiClient::reconcile_accounts(&store, &pool, &jar)
+         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential)
             .await
             .unwrap(),
          1
       );
       assert_eq!(
-         ApiClient::reconcile_accounts(&store, &pool, &jar)
+         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential)
             .await
             .unwrap(),
          0
@@ -3571,10 +4802,11 @@ mod tests {
       let id = search.id;
       let mut headers = axum::http::HeaderMap::new();
       headers.insert(header::COOKIE, "ct0=imported-ct0".parse().unwrap());
-      jar.merge_into(id, &mut headers).await;
+      jar.merge_into(id, "https://x.com/i/api/graphql/abc/SearchTimeline", &mut headers)
+         .await;
       assert_eq!(
          headers[header::COOKIE],
-         "ct0=imported-ct0; guest_id=imported-guest"
+         "guest_id=imported-guest; ct0=imported-ct0"
       );
 
       pool.hold_ct0(id, "fresh".to_owned());
@@ -3652,8 +4884,9 @@ mod tests {
    }
 
    #[test]
-   fn upstream_denial_settles_the_call() {
+   fn upstream_denial_settles_the_call_and_is_not_retryable_on_search() {
       assert!(settles_the_call(&Error::UpstreamForbidden));
+      assert!(!is_search_account_retryable_error(&Error::UpstreamForbidden));
    }
 
    #[test]
@@ -3875,6 +5108,19 @@ mod tests {
          assert_eq!(search_request_refusal(message), None, "{message}");
       }
 
+      assert!(is_suspended_search_gate(
+         "InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline \
+          (LatestTabSrpDenySuspendedUsers)"
+      ));
+      for other in [
+         "InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline \
+          (LatestTabSrpOff)",
+         "Internal server error",
+         "InvalidArgument: BadRequest: empty raw query",
+      ] {
+         assert!(!is_suspended_search_gate(other), "{other}");
+      }
+
       // X's wording can carry the caller's own text, so it is cut to length
       // and loses its control characters.
       let wordy = format!(
@@ -3971,6 +5217,99 @@ mod tests {
       assert!(ip_throttle("<!DOCTYPE html><title>1015</title>", false));
       assert!(ip_throttle("   ", false));
       assert!(!ip_throttle("Rate limit exceeded", false));
+   }
+
+   /// Cloudflare's "Error 1015" page is the edge banning the address from the
+   /// query for the seconds it says. It is the exit's, and read as that.
+   /// The first two exits of `proxies.txt` are asked where they are, through
+   /// themselves, the way `timezoneFromExit` has it done, and each says a
+   /// zone. Nothing of any account goes with the question.
+   #[tokio::test]
+   #[ignore = "asks the default lookup where two exits of proxies.txt are"]
+   async fn an_exit_says_where_it_is_when_asked_through_itself() {
+      use super::super::{
+         http::ProxyKind,
+         timezone,
+      };
+      let listed = std::fs::read_to_string("proxies.txt").expect("proxies.txt");
+      let exits: Vec<ProxyConfig> = listed
+         .lines()
+         .map(str::trim)
+         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+         .take(2)
+         .map(|line| {
+            let mut parts = line.splitn(4, ':');
+            ProxyConfig {
+               host:     parts.next().unwrap().to_owned(),
+               port:     parts.next().unwrap().parse().unwrap(),
+               kind:     ProxyKind::Socks5,
+               username: parts.next().map(str::to_owned),
+               password: parts.next().map(str::to_owned),
+            }
+         })
+         .collect();
+      assert!(!exits.is_empty(), "no exit in proxies.txt");
+      let zones = timezone::Timezones::new("UTC", true, "").unwrap();
+      let lookups = HttpClient::new("", "", Purpose::Api);
+      for proxy in exits {
+         let port = proxy.port;
+         let egress = Egress {
+            session: 0,
+            proxy:   Some(proxy),
+         };
+         let exit = exit_name(&egress);
+         assert!(zones.should_ask(&exit));
+         let answer = what_exit_says(&lookups, zones.lookup(), &egress).await;
+         let zone = zones
+            .answered(&exit, answer.as_deref())
+            .unwrap_or_else(|| panic!("the exit on port {port} said no zone: {answer:?}"));
+         println!("the exit on port {port} is in {zone}");
+         assert!(timezone::is_zone(&zone));
+         // From then on its accounts say that zone, not the configured one.
+         assert_eq!(zones.settled(&exit).unwrap(), zone.as_str());
+      }
+   }
+
+   #[test]
+   fn the_edges_rate_limit_page_is_told_from_an_accounts_own_429() {
+      use axum::http::{
+         HeaderMap,
+         HeaderValue,
+      };
+
+      // As X's edge sent it on 2026-12-16, cut to its start.
+      let page = "<!doctype html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" \
+                  lang=\"en-US\"> <![endif]--><title>Access denied | x.com used Cloudflare to \
+                  restrict access</title><h1>Error 1015</h1><h2>You are being rate limited</h2>";
+      let mut headers = HeaderMap::new();
+      headers.insert(
+         header::CONTENT_TYPE,
+         HeaderValue::from_static("text/html; charset=UTF-8"),
+      );
+      assert_eq!(retry_after(&headers), None);
+      headers.insert(header::RETRY_AFTER, HeaderValue::from_static("50"));
+      assert_eq!(retry_after(&headers), Some(Duration::from_secs(50)));
+      // It carries no account window, so it is not the account's quota.
+      assert!(!account_rate_window(&headers));
+      assert!(ip_throttle(page, false));
+      assert!(edge_ban(page, retry_after(&headers)));
+      // The page alone says it, and so does the wait alone.
+      assert!(edge_ban(page, None));
+      assert!(edge_ban("", Some(Duration::from_secs(3))));
+      assert!(edge_ban("  \n<html>", None));
+      // An empty 429 that says nothing is left to be read as it was.
+      assert!(!edge_ban("", None));
+      assert!(!edge_ban("   ", None));
+
+      // A wait that is not whole seconds is no wait: X's edge writes seconds.
+      for odd in ["soon", "", "-3", "1.5", "Wed, 16 Dec 2026 15:14:22 GMT"] {
+         let mut headers = HeaderMap::new();
+         headers.insert(header::RETRY_AFTER, HeaderValue::from_str(odd).unwrap());
+         assert_eq!(retry_after(&headers), None, "{odd:?}");
+      }
+      let mut spaced = HeaderMap::new();
+      spaced.insert(header::RETRY_AFTER, HeaderValue::from_static(" 60 "));
+      assert_eq!(retry_after(&spaced), Some(Duration::from_secs(60)));
    }
 
    #[test]
@@ -4101,5 +5440,33 @@ mod tests {
       assert_ne!(h1, 0);
       assert_eq!(h1, h2);
       assert_ne!(h1, h3);
+   }
+
+   #[test]
+   fn search_network_and_transport_errors_rotate_to_fresh_account() {
+      assert!(is_search_account_retryable_error(&Error::Http(
+         "connection reset".into()
+      )));
+      assert!(is_search_account_retryable_error(&Error::Internal(
+         "HTTP request timed out".into()
+      )));
+      assert!(is_search_account_retryable_error(&Error::Internal(
+         "API headers stalled".into()
+      )));
+      assert!(is_search_account_retryable_error(&Error::Internal(
+         "Response parse error: unexpected EOF".into()
+      )));
+      assert!(!is_search_account_retryable_error(&Error::Internal(
+         "invalid bearer token value".into()
+      )));
+      assert!(!is_search_account_retryable_error(&Error::Internal(
+         "graphql variables: bad JSON".into()
+      )));
+      assert!(!is_search_account_retryable_error(&Error::InvalidUrl(
+         "empty query".into()
+      )));
+      assert!(!is_search_account_retryable_error(
+         &Error::SearchDenylisted
+      ));
    }
 }

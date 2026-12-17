@@ -325,11 +325,12 @@ pub struct Card {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TweetStats {
-   pub replies:  i64,
-   pub retweets: i64,
-   pub likes:    i64,
-   pub quotes:   i64,
-   pub views:    i64,
+   pub replies:   i64,
+   pub retweets:  i64,
+   pub likes:     i64,
+   pub bookmarks: i64,
+   pub quotes:    i64,
+   pub views:     i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -355,6 +356,10 @@ pub struct Tweet {
    pub location:                String,
    pub source:                  String,
    pub stats:                   TweetStats,
+   /// An embed preview lacks the reply tree and several counts. Its zeroes
+   /// are not evidence that the post has no engagement.
+   #[serde(skip_serializing_if = "std::ops::Not::not")]
+   pub syndicated:              bool,
    pub retweet:                 Option<Box<Self>>,
    pub attribution:             Option<User>,
    pub media_tags:              Vec<User>,

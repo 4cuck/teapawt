@@ -25,6 +25,18 @@
   // Anti-DDoS: the same two for its settings page.
   let gateDirty = false;
   let gateBusy = false;
+  // Search pacing: the same two for /admin/stats/pacing.
+  let pacingDirty = false;
+  let pacingBusy = false;
+  // Optional what-if account count typed in the search-pacing capacity preview.
+  let pacingSimAccounts = null;
+  let viewPacingSimAccounts = null;
+  // Residential proxies: the same two for /admin/stats/proxies.
+  let proxiesDirty = false;
+  let proxiesBusy = false;
+  // Content locker ads: the same two for /admin/stats/ads.
+  let adsDirty = false;
+  let adsBusy = false;
 
   // Persistent & live interactive chart state.
   let smoothWindow = 1;
@@ -63,7 +75,32 @@
     const main = getMain(document);
     if (!main) return false;
     const page = main.dataset.page;
-    return page === 'dashboard' || page === 'overview' || page === 'autobuy' || page === 'antiddos';
+    return (
+      page === 'dashboard' ||
+      page === 'overview' ||
+      page === 'autobuy' ||
+      page === 'recent' ||
+      page === 'antiddos' ||
+      page === 'pacing' ||
+      page === 'proxies' ||
+      page === 'grok'
+    );
+  }
+
+  function isMultiRowAccountPage() {
+    const page = getMain(document)?.dataset.page;
+    return page === 'out' || page === 'recent';
+  }
+
+  function isRecentEditing() {
+    if (accountActionInFlight) return true;
+    if (document.querySelector('tr.admin-inline-editor:not([hidden])')) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#recent-filters, .admin-inline-ct0-box')
+    );
   }
 
   function isAutobuyEditing() {
@@ -86,6 +123,36 @@
     );
   }
 
+  function isPacingEditing() {
+    if (pacingDirty || pacingBusy) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#pacing-settings, #view-pacing-settings, #refused-settings, #method-settings')
+    );
+  }
+
+  function isProxiesEditing() {
+    if (proxiesDirty || proxiesBusy) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#proxies-settings')
+    );
+  }
+
+  function isAdsEditing() {
+    if (adsDirty || adsBusy) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#ads-settings')
+    );
+  }
+
   function isRefreshPaused() {
     return Boolean(
       refreshPausedByUser ||
@@ -93,7 +160,11 @@
       pinnedMinute !== null ||
       (chartState && chartState.isZoomed) ||
       isAutobuyEditing() ||
-      isGateEditing()
+      isRecentEditing() ||
+      isGateEditing() ||
+      isPacingEditing() ||
+      isProxiesEditing() ||
+      isAdsEditing()
     );
   }
 
@@ -187,6 +258,7 @@
     return (
       document.getElementById('stats-status') ||
       document.getElementById('autobuy-status') ||
+      document.getElementById('recent-status') ||
       document.getElementById('gate-status') ||
       document.getElementById('out-status') ||
       document.getElementById('investigation-status') ||
@@ -206,6 +278,7 @@
     }
     return (
       document.getElementById('account-action-status') ||
+      document.getElementById('recent-status') ||
       document.getElementById('out-status') ||
       document.getElementById('probe-status')
     );
@@ -1306,9 +1379,12 @@
       preserveOpenDetails(currentMain, incomingMain);
       syncDataset(currentMain, incomingMain);
       currentMain.replaceChildren(...incomingMain.childNodes);
-      // The auto-buy and Anti-DDoS forms now hold what the server holds.
+      // The auto-buy, Anti-DDoS, and search-pacing forms now hold what the server holds.
       autobuyDirty = false;
       gateDirty = false;
+      pacingDirty = false;
+      proxiesDirty = false;
+      adsDirty = false;
 
       const outerStatus = document.getElementById('stats-status');
       if (outerStatus && !currentMain.contains(outerStatus)) {
@@ -1322,6 +1398,7 @@
 
       initCharts();
       localizeTimes(currentMain);
+      initPacingEstimator();
       restorePosition();
 
       if (isDashboardPage()) {
@@ -1372,7 +1449,7 @@
 
   function snapshotAccountButtons() {
     const buttons = document.querySelectorAll(
-      '#run-probe, #run-search-probe, #move-pool-search, #move-pool-view, #save-ct0, #save-ct0-probe, #save-ct0-search-probe, #resurrect-ct0, #resurrect-all-ct0, .admin-resurrect-ct0, .admin-resurrect-all-ct0, .admin-out-probe, .admin-ct0-submit, [data-page="account"] button[data-pool], .admin-actions-card button[data-pool]'
+      '#run-probe, #run-search-probe, #move-pool-search, #move-pool-search-pass, #move-pool-view, #save-ct0, #save-ct0-probe, #save-ct0-search-probe, #resurrect-ct0, #resurrect-all-ct0, .admin-resurrect-ct0, .admin-resurrect-all-ct0, .admin-out-probe, .admin-ct0-submit, [data-page="account"] button[data-pool], .admin-actions-card button[data-pool], .admin-inline-ct0-box button[data-pool]'
     );
     const priorDisabled = new Map();
     for (const btn of buttons) {
@@ -1442,6 +1519,7 @@
     const statusTarget = getAccountStatusElement(button);
     const pageBanner =
       document.getElementById('account-action-status') ||
+      document.getElementById('recent-status') ||
       document.getElementById('out-status') ||
       document.getElementById('probe-status');
     if (!id) {
@@ -1476,14 +1554,14 @@
 
       const result = await response.json();
       const summary = formatProbeSummary(result);
-      const isOutPage = getMain(document)?.dataset.page === 'out';
-      const displayMsg = isOutPage ? `Account #${id}: ${summary}` : summary;
+      const displayMsg = isMultiRowAccountPage() ? `Account #${id}: ${summary}` : summary;
       const tone = probeTone(result.verdict);
 
       setStatusBanner(statusTarget, displayMsg, tone);
       await refreshMain(window.location.href);
       const freshBanner =
         document.getElementById('account-action-status') ||
+        document.getElementById('recent-status') ||
         document.getElementById('out-status') ||
         document.getElementById('probe-status');
       setStatusBanner(freshBanner, displayMsg, tone);
@@ -1496,6 +1574,7 @@
     } finally {
       restoreAccountButtons(priorDisabled);
       accountActionInFlight = false;
+      syncCountdownText();
     }
   }
 
@@ -1507,6 +1586,7 @@
     const statusTarget = getAccountStatusElement(button);
     const pageBanner =
       document.getElementById('ct0-status') ||
+      document.getElementById('recent-status') ||
       document.getElementById('out-status') ||
       document.getElementById('account-action-status');
 
@@ -1523,7 +1603,7 @@
     }
 
     const probeMode = (button.dataset.probe || '').trim();
-    const isOutPage = getMain(document)?.dataset.page === 'out';
+    const multiRow = isMultiRowAccountPage();
 
     accountActionInFlight = true;
     const priorDisabled = snapshotAccountButtons();
@@ -1564,11 +1644,12 @@
         parts.push(formatProbeSummary(result.probe));
         tone = probeTone(result.probe.verdict);
       }
-      const message = isOutPage ? `Account #${id}: ${parts.join(' ')}` : parts.join(' ');
+      const message = multiRow ? `Account #${id}: ${parts.join(' ')}` : parts.join(' ');
 
       await refreshMain(window.location.href);
       const freshBanner =
         document.getElementById('ct0-status') ||
+        document.getElementById('recent-status') ||
         document.getElementById('out-status') ||
         document.getElementById('account-action-status');
       setStatusBanner(freshBanner, message, tone);
@@ -1581,6 +1662,7 @@
     } finally {
       restoreAccountButtons(priorDisabled);
       accountActionInFlight = false;
+      syncCountdownText();
     }
   }
 
@@ -1591,6 +1673,7 @@
     const pageBanner =
       document.getElementById('ct0-status') ||
       document.getElementById('account-action-status') ||
+      document.getElementById('recent-status') ||
       document.getElementById('out-status');
     if (!id) {
       setStatusBanner(statusTarget, 'Could not determine account session ID.', 'error');
@@ -1618,7 +1701,7 @@
       }
       const result = await response.json();
       const message = result.detail || (result.ok ? 'ct0 resurrected.' : 'ct0 was not resurrected.');
-      const display = getMain(document)?.dataset.page === 'out' ? `Account #${id}: ${message}` : message;
+      const display = isMultiRowAccountPage() ? `Account #${id}: ${message}` : message;
       // The ct0 can be resurrected while the settings write after it is not
       // made. That is a warning: the account is back, with one thing left.
       const tone = !result.ok ? 'error' : result.filters_cleared ? 'ok' : 'warn';
@@ -1626,6 +1709,7 @@
       const freshBanner =
         document.getElementById('ct0-status') ||
         document.getElementById('account-action-status') ||
+        document.getElementById('recent-status') ||
         document.getElementById('out-status');
       setStatusBanner(freshBanner, display, tone);
     } catch (error) {
@@ -1637,6 +1721,7 @@
     } finally {
       restoreAccountButtons(priorDisabled);
       accountActionInFlight = false;
+      syncCountdownText();
     }
   }
 
@@ -1672,6 +1757,7 @@
     } finally {
       restoreAccountButtons(priorDisabled);
       accountActionInFlight = false;
+      syncCountdownText();
     }
   }
 
@@ -1680,6 +1766,7 @@
     const username = (button.dataset.username || '').trim();
     const statusTarget =
       document.getElementById('cookie-status') ||
+      document.getElementById('recent-status') ||
       document.getElementById('out-status') ||
       getErrorBanner();
     if (!id) return;
@@ -1761,6 +1848,7 @@
         input.focus();
       }
     }
+    syncCountdownText();
   }
 
   async function handleMovePool(button) {
@@ -1768,16 +1856,31 @@
     const id = resolveSessionId(button);
     const targetPool =
       button.dataset.pool ||
-      (button.id === 'move-pool-search' ? 'search' : button.id === 'move-pool-view' ? 'view' : '');
+      (button.id === 'move-pool-search'
+        ? 'search'
+        : button.id === 'move-pool-search-pass'
+          ? 'search-pass'
+          : button.id === 'move-pool-view'
+            ? 'view'
+            : '');
+    const statusTarget = getAccountStatusElement(button);
+    const pageBanner =
+      document.getElementById('account-action-status') ||
+      document.getElementById('recent-status') ||
+      document.getElementById('out-status');
 
-    if (!id || (targetPool !== 'search' && targetPool !== 'view')) {
-      setStatusBanner(getAccountStatusElement(), 'Invalid target pool or session ID.', 'error');
+    if (!id || (targetPool !== 'search' && targetPool !== 'search-pass' && targetPool !== 'view')) {
+      setStatusBanner(statusTarget, 'Invalid target pool or session ID.', 'error');
       return;
     }
 
     accountActionInFlight = true;
     const priorDisabled = snapshotAccountButtons();
-    setStatusBanner(getAccountStatusElement(), `Moving account to the ${targetPool} pool...`, 'warn');
+    const pendingMsg = `Moving account to the ${targetPool} pool...`;
+    setStatusBanner(statusTarget, pendingMsg, 'warn');
+    if (pageBanner && pageBanner !== statusTarget) {
+      setStatusBanner(pageBanner, `Account #${id}: ${pendingMsg}`, 'warn');
+    }
 
     try {
       const response = await fetch(`/admin/stats/sessions/${encodeURIComponent(id)}/pool`, {
@@ -1798,16 +1901,25 @@
 
       const result = await response.json();
       const finalPool = result && result.pool ? result.pool : targetPool;
-      const message = `Account moved to the ${finalPool} pool.`;
+      const baseMsg = `Account moved to the ${finalPool} pool.`;
+      const message = isMultiRowAccountPage() ? `Account #${id}: ${baseMsg}` : baseMsg;
 
       await refreshMain(window.location.href);
-      setStatusBanner(getAccountStatusElement(), message, 'ok');
+      const freshBanner =
+        document.getElementById('account-action-status') ||
+        document.getElementById('recent-status') ||
+        document.getElementById('out-status');
+      setStatusBanner(freshBanner, message, 'ok');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not move account pool.';
-      setStatusBanner(getAccountStatusElement(), message, 'error');
+      setStatusBanner(statusTarget, message, 'error');
+      if (pageBanner && pageBanner !== statusTarget) {
+        setStatusBanner(pageBanner, `Account #${id}: ${message}`, 'error');
+      }
     } finally {
       restoreAccountButtons(priorDisabled);
       accountActionInFlight = false;
+      syncCountdownText();
     }
   }
 
@@ -1890,6 +2002,8 @@
   const AUTOBUY_NUMBERS = [
     ['threshold_per_minute', 'Buy under'],
     ['target_per_minute', 'Refill to'],
+    ['view_threshold_accounts', 'View-clean buy under'],
+    ['view_target_accounts', 'View-clean refill to'],
     ['sustain_minutes', 'Stay under for'],
     ['cooldown_minutes', 'Between rounds'],
     ['check_seconds', 'Look every'],
@@ -1922,11 +2036,15 @@
     }
     const enabled = root.querySelector('[data-autobuy="enabled"]');
     settings.enabled = Boolean(enabled && enabled.checked);
+    const dest = root.querySelector('[data-autobuy="destination"]');
+    settings.destination = dest ? dest.value : 'search';
     settings.platforms = Array.from(root.querySelectorAll('[data-autobuy-platform]'))
       .filter((box) => box.checked)
       .map((box) => box.dataset.autobuyPlatform);
     const filter = root.querySelector('[data-autobuy="product_filter"]');
     settings.product_filter = filter ? filter.value.trim() : '';
+    const coupon = root.querySelector('[data-autobuy="coupon_code"]');
+    settings.coupon_code = coupon ? coupon.value.trim() : '';
     return { settings };
   }
 
@@ -2026,15 +2144,19 @@
       if (input) input.focus();
       return;
     }
+    const destEl = document.getElementById('autobuy-buy-destination');
+    const destination = destEl ? destEl.value : undefined;
+    const destLabel = destination === 'view' ? 'view pools (view-clean / view-pass)' : 'search pools (search / search-pass)';
     const sure = window.confirm(
-      `Order ${quantity} X account${quantity === 1 ? '' : 's'} from the seller now? ` +
+      `Order ${quantity} X account${quantity === 1 ? '' : 's'} into ${destLabel} now? ` +
       'The wallet is charged as soon as the seller accepts.'
     );
     if (!sure) return;
+    const payload = destination ? { quantity, destination } : { quantity };
     void runAutobuyAction(
-      `Ordering ${quantity} account${quantity === 1 ? '' : 's'} from the seller...`,
+      `Ordering ${quantity} account${quantity === 1 ? '' : 's'} into ${destLabel}...`,
       '/admin/stats/autobuy/buy',
-      { quantity },
+      payload,
       'The order was placed.'
     );
   }
@@ -2102,16 +2224,21 @@
       minimumFractionDigits: 2,
       maximumFractionDigits: 4
     });
+    const destEl = document.getElementById('autobuy-login-destination');
+    const destination = destEl ? destEl.value : undefined;
+    const destLabel = destination === 'view' ? 'view pools (view-clean / view-pass)' : 'search pools (search / search-pass)';
     const sure = window.confirm(
-      `Sign in ${lines.length.toLocaleString()} account${lines.length === 1 ? '' : 's'} with the ` +
-      `seller now? Up to ${cost} is reserved; you are charged only for logins that succeed or ` +
-      'definitely fail.'
+      `Sign in ${lines.length.toLocaleString()} account${lines.length === 1 ? '' : 's'} into ${destLabel} now? ` +
+      `Up to ${cost} is reserved; you are charged only for logins that succeed or definitely fail.`
     );
     if (!sure) return;
+    const payload = destination
+      ? { accounts: lines.join('\n'), destination }
+      : { accounts: lines.join('\n') };
     void runAutobuyAction(
       `Submitting ${lines.length.toLocaleString()} account${lines.length === 1 ? '' : 's'} to X Login...`,
       '/admin/stats/autobuy/logins',
-      { accounts: lines.join('\n') },
+      payload,
       'The login job was queued.'
     );
   }
@@ -2276,30 +2403,1095 @@
     );
   }
 
-  let searchGateBusy = false;
+  // ── Search pacing settings (/admin/stats/pacing) ─────────────────────────
 
-  async function runSearchGateAction(pending, path, body, fallback) {
-    if (searchGateBusy) return;
-    searchGateBusy = true;
+  const PACING_NUMBERS = [
+    ['min_interval_secs', 'Minimum interval (sec)'],
+    ['daily_cap', 'UTC daily cap per account'],
+    ['warmup_days', 'Warm-up duration (UTC days)'],
+    ['warmup_start_percent', 'Day-0 warm-up share (%)']
+  ];
+
+  const PACING_INTERVAL_MAX = 86400;
+
+  function formatPacingInterval(secs) {
+    const whole = Math.max(0, Math.round(secs));
+    if (whole < 60) return `${whole} s`;
+    if (whole >= 3600) {
+      const hours = Math.floor(whole / 3600);
+      const remMins = Math.floor((whole % 3600) / 60);
+      const remSecs = whole % 60;
+      if (remMins === 0 && remSecs === 0) return `${hours} hr (${whole} s)`;
+      if (remSecs === 0) return `${hours}h ${remMins}m (${whole} s)`;
+      return `${hours}h ${remMins}m ${remSecs}s (${whole} s)`;
+    }
+    const mins = Math.floor(whole / 60);
+    const rem = whole % 60;
+    return rem === 0 ? `${mins} min (${whole} s)` : `${mins}m ${rem}s (${whole} s)`;
+  }
+
+  function formatPacingMinutesInput(secs) {
+    const whole = Math.max(0, Math.round(secs));
+    if (whole === 0) return '0';
+    if (whole % 60 === 0) return String(whole / 60);
+    return (whole / 60).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  }
+
+  function formatPacingRate(perMin) {
+    if (!Number.isFinite(perMin) || perMin <= 0) return '0';
+    if (perMin >= 100) return Math.round(perMin).toLocaleString('en-US');
+    if (perMin >= 10) return perMin.toFixed(1);
+    return perMin.toFixed(2);
+  }
+
+  function pacingModeMeta(mode) {
+    if (mode === 'post') return { calls15m: 50, label: 'POST (50/15m)' };
+    if (mode === 'both') return { calls15m: 100, label: 'POST + GET (100/15m)' };
+    return { calls15m: 50, label: 'GET (50/15m)' };
+  }
+
+  function readPacingDraft(root) {
+    const num = (name, fallback) => {
+      const el = root.querySelector(`[data-pacing="${name}"]`);
+      if (!el) return fallback;
+      const v = Number(el.value.trim());
+      return Number.isFinite(v) && v >= 0 ? v : fallback;
+    };
+    const enabledEl = root.querySelector('[data-pacing="enabled"]');
+    const modeEl = root.querySelector('[data-pacing="request_mode"]');
+    return {
+      enabled: Boolean(enabledEl && enabledEl.checked),
+      requestMode: modeEl ? modeEl.value : 'get',
+      minIntervalSecs: Math.min(PACING_INTERVAL_MAX, Math.round(num('min_interval_secs', 0))),
+      dailyCap: Math.round(num('daily_cap', 0)),
+      warmupDays: Math.round(num('warmup_days', 0)),
+      warmupStartPct: Math.min(100, Math.max(5, num('warmup_start_percent', 15)))
+    };
+  }
+
+  function syncPacingIntervalPresets(root, secs) {
+    const buttons = root.querySelectorAll('[data-pacing-interval]');
+    for (const button of buttons) {
+      const preset = Number(button.getAttribute('data-pacing-interval'));
+      button.classList.toggle('admin-btn--primary', Number.isFinite(preset) && preset === secs);
+    }
+  }
+
+  function syncPacingAccountPresets(estimator, liveAccounts, activeAccounts) {
+    const buttons = estimator.querySelectorAll('[data-pacing-accounts]');
+    for (const button of buttons) {
+      const raw = button.getAttribute('data-pacing-accounts');
+      const isLive = raw === 'live';
+      const target = isLive ? liveAccounts : Number(raw);
+      const selected = isLive
+        ? pacingSimAccounts === null || activeAccounts === liveAccounts
+        : pacingSimAccounts !== null && activeAccounts === target;
+      button.classList.toggle('admin-btn--primary', selected);
+    }
+  }
+
+  function updatePacingEstimator() {
+    const root = document.getElementById('pacing-settings');
+    const estimator = document.getElementById('pacing-estimator');
+    if (!root || !estimator) return;
+
+    const draft = readPacingDraft(root);
+    const liveAccounts = Math.max(
+      0,
+      Math.round(Number(estimator.getAttribute('data-live-accounts')) || 0)
+    );
+    const accountsInput = document.getElementById('pacing-calc-accounts');
+    let accounts = liveAccounts;
+    if (accountsInput) {
+      const raw = Number(accountsInput.value.trim());
+      accounts = Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 0;
+    }
+
+    syncPacingIntervalPresets(root, draft.minIntervalSecs);
+    syncPacingAccountPresets(estimator, liveAccounts, accounts);
+
+    const modeMeta = pacingModeMeta(draft.requestMode);
+    const modePerAcctMin = modeMeta.calls15m / 15;
+    const unpacedPerMin = accounts * modePerAcctMin;
+
+    const rateFor = (frac) => {
+      const clamped = Math.min(1, Math.max(0.05, frac));
+      let intervalMax = Number.POSITIVE_INFINITY;
+      let intervalAvg = Number.POSITIVE_INFINITY;
+      if (draft.minIntervalSecs > 0) {
+        const effMin = Math.max(1, Math.ceil(draft.minIntervalSecs / clamped));
+        intervalMax = 60 / effMin;
+        intervalAvg = 60 / (effMin * 1.2);
+      }
+      const effCap = draft.dailyCap > 0
+        ? Math.max(1, Math.floor(draft.dailyCap * clamped))
+        : null;
+      const maxMin = Math.min(modePerAcctMin, intervalMax);
+      const avgMin = Math.min(modePerAcctMin, intervalAvg);
+      const sustainedMin = effCap !== null
+        ? Math.min(avgMin, effCap / 1440)
+        : avgMin;
+      return { maxMin, avgMin, sustainedMin, effCap };
+    };
+
+    const mature = rateFor(1);
+    const day0Frac = draft.warmupDays > 0 ? draft.warmupStartPct / 100 : 1;
+    const day0 = rateFor(day0Frac);
+
+    const matureMaxPerMin = accounts * mature.maxMin;
+    const matureAvgPerMin = accounts * mature.avgMin;
+    const matureSustainedPerMin = accounts * mature.sustainedMin;
+    const maturePerDay = mature.effCap !== null
+      ? Math.min(matureAvgPerMin * 1440, accounts * mature.effCap)
+      : matureAvgPerMin * 1440;
+    const maturePerHour = Math.min(matureAvgPerMin * 60, maturePerDay);
+    const day0MaxPerMin = accounts * day0.maxMin;
+    const day0AvgPerMin = accounts * day0.avgMin;
+
+    const intervalBinds =
+      draft.minIntervalSecs > 0 && (60 / draft.minIntervalSecs) < modePerAcctMin;
+    const dailyBinds =
+      mature.effCap !== null && (mature.effCap / 1440) < mature.avgMin;
+    let bottleneck = `X ${modeMeta.label} quota`;
+    if (dailyBinds) {
+      bottleneck = `UTC daily cap (${draft.dailyCap}/acct/day sustained)`;
+    } else if (intervalBinds) {
+      bottleneck = `Min interval (1 search / ${formatPacingInterval(draft.minIntervalSecs)})`;
+    }
+
+    estimator.classList.toggle('pacing-estimator--active', draft.enabled);
+
+    const modeBadge = document.getElementById('pacing-calc-mode-badge');
+    if (modeBadge) {
+      modeBadge.textContent = draft.enabled ? 'Pacing ON' : 'Preview · pacing OFF';
+      modeBadge.className = draft.enabled
+        ? 'admin-badge admin-badge--ok'
+        : 'admin-badge admin-badge--neutral';
+    }
+
+    const headlineEl = document.getElementById('pacing-calc-headline');
+    if (headlineEl) {
+      const acctStr = accounts.toLocaleString('en-US');
+      if (draft.enabled) {
+        headlineEl.textContent =
+          `${formatPacingRate(matureMaxPerMin)} / min max · ${formatPacingRate(matureSustainedPerMin)} / min avg (with 1.0x–1.4x jitter) across ${acctStr} search accounts`;
+      } else {
+        headlineEl.textContent =
+          `Pacing is OFF (unpaced ceiling: ${formatPacingRate(unpacedPerMin)} / min). With these settings enabled: ${formatPacingRate(matureMaxPerMin)} / min max · ${formatPacingRate(matureSustainedPerMin)} / min avg across ${acctStr} accounts.`;
+      }
+    }
+
+    const setText = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    setText('pacing-calc-max-min', `${formatPacingRate(matureMaxPerMin)} / min`);
+    setText('pacing-calc-avg-min', `${formatPacingRate(matureSustainedPerMin)} / min`);
+    setText(
+      'pacing-calc-day',
+      `${formatPacingRate(maturePerHour)} / hr · ${formatPacingRate(maturePerDay)} / UTC day`
+    );
+    setText(
+      'pacing-calc-day0',
+      draft.warmupDays > 0
+        ? `${formatPacingRate(day0AvgPerMin)} / min avg (${formatPacingRate(day0MaxPerMin)} max · ${Math.round(draft.warmupStartPct)}% start)`
+        : 'Same as mature (warm-up off)'
+    );
+    setText(
+      'pacing-calc-pace',
+      draft.minIntervalSecs > 0
+        ? `1 search / ${formatPacingInterval(draft.minIntervalSecs)} min · ${formatPacingInterval(draft.minIntervalSecs * 1.2)} avg`
+        : `No artificial wait (${modeMeta.label})`
+    );
+    setText('pacing-calc-bottleneck', bottleneck);
+    setText('pacing-calc-unpaced', `${formatPacingRate(unpacedPerMin)} / min (${modeMeta.label})`);
+  }
+
+  function readViewPacingDraft(root) {
+    const num = (name, fallback) => {
+      const el = root.querySelector(`[data-view-pacing="${name}"]`);
+      if (!el) return fallback;
+      const v = Number(el.value.trim());
+      return Number.isFinite(v) && v >= 0 ? v : fallback;
+    };
+    const enabledEl = root.querySelector('[data-view-pacing="enabled"]');
+    return {
+      enabled: Boolean(enabledEl && enabledEl.checked),
+      minIntervalSecs: Math.min(PACING_INTERVAL_MAX, Math.round(num('min_interval_secs', 0))),
+      dailyCap: Math.round(num('daily_cap', 0)),
+      warmupDays: Math.round(num('warmup_days', 0)),
+      warmupStartPct: Math.min(100, Math.max(5, num('warmup_start_percent', 15)))
+    };
+  }
+
+  function syncViewPacingIntervalPresets(root, secs) {
+    const buttons = root.querySelectorAll('[data-view-pacing-interval]');
+    for (const button of buttons) {
+      const preset = Number(button.getAttribute('data-view-pacing-interval'));
+      button.classList.toggle('admin-btn--primary', Number.isFinite(preset) && preset === secs);
+    }
+  }
+
+  function syncViewPacingAccountPresets(estimator, liveAccounts, activeAccounts) {
+    const buttons = estimator.querySelectorAll('[data-view-pacing-accounts]');
+    for (const button of buttons) {
+      const raw = button.getAttribute('data-view-pacing-accounts');
+      const isLive = raw === 'live';
+      const target = isLive ? liveAccounts : Number(raw);
+      const selected = isLive
+        ? viewPacingSimAccounts === null || activeAccounts === liveAccounts
+        : viewPacingSimAccounts !== null && activeAccounts === target;
+      button.classList.toggle('admin-btn--primary', selected);
+    }
+  }
+
+  function updateViewPacingEstimator() {
+    const root = document.getElementById('view-pacing-settings');
+    const estimator = document.getElementById('view-pacing-estimator');
+    if (!root || !estimator) return;
+
+    const draft = readViewPacingDraft(root);
+    const liveAccounts = Math.max(
+      0,
+      Math.round(Number(estimator.getAttribute('data-live-accounts')) || 0)
+    );
+    const accountsInput = document.getElementById('view-pacing-calc-accounts');
+    let accounts = liveAccounts;
+    if (accountsInput) {
+      const raw = Number(accountsInput.value.trim());
+      accounts = Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 0;
+    }
+
+    syncViewPacingIntervalPresets(root, draft.minIntervalSecs);
+    syncViewPacingAccountPresets(estimator, liveAccounts, accounts);
+
+    const modePerAcctMin = 500 / 15;
+    const unpacedPerMin = accounts * modePerAcctMin;
+
+    const rateFor = (frac) => {
+      const clamped = Math.min(1, Math.max(0.05, frac));
+      let intervalMax = Number.POSITIVE_INFINITY;
+      let intervalAvg = Number.POSITIVE_INFINITY;
+      if (draft.minIntervalSecs > 0) {
+        const effMin = Math.max(1, Math.ceil(draft.minIntervalSecs / clamped));
+        intervalMax = 60 / effMin;
+        intervalAvg = 60 / (effMin * 1.2);
+      }
+      const effCap = draft.dailyCap > 0
+        ? Math.max(1, Math.floor(draft.dailyCap * clamped))
+        : null;
+      const maxMin = Math.min(modePerAcctMin, intervalMax);
+      const avgMin = Math.min(modePerAcctMin, intervalAvg);
+      const sustainedMin = effCap !== null
+        ? Math.min(avgMin, effCap / 1440)
+        : avgMin;
+      return { maxMin, avgMin, sustainedMin, effCap };
+    };
+
+    const mature = rateFor(1);
+    const day0Frac = draft.warmupDays > 0 ? draft.warmupStartPct / 100 : 1;
+    const day0 = rateFor(day0Frac);
+
+    const matureMaxPerMin = accounts * mature.maxMin;
+    const matureAvgPerMin = accounts * mature.avgMin;
+    const matureSustainedPerMin = accounts * mature.sustainedMin;
+    const maturePerDay = mature.effCap !== null
+      ? Math.min(matureAvgPerMin * 1440, accounts * mature.effCap)
+      : matureAvgPerMin * 1440;
+    const maturePerHour = Math.min(matureAvgPerMin * 60, maturePerDay);
+    const day0MaxPerMin = accounts * day0.maxMin;
+    const day0AvgPerMin = accounts * day0.avgMin;
+
+    const intervalBinds =
+      draft.minIntervalSecs > 0 && (60 / draft.minIntervalSecs) < modePerAcctMin;
+    const dailyBinds =
+      mature.effCap !== null && (mature.effCap / 1440) < mature.avgMin;
+    let bottleneck = 'X view-clean quota (500/15m)';
+    if (dailyBinds) {
+      bottleneck = `UTC daily cap (${draft.dailyCap}/acct/day sustained)`;
+    } else if (intervalBinds) {
+      bottleneck = `Min interval (1 call / ${formatPacingInterval(draft.minIntervalSecs)})`;
+    }
+
+    estimator.classList.toggle('pacing-estimator--active', draft.enabled);
+
+    const modeBadge = document.getElementById('view-pacing-calc-mode-badge');
+    if (modeBadge) {
+      modeBadge.textContent = draft.enabled ? 'Pacing ON' : 'Preview · pacing OFF';
+      modeBadge.className = draft.enabled
+        ? 'admin-badge admin-badge--ok'
+        : 'admin-badge admin-badge--neutral';
+    }
+
+    const headlineEl = document.getElementById('view-pacing-calc-headline');
+    if (headlineEl) {
+      const acctStr = accounts.toLocaleString('en-US');
+      if (draft.enabled) {
+        headlineEl.textContent =
+          `${formatPacingRate(matureMaxPerMin)} / min max · ${formatPacingRate(matureSustainedPerMin)} / min avg (with 1.0x–1.4x jitter) across ${acctStr} clean view accounts`;
+      } else {
+        headlineEl.textContent =
+          `View-clean pacing is OFF (unpaced ceiling: ${formatPacingRate(unpacedPerMin)} / min). With these settings enabled: ${formatPacingRate(matureMaxPerMin)} / min max · ${formatPacingRate(matureSustainedPerMin)} / min avg across ${acctStr} accounts.`;
+      }
+    }
+
+    const setText = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    setText('view-pacing-calc-max-min', `${formatPacingRate(matureMaxPerMin)} / min`);
+    setText('view-pacing-calc-avg-min', `${formatPacingRate(matureSustainedPerMin)} / min`);
+    setText(
+      'view-pacing-calc-day',
+      `${formatPacingRate(maturePerHour)} / hr · ${formatPacingRate(maturePerDay)} / UTC day`
+    );
+    setText(
+      'view-pacing-calc-day0',
+      draft.warmupDays > 0
+        ? `${formatPacingRate(day0AvgPerMin)} / min avg (${formatPacingRate(day0MaxPerMin)} max · ${Math.round(draft.warmupStartPct)}% start)`
+        : 'Same as mature (warm-up off)'
+    );
+    setText(
+      'view-pacing-calc-pace',
+      draft.minIntervalSecs > 0
+        ? `1 call / ${formatPacingInterval(draft.minIntervalSecs)} min · ${formatPacingInterval(draft.minIntervalSecs * 1.2)} avg`
+        : 'No artificial wait (500/15m)'
+    );
+    setText('view-pacing-calc-bottleneck', bottleneck);
+    setText('view-pacing-calc-unpaced', `${formatPacingRate(unpacedPerMin)} / min (500/15m)`);
+  }
+
+  function initViewPacingEstimator() {
+    const estimator = document.getElementById('view-pacing-estimator');
+    if (!estimator) return;
+    const accountsInput = document.getElementById('view-pacing-calc-accounts');
+    if (accountsInput && viewPacingSimAccounts !== null) {
+      accountsInput.value = String(viewPacingSimAccounts);
+    }
+    updateViewPacingEstimator();
+  }
+
+  function initPacingEstimator() {
+    const estimator = document.getElementById('pacing-estimator');
+    if (estimator) {
+      const accountsInput = document.getElementById('pacing-calc-accounts');
+      if (accountsInput && pacingSimAccounts !== null) {
+        accountsInput.value = String(pacingSimAccounts);
+      }
+      updatePacingEstimator();
+    }
+    initViewPacingEstimator();
+  }
+
+  function pacingBanner() {
+    return document.getElementById('pacing-status') || document.getElementById('stats-status');
+  }
+
+  function collectPacingSettings(root) {
+    const settings = {};
+    for (const [name, label] of PACING_NUMBERS) {
+      const input = root.querySelector(`[data-pacing="${name}"]`);
+      const raw = input ? input.value.trim() : '';
+      const value = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(value)) {
+        return { error: `"${label}" needs a number.`, input };
+      }
+      settings[name] = value;
+    }
+    const enabled = root.querySelector('[data-pacing="enabled"]');
+    settings.enabled = Boolean(enabled && enabled.checked);
+    const mode = root.querySelector('[data-pacing="request_mode"]');
+    settings.request_mode = mode ? mode.value : 'get';
+    settings.use_post = settings.request_mode === 'post';
+    return { settings };
+  }
+
+  async function runPacingAction(pending, path, body, fallback) {
+    if (pacingBusy) return;
+    pacingBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '#search-gate-card button[data-search-gate-mode], #search-gate-reset, #search-gate-card button[data-pool-move-to], #search-gate-card button[data-api-maintenance]'
+      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
       button.disabled = true;
     }
-    const banner = document.getElementById('stats-status');
-    setStatusBanner(banner, pending, 'warn');
+    setStatusBanner(pacingBanner(), pending, 'warn');
+    syncCountdownText();
     try {
       const result = await postJson(path, body);
       const message = result && typeof result.message === 'string' && result.message
         ? result.message
         : fallback;
       await refreshMain(window.location.href);
-      setStatusBanner(document.getElementById('stats-status'), message, 'ok');
+      setStatusBanner(pacingBanner(), message, 'ok');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'The request failed.';
-      setStatusBanner(document.getElementById('stats-status'), message, 'error');
+      setStatusBanner(pacingBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      pacingBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function handlePacingSave() {
+    const root = document.getElementById('pacing-settings');
+    if (!root) return;
+    const { settings, error, input } = collectPacingSettings(root);
+    if (error) {
+      setStatusBanner(pacingBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    void runPacingAction(
+      'Saving search pacing settings...',
+      '/admin/stats/pacing/settings',
+      settings,
+      'Search pacing settings saved.'
+    );
+  }
+
+  function handleViewPacingSave() {
+    const root = document.getElementById('view-pacing-settings');
+    if (!root) return;
+    const enabled = root.querySelector('[data-view-pacing="enabled"]');
+    const num = (name, label) => {
+      const el = root.querySelector(`[data-view-pacing="${name}"]`);
+      const raw = el ? el.value.trim() : '';
+      const val = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(val)) return { error: `"${label}" needs a whole number.`, input: el };
+      return { value: val };
+    };
+    const interval = num('min_interval_secs', 'Minimum interval (seconds)');
+    if (interval.error) { setStatusBanner(pacingBanner(), interval.error, 'error'); if (interval.input) interval.input.focus(); return; }
+    const cap = num('daily_cap', 'UTC daily cap');
+    if (cap.error) { setStatusBanner(pacingBanner(), cap.error, 'error'); if (cap.input) cap.input.focus(); return; }
+    const warmup = num('warmup_days', 'Warm-up ramp length');
+    if (warmup.error) { setStatusBanner(pacingBanner(), warmup.error, 'error'); if (warmup.input) warmup.input.focus(); return; }
+    const startPct = num('warmup_start_percent', 'Day-0 warm-up share (%)');
+    if (startPct.error) { setStatusBanner(pacingBanner(), startPct.error, 'error'); if (startPct.input) startPct.input.focus(); return; }
+    void runPacingAction(
+      'Saving view-clean pacing settings...',
+      '/admin/stats/pacing/view/settings',
+      {
+        enabled: Boolean(enabled && enabled.checked),
+        min_interval_secs: interval.value,
+        daily_cap: cap.value,
+        warmup_days: warmup.value,
+        warmup_start_percent: startPct.value
+      },
+      'View-clean pacing settings saved.'
+    );
+  }
+
+  function handleViewPacingReset() {
+    const sure = window.confirm(
+      'Forget the saved view-clean pacing settings and go back to [viewPacing] in the configuration file?'
+    );
+    if (!sure) return;
+    void runPacingAction(
+      'Resetting view-clean pacing to configuration file...',
+      '/admin/stats/pacing/view/reset',
+      undefined,
+      'The configuration file\'s view-clean pacing settings are in force.'
+    );
+  }
+
+  function handlePacingReset() {
+    if (pacingDirty && !window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    const sure = window.confirm(
+      'Forget the settings saved here and go back to [searchPacing] in the configuration file?'
+    );
+    if (!sure) return;
+    void runPacingAction(
+      'Going back to the configuration file...',
+      '/admin/stats/pacing/reset',
+      undefined,
+      'The configuration file\'s settings are in force.'
+    );
+  }
+
+  // ── GraphQL request methods (/admin/stats/pacing) ────────────────────────
+
+  // One <select> per query: GET, POST or both. The server renders them with
+  // the query's name, whether its POST window is its own or the shared one,
+  // and the configuration file's verb for it.
+  const METHOD_VERBS = ['get', 'post', 'both'];
+  // How many names a sentence spells out before it gives the count alone.
+  const METHOD_NAMED = 6;
+
+  function methodSelects() {
+    const root = document.getElementById('method-settings');
+    return root ? Array.from(root.querySelectorAll('select[data-method-op]')) : [];
+  }
+
+  // The names of the queries set to one verb, in the order they are listed.
+  function methodNames(selects, verb) {
+    return selects
+      .filter((select) => select.value === verb)
+      .map((select) => select.getAttribute('data-method-op'));
+  }
+
+  function noteMethodEdit() {
+    if (!pacingDirty) {
+      pacingDirty = true;
+      syncCountdownText();
+    }
+    updateMethodSummary();
+  }
+
+  // What the selects come to, in the words the server uses once it is saved
+  // (`graphql_methods::describe`).
+  function describeMethods(selects, sharedWindow) {
+    const total = selects.length;
+    const post = methodNames(selects, 'post');
+    const both = methodNames(selects, 'both');
+    const get = total - post.length - both.length;
+    let text;
+    if (get === total) {
+      text = `All ${total} queries go out as GET.`;
+    } else if (post.length === total) {
+      text = `All ${total} queries go out as POST.`;
+    } else if (both.length === total) {
+      text = `All ${total} queries go out both ways, as POST and as GET in turn.`;
+    } else {
+      const parts = [];
+      if (post.length > 0) parts.push(`${post.length} as POST`);
+      if (both.length > 0) parts.push(`${both.length} both ways`);
+      if (get > 0) parts.push(`${get} as GET`);
+      text = `${total} queries: ${parts.join(', ')}.`;
+      if (post.length > 0 && post.length <= METHOD_NAMED) {
+        text += ` POST: ${post.join(', ')}.`;
+      }
+      if (both.length > 0 && both.length <= METHOD_NAMED) {
+        text += ` Both ways: ${both.join(', ')}.`;
+      }
+    }
+    const shared = (select) => select.getAttribute('data-method-window') === 'shared';
+    const sharing = selects.filter((select) => select.value !== 'get' && shared(select)).length;
+    if (sharing > 1) {
+      const alone = selects.filter((select) => select.value === 'post' && shared(select)).length;
+      text += ` ${sharing} queries draw their POSTs from the one window of ${sharedWindow} per account per 15 minutes`;
+      if (alone === 0) {
+        text += ', and go on as GET once it is spent.';
+      } else if (alone === sharing) {
+        text += ', and have no other way out once it is spent.';
+      } else {
+        text += `; ${alone} of them ${alone === 1 ? 'has' : 'have'} no other way out once it is spent.`;
+      }
+    }
+    return text;
+  }
+
+  function updateMethodSummary() {
+    const summary = document.getElementById('method-summary');
+    const root = document.getElementById('method-settings');
+    if (!summary || !root) return;
+    const text = describeMethods(
+      methodSelects(),
+      root.getAttribute('data-method-shared-window') || ''
+    );
+    summary.textContent = `${text} Not saved yet.`;
+  }
+
+  // Every query one way, or each as the configuration file has it.
+  function applyMethodPreset(preset) {
+    const selects = methodSelects();
+    if (selects.length === 0) return;
+    for (const select of selects) {
+      const verb = preset === 'file' ? select.getAttribute('data-method-file') : preset;
+      if (METHOD_VERBS.includes(verb)) {
+        select.value = verb;
+      }
+    }
+    noteMethodEdit();
+  }
+
+  function handleMethodSave() {
+    const selects = methodSelects();
+    if (selects.length === 0) return;
+    void runPacingAction(
+      'Saving request methods...',
+      '/admin/stats/pacing/methods/settings',
+      { post: methodNames(selects, 'post'), both: methodNames(selects, 'both') },
+      'Request methods saved.'
+    );
+  }
+
+  function handleMethodReset() {
+    if (pacingDirty && !window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    const sure = window.confirm(
+      'Forget the request methods saved here and go back to [graphqlMethods] in the configuration file?'
+    );
+    if (!sure) return;
+    void runPacingAction(
+      'Going back to the configuration file...',
+      '/admin/stats/pacing/methods/reset',
+      undefined,
+      'The configuration file\'s request methods are in force.'
+    );
+  }
+
+  // ── Accounts X keeps refusing (/admin/stats/pacing) ───────────────────
+
+  // The whole numbers of the form, by the name each is saved under.
+  const REFUSED_NUMBERS = [
+    ['max_rest_mins', 'Longest rest (minutes)'],
+    ['move_after', 'Refusals in a row before a move'],
+    ['min_stay_hours', 'Hours an account stays after a move'],
+    ['max_per_hour', 'Most accounts moved in an hour']
+  ];
+  // Where each pool's accounts go.
+  const REFUSED_POOLS = ['view_clean_to', 'search_pass_to', 'search_to'];
+
+  function notePacingEdit() {
+    if (!pacingDirty) {
+      pacingDirty = true;
+      syncCountdownText();
+    }
+  }
+
+  // The rest preset that matches what is typed is the one marked.
+  function syncRefusedRestPresets(root) {
+    const input = root.querySelector('[data-refused="max_rest_mins"]');
+    const mins = input ? Number(input.value.trim()) : Number.NaN;
+    for (const button of root.querySelectorAll('[data-refused-rest]')) {
+      const preset = Number(button.getAttribute('data-refused-rest'));
+      button.classList.toggle('admin-btn--primary', Number.isFinite(mins) && preset === mins);
+    }
+  }
+
+  function collectRefusedSettings(root) {
+    const settings = {};
+    for (const [name, label] of REFUSED_NUMBERS) {
+      const input = root.querySelector(`[data-refused="${name}"]`);
+      const raw = input ? input.value.trim() : '';
+      const value = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(value)) {
+        return { error: `"${label}" needs a whole number.`, input };
+      }
+      settings[name] = value;
+    }
+    for (const name of REFUSED_POOLS) {
+      const select = root.querySelector(`[data-refused="${name}"]`);
+      settings[name] = select ? select.value : 'off';
+    }
+    const moving = root.querySelector('[data-refused="move_enabled"]');
+    settings.move_enabled = Boolean(moving && moving.checked);
+    return { settings };
+  }
+
+  function handleRefusedSave() {
+    const root = document.getElementById('refused-settings');
+    if (!root) return;
+    const { settings, error, input } = collectRefusedSettings(root);
+    if (error) {
+      setStatusBanner(pacingBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    void runPacingAction(
+      'Saving the settings for refused accounts...',
+      '/admin/stats/pacing/refused/settings',
+      settings,
+      'Settings for refused accounts saved.'
+    );
+  }
+
+  function handleRefusedReset() {
+    if (pacingDirty && !window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    const sure = window.confirm(
+      'Forget the settings saved here and go back to [refusedAccounts] in the configuration file?'
+    );
+    if (!sure) return;
+    void runPacingAction(
+      'Going back to the configuration file...',
+      '/admin/stats/pacing/refused/reset',
+      undefined,
+      'The configuration file\'s settings for refused accounts are in force.'
+    );
+  }
+
+  // ── Residential proxies (/admin/stats/proxies) ────────────────────────
+
+  function proxiesBanner() {
+    return document.getElementById('proxies-status') || document.getElementById('stats-status');
+  }
+
+  function providerField(row, name) {
+    const field = row.querySelector(`[data-field="${name}"]`);
+    return field ? field.value.trim() : '';
+  }
+
+  function providerNumber(row, name, label, allowBlank) {
+    const raw = providerField(row, name);
+    if (raw === '' && allowBlank) return { value: null };
+    const value = raw === '' ? Number.NaN : Number(raw);
+    if (!Number.isFinite(value)) {
+      return { error: `"${label}" needs a number.` };
+    }
+    return { value };
+  }
+
+  function collectProviders(root) {
+    const providers = [];
+    for (const row of root.querySelectorAll('[data-provider-row]')) {
+      const port = providerNumber(row, 'port', 'Port', false);
+      if (port.error) return port;
+      const sticky = providerNumber(row, 'sticky_port_max', 'Sticky port max', true);
+      if (sticky.error) return sticky;
+      const ttl = providerNumber(row, 'session_ttl_minutes', 'Session TTL minutes', false);
+      if (ttl.error) return ttl;
+      const enabledField = row.querySelector('[data-field="enabled"]');
+      providers.push({
+        id: providerField(row, 'id'),
+        name: providerField(row, 'name'),
+        kind: providerField(row, 'kind'),
+        enabled: Boolean(enabledField && enabledField.checked),
+        host: providerField(row, 'host'),
+        port: port.value,
+        sticky_port_max: sticky.value,
+        username: providerField(row, 'username'),
+        password: providerField(row, 'password'),
+        country: providerField(row, 'country') || 'US',
+        state: providerField(row, 'state'),
+        city: providerField(row, 'city'),
+        session_ttl_minutes: ttl.value
+      });
+    }
+    const enabled = root.querySelector('[data-proxies="enabled"]');
+    return { settings: { enabled: Boolean(enabled && enabled.checked), providers } };
+  }
+
+  async function runProxiesAction(pending, path, body, fallback) {
+    if (proxiesBusy) return;
+    proxiesBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '#proxies-save, #proxies-discard, #proxies-reset, #provider-add, [data-provider-kick], [data-provider-restore]'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(proxiesBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(proxiesBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(proxiesBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      proxiesBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  // ── Grok Plus accounts (/admin/stats/grok) ───────────────────────────
+
+  let grokBusy = false;
+
+  function grokBanner() {
+    return document.getElementById('grok-status') || document.getElementById('stats-status');
+  }
+
+  async function runGrokAction(pending, path, body, fallback) {
+    if (grokBusy) return;
+    grokBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '[data-grok-retry], [data-grok-remove]'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(grokBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(grokBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(grokBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      grokBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function downloadJson(filename, data) {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function handleGrokExport(id) {
+    if (grokBusy) return;
+    grokBusy = true;
+    setStatusBanner(grokBanner(), 'Exporting cookies...', 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson('/admin/stats/grok/export', { id });
+      const cookies = result && result.cookies;
+      if (!Array.isArray(cookies)) {
+        throw new Error('No cookies were returned for this account.');
+      }
+      const filename = (result && result.filename) || `grok-${id}.json`;
+      downloadJson(filename, cookies);
+      setStatusBanner(
+        grokBanner(),
+        `Exported ${cookies.length} cookie(s) to ${filename}. Import it with a browser cookie extension to test.`,
+        'ok'
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The export failed.';
+      setStatusBanner(grokBanner(), message, 'error');
+    } finally {
+      grokBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function handleProxiesSave() {
+    const root = document.getElementById('proxies-settings');
+    if (!root) return;
+    const { settings, error } = collectProviders(root);
+    if (error) {
+      setStatusBanner(proxiesBanner(), error, 'error');
+      return;
+    }
+    void runProxiesAction(
+      'Saving residential proxy providers...',
+      '/admin/stats/proxies/settings',
+      settings,
+      'Residential proxy providers saved.'
+    );
+  }
+
+  function handleProxiesReset() {
+    if (proxiesDirty && !window.confirm(
+      'The providers have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    const sure = window.confirm(
+      'Forget the providers saved here and go back to [residentialProxies] in the configuration file?'
+    );
+    if (!sure) return;
+    void runProxiesAction(
+      'Going back to the configuration file...',
+      '/admin/stats/proxies/reset',
+      undefined,
+      'The configuration file\'s providers are in force.'
+    );
+  }
+
+  function handleProviderAdd() {
+    const template = document.getElementById('provider-row-template');
+    const rows = document.getElementById('provider-rows');
+    if (!template || !rows) return;
+    rows.appendChild(template.content.cloneNode(true));
+    proxiesDirty = true;
+    syncCountdownText();
+  }
+
+  // ── Content locker settings (/admin/stats/ads) ──────────────────
+
+  const ADS_NUMBERS = [
+    ['pass_minutes', 'Unlock lasts (minutes)'],
+    ['pass_max_views', 'Max pages per unlock'],
+    ['free_views', 'Free pages before first gate'],
+    ['auto_redirect_secs', 'Interstitial auto-redirect (sec)'],
+    ['min_unlock_secs', 'Min unlock time (sec)']
+  ];
+  const ADS_SWITCHES = ['enabled', 'gate_home', 'clear_api_key'];
+  const ADS_STRINGS = ['mode', 'api_key', 'locker_url', 'title', 'background', 'sub_id'];
+
+  function adsBanner() {
+    return document.getElementById('ads-status') || document.getElementById('stats-status');
+  }
+
+  function collectAdsSettings(root) {
+    const settings = {};
+    for (const [name, label] of ADS_NUMBERS) {
+      const input = root.querySelector(`[data-ads="${name}"]`);
+      const raw = input ? input.value.trim() : '';
+      const value = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(value)) {
+        return { error: `"${label}" needs a number.`, input };
+      }
+      settings[name] = value;
+    }
+    for (const name of ADS_SWITCHES) {
+      const box = root.querySelector(`[data-ads="${name}"]`);
+      settings[name] = Boolean(box && box.checked);
+    }
+    for (const name of ADS_STRINGS) {
+      const input = root.querySelector(`[data-ads="${name}"]`);
+      settings[name] = input ? input.value.trim() : '';
+    }
+    return { settings };
+  }
+
+  async function runAdsAction(pending, path, body, fallback) {
+    if (adsBusy) return;
+    adsBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '#ads-save, #ads-discard, #ads-reset, #ads-recreate, #ads-reset-metrics'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(adsBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(adsBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(adsBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      adsBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function handleAdsSave() {
+    const root = document.getElementById('ads-settings');
+    if (!root) return;
+    const { settings, error, input } = collectAdsSettings(root);
+    if (error) {
+      setStatusBanner(adsBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    void runAdsAction(
+      'Saving ad settings...',
+      '/admin/stats/ads/settings',
+      settings,
+      'Ad settings saved.'
+    );
+  }
+
+  function handleAdsReset() {
+    if (adsDirty && !window.confirm(
+      'The ad settings have unsaved changes, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    const sure = window.confirm(
+      'Forget the ad settings saved here and revert to [ads] in config/teapot.toml?'
+    );
+    if (!sure) return;
+    void runAdsAction(
+      'Reverting to config/teapot.toml...',
+      '/admin/stats/ads/reset',
+      undefined,
+      'Reverted to config/teapot.toml.'
+    );
+  }
+
+  function handleAdsRecreateLocker() {
+    if (adsDirty && !window.confirm(
+      'You have unsaved form changes. Create a locker using the currently saved API key anyway?'
+    )) {
+      return;
+    }
+    void runAdsAction(
+      'Creating content locker...',
+      '/admin/stats/ads/locker',
+      undefined,
+      'Created content locker.'
+    );
+  }
+
+  function handleAdsResetMetrics() {
+    void runAdsAction(
+      'Resetting ad telemetry counters...',
+      '/admin/stats/ads/reset-metrics',
+      undefined,
+      'Ad telemetry counters reset.'
+    );
+  }
+
+  let searchGateBusy = false;
+
+  function searchGateBanner() {
+    return document.getElementById('stats-status') || document.getElementById('pacing-status');
+  }
+
+  async function runSearchGateAction(pending, path, body, fallback) {
+    if (searchGateBusy) return;
+    searchGateBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '#search-gate-card button[data-search-gate-mode], #search-gate-reset, #search-gate-card button[data-pool-move-to], #search-gate-card button[data-api-maintenance], #pool-move-any-btn, #pool-move-any-all-btn'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(searchGateBanner(), pending, 'warn');
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(searchGateBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(searchGateBanner(), message, 'error');
       buttons.forEach((button, index) => {
         if (button.isConnected) {
           button.disabled = wasDisabled[index];
@@ -2312,12 +3504,13 @@
 
   function handlePoolTransfer(button) {
     const to = button.dataset.poolMoveTo || '';
-    if (to !== 'search' && to !== 'search-pass') return;
+    const isView = to === 'view-clean' || to === 'view-pass';
+    if (to !== 'search' && to !== 'search-pass' && !isView) return;
     let count;
     if (button.dataset.poolMoveAll) {
       count = Number.parseInt(button.dataset.poolMoveAll, 10);
     } else {
-      const input = document.getElementById('pool-move-count');
+      const input = document.getElementById(isView ? 'view-pool-move-count' : 'pool-move-count');
       const raw = input ? input.value.trim() : '';
       count = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
       if (!Number.isInteger(count) || count < 1) {
@@ -2330,11 +3523,66 @@
         return;
       }
     }
-    const dest = to === 'search' ? 'public search pool' : 'search-pass pool';
+    const dest = to === 'search'
+      ? 'public search pool'
+      : to === 'search-pass'
+        ? 'search-pass pool'
+        : to === 'view-pass'
+          ? 'view-pass (search-pass only) pool'
+          : 'public view-clean pool';
     void runSearchGateAction(
       `Moving up to ${count} accounts to the ${dest}...`,
       '/admin/stats/pools/move',
       { to, count },
+      'Accounts moved.'
+    );
+  }
+
+  function handleAnyPoolTransfer(moveAll) {
+    const fromEl = document.getElementById('pool-move-from');
+    const toEl = document.getElementById('pool-move-to');
+    const countEl = document.getElementById('pool-move-any-count');
+    if (!fromEl || !toEl) return;
+    const from = fromEl.value;
+    const to = toEl.value;
+    if (from === to) {
+      setStatusBanner(
+        document.getElementById('stats-status'),
+        'Choose two different pools for From and To.',
+        'error'
+      );
+      return;
+    }
+    let count;
+    if (moveAll) {
+      const selectedOpt = fromEl.options[fromEl.selectedIndex];
+      const available = selectedOpt ? Number.parseInt(selectedOpt.dataset.poolCount || '0', 10) : 0;
+      if (!Number.isInteger(available) || available < 1) {
+        setStatusBanner(
+          document.getElementById('stats-status'),
+          `No accounts available in ${from} to move.`,
+          'error'
+        );
+        return;
+      }
+      count = available;
+    } else {
+      const raw = countEl ? countEl.value.trim() : '';
+      count = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
+      if (!Number.isInteger(count) || count < 1) {
+        setStatusBanner(
+          document.getElementById('stats-status'),
+          'Enter a whole number of at least 1 account to move.',
+          'error'
+        );
+        if (countEl) countEl.focus();
+        return;
+      }
+    }
+    void runSearchGateAction(
+      `Moving up to ${count} accounts from ${from} to ${to}...`,
+      '/admin/stats/pools/move',
+      { from, to, count },
       'Accounts moved.'
     );
   }
@@ -2386,10 +3634,92 @@
   // stops refreshing over it until it is saved or discarded.
   function noteGateEdit(event) {
     const target = event.target instanceof Element ? event.target : null;
-    if (!target || !target.closest('#gate-settings')) return;
-    if (!gateDirty) {
-      gateDirty = true;
-      syncCountdownText();
+    if (!target) return;
+    if (target.closest('#gate-settings')) {
+      if (!gateDirty) {
+        gateDirty = true;
+        syncCountdownText();
+      }
+      return;
+    }
+    if (target.closest('#method-settings')) {
+      if (target.matches('select[data-method-op]')) {
+        noteMethodEdit();
+      }
+      return;
+    }
+    const refusedRoot = target.closest('#refused-settings');
+    if (refusedRoot) {
+      if (target.matches('[data-refused]')) {
+        notePacingEdit();
+        syncRefusedRestPresets(refusedRoot);
+      }
+      return;
+    }
+    if (target.closest('#view-pacing-settings')) {
+      if (target.matches('[data-view-pacing-calc="accounts"]')) {
+        const raw = Number(target.value.trim());
+        viewPacingSimAccounts = Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 0;
+        updateViewPacingEstimator();
+        return;
+      }
+      if (target.matches('[data-view-pacing-helper="min_interval_mins"]')) {
+        const secsEl = document.getElementById('view-pacing-min_interval_secs');
+        const raw = Number(target.value.trim());
+        if (secsEl && Number.isFinite(raw) && raw >= 0) {
+          secsEl.value = String(Math.min(PACING_INTERVAL_MAX, Math.round(raw * 60)));
+        }
+      } else if (target.matches('[data-view-pacing="min_interval_secs"]')) {
+        const minsEl = document.getElementById('view-pacing-min_interval_mins');
+        const raw = Number(target.value.trim());
+        if (minsEl && Number.isFinite(raw) && raw >= 0) {
+          minsEl.value = formatPacingMinutesInput(Math.round(raw));
+        }
+      }
+      if (!pacingDirty) {
+        pacingDirty = true;
+        syncCountdownText();
+      }
+      updateViewPacingEstimator();
+      return;
+    }
+    if (target.closest('#pacing-settings')) {
+      if (target.matches('[data-pacing-calc="accounts"]')) {
+        const raw = Number(target.value.trim());
+        pacingSimAccounts = Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 0;
+        updatePacingEstimator();
+        return;
+      }
+      if (target.matches('[data-pacing-helper="min_interval_mins"]')) {
+        const secsEl = document.getElementById('pacing-min_interval_secs');
+        const raw = Number(target.value.trim());
+        if (secsEl && Number.isFinite(raw) && raw >= 0) {
+          secsEl.value = String(Math.min(PACING_INTERVAL_MAX, Math.round(raw * 60)));
+        }
+      } else if (target.matches('[data-pacing="min_interval_secs"]')) {
+        const minsEl = document.getElementById('pacing-min_interval_mins');
+        const raw = Number(target.value.trim());
+        if (minsEl && Number.isFinite(raw) && raw >= 0) {
+          minsEl.value = formatPacingMinutesInput(raw);
+        }
+      }
+      if (!pacingDirty) {
+        pacingDirty = true;
+        syncCountdownText();
+      }
+      updatePacingEstimator();
+    }
+    if (target.closest('#proxies-settings')) {
+      if (!proxiesDirty) {
+        proxiesDirty = true;
+        syncCountdownText();
+      }
+    }
+    if (target.closest('#ads-settings')) {
+      if (!adsDirty) {
+        adsDirty = true;
+        syncCountdownText();
+      }
     }
   }
   document.addEventListener('input', noteGateEdit);
@@ -2659,6 +3989,320 @@
       return;
     }
 
+    if (target.closest('#ads-save')) {
+      event.preventDefault();
+      handleAdsSave();
+      return;
+    }
+
+    if (target.closest('#ads-discard')) {
+      event.preventDefault();
+      adsDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(adsBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#ads-reset')) {
+      event.preventDefault();
+      handleAdsReset();
+      return;
+    }
+
+    if (target.closest('#ads-recreate')) {
+      event.preventDefault();
+      handleAdsRecreateLocker();
+      return;
+    }
+
+    if (target.closest('#ads-reset-metrics')) {
+      event.preventDefault();
+      handleAdsResetMetrics();
+      return;
+    }
+
+    const pacingIntervalBtn = target.closest('[data-pacing-interval]');
+    if (pacingIntervalBtn) {
+      event.preventDefault();
+      const secs = Number(pacingIntervalBtn.getAttribute('data-pacing-interval'));
+      if (Number.isFinite(secs) && secs >= 0) {
+        const secsEl = document.getElementById('pacing-min_interval_secs');
+        const minsEl = document.getElementById('pacing-min_interval_mins');
+        if (secsEl) secsEl.value = String(Math.round(secs));
+        if (minsEl) minsEl.value = formatPacingMinutesInput(secs);
+        if (!pacingDirty) {
+          pacingDirty = true;
+          syncCountdownText();
+        }
+        updatePacingEstimator();
+      }
+      return;
+    }
+
+    const pacingAccountsBtn = target.closest('[data-pacing-accounts]');
+    if (pacingAccountsBtn) {
+      event.preventDefault();
+      const estimator = document.getElementById('pacing-estimator');
+      const accountsInput = document.getElementById('pacing-calc-accounts');
+      const raw = pacingAccountsBtn.getAttribute('data-pacing-accounts');
+      if (estimator && accountsInput) {
+        if (raw === 'live') {
+          pacingSimAccounts = null;
+          accountsInput.value = estimator.getAttribute('data-live-accounts') || '0';
+        } else {
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            pacingSimAccounts = Math.round(parsed);
+            accountsInput.value = String(pacingSimAccounts);
+          }
+        }
+        updatePacingEstimator();
+      }
+      return;
+    }
+
+    if (target.closest('#pacing-save')) {
+      event.preventDefault();
+      handlePacingSave();
+      return;
+    }
+
+    if (target.closest('#pacing-discard')) {
+      event.preventDefault();
+      pacingDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(pacingBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#pacing-reset')) {
+      event.preventDefault();
+      handlePacingReset();
+      return;
+    }
+
+    const viewPacingPreset = target.closest('[data-view-pacing-interval]');
+    if (viewPacingPreset) {
+      event.preventDefault();
+      const raw = Number(viewPacingPreset.getAttribute('data-view-pacing-interval'));
+      const secsEl = document.getElementById('view-pacing-min_interval_secs');
+      const minsEl = document.getElementById('view-pacing-min_interval_mins');
+      if (secsEl && Number.isFinite(raw) && raw >= 0) {
+        const secs = Math.round(raw);
+        secsEl.value = String(secs);
+        if (minsEl) minsEl.value = formatPacingMinutesInput(secs);
+        if (!pacingDirty) {
+          pacingDirty = true;
+          syncCountdownText();
+        }
+        updateViewPacingEstimator();
+      }
+      return;
+    }
+
+    const viewPacingAccountsBtn = target.closest('[data-view-pacing-accounts]');
+    if (viewPacingAccountsBtn) {
+      event.preventDefault();
+      const estimator = document.getElementById('view-pacing-estimator');
+      const accountsInput = document.getElementById('view-pacing-calc-accounts');
+      const raw = viewPacingAccountsBtn.getAttribute('data-view-pacing-accounts');
+      if (estimator && accountsInput) {
+        if (raw === 'live') {
+          viewPacingSimAccounts = null;
+          accountsInput.value = estimator.getAttribute('data-live-accounts') || '0';
+        } else {
+          const parsed = Number(raw);
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            viewPacingSimAccounts = Math.round(parsed);
+            accountsInput.value = String(viewPacingSimAccounts);
+          }
+        }
+        updateViewPacingEstimator();
+      }
+      return;
+    }
+
+    if (target.closest('#view-pacing-save')) {
+      event.preventDefault();
+      handleViewPacingSave();
+      return;
+    }
+
+    if (target.closest('#view-pacing-discard')) {
+      event.preventDefault();
+      pacingDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(pacingBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#view-pacing-reset')) {
+      event.preventDefault();
+      handleViewPacingReset();
+      return;
+    }
+
+    const methodPreset = target.closest('[data-method-preset]');
+    if (methodPreset) {
+      event.preventDefault();
+      applyMethodPreset(methodPreset.getAttribute('data-method-preset'));
+      return;
+    }
+
+    if (target.closest('#method-save')) {
+      event.preventDefault();
+      handleMethodSave();
+      return;
+    }
+
+    if (target.closest('#method-discard')) {
+      event.preventDefault();
+      pacingDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(pacingBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#method-reset')) {
+      event.preventDefault();
+      handleMethodReset();
+      return;
+    }
+
+    const refusedRest = target.closest('[data-refused-rest]');
+    if (refusedRest) {
+      event.preventDefault();
+      const root = refusedRest.closest('#refused-settings');
+      const input = root ? root.querySelector('[data-refused="max_rest_mins"]') : null;
+      const mins = Number(refusedRest.getAttribute('data-refused-rest'));
+      if (input && Number.isFinite(mins) && mins > 0) {
+        input.value = String(Math.round(mins));
+        notePacingEdit();
+        syncRefusedRestPresets(root);
+      }
+      return;
+    }
+
+    if (target.closest('#refused-save')) {
+      event.preventDefault();
+      handleRefusedSave();
+      return;
+    }
+
+    if (target.closest('#refused-discard')) {
+      event.preventDefault();
+      pacingDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(pacingBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#refused-reset')) {
+      event.preventDefault();
+      handleRefusedReset();
+      return;
+    }
+
+    if (target.closest('#proxies-save')) {
+      event.preventDefault();
+      handleProxiesSave();
+      return;
+    }
+
+    if (target.closest('#proxies-discard')) {
+      event.preventDefault();
+      proxiesDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(proxiesBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#proxies-reset')) {
+      event.preventDefault();
+      handleProxiesReset();
+      return;
+    }
+
+    if (target.closest('#provider-add')) {
+      event.preventDefault();
+      handleProviderAdd();
+      return;
+    }
+
+    const providerRemove = target.closest('[data-provider-remove]');
+    if (providerRemove) {
+      event.preventDefault();
+      const row = providerRemove.closest('[data-provider-row]');
+      if (row) row.remove();
+      proxiesDirty = true;
+      syncCountdownText();
+      return;
+    }
+
+    const providerKick = target.closest('[data-provider-kick]');
+    if (providerKick) {
+      event.preventDefault();
+      void runProxiesAction(
+        'Kicking provider out of rotation...',
+        '/admin/stats/proxies/kick',
+        { id: providerKick.dataset.providerKick },
+        'Provider kicked out of rotation.'
+      );
+      return;
+    }
+
+    const providerRestore = target.closest('[data-provider-restore]');
+    if (providerRestore) {
+      event.preventDefault();
+      void runProxiesAction(
+        'Returning provider to rotation...',
+        '/admin/stats/proxies/restore',
+        { id: providerRestore.dataset.providerRestore },
+        'Provider returned to rotation.'
+      );
+      return;
+    }
+
+    const grokRetry = target.closest('[data-grok-retry]');
+    if (grokRetry) {
+      event.preventDefault();
+      void runGrokAction(
+        'Re-queuing Grok account...',
+        '/admin/stats/grok/retry',
+        { id: Number(grokRetry.dataset.grokRetry) },
+        'Grok account re-queued.'
+      );
+      return;
+    }
+
+    const grokExport = target.closest('[data-grok-export]');
+    if (grokExport) {
+      event.preventDefault();
+      void handleGrokExport(Number(grokExport.dataset.grokExport));
+      return;
+    }
+
+    const grokRemove = target.closest('[data-grok-remove]');
+    if (grokRemove) {
+      event.preventDefault();
+      if (!window.confirm('Remove this Grok account and its stored cookies?')) {
+        return;
+      }
+      void runGrokAction(
+        'Removing Grok account...',
+        '/admin/stats/grok/remove',
+        { id: Number(grokRemove.dataset.grokRemove) },
+        'Grok account removed.'
+      );
+      return;
+    }
+
     const searchGateModeBtn = target.closest('#search-gate-card button[data-search-gate-mode]');
     if (searchGateModeBtn) {
       event.preventDefault();
@@ -2678,6 +4322,19 @@
       handleApiMaintenance(apiMaintBtn);
       return;
     }
+
+    if (target.closest('#pool-move-any-btn')) {
+      event.preventDefault();
+      handleAnyPoolTransfer(false);
+      return;
+    }
+
+    if (target.closest('#pool-move-any-all-btn')) {
+      event.preventDefault();
+      handleAnyPoolTransfer(true);
+      return;
+    }
+
     const poolMoveBtn = target.closest('#search-gate-card button[data-pool-move-to]');
     if (poolMoveBtn) {
       event.preventDefault();
@@ -2743,7 +4400,7 @@
       return;
     }
 
-    const poolBtn = target.closest('#move-pool-search, #move-pool-view, button[data-pool]');
+    const poolBtn = target.closest('#move-pool-search, #move-pool-search-pass, #move-pool-view, button[data-pool]');
     if (poolBtn) {
       event.preventDefault();
       void handleMovePool(poolBtn);
@@ -2811,6 +4468,7 @@
     document.getElementById('stats-traffic-table')?.setAttribute('open', '');
   }
   localizeTimes(document);
+  initPacingEstimator();
 
   if (isDashboardPage()) {
     syncCountdownText();

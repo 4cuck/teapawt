@@ -10,15 +10,17 @@
 //! X's JSON. It has to be asked for by name. A call that does not name it
 //! gets the body it always got.
 //!
-//! A call requires a paid pass cookie, a whitelisted address, or an API key.
-//! During configurable maintenance, search requires a key owned by an
-//! approved, active pass account.
+//! HTTP calls require a paid pass cookie, a whitelisted address, or an API
+//! key. WebSockets accept only keys and whitelisted addresses. Configurable
+//! search maintenance requires an approved key on both transports.
 //!
 //! A script reads the body, not the page, so every refusal is JSON in one
 //! shape, [`Refusal`], including the ones raised before a handler runs. The
 //! pass, the query string and the path are read by extractors that refuse
 //! that way, and the id guard and the Anti-DDoS check ask [`owns`] before
 //! they answer one of these paths with HTML.
+
+mod ws;
 
 use std::{
    borrow::Cow,
@@ -45,7 +47,10 @@ use axum::{
       IntoResponse,
       Response,
    },
-   routing::get,
+   routing::{
+      MethodRouter,
+      get,
+   },
 };
 use axum_extra::extract::CookieJar;
 use serde::{
@@ -74,6 +79,7 @@ use crate::{
       self,
       Card,
       CardKind,
+      Chain,
       EntityKind,
       List,
       PaginatedResult,
@@ -89,6 +95,7 @@ use crate::{
    views::{
       self,
       layout::PageLayout,
+      search::SearchNotice,
    },
 };
 
@@ -98,25 +105,70 @@ const MAX_LIST: usize = 200;
 /// Posts one `/api/tweets?ids=` call may name.
 const MAX_BATCH: usize = 100;
 
+/// One allowlist for the HTTP router, socket operation names and both sets
+/// of client documentation. Only paid reads belong here, never the upgrade
+/// or the public documentation routes.
+type ReadRoute = (&'static str, &'static str, fn() -> MethodRouter<AppState>);
+
+const READS: &[ReadRoute] = &[
+   ("search", "/api/search", || get(search)),
+   ("tweet", "/api/tweets/{id}", || get(tweet)),
+   ("tweets", "/api/tweets", || get(tweets)),
+   ("replies", "/api/tweets/{id}/replies", || get(tweet_replies)),
+   ("retweeters", "/api/tweets/{id}/retweeters", || {
+      get(retweeters)
+   }),
+   ("user", "/api/users/{username}", || get(user)),
+   ("user_by_id", "/api/users/id/{id}", || get(user_by_id)),
+   ("user_tweets", "/api/users/{username}/tweets", || {
+      get(user_tweets)
+   }),
+   (
+      "user_with_replies",
+      "/api/users/{username}/with_replies",
+      || get(user_replies),
+   ),
+   ("about", "/api/users/{username}/about", || get(about)),
+   (
+      "recommendations",
+      "/api/users/{username}/recommendations",
+      || get(recommendations),
+   ),
+   ("following", "/api/users/{username}/following", || {
+      get(following)
+   }),
+   (
+      "following_ids",
+      "/api/users/{username}/following/ids",
+      || get(following_ids),
+   ),
+   ("followers", "/api/users/{username}/followers", || {
+      get(followers)
+   }),
+   ("friends", "/api/users/{username}/friends", || get(friends)),
+   ("list_tweets", "/api/lists/{id}/tweets", || get(list_tweets)),
+   ("community_tweets", "/api/communities/{id}/tweets", || {
+      get(community_tweets)
+   }),
+];
+
+pub(crate) fn api_read_paths() -> impl Iterator<Item = (&'static str, &'static str)> {
+   READS.iter().map(|&(op, path, _)| (op, path))
+}
+
+fn reads() -> Router<AppState> {
+   READS
+      .iter()
+      .fold(Router::new(), |router, &(_, path, route)| {
+         router.route(path, route())
+      })
+}
+
 pub fn router() -> Router<AppState> {
-   Router::new()
+   reads()
       .route("/api", get(docs))
       .route("/api/openapi.json", get(openapi_doc))
-      .route("/api/search", get(search))
-      .route("/api/lists/{id}/tweets", get(list_tweets))
-      .route("/api/communities/{id}/tweets", get(community_tweets))
-      .route("/api/users/id/{id}", get(user_by_id))
-      .route("/api/users/{username}", get(user))
-      .route("/api/users/{username}/tweets", get(user_tweets))
-      .route("/api/users/{username}/with_replies", get(user_replies))
-      .route("/api/users/{username}/about", get(about))
-      .route("/api/users/{username}/following/ids", get(following_ids))
-      .route("/api/users/{username}/following", get(following))
-      .route("/api/users/{username}/followers", get(followers))
-      .route("/api/users/{username}/friends", get(friends))
-      .route("/api/tweets/{id}/retweeters", get(retweeters))
-      .route("/api/tweets/{id}", get(tweet))
-      .route("/api/tweets", get(tweets))
+      .route("/api/ws", get(ws::upgrade))
 }
 
 /// Whether `path` is one of the routes above. A route added to [`router`] is
@@ -138,18 +190,24 @@ pub(super) fn owns(path: &str) -> bool {
    let segments: Vec<&str> = rest.split('/').collect();
    matches!(
       segments.as_slice(),
-      ["openapi.json" | "search" | "tweets"]
+      ["openapi.json" | "search" | "tweets" | "ws"]
          | ["lists" | "communities", _, "tweets"]
          | ["users", _]
          | ["users", "id", _]
          | [
             "users",
             _,
-            "tweets" | "with_replies" | "about" | "following" | "followers" | "friends"
+            "tweets"
+               | "with_replies"
+               | "about"
+               | "recommendations"
+               | "following"
+               | "followers"
+               | "friends"
          ]
          | ["users", _, "following", "ids"]
          | ["tweets", _]
-         | ["tweets", _, "retweeters"]
+         | ["tweets", _, "retweeters" | "replies"]
    )
 }
 
@@ -230,12 +288,11 @@ impl Refusal {
          status:      StatusCode::SERVICE_UNAVAILABLE,
          code:        "maintenance",
          message:     Cow::Borrowed(if mode == SearchGateMode::BrowserMaintenance {
-            "During maintenance, /api/search requires an API key from an approved Search Pass \
-             account. Other /api endpoints (profiles, posts, lists, communities, follows) are \
-             unaffected."
+            "During maintenance, /api/search and WebSocket search require an API key from an \
+             approved, active Search Pass account. Other /api endpoints are unaffected."
          } else {
-            "/api/search is temporarily in maintenance mode (administrators only). Other /api \
-             endpoints (profiles, posts, lists, communities, follows) are unaffected."
+            "/api/search is temporarily in maintenance mode (administrators only). WebSocket \
+             search is paused for everyone. Other /api endpoints are unaffected."
          }),
          retry_after: None,
       }
@@ -251,6 +308,7 @@ impl From<Error> for Refusal {
          Error::ProtectedUser(_) => "protected",
          Error::UpstreamForbidden => "upstream_forbidden",
          Error::SearchDenylisted => "blocked",
+         Error::SearchCacheMiss => "maintenance",
          Error::InvalidUrl(_) => "invalid",
          Error::RateLimited | Error::IpThrottled | Error::ClientBudgetExhausted => "rate_limited",
          Error::TransientUpstream
@@ -266,6 +324,7 @@ impl From<Error> for Refusal {
       if matches!(
          err,
          Error::TransientUpstream | Error::SearchRefused | Error::SearchTimelineFailed
+            | Error::SearchCacheMiss
       ) {
          tracing::trace!(error = ?err, "upstream empty");
       } else if status.is_server_error() {
@@ -337,7 +396,9 @@ fn check_api_pass(
    passes: &crate::passes::PassStore,
    search_gate: &crate::search_gate::SearchGate,
 ) -> Checked<()> {
-   if search_gate.api_maintenance() && !passes.is_admin_request(&CookieJar::from_headers(headers)) {
+   if search_gate.api_maintenance()
+      && !passes.is_admin_request(&CookieJar::from_headers(headers))
+   {
       return Err(Refusal::api_maintenance());
    }
    check_pass(headers, passes)
@@ -361,7 +422,9 @@ fn check_search_pass(
    passes: &crate::passes::PassStore,
    search_gate: &crate::search_gate::SearchGate,
 ) -> Checked<()> {
-   if search_gate.api_maintenance() && !passes.is_admin_request(&CookieJar::from_headers(headers)) {
+   if search_gate.api_maintenance()
+      && !passes.is_admin_request(&CookieJar::from_headers(headers))
+   {
       return Err(Refusal::api_maintenance());
    }
    let access = search_gate.access(crate::passes::presented_account_id());
@@ -600,29 +663,28 @@ async fn search(
    match tab {
       Tab::Users => {
          let text = search_text(query)?;
-         let found = helpers::get_cached_search_users(&state, text, after).await?;
-         let empty = found.content.is_empty();
-         Ok(admin_stats::search_result(
-            accounts_body(&state, found, &users, after),
-            empty,
-         ))
+         let result = helpers::get_cached_search_users(&state, text, after).await?;
+         let empty = result.page.content.is_empty();
+         let body = accounts_page(&state, result.page, &users, after).with_notice(result.notice);
+         Ok(admin_stats::search_result(json_ok(&body), empty))
       },
       Tab::Lists => {
          let text = search_text(query)?;
-         let found = helpers::get_cached_search_lists(&state, text, after).await?;
-         let empty = found.content.is_empty();
+         let result = helpers::get_cached_search_lists(&state, text, after).await?;
+         let empty = result.page.content.is_empty();
          // As with accounts, a page of no lists is the end of them.
-         let next = found.bottom.clone().filter(|_| !empty);
-         let body = Page::new(found.content.iter().map(list_row).collect(), next, after);
+         let next = result.page.bottom.filter(|_| !empty);
+         let body = Page::new(result.page.content.iter().map(list_row).collect(), next, after)
+            .with_notice(result.notice);
          Ok(admin_stats::search_result(json_ok(&body), empty))
       },
       Tab::Latest | Tab::Top | Tab::Media => {
          let built = post_search_text(query)?;
          let product = tab.product();
-         let timeline = helpers::get_cached_search(&state, &built, after, product).await?;
-         let next = timeline.bottom.clone();
+         let result = helpers::get_cached_search(&state, &built, after, product).await?;
+         let next = result.page.bottom;
          let mut posts =
-            super::search::dedup_search_tweets(timeline.content.into_iter().flatten().collect());
+            super::search::dedup_search_tweets(result.page.content.into_iter().flatten().collect());
          if tab == Tab::Media {
             posts.retain(Tweet::has_gallery_media);
          }
@@ -636,7 +698,8 @@ async fn search(
             next,
             after,
          )
-         .with_query(built);
+         .with_query(built)
+         .with_notice(result.notice);
          Ok(admin_stats::search_result(json_ok(&body), empty))
       },
    }
@@ -648,6 +711,10 @@ async fn search(
 /// API gives, and the page store is capped by entries, not by bytes.
 async fn raw_search(state: &AppState, params: &SearchParams, tab: Tab) -> Reply {
    let (text, after) = raw_request(params, tab)?;
+   if helpers::cache_only_search(state) {
+      helpers::note_degraded_search(state, crate::stats::DegradedEvent::Unavailable);
+      return Err(Error::SearchCacheMiss.into());
+   }
    let found = state.api.search_raw(&text, after, tab.product()).await?;
    Ok(admin_stats::search_result(
       json_bytes(StatusCode::OK, found.body),
@@ -743,14 +810,7 @@ async fn user_tweets(
    }
    let (_, user_id) = timeline_owner(&state, &username, after.is_some()).await?;
    let timeline = if let Some(cur) = after {
-      let key = store_keys::profile_cursor(&user_id, cur);
-      let owner = helpers::numeric_owner(&user_id);
-      state
-         .store
-         .fetch_answer(&key, owner, GoodFor::Seconds(LATER_PAGE_FOR), || {
-            state.api.get_user_tweets(&user_id, Some(cur))
-         })
-         .await?
+      helpers::cached_profile_cursor(&state, &user_id, cur).await?
    } else {
       state.api.get_user_tweets(&user_id, None).await?
    };
@@ -803,6 +863,38 @@ async fn about(_: Pass, State(state): State<AppState>, Segment(username): Segmen
    }))
 }
 
+async fn recommendations(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(username): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let users = params.account_fields()?;
+   let (_, user_id) = timeline_owner(&state, &username, true).await?;
+   let key = store_keys::recommendations(&user_id);
+   let owner = helpers::numeric_owner(&user_id);
+   let found = state
+      .store
+      .fetch_answer(&key, owner, GoodFor::Seconds(LATER_PAGE_FOR), || async {
+         let list = state.api.get_sidebar_recommendations(&user_id).await?;
+         // Passively cache every returned user record (followers, tweets, likes,
+         // media, bio, pinned tweet) so future user lookups hit Postgres directly.
+         for user in &list {
+            state.store.keep_answer(
+               &store_keys::user_by_id(&user.id),
+               helpers::numeric_owner(&user.id),
+               user,
+            );
+         }
+         Ok(PaginatedResult {
+            content: list,
+            ..PaginatedResult::default()
+         })
+      })
+      .await?;
+   Ok(json_ok(&accounts_page(&state, found, &users, None)))
+}
+
 #[derive(Serialize)]
 struct About<'a> {
    #[serde(skip_serializing_if = "empty_ref")]
@@ -826,6 +918,52 @@ async fn tweet(
    Ok(json_ok(&One {
       data: post(&tweet, &tweets, &users, false),
    }))
+}
+
+async fn tweet_replies(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(id): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let id = numeric_id(&id, "a post")?;
+   let focal = helpers::numeric_owner(id)
+      .filter(|id| *id > 0)
+      .ok_or_else(|| Refusal::invalid("id is not a post id."))?;
+   let (tweets, users) = params.post_fields()?;
+   let after = params.cursor()?;
+   let ranking = params.ranking.as_deref().unwrap_or("relevance");
+   let ranking = types::Prefs::normalize_reply_sort(Some(ranking))
+      .ok_or_else(|| Refusal::invalid("ranking must be relevance, recency or likes."))?;
+   let sort = types::Prefs::reply_ranking_mode(ranking);
+   let replies = super::status::reply_page(&state, id, after, sort).await?;
+   Ok(posts_body(
+      &state,
+      reply_timeline(replies, focal, after),
+      &tweets,
+      &users,
+      after,
+   ))
+}
+
+/// Keep reply chains in display order, including nested replies. The page
+/// cursor belongs to the list of chains, not to any "show more" within one.
+fn reply_timeline(replies: PaginatedResult<Chain>, focal: i64, sent: Option<&str>) -> Timeline {
+   // As on the status page, an empty continuation is terminal even if X
+   // issued another bottom cursor. Page one can still have "show more".
+   let exhausted = sent.is_some() && replies.content.is_empty();
+   Timeline {
+      bottom: replies.bottom.filter(|_| !exhausted),
+      content: replies
+         .content
+         .into_iter()
+         .map(|mut chain| {
+            chain.content.retain(|post| post.id > 0 && post.id != focal);
+            chain.content
+         })
+         .collect(),
+      ..Timeline::default()
+   }
 }
 
 async fn tweets(
@@ -916,7 +1054,7 @@ async fn retweeters(
       .store
       .fetch_answer(&key, None, good, || state.api.get_retweeters(id, after))
       .await?;
-   Ok(accounts_body(&state, found, &fields, after))
+   Ok(json_ok(&accounts_page(&state, found, &fields, after)))
 }
 
 async fn following(
@@ -1048,7 +1186,7 @@ async fn user_graph(state: &AppState, username: &str, params: &PageParams, kind:
             .await?
       },
    };
-   Ok(accounts_body(state, found, &fields, after))
+   Ok(json_ok(&accounts_page(state, found, &fields, after)))
 }
 
 /// The handle in a `{username}` path and the numeric id X's calls are keyed
@@ -1082,17 +1220,17 @@ async fn timeline_owner<'a>(
 }
 
 /// A page of accounts.
-fn accounts_body(
+fn accounts_page(
    state: &AppState,
    found: PaginatedResult<User>,
    fields: &UserFields,
    sent: Option<&str>,
-) -> Response {
+) -> Page<Account> {
    for user in &found.content {
       helpers::remember_user_id(state, user);
    }
    let next = accounts_cursor(found.bottom, found.content.len());
-   json_ok(&Page::new(
+   Page::new(
       found
          .content
          .iter()
@@ -1100,7 +1238,7 @@ fn accounts_body(
          .collect(),
       next,
       sent,
-   ))
+   )
 }
 
 /// The cursor after a page of `count` accounts, when it leads anywhere.
@@ -1353,6 +1491,8 @@ struct Meta {
    cursor:       Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
    query:        Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   notice:       Option<&'static str>,
 }
 
 impl<T> Page<T> {
@@ -1366,6 +1506,7 @@ impl<T> Page<T> {
             result_count: data.len(),
             cursor,
             query: None,
+            notice: None,
          },
          data,
       }
@@ -1374,6 +1515,15 @@ impl<T> Page<T> {
    /// Report the search text that was sent to X, filters applied.
    fn with_query(mut self, query: String) -> Self {
       self.meta.query = Some(query);
+      self
+   }
+
+   /// Say why a search page is not a fresh, complete answer, when it is not.
+   const fn with_notice(mut self, notice: Option<SearchNotice>) -> Self {
+      self.meta.notice = match notice {
+         Some(notice) => Some(notice.text()),
+         None => None,
+      };
       self
    }
 }
@@ -1893,28 +2043,32 @@ fn post(tweet: &Tweet, fields: &TweetFields, users: &UserFields, nested: bool) -
 #[derive(Serialize)]
 struct Metrics {
    #[serde(skip_serializing_if = "zero_i64")]
-   replies: i64,
+   replies:   i64,
    #[serde(skip_serializing_if = "zero_i64")]
-   reposts: i64,
+   reposts:   i64,
    #[serde(skip_serializing_if = "zero_i64")]
-   likes:   i64,
+   likes:     i64,
    #[serde(skip_serializing_if = "zero_i64")]
-   quotes:  i64,
+   bookmarks: i64,
    #[serde(skip_serializing_if = "zero_i64")]
-   views:   i64,
+   quotes:    i64,
+   #[serde(skip_serializing_if = "zero_i64")]
+   views:     i64,
 }
 
 fn metrics(stats: &crate::types::TweetStats) -> Option<Metrics> {
    let metrics = Metrics {
-      replies: stats.replies,
-      reposts: stats.retweets,
-      likes:   stats.likes,
-      quotes:  stats.quotes,
-      views:   stats.views,
+      replies:   stats.replies,
+      reposts:   stats.retweets,
+      likes:     stats.likes,
+      bookmarks: stats.bookmarks,
+      quotes:    stats.quotes,
+      views:     stats.views,
    };
    (metrics.replies != 0
       || metrics.reposts != 0
       || metrics.likes != 0
+      || metrics.bookmarks != 0
       || metrics.quotes != 0
       || metrics.views != 0)
       .then_some(metrics)
@@ -2293,6 +2447,7 @@ mod tests {
       assert!(value["author"].get("avatar_url").is_none());
       assert_eq!(value["metrics"]["likes"], 3);
       assert!(value["metrics"].get("replies").is_none());
+      assert!(value["metrics"].get("bookmarks").is_none());
       assert_eq!(value["media"][0]["type"], "photo");
       assert_eq!(
          value["media"][0]["url"],
@@ -2300,6 +2455,18 @@ mod tests {
       );
       assert!(value.get("card").is_none());
       assert!(value.get("quote").is_none());
+   }
+
+   #[test]
+   fn bookmarks_alone_are_post_metrics() {
+      let stats = TweetStats {
+         bookmarks: 110,
+         ..TweetStats::default()
+      };
+      assert_eq!(
+         serde_json::to_value(metrics(&stats)).unwrap(),
+         serde_json::json!({"bookmarks": 110})
+      );
    }
 
    #[test]
@@ -2559,11 +2726,60 @@ mod tests {
    }
 
    #[test]
+   fn reply_pages_preserve_parent_ids_and_use_only_the_page_cursor() {
+      let reply = |id, reply_id| Tweet {
+         id,
+         reply_id,
+         available: true,
+         ..Tweet::default()
+      };
+      let page = reply_timeline(
+         PaginatedResult {
+            content: vec![
+               Chain {
+                  content: vec![reply(10, 9), reply(11, 10), reply(12, 11)],
+                  cursor: Some("within-chain".into()),
+                  has_more: true,
+               },
+               Chain {
+                  content: vec![reply(0, 0), reply(11, 10), reply(13, 10)],
+                  ..Chain::default()
+               },
+            ],
+            bottom: Some("next".into()),
+            ..PaginatedResult::default()
+         },
+         10,
+         Some("sent"),
+      );
+      let next = page.bottom.clone();
+      let posts = flatten_posts(page)
+         .iter()
+         .map(|tweet| post(tweet, &TweetFields::compact(), &UserFields::stub(), false))
+         .collect();
+      let value = serde_json::to_value(Page::new(posts, next, Some("sent"))).unwrap();
+      assert_eq!(value["meta"]["result_count"], 3);
+      assert_eq!(value["meta"]["cursor"], "next");
+      assert_eq!(value["data"][0]["id"], "11");
+      assert_eq!(value["data"][1]["in_reply_to_status_id"], "11");
+      assert_eq!(value["data"][2]["id"], "13");
+      let empty = PaginatedResult {
+         bottom: Some("another".into()),
+         ..PaginatedResult::default()
+      };
+      assert!(reply_timeline(empty.clone(), 10, None).bottom.is_some());
+      let last = reply_timeline(empty, 10, Some("sent"));
+      assert!(last.bottom.is_none());
+      assert!(flatten_posts(last).is_empty());
+   }
+
+   #[test]
    fn only_the_routes_of_this_api_are_owned() {
       for path in [
          "/api",
          "/api/openapi.json",
          "/api/search",
+         "/api/ws",
          "/api/lists/1/tweets",
          "/api/communities/1/tweets",
          "/api/users/id/12",
@@ -2571,12 +2787,14 @@ mod tests {
          "/api/users/jack/tweets",
          "/api/users/jack/with_replies",
          "/api/users/jack/about",
+         "/api/users/jack/recommendations",
          "/api/users/jack/following",
          "/api/users/jack/following/ids",
          "/api/users/jack/followers",
          "/api/users/jack/friends",
          "/api/tweets",
          "/api/tweets/20",
+         "/api/tweets/20/replies",
          "/api/tweets/20/retweeters",
       ] {
          assert!(owns(path), "{path}");
@@ -2587,8 +2805,10 @@ mod tests {
          "/apiary",
          "/jack/api",
          "/api/",
+         "/api/ws/other",
          "/api/users",
          "/api/users/jack/media",
+         "/api/tweets/20/replies/extra",
          "/api/tweets/20/quotes",
          // The embed endpoint, and pages of an account named `api`.
          "/api/v1/statuses/20",
@@ -2624,8 +2844,8 @@ mod tests {
    #[test]
    fn both_descriptions_name_every_code_a_refusal_can_carry() {
       let page =
-         views::json_api::render("https://teapot.test", false, SearchGateMode::Off).into_string();
-      let spec = super::super::json_openapi::document("https://teapot.test").to_string();
+         views::json_api::render("https://xitter.cf", false, SearchGateMode::Off).into_string();
+      let spec = super::super::json_openapi::document("https://xitter.cf").to_string();
       for code in [
          "pass_required",
          "invalid",
@@ -2634,6 +2854,7 @@ mod tests {
          "suspended",
          "protected",
          "upstream_forbidden",
+         "timeout",
          "rate_limited",
          "maintenance",
          "unavailable",
@@ -2652,6 +2873,15 @@ mod tests {
       let local =
          views::json_api::render("http://localhost:8080", true, SearchGateMode::Off).into_string();
       assert!(local.contains("http://localhost:8080/api/search?q=rust"));
+      assert!(local.contains("ws://localhost:8080/api/ws"));
+      assert!(page.contains("wss://xitter.cf/api/ws"));
+      assert!(page.contains("GET /api/tweets/{id}/replies"));
+      assert!(page.contains("request_id") && page.contains("Pong"));
+      for (op, path) in api_read_paths() {
+         assert!(owns(path), "{path}");
+         assert!(page.contains(&format!("<code>{op}</code>")), "{op}");
+         assert!(page.contains(&format!("<code>GET {path}</code>")), "{path}");
+      }
    }
 
    /// The query string of a search, read the way a request's is.
@@ -2785,11 +3015,11 @@ mod tests {
    #[test]
    fn both_descriptions_say_how_to_ask_for_the_raw_answer() {
       let page =
-         views::json_api::render("https://teapot.test", false, SearchGateMode::Off).into_string();
+         views::json_api::render("https://xitter.cf", false, SearchGateMode::Off).into_string();
       assert!(page.contains("<h2>Raw search</h2>"));
       assert!(page.contains("<code>format=raw</code>"));
       assert!(page.contains("<code>format=compact</code>"));
-      assert!(page.contains("https://teapot.test/api/search?q=rust&amp;f=latest&amp;format=raw"));
+      assert!(page.contains("https://xitter.cf/api/search?q=rust&amp;f=latest&amp;format=raw"));
       // Where the results and the next cursor are in X's body.
       assert!(
          page.contains(
@@ -2802,7 +3032,7 @@ mod tests {
       assert!(page.contains("<code>TimelineTerminateTimeline</code>"));
       assert!(page.contains("<code>TopAndBottom</code>"));
 
-      let spec = super::super::json_openapi::document("https://teapot.test");
+      let spec = super::super::json_openapi::document("https://xitter.cf");
       let search = &spec["paths"]["/api/search"]["get"];
       assert!(
          search["description"]
@@ -2929,20 +3159,13 @@ mod tests {
       // BrowserMaintenance: unapproved active customer can call every non-search
       // /api endpoint via API key, session cookie, or whitelisted IP, while
       // /api/search returns 503 maintenance unless approved.
-      let browser_gate =
-         crate::search_gate::SearchGate::for_tests(SearchGateMode::BrowserMaintenance);
-      browser_gate
-         .set_maintenance_api_account(3, true)
-         .await
-         .unwrap();
+      let browser_gate = crate::search_gate::SearchGate::for_tests(SearchGateMode::BrowserMaintenance);
+      browser_gate.set_maintenance_api_account(3, true).await.unwrap();
 
       crate::passes::scope_presented(2, async {
          assert!(check_pass(&empty, &passes).is_ok());
          let err = check_search_pass(&empty, &passes, &browser_gate).unwrap_err();
-         assert_eq!(
-            (err.status, err.code),
-            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
-         );
+         assert_eq!((err.status, err.code), (StatusCode::SERVICE_UNAVAILABLE, "maintenance"));
          assert!(err.message.contains("Other /api endpoints"));
       })
       .await;
@@ -2968,8 +3191,7 @@ mod tests {
          })
          .await;
 
-      // Approved account's API key can call both non-search endpoints and
-      // /api/search.
+      // Approved account's API key can call both non-search endpoints and /api/search.
       crate::passes::scope_presented(3, async {
          assert!(check_pass(&empty, &passes).is_ok());
          assert!(check_search_pass(&empty, &passes, &browser_gate).is_ok());
@@ -2981,15 +3203,9 @@ mod tests {
       browser_gate.set_api_maintenance(true).await.unwrap();
       crate::passes::scope_presented(3, async {
          let err = check_api_pass(&empty, &passes, &browser_gate).unwrap_err();
-         assert_eq!(
-            (err.status, err.code),
-            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
-         );
+         assert_eq!((err.status, err.code), (StatusCode::SERVICE_UNAVAILABLE, "maintenance"));
          let search_err = check_search_pass(&empty, &passes, &browser_gate).unwrap_err();
-         assert_eq!(
-            (search_err.status, search_err.code),
-            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
-         );
+         assert_eq!((search_err.status, search_err.code), (StatusCode::SERVICE_UNAVAILABLE, "maintenance"));
       })
       .await;
       assert_eq!(
@@ -3003,10 +3219,7 @@ mod tests {
 
       // Unauthenticated request still gets 401 on non-search endpoints.
       let no_pass = check_pass(&empty, &passes).unwrap_err();
-      assert_eq!(
-         (no_pass.status, no_pass.code),
-         (StatusCode::UNAUTHORIZED, "pass_required")
-      );
+      assert_eq!((no_pass.status, no_pass.code), (StatusCode::UNAUTHORIZED, "pass_required"));
 
       // AdminOnly: non-admin active customer can still call every non-search
       // /api endpoint, while only admin can call /api/search.
@@ -3014,10 +3227,7 @@ mod tests {
       crate::passes::scope_presented(2, async {
          assert!(check_pass(&empty, &passes).is_ok());
          let err = check_search_pass(&empty, &passes, &admin_gate).unwrap_err();
-         assert_eq!(
-            (err.status, err.code),
-            (StatusCode::SERVICE_UNAVAILABLE, "maintenance")
-         );
+         assert_eq!((err.status, err.code), (StatusCode::SERVICE_UNAVAILABLE, "maintenance"));
          assert!(err.message.contains("Other /api endpoints"));
       })
       .await;
@@ -3039,9 +3249,15 @@ mod tests {
          SearchGateMode::BrowserMaintenance,
          SearchGateMode::AdminOnly,
       ] {
-         let html = views::json_api::render("https://teapot.test", true, mode).into_string();
+         let html = views::json_api::render("https://xitter.cf", true, mode).into_string();
          assert!(html.contains("/api/users/nasa"), "{mode:?}");
          assert!(html.contains("All other API endpoints"), "{mode:?}");
+         if mode == SearchGateMode::BrowserMaintenance {
+            assert!(html.contains("WebSocket search and <code>/api/search</code> require"));
+            assert!(!html.contains("WebSocket search is paused for everyone"));
+         } else {
+            assert!(html.contains("WebSocket search is paused for everyone"));
+         }
       }
    }
 }

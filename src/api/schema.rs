@@ -39,6 +39,7 @@ pub enum InstructionType {
    TimelinePinEntry,
    TimelineReplaceEntry,
    TimelineClearCache,
+   TimelineTerminateTimeline,
    #[serde(other)]
    #[default]
    Other,
@@ -150,7 +151,9 @@ pub struct Instruction {
    #[serde(rename = "moduleItems")]
    pub module_items:        Option<Vec<Item>>,
    pub entry:               Option<Entry>,
+   #[serde(alias = "entryIdToReplace")]
    pub entry_id_to_replace: Option<String>,
+   pub direction:           Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -540,6 +543,7 @@ pub struct TweetLegacy {
    pub reply_count:               i64,
    pub retweet_count:             i64,
    pub favorite_count:            i64,
+   pub bookmark_count:            Option<i64>,
    pub quote_count:               i64,
    pub in_reply_to_status_id_str: Option<String>,
    pub in_reply_to_screen_name:   Option<String>,

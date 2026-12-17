@@ -138,6 +138,11 @@ struct Shop {
    /// answer, which a repeat gets again.
    answers:       HashMap<String, (String, Result<Placed, SellerError>)>,
    sold:          HashMap<String, Sold>,
+   /// Active coupons: code to discount fraction (e.g. `0.10` for 10% off).
+   /// Any other `couponCode` in an order body is refused with `COUPON_INVALID`.
+   coupons:       HashMap<String, f64>,
+   /// Every order body received by `place`, in arrival order.
+   received:      Vec<(String, String)>,
    order_calls:   u32,
    charges:       u32,
    slow_delivery: bool,
@@ -176,6 +181,8 @@ impl FakeSeller {
             faults: VecDeque::new(),
             answers: HashMap::new(),
             sold: HashMap::new(),
+            coupons: HashMap::new(),
+            received: Vec::new(),
             order_calls: 0,
             charges: 0,
             slow_delivery: false,
@@ -270,11 +277,30 @@ impl FakeSeller {
    pub(crate) fn order_calls(&self) -> u32 {
       locked(&self.shop).order_calls
    }
+
+   /// Register a valid coupon code with `discount` fraction off (e.g. `0.10`).
+   fn add_coupon(&self, code: &str, discount: f64) {
+      locked(&self.shop).coupons.insert(code.to_owned(), discount);
+   }
+
+   /// Every `(idempotency_key, request_body)` received by `place`, in order.
+   fn received_orders(&self) -> Vec<(String, String)> {
+      locked(&self.shop).received.clone()
+   }
 }
 
 impl Shop {
    fn sell(&mut self, body: &str) -> Result<Placed, SellerError> {
       let cart: Value = serde_json::from_str(body).map_err(|_| refusal(400, "EMPTY_CART", None))?;
+      let discount = match cart.get("couponCode").and_then(Value::as_str) {
+         Some(code) if !code.is_empty() => {
+            let Some(&rate) = self.coupons.get(code) else {
+               return Err(refusal(400, "COUPON_INVALID", None));
+            };
+            rate
+         },
+         _ => 0.0,
+      };
       let item = &cart["cart"][0];
       let key = LineKey::new(
          item["platform"].as_str().unwrap_or_default(),
@@ -305,7 +331,7 @@ impl Shop {
          product.line.available = product.stock;
          return Err(refusal(409, "INSUFFICIENT_STOCK", Some(product.stock)));
       }
-      let cost = f64::from(quantity) * price;
+      let cost = (f64::from(quantity) * price * (1.0 - discount) * 100.0).round() / 100.0;
       if cost > self.balance + 1.0e-9 {
          return Err(refusal(409, "INSUFFICIENT_BALANCE", None));
       }
@@ -402,6 +428,7 @@ impl Seller for FakeSeller {
       Box::pin(async move {
          let mut shop = locked(&self.shop);
          shop.order_calls += 1;
+         shop.received.push((key.to_owned(), body.to_owned()));
          if shop.down {
             return Err(unreachable());
          }
@@ -813,6 +840,24 @@ impl Pools for FakePools {
       locked(&self.held).capacity
    }
 
+   fn view_capacity(&self) -> crate::api::auth::ViewCleanCapacity {
+      let held = locked(&self.held);
+      let public_ready = held
+         .accounts
+         .values()
+         .filter(|&&pool| pool == AccountPool::View)
+         .count();
+      let pass_ready = held
+         .accounts
+         .values()
+         .filter(|&&pool| pool == AccountPool::ViewPass)
+         .count();
+      crate::api::auth::ViewCleanCapacity {
+         public_ready,
+         pass_ready,
+      }
+   }
+
    fn lagging(&self) -> BoxFuture<'_, Result<u64, String>> {
       Box::pin(async move {
          let held = locked(&self.held);
@@ -857,7 +902,8 @@ impl Pools for FakePools {
          }
          match pool {
             AccountPool::Search => held.joining.0 += done.imported as usize,
-            _ => held.joining.1 += done.imported as usize,
+            AccountPool::SearchPass => held.joining.1 += done.imported as usize,
+            AccountPool::View | AccountPool::ViewPass => {},
          }
          Ok(done)
       })
@@ -1198,6 +1244,7 @@ impl Rig {
             lines: lines.join("\n"),
             line_count: u32::try_from(lines.len()).unwrap(),
             public_share_percent,
+            destination: super::Destination::Search,
          })
          .await
          .unwrap()
@@ -2261,4 +2308,180 @@ async fn a_login_service_that_is_unreachable_is_shown_and_the_job_waits() {
    let panel = rig.look().await;
    assert!(panel.login.available);
    assert_eq!(rig.login_job(id).stage, LoginStage::Imported);
+}
+
+// ── Coupon codes and fallback without coupon ──────────────────────────────
+
+#[tokio::test]
+async fn a_valid_coupon_is_attached_to_orders_and_discounts_the_cost() {
+   let (mut rig, _) = Rig::stocked();
+   rig.seller.add_coupon("SAVE10", 0.10);
+   rig.ledger.store(Settings {
+      sustain_minutes: 0,
+      coupon_code: "SAVE10".to_owned(),
+      ..Settings::default()
+   });
+
+   let panel = rig.look().await;
+   assert_eq!(panel.state, "Bought");
+   assert_eq!(rig.seller.charges(), 1);
+   // 268 accounts at $0.02 = $5.36, 10% off = $4.82.
+   assert!((panel.totals.day.spent_usd - 4.82).abs() < 1.0e-9);
+   assert!((rig.seller.balance_now() - (32.8 - 4.82)).abs() < 1.0e-9);
+   assert_eq!(rig.imported(), (8, 260));
+   let received = rig.seller.received_orders();
+   assert_eq!(received.len(), 1);
+   assert_eq!(
+      serde_json::from_str::<Value>(&received[0].1).unwrap()["couponCode"],
+      serde_json::json!("SAVE10")
+   );
+   assert_eq!(panel.orders[0].note, "Coupon SAVE10.");
+}
+
+#[tokio::test]
+async fn a_refused_coupon_falls_back_to_buying_without_coupon() {
+   let mut rig = Rig::new();
+   rig.ledger.store(Settings {
+      sustain_minutes: 0,
+      coupon_code: "B0N10".to_owned(),
+      ..Settings::default()
+   });
+   // Untested product so the round places two orders: trial (10) + rest (258).
+   rig.seller.stock_up("web", "v2", 0.02, 500, Goods::Accounts);
+
+   let panel = rig.look().await;
+   assert_eq!(panel.state, "Bought");
+   // Trial with B0N10 refused (not charged), retried without coupon (charged),
+   // and the remainder skips the refused coupon straight away (charged).
+   assert_eq!(rig.seller.charges(), 2);
+   assert_eq!(rig.imported(), (8, 260));
+   assert!((panel.totals.day.spent_usd - 5.36).abs() < 1.0e-9);
+   assert_eq!(panel.totals.failed_streak, 0);
+
+   let received = rig.seller.received_orders();
+   assert_eq!(received.len(), 3);
+   // First request carried the coupon, second and third omitted it, and the
+   // retry used a fresh idempotency key.
+   assert_eq!(
+      serde_json::from_str::<Value>(&received[0].1).unwrap()["couponCode"],
+      serde_json::json!("B0N10")
+   );
+   assert_ne!(received[0].0, received[1].0);
+   assert!(
+      serde_json::from_str::<Value>(&received[1].1)
+         .unwrap()
+         .get("couponCode")
+         .is_none()
+   );
+   assert!(
+      serde_json::from_str::<Value>(&received[2].1)
+         .unwrap()
+         .get("couponCode")
+         .is_none()
+   );
+
+   let orders = rig.ledger.orders();
+   assert_eq!(stages(&orders), [
+      Stage::Failed,
+      Stage::Imported,
+      Stage::Imported,
+   ]);
+   assert!(orders[0].note.contains("COUPON_INVALID"));
+   assert!(orders[0].note.contains("Retried without coupon."));
+   assert!(
+      panel
+         .headline
+         .contains("Coupon B0N10 was refused; bought without it.")
+   );
+}
+
+#[tokio::test]
+async fn a_coupon_order_in_doubt_is_never_retried_without_coupon() {
+   let (mut rig, _) = Rig::stocked();
+   rig.seller.add_coupon("SAVE10", 0.10);
+   rig.ledger.store(Settings {
+      sustain_minutes: 0,
+      coupon_code: "SAVE10".to_owned(),
+      ..Settings::default()
+   });
+   // The seller accepts the order with the coupon, then the reply is lost.
+   rig.seller.fault(Fault::AnswerLost, 1);
+
+   let panel = rig.look().await;
+   assert_eq!(panel.state, "Bought");
+   // Charged ONCE (same key, same coupon body), never opened a second order.
+   assert_eq!(rig.seller.charges(), 1);
+   let received = rig.seller.received_orders();
+   assert_eq!(received.len(), 2);
+   assert_eq!(received[0].0, received[1].0);
+   assert_eq!(received[0].1, received[1].1);
+   assert!((panel.totals.day.spent_usd - 4.82).abs() < 1.0e-9);
+}
+
+#[tokio::test]
+async fn a_stock_race_on_a_coupon_order_retries_with_the_coupon_still_attached() {
+   let (mut rig, line) = Rig::stocked();
+   rig.seller.add_coupon("SAVE10", 0.10);
+   rig.ledger.store(Settings {
+      sustain_minutes: 0,
+      coupon_code: "SAVE10".to_owned(),
+      ..Settings::default()
+   });
+   // Only 100 are really in stock while 500 are listed.
+   rig.seller.stock_up("web", "v2", 0.02, 100, Goods::Accounts);
+   rig.seller.overstate(&line, 500);
+
+   let panel = rig.look().await;
+   assert_eq!(panel.state, "Bought");
+   assert_eq!(rig.seller.charges(), 1);
+   assert_eq!(rig.imported(), (3, 97));
+   // Both attempts (the 268 stock race and the 100 retry) carried the coupon.
+   let received = rig.seller.received_orders();
+   assert_eq!(received.len(), 2);
+   for (_, body) in &received {
+      assert_eq!(
+         serde_json::from_str::<Value>(body).unwrap()["couponCode"],
+         serde_json::json!("SAVE10")
+      );
+   }
+   assert!((panel.totals.day.spent_usd - 1.80).abs() < 1.0e-9);
+}
+
+#[tokio::test]
+async fn auto_buy_and_manual_buy_refill_view_clean_and_view_pass_pools() {
+   let (mut rig, _) = Rig::stocked();
+   rig.ledger.store(Settings {
+      enabled: true,
+      destination: super::Destination::View,
+      view_threshold_accounts: 50,
+      view_target_accounts: 100,
+      sustain_minutes: 0,
+      public_share_percent: 40.0,
+      ..Settings::default()
+   });
+
+   // View pools start at 0 < 50 threshold -> auto-buys 100 and splits 40% view (public), 60% view-pass.
+   let panel = rig.look().await;
+   assert_eq!(panel.state, "Bought");
+   assert_eq!(rig.pools.in_pool(AccountPool::View), 40);
+   assert_eq!(rig.pools.in_pool(AccountPool::ViewPass), 60);
+   assert_eq!(rig.pools.in_pool(AccountPool::Search), 0);
+   assert_eq!(rig.pools.in_pool(AccountPool::SearchPass), 0);
+   assert_eq!(panel.view_capacity.public_ready, 40);
+   assert_eq!(panel.view_capacity.pass_ready, 60);
+   assert!(panel.headline.contains("40 view-clean, 60 view-pass"));
+
+   // Next look sees 100 >= 50 threshold -> Healthy, buys nothing more.
+   rig.wait(600);
+   let next = rig.look().await;
+   assert_eq!(next.state, "Healthy");
+   assert!(next.headline.contains("100 clean accounts"));
+   assert_eq!(rig.seller.charges(), 1);
+
+   // Manual buy can override destination back to Search pools without changing settings.
+   *rig.handle.shared.manual.lock().unwrap() = Some((20, Some(super::Destination::Search)));
+   let manual_panel = rig.look().await;
+   assert_eq!(manual_panel.state, "Bought");
+   assert_eq!(rig.pools.in_pool(AccountPool::Search), 8);
+   assert_eq!(rig.pools.in_pool(AccountPool::SearchPass), 12);
 }

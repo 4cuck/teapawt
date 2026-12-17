@@ -757,12 +757,28 @@ fn session_client_shard(key: (i64, u64)) -> usize {
    usize::try_from((finalized >> 58) % (SESSION_CLIENT_SHARDS as u64)).unwrap_or(0)
 }
 
+/// Whether a request is sent again after its first copy stalls or fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replay {
+   /// Once, whatever the verb: a write may have taken effect, and a search
+   /// account that failed is not asked again.
+   Never,
+   /// Again when the verb itself changes nothing (`GET`, `HEAD`).
+   Idempotent,
+   /// Again whatever the verb: the caller vouches that the request only
+   /// reads, as a GraphQL query sent in a `POST` body does.
+   ReadOnly,
+}
+
 #[derive(Clone, Copy)]
 struct RequestSpec<'a> {
    method:        &'a Method,
    uri:           &'a str,
    extra_headers: &'a HeaderMap,
    body:          &'a Bytes,
+   /// Sending this twice does no harm: an idempotent verb, or a `POST` its
+   /// caller marked [`Replay::ReadOnly`].
+   safe:          bool,
    header_wait:   Duration,
    headers_by:    Deadline,
    body_deadline: Deadline,
@@ -1386,6 +1402,35 @@ impl HttpClient {
          .await
    }
 
+   /// POST a request that only reads, as an account, through its pinned
+   /// proxy.
+   ///
+   /// [`post_once_on`](Self::post_once_on) is sent once because a write that
+   /// timed out may have taken effect. A GraphQL query sent as a `POST`
+   /// changes nothing at X, so this is sent again the way a `GET` is: on a
+   /// second connection when the headers stall, and through another exit
+   /// after a dropped connection or an edge block.
+   pub async fn post_query_on_with_deadline(
+      &self,
+      uri: &str,
+      extra_headers: &HeaderMap,
+      body: Bytes,
+      via: Option<&Egress>,
+      header_deadline: Option<Duration>,
+   ) -> Result<Response> {
+      self
+         .send_with(
+            Method::POST,
+            uri,
+            extra_headers,
+            body,
+            via,
+            header_deadline,
+            Replay::ReadOnly,
+         )
+         .await
+   }
+
    /// Send a HEAD request.
    pub async fn head(&self, uri: &str) -> Result<Response> {
       self
@@ -1416,6 +1461,39 @@ impl HttpClient {
       header_deadline: Option<Duration>,
       allow_retry: bool,
    ) -> Result<Response> {
+      let replay = if allow_retry {
+         Replay::Idempotent
+      } else {
+         Replay::Never
+      };
+      self
+         .send_with(
+            method,
+            uri,
+            extra_headers,
+            body,
+            via,
+            header_deadline,
+            replay,
+         )
+         .await
+   }
+
+   #[expect(
+      clippy::too_many_arguments,
+      reason = "internal single-entry transport dispatcher carries method, target, headers, body, \
+                egress, deadline, and retry policy"
+   )]
+   async fn send_with(
+      &self,
+      method: Method,
+      uri: &str,
+      extra_headers: &HeaderMap,
+      body: Bytes,
+      via: Option<&Egress>,
+      header_deadline: Option<Duration>,
+      replay: Replay,
+   ) -> Result<Response> {
       let start = Deadline::now();
       let total = self.purpose.timeout();
       let header_wait = header_deadline
@@ -1425,7 +1503,10 @@ impl HttpClient {
             Purpose::Script => total,
          })
          .min(total);
-      let allow_retry = allow_retry && is_idempotent(&method);
+      // A second copy of the request does no harm: its verb says so, or the
+      // caller does for a POST that only reads.
+      let safe = is_idempotent(&method) || replay == Replay::ReadOnly;
+      let allow_retry = replay != Replay::Never && safe;
       // A retry can use one more header window. Re-entering dispatch (or
       // waiting locally for a connection) must never reset the whole budget.
       let budget = if allow_retry {
@@ -1438,6 +1519,7 @@ impl HttpClient {
          uri,
          extra_headers,
          body: &body,
+         safe,
          header_wait,
          headers_by: start + budget.min(total),
          body_deadline: start + total,
@@ -1485,6 +1567,16 @@ impl HttpClient {
          // the account. The caller rests the account; parking the exit and
          // resending the account elsewhere only spread its 429 to more exits.
          if self.exit_still_served(blocked_via) {
+            return first;
+         }
+         // The edge's rate limit on a visitor names its wait, and is on
+         // one query: the exit goes on being answered every other, and that
+         // one for callers it takes for another visitor. It is the caller's
+         // to read. Parking the exit for it sent everything its accounts do
+         // through one other exit for five minutes, which after a restart,
+         // when no exit has been seen to serve yet, was every exit that met
+         // its first such answer.
+         if matches!(&first, Ok(response) if names_its_wait(response.headers())) {
             return first;
          }
          let port = blocked_via
@@ -1536,7 +1628,7 @@ impl HttpClient {
       }
       let blocked = match &first {
          Ok(response) if is_edge_block(response.status(), response.headers()) => true,
-         Err(err) if is_idempotent(spec.method) && is_direct_failure(err) => true,
+         Err(err) if spec.safe && is_direct_failure(err) => true,
          _ => false,
       };
       if !blocked {
@@ -1568,11 +1660,12 @@ impl HttpClient {
       let client = self.client_for(via)?;
       let mut headers = spec.extra_headers.clone();
       if let (Some(jar), Some(egress)) = (self.cookies.as_ref(), via) {
-         jar.merge_into(egress.session, &mut headers).await;
+         jar.merge_into(egress.session, spec.uri, &mut headers)
+            .await;
       }
       let send = || {
          async {
-            let result = send_koon(&client, spec, &headers)
+            let result = send_koon(&client, self.purpose, spec, &headers)
                .await
                .map(|inner| Response::from_streaming(inner, spec.body_deadline));
             if let (Some(jar), Some(egress), Ok(response)) = (self.cookies.as_ref(), via, &result) {
@@ -1670,7 +1763,7 @@ impl HttpClient {
          // first write ("broken pipe", "connection reset") rather than with a
          // GOAWAY the client would retry itself. Safe to repeat for requests
          // that change nothing.
-         Err(err) if is_idempotent(spec.method) && is_transport_blip(&err) => {
+         Err(err) if spec.safe && is_transport_blip(&err) => {
             tracing::debug!(
                uri = spec.uri,
                "retrying after transport error: {}",
@@ -1788,10 +1881,11 @@ impl HttpClient {
       let client = self.client_for(retry_via)?;
       let mut headers = spec.extra_headers.clone();
       if let (Some(jar), Some(egress)) = (self.cookies.as_ref(), retry_via) {
-         jar.merge_into(egress.session, &mut headers).await;
+         jar.merge_into(egress.session, spec.uri, &mut headers)
+            .await;
       }
       let probe = ExitProbe::start(self, retry_via);
-      match send_koon(&client, spec, &headers)
+      match send_koon(&client, self.purpose, spec, &headers)
          .await
          .map(|inner| Response::from_streaming(inner, spec.body_deadline))
       {
@@ -1889,23 +1983,50 @@ fn header_map_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
       .collect()
 }
 
-async fn send_koon(
-   client: &KoonClient,
-   spec: RequestSpec<'_>,
+/// The page an API call is made from when its caller names none.
+const API_REFERER: &str = "https://x.com/";
+
+/// What one request hands `koon-core`: the caller's headers and, for an API
+/// call that names no page of its own, x.com's front page as its `referer`.
+///
+/// The referer is added to each request rather than set among the client's
+/// defaults because a request cannot take a default off again. The homepage
+/// load in `tid` goes through the API client, and with the default it went
+/// out with `referer: https://x.com/` beside `sec-fetch-site: none`. No
+/// browser sends that pair: a page the user opened themselves has no referer.
+fn request_headers(purpose: Purpose, headers: &HeaderMap) -> Vec<(String, String)> {
+   let mut pairs = header_map_to_pairs(headers);
+   if purpose == Purpose::Api && !headers.contains_key(header::REFERER) && !is_navigation(headers) {
+      pairs.push((header::REFERER.as_str().to_owned(), API_REFERER.to_owned()));
+   }
+   pairs
+}
+
+/// Whether the caller marked this request as a page load.
+fn is_navigation(headers: &HeaderMap) -> bool {
+   headers
+      .get("sec-fetch-mode")
+      .is_some_and(|mode| mode.as_bytes().eq_ignore_ascii_case(b"navigate"))
+}
+
+// Keep the Send proof at the transport boundary. Otherwise callers have to
+// recurse through the entire DNS/TLS stack to check their own futures.
+fn send_koon<'a>(
+   client: &'a KoonClient,
+   purpose: Purpose,
+   spec: RequestSpec<'a>,
    headers: &HeaderMap,
-) -> StdResult<StreamingResponse, koon_core::Error> {
+) -> impl Future<Output = StdResult<StreamingResponse, koon_core::Error>> + Send + use<'a> {
    let body = if spec.body.is_empty() {
       KoonBody::empty()
    } else {
       KoonBody::from(spec.body.clone())
    };
    let options = RequestOptions {
-      headers: header_map_to_pairs(headers),
+      headers: request_headers(purpose, headers),
       ..RequestOptions::default()
    };
-   client
-      .send_streaming(spec.method.clone(), spec.uri, body, options)
-      .await
+   client.send_streaming(spec.method.clone(), spec.uri, body, options)
 }
 
 fn build_client(
@@ -1920,6 +2041,10 @@ fn build_client(
       .headers
       .iter()
       .any(|(name, _)| name.eq_ignore_ascii_case("sec-fetch-mode"));
+   let supports_jxl = profile
+      .headers
+      .iter()
+      .any(|(name, value)| name.eq_ignore_ascii_case("accept") && value.contains("image/jxl"));
 
    if purpose == Purpose::Media {
       // Images and video use HTTP/1.1: Fastly does not serve HTTP/3 and a
@@ -1928,7 +2053,7 @@ fn build_client(
       profile.tls.alpn = vec![koon_core::tls::AlpnProtocol::Http11];
    }
 
-   let default_headers = purpose_headers(purpose, has_fetch_metadata, extra_headers);
+   let default_headers = purpose_headers(purpose, has_fetch_metadata, supports_jxl, extra_headers);
 
    let mut builder = KoonClient::builder(profile)
       // Redirects are the caller's business: t.co resolution reads them.
@@ -1975,17 +2100,18 @@ fn build_client(
 /// `sec-fetch-user` in CORS mode, computes `sec-fetch-site` from `referer` and
 /// the request URL, and only emits `sec-fetch-*` when the profile itself sends
 /// fetch metadata.
+///
+/// An API call's `referer` is not among these: [`request_headers`] gives it
+/// to each call, so a page load sent through the same client carries none.
 fn purpose_headers(
    purpose: Purpose,
    has_fetch_metadata: bool,
+   supports_jxl: bool,
    extra: &HeaderMap,
 ) -> Vec<(String, String)> {
    let mut headers: Vec<(String, String)> = match purpose {
       Purpose::Api => {
-         let mut out = vec![
-            ("accept".to_owned(), "*/*".to_owned()),
-            ("referer".to_owned(), "https://x.com/".to_owned()),
-         ];
+         let mut out = vec![("accept".to_owned(), "*/*".to_owned())];
          if has_fetch_metadata {
             out.push(("sec-fetch-dest".to_owned(), "empty".to_owned()));
             out.push(("sec-fetch-mode".to_owned(), "cors".to_owned()));
@@ -1993,10 +2119,12 @@ fn purpose_headers(
          out
       },
       Purpose::Media => {
-         let mut out = vec![(
-            "accept".to_owned(),
-            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_owned(),
-         )];
+         let accept = if supports_jxl {
+            "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+         } else {
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+         };
+         let mut out = vec![("accept".to_owned(), accept.to_owned())];
          if has_fetch_metadata {
             out.push(("sec-fetch-dest".to_owned(), "image".to_owned()));
             out.push(("sec-fetch-mode".to_owned(), "no-cors".to_owned()));
@@ -2024,6 +2152,15 @@ fn purpose_headers(
 
 const fn is_idempotent(method: &Method) -> bool {
    matches!(*method, Method::GET | Method::HEAD)
+}
+
+/// Whether a refusal says how many seconds to wait, as the edge's rate
+/// limit on a visitor does (`retry-after: 60`, counted down).
+fn names_its_wait(headers: &HeaderMap) -> bool {
+   headers
+      .get(header::RETRY_AFTER)
+      .and_then(|value| value.to_str().ok())
+      .is_some_and(|value| value.trim().parse::<u32>().is_ok())
 }
 
 /// HTML (or headerless) 429 from X's edge. A JSON 429 carries
@@ -2066,12 +2203,35 @@ fn proxy_tag(proxy: Option<&ProxyConfig>) -> u64 {
    let Some(proxy) = proxy else {
       return 0;
    };
+   // Credentials are part of the identity: residential sticky sessions live
+   // entirely in the username/password on a shared host:port, so two
+   // accounts on one provider endpoint must never share a cached client.
    let mut tag = 0xCBF2_9CE4_8422_2325_u64;
-   tag ^= u64::from(proxy.port);
-   tag = tag.wrapping_mul(0x100_0000_01B3);
-   for byte in proxy.host.bytes() {
+   let mut mix = |byte: u8| {
       tag ^= u64::from(byte);
       tag = tag.wrapping_mul(0x100_0000_01B3);
+   };
+   mix(match proxy.kind {
+      ProxyKind::Http => 1,
+      ProxyKind::Socks5 => 2,
+   });
+   for byte in u64::from(proxy.port).to_le_bytes() {
+      mix(byte);
+   }
+   for byte in proxy.host.bytes() {
+      mix(byte);
+   }
+   mix(0);
+   if let Some(username) = &proxy.username {
+      for byte in username.bytes() {
+         mix(byte);
+      }
+   }
+   mix(0);
+   if let Some(password) = &proxy.password {
+      for byte in password.bytes() {
+         mix(byte);
+      }
    }
    tag | 1
 }
@@ -2885,18 +3045,55 @@ mod tests {
 
    #[test]
    fn api_headers_look_like_an_xhr() {
-      let headers = purpose_headers(Purpose::Api, true, &HeaderMap::new());
+      let headers = purpose_headers(Purpose::Api, true, true, &HeaderMap::new());
       assert_eq!(find_header(&headers, "accept"), Some("*/*"));
       assert_eq!(find_header(&headers, "sec-fetch-mode"), Some("cors"));
       assert_eq!(find_header(&headers, "sec-fetch-dest"), Some("empty"));
-      assert_eq!(find_header(&headers, "referer"), Some("https://x.com/"));
       assert!(find_header(&headers, "upgrade-insecure-requests").is_none());
       assert!(find_header(&headers, "sec-fetch-user").is_none());
+      // Each call brings its own, so a page load can go without one.
+      assert!(find_header(&headers, "referer").is_none());
+   }
+
+   #[test]
+   fn an_api_call_is_made_from_x_com_unless_it_names_its_page() {
+      let bare = request_headers(Purpose::Api, &HeaderMap::new());
+      assert_eq!(find_header(&bare, "referer"), Some("https://x.com/"));
+
+      let mut search = HeaderMap::new();
+      search.insert(
+         header::REFERER,
+         HeaderValue::from_static("https://x.com/search?q=cats&src=typed_query"),
+      );
+      let named = request_headers(Purpose::Api, &search);
+      assert_eq!(named.iter().filter(|pair| pair.0 == "referer").count(), 1);
+      assert_eq!(
+         find_header(&named, "referer"),
+         Some("https://x.com/search?q=cats&src=typed_query")
+      );
+   }
+
+   #[test]
+   fn a_page_load_is_given_no_referer() {
+      let mut page = HeaderMap::new();
+      page.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+      page.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+      let headers = request_headers(Purpose::Api, &page);
+      assert!(find_header(&headers, "referer").is_none());
+   }
+
+   #[test]
+   fn only_api_calls_are_given_a_referer_with_each_request() {
+      // A script chunk's referer is one of its client's defaults, and media
+      // names none.
+      for purpose in [Purpose::Media, Purpose::Script] {
+         assert_eq!(request_headers(purpose, &HeaderMap::new()), Vec::new());
+      }
    }
 
    #[test]
    fn script_headers_match_a_chrome_chunk_load() {
-      let headers = purpose_headers(Purpose::Script, true, &HeaderMap::new());
+      let headers = purpose_headers(Purpose::Script, true, true, &HeaderMap::new());
       assert_eq!(find_header(&headers, "accept"), Some("*/*"));
       assert_eq!(find_header(&headers, "sec-fetch-mode"), Some("cors"));
       assert_eq!(find_header(&headers, "sec-fetch-dest"), Some("script"));
@@ -3035,11 +3232,339 @@ mod tests {
       assert!(request.lines().any(|l| l == "x-csrf-token: fake-csrf"));
    }
 
+   /// Cloudflare's clearance cookie reaches the server on a search and on
+   /// nothing a visitor's page is read with. With it, X's edge takes every
+   /// account behind an exit for one visitor, and lets that visitor ask a
+   /// query about once a second (`cookies::takes_clearance`).
+   #[tokio::test]
+   async fn an_accounts_clearance_cookie_is_sent_on_a_search_and_not_on_a_view() {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      let jar = super::super::cookies::Jar::memory();
+      let mut handed = HeaderMap::new();
+      for cookie in [
+         "guest_id=g; Path=/",
+         "cf_clearance=cleared; Path=/",
+         "__cf_bm=bm; Path=/",
+      ] {
+         handed.append(header::SET_COOKIE, HeaderValue::from_static(cookie));
+      }
+      jar.absorb(5089, &handed).await;
+      let client = HttpClient::new("", "", Purpose::Api).with_cookies(jar);
+      let egress = Egress {
+         session: 5089,
+         proxy:   None,
+      };
+      let mut cookies_sent = Vec::new();
+      for path in [
+         "/i/api/graphql/abc/TweetDetail?variables=%7B%7D",
+         "/i/api/graphql/abc/UserResultByIdQuery?variables=%7B%7D",
+         "/i/api/graphql/abc/SearchTimeline?variables=%7B%7D",
+      ] {
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let uri = format!("http://{}{path}", listener.local_addr().unwrap());
+         let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+               let len = socket.read(&mut buf).await.unwrap();
+               assert_ne!(len, 0);
+               request.extend_from_slice(&buf[..len]);
+            }
+            socket
+               .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+               .await
+               .unwrap();
+            String::from_utf8(request).unwrap()
+         });
+         let mut headers = HeaderMap::new();
+         headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("auth_token=fake-auth; ct0=fake-csrf"),
+         );
+         tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_on(&uri, &headers, Some(&egress)),
+         )
+         .await
+         .unwrap()
+         .unwrap();
+         let request = server.await.unwrap();
+         let cookie = request
+            .lines()
+            .find_map(|line| {
+               line
+                  .to_ascii_lowercase()
+                  .starts_with("cookie:")
+                  .then(|| line[7..].trim().to_owned())
+            })
+            .unwrap();
+         cookies_sent.push(cookie);
+      }
+      assert_eq!(cookies_sent, [
+         "guest_id=g; auth_token=fake-auth; ct0=fake-csrf; __cf_bm=bm",
+         "guest_id=g; auth_token=fake-auth; ct0=fake-csrf; __cf_bm=bm",
+         "guest_id=g; auth_token=fake-auth; ct0=fake-csrf; cf_clearance=cleared; __cf_bm=bm",
+      ]);
+   }
+
+   /// One GET an account makes with `headers`, as it reaches the server.
+   async fn request_on_the_wire(headers: &HeaderMap) -> String {
+      request_on_the_wire_as(5089, headers).await
+   }
+
+   /// One GET the account `session` makes with `headers`, as its browser
+   /// sends it.
+   async fn request_on_the_wire_as(session: i64, headers: &HeaderMap) -> String {
+      one_request_as(session, headers, None).await
+   }
+
+   /// One request the account `session` makes with `headers`, as its browser
+   /// sends it: a POST of `body` where there is one, a GET otherwise.
+   async fn one_request_as(session: i64, headers: &HeaderMap, body: Option<&'static str>) -> String {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+         time::timeout,
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let uri = format!("http://{}/", listener.local_addr().unwrap());
+      let server = tokio::spawn(async move {
+         let (mut socket, _) = listener.accept().await.unwrap();
+         let mut request = Vec::new();
+         let mut buf = [0; 1024];
+         while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let len = socket.read(&mut buf).await.unwrap();
+            assert_ne!(len, 0);
+            request.extend_from_slice(&buf[..len]);
+         }
+         socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+         String::from_utf8(request).unwrap()
+      });
+      let client = HttpClient::new("", "", Purpose::Api);
+      let egress = Egress {
+         session,
+         proxy: None,
+      };
+      let sent = async {
+         match body {
+            Some(body) => {
+               client
+                  .post_on(&uri, headers, Bytes::from_static(body.as_bytes()), Some(&egress))
+                  .await
+            },
+            None => client.get_on(&uri, headers, Some(&egress)).await,
+         }
+      };
+      timeout(Duration::from_secs(5), sent)
+         .await
+         .unwrap()
+         .unwrap();
+      server.await.unwrap().to_ascii_lowercase()
+   }
+
+   /// The first account that presents as `engine`.
+   fn an_account_on(engine: browser::Engine) -> i64 {
+      (1..10_000)
+         .find(|id| browser::identity_for(*id).engine == engine)
+         .expect("an account on every engine among ten thousand")
+   }
+
+   /// What an account's call carries, set in the order the `ApiClient` sets
+   /// it: `ApiClient::graphql_headers` for a GraphQL call, which says its
+   /// content type on a GET as well, and `ApiClient::cookie_json_request`
+   /// for a 1.1 read, which has none to say.
+   fn an_account_call(graphql: bool) -> HeaderMap {
+      let mut headers = HeaderMap::new();
+      headers.insert(
+         header::AUTHORIZATION,
+         HeaderValue::from_static("Bearer fake"),
+      );
+      headers.insert(
+         "x-twitter-auth-type",
+         HeaderValue::from_static("OAuth2Session"),
+      );
+      headers.insert("x-csrf-token", HeaderValue::from_static("fake-csrf"));
+      headers.insert(
+         header::COOKIE,
+         HeaderValue::from_static("auth_token=fake-auth; ct0=fake-csrf"),
+      );
+      if graphql {
+         headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+         );
+      }
+      headers.insert("x-twitter-client-language", HeaderValue::from_static("en"));
+      headers.insert("x-twitter-active-user", HeaderValue::from_static("yes"));
+      headers.insert(
+         "x-client-transaction-id",
+         HeaderValue::from_static("fake-transaction-id"),
+      );
+      headers.insert("timezone", HeaderValue::from_static("America/New_York"));
+      headers
+   }
+
+   /// The names of a request's headers, in the order they were sent, less
+   /// the ones HTTP/1.1 adds for itself.
+   fn names_sent(request: &str) -> Vec<&str> {
+      request
+         .lines()
+         .skip(1)
+         .take_while(|line| !line.is_empty())
+         .filter_map(|line| line.split_once(':'))
+         .map(|(name, _)| name)
+         .filter(|name| !matches!(*name, "host" | "connection"))
+         .collect()
+   }
+
+   /// Chrome 159's own order for what X's web client sends with an
+   /// account's token, read out of a recorded session of 2026-12-16
+   /// (HTTP/3, decrypted): 4 GraphQL POSTs, 24 GraphQL GETs and 44 reads of
+   /// the 1.1 API, each of which sent the ones of these it had in this
+   /// order. `timezone` was new to the web client that month, and Chrome
+   /// sends it fourth. `priority`, last, is not sent over HTTP/1.1, which
+   /// is what a test can listen on.
+   ///
+   /// The 26 POSTs the page logged what it showed with (`flow/timeline`,
+   /// `videoads`, `promoted_content`) went out in another order, `timezone`
+   /// after `sec-ch-ua`. Nothing here sends those.
+   const CHROME_ORDER: [&str; 22] = [
+      "content-length",
+      "sec-ch-ua-platform",
+      "authorization",
+      "x-csrf-token",
+      "timezone",
+      "sec-ch-ua",
+      "x-twitter-client-language",
+      "sec-ch-ua-mobile",
+      "x-twitter-active-user",
+      "x-client-transaction-id",
+      "x-twitter-auth-type",
+      "user-agent",
+      "content-type",
+      "accept",
+      "origin",
+      "sec-fetch-site",
+      "sec-fetch-mode",
+      "sec-fetch-dest",
+      "referer",
+      "accept-encoding",
+      "accept-language",
+      "cookie",
+   ];
+
+   #[tokio::test]
+   async fn chrome_sends_the_time_zone_where_chrome_does() {
+      let chrome = an_account_on(browser::Engine::Chrome);
+      // A GraphQL POST carries every one of them.
+      let mut post = an_account_call(true);
+      post.insert(header::ORIGIN, HeaderValue::from_static("https://x.com"));
+      let request = one_request_as(chrome, &post, Some("{}")).await;
+      assert_eq!(names_sent(&request), CHROME_ORDER, "{request}");
+      assert!(
+         request
+            .lines()
+            .any(|line| line == "timezone: america/new_york"),
+         "{request}"
+      );
+
+      // A GET has no length to say, and a read of the 1.1 API no content
+      // type either. The server here is another site to x.com, so Chrome
+      // names the origin on these too, as it does on `api.x.com`; to x.com
+      // itself it names none on a GET, and the rest is in the same order.
+      for (graphql, absent) in [
+         (true, &["content-length"][..]),
+         (false, &["content-length", "content-type"][..]),
+      ] {
+         let request = request_on_the_wire_as(chrome, &an_account_call(graphql)).await;
+         let expected: Vec<&str> = CHROME_ORDER
+            .into_iter()
+            .filter(|name| !absent.contains(name))
+            .collect();
+         assert_eq!(names_sent(&request), expected, "{request}");
+      }
+   }
+
+   #[tokio::test]
+   async fn firefox_sends_the_time_zone_where_the_page_set_it() {
+      let firefox = an_account_on(browser::Engine::Firefox);
+      let request = request_on_the_wire_as(firefox, &an_account_call(true)).await;
+      let sent = names_sent(&request);
+      // The web client's request filters set it last, after the transaction
+      // id, and Firefox sends a page's headers as the page set them.
+      let at = |name: &str| {
+         sent
+            .iter()
+            .position(|sent| *sent == name)
+            .unwrap_or_else(|| panic!("{name} was not sent: {request}"))
+      };
+      assert_eq!(
+         at("timezone"),
+         at("x-client-transaction-id") + 1,
+         "{request}"
+      );
+      assert!(
+         at("x-twitter-active-user") < at("x-client-transaction-id"),
+         "{request}"
+      );
+   }
+
+   #[tokio::test]
+   async fn an_api_call_reaches_the_server_with_a_referer_and_a_page_load_without() {
+      let call = request_on_the_wire(&HeaderMap::new()).await;
+      assert!(
+         call.lines().any(|line| line == "referer: https://x.com/"),
+         "{call}"
+      );
+
+      let mut page = HeaderMap::new();
+      page.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+      page.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+      let load = request_on_the_wire(&page).await;
+      assert!(
+         load.lines().any(|line| line == "sec-fetch-mode: navigate"),
+         "{load}"
+      );
+      assert!(
+         !load.lines().any(|line| line.starts_with("referer:")),
+         "{load}"
+      );
+   }
+
    #[test]
    fn safari_gets_no_fetch_metadata_it_never_sends() {
-      let headers = purpose_headers(Purpose::Api, false, &HeaderMap::new());
+      let headers = purpose_headers(Purpose::Api, false, false, &HeaderMap::new());
       assert!(find_header(&headers, "sec-fetch-mode").is_none());
       assert!(find_header(&headers, "sec-fetch-dest").is_none());
+   }
+
+   #[test]
+   fn chrome_media_accept_includes_jxl_when_profile_does() {
+      let jxl = purpose_headers(Purpose::Media, true, true, &HeaderMap::new());
+      assert_eq!(
+         find_header(&jxl, "accept"),
+         Some("image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+      );
+      let plain = purpose_headers(Purpose::Media, true, false, &HeaderMap::new());
+      assert_eq!(
+         find_header(&plain, "accept"),
+         Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+      );
    }
 
    #[tokio::test]
@@ -3220,6 +3745,147 @@ mod tests {
       .await
       .expect("POST must not wait for the whole transfer timeout");
       assert!(matches!(result, Err(Error::Internal(msg)) if msg == "API headers stalled"));
+   }
+
+   #[tokio::test]
+   async fn a_post_that_only_reads_is_answered_by_a_fresh_connection() {
+      // The same server a plain POST gives up on above: its first connection
+      // never answers in time, its second answers at once.
+      let uri = delayed_server(vec![Duration::from_secs(10), Duration::ZERO]).await;
+      let client = HttpClient::new("", "", Purpose::Api);
+      let started = Instant::now();
+      let body = client
+         .post_query_on_with_deadline(
+            &uri,
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            None,
+            None,
+         )
+         .await
+         .unwrap()
+         .text()
+         .await
+         .unwrap();
+      assert_eq!(body, "1");
+      assert!(
+         started.elapsed() < API_HEADER_DEADLINE * 2,
+         "{:?}",
+         started.elapsed()
+      );
+   }
+
+   #[tokio::test]
+   async fn a_post_that_only_reads_keeps_late_headers_from_its_first_connection() {
+      let uri = delayed_server(vec![
+         API_HEADER_DEADLINE + Duration::from_millis(300),
+         Duration::from_secs(10),
+      ])
+      .await;
+      let client = HttpClient::new("", "", Purpose::Api);
+      let body = client
+         .post_query_on_with_deadline(
+            &uri,
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            None,
+            None,
+         )
+         .await
+         .unwrap()
+         .text()
+         .await
+         .unwrap();
+      assert_eq!(body, "0", "the slow first call answered and was dropped");
+   }
+
+   #[tokio::test]
+   async fn a_post_sent_again_carries_its_body_again() {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::{
+            TcpListener,
+            TcpStream,
+         },
+      };
+
+      const QUERY: &[u8] = br#"{"variables":{"focalTweetId":"20"},"features":{}}"#;
+
+      /// The request line, headers and whole body of one HTTP/1.1 request.
+      async fn whole_request(socket: &mut TcpStream) -> String {
+         let mut seen = Vec::new();
+         let mut buf = [0_u8; 4096];
+         let head = loop {
+            if let Some(at) = seen.windows(4).position(|window| window == b"\r\n\r\n") {
+               break at + 4;
+            }
+            let read = socket.read(&mut buf).await.unwrap();
+            assert_ne!(read, 0, "the request ended before its headers did");
+            seen.extend_from_slice(&buf[..read]);
+         };
+         let length = String::from_utf8_lossy(&seen[..head])
+            .lines()
+            .find_map(|line| {
+               let (name, value) = line.split_once(':')?;
+               name
+                  .eq_ignore_ascii_case("content-length")
+                  .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+         while seen.len() < head + length {
+            let read = socket.read(&mut buf).await.unwrap();
+            assert_ne!(read, 0, "the request ended before its body did");
+            seen.extend_from_slice(&buf[..read]);
+         }
+         String::from_utf8(seen).unwrap()
+      }
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let uri = format!("http://{}/", listener.local_addr().unwrap());
+      let server = tokio::spawn(async move {
+         // The first copy is taken whole and never answered.
+         let (mut stalled, _) = listener.accept().await.unwrap();
+         let first = whole_request(&mut stalled).await;
+         // The second is answered with the body it brought.
+         let (mut answered, _) = listener.accept().await.unwrap();
+         let second = whole_request(&mut answered).await;
+         let body = second.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+         let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+         );
+         answered.write_all(response.as_bytes()).await.unwrap();
+         drop(stalled);
+         (first, second)
+      });
+
+      let client = HttpClient::new("", "", Purpose::Api);
+      let response = timeout(
+         Duration::from_secs(2),
+         client.post_query_on_with_deadline(
+            &uri,
+            &HeaderMap::new(),
+            Bytes::from_static(QUERY),
+            None,
+            Some(Duration::from_millis(150)),
+         ),
+      )
+      .await
+      .expect("the second copy was never sent")
+      .unwrap();
+      assert_eq!(response.text().await.unwrap().as_bytes(), QUERY);
+
+      let (first, second) = timeout(Duration::from_secs(1), server)
+         .await
+         .unwrap()
+         .unwrap();
+      for request in [&first, &second] {
+         assert!(request.starts_with("POST "), "{request}");
+         assert!(request.as_bytes().ends_with(QUERY), "{request}");
+      }
    }
 
    #[tokio::test]

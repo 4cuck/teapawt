@@ -27,7 +27,10 @@ use super::{
       LineKey,
       Verdict,
    },
-   settings::Settings,
+   settings::{
+      Destination,
+      Settings,
+   },
 };
 use crate::accounts::Secret;
 
@@ -70,8 +73,11 @@ CREATE TABLE IF NOT EXISTS autobuy_orders (
    pass_duplicates integer,
    pass_invalid integer,
    note text NOT NULL DEFAULT '',
-   delivery text
+   delivery text,
+   destination text NOT NULL DEFAULT 'search'
 );
+ALTER TABLE autobuy_orders
+   ADD COLUMN IF NOT EXISTS destination text NOT NULL DEFAULT 'search';
 CREATE INDEX IF NOT EXISTS autobuy_orders_created ON autobuy_orders (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS autobuy_orders_open ON autobuy_orders (id)
    WHERE stage IN ('placing', 'paid', 'delivered', 'review');
@@ -108,8 +114,11 @@ CREATE TABLE IF NOT EXISTS autobuy_login_jobs (
    pass_duplicates integer,
    pass_invalid integer,
    note text NOT NULL DEFAULT '',
-   expires_at bigint
+   expires_at bigint,
+   destination text NOT NULL DEFAULT 'search'
 );
+ALTER TABLE autobuy_login_jobs
+   ADD COLUMN IF NOT EXISTS destination text NOT NULL DEFAULT 'search';
 CREATE INDEX IF NOT EXISTS autobuy_login_jobs_created
    ON autobuy_login_jobs (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS autobuy_login_jobs_open ON autobuy_login_jobs (id)
@@ -121,21 +130,22 @@ const BRIEF_COLUMNS: &str =
    "id, created_at, updated_at, trigger, trial, stage, platform, format_label, parse_type, \
     unit_price_usd, quantity, seller_order_id, seller_order_code, seller_status, paid_quantity, \
     total_usd, balance_after_usd, delivered_lines, public_quota, split_carry, public_imported, \
-    public_duplicates, public_invalid, pass_imported, pass_duplicates, pass_invalid, note";
+    public_duplicates, public_invalid, pass_imported, pass_duplicates, pass_invalid, note, \
+    destination";
 
 /// Every login-job column but the two that hold credentials or the key.
 const LOGIN_BRIEF_COLUMNS: &str =
    "id, created_at, updated_at, stage, line_count, public_share_percent, job_id, seller_status, \
     processed, success_count, failed_count, error_count, captured_usd, refunded_usd, \
     public_imported, public_duplicates, public_invalid, pass_imported, pass_duplicates, \
-    pass_invalid, note, expires_at";
+    pass_invalid, note, expires_at, destination";
 
 /// Those columns, and the key and raw lines a job still being created needs.
 const LOGIN_FULL_COLUMNS: &str =
    "id, created_at, updated_at, stage, line_count, public_share_percent, job_id, seller_status, \
     processed, success_count, failed_count, error_count, captured_usd, refunded_usd, \
     public_imported, public_duplicates, public_invalid, pass_imported, pass_duplicates, \
-    pass_invalid, note, expires_at, idempotency_key, lines";
+    pass_invalid, note, expires_at, destination, idempotency_key, lines";
 
 /// What set an order off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -242,6 +252,8 @@ pub struct Order {
    pub created_at:        i64,
    pub updated_at:        i64,
    pub trigger:           Trigger,
+   /// Which pool family this order imports into (`search` or `view`).
+   pub destination:       Destination,
    /// The first order of a product, kept small.
    pub trial:             bool,
    pub stage:             Stage,
@@ -314,6 +326,7 @@ impl Order {
 pub struct NewOrder {
    pub now:             i64,
    pub trigger:         Trigger,
+   pub destination:     Destination,
    pub trial:           bool,
    pub line:            LineKey,
    pub unit_price_usd:  f64,
@@ -329,6 +342,7 @@ impl NewOrder {
          created_at: self.now,
          updated_at: self.now,
          trigger: self.trigger,
+         destination: self.destination,
          trial: self.trial,
          stage: Stage::Placing,
          line: self.line,
@@ -507,6 +521,8 @@ pub struct LoginJob {
    pub line_count:           u32,
    /// The share of signed-in sessions sent to the public pool.
    pub public_share_percent: f64,
+   /// Which pool family this job imports into (`search` or `view`).
+   pub destination:          Destination,
    /// The seller's id for the job, `xlj_…`.
    pub job_id:               String,
    pub seller_status:        String,
@@ -543,6 +559,7 @@ pub struct NewLoginJob {
    pub lines:                String,
    pub line_count:           u32,
    pub public_share_percent: f64,
+   pub destination:          Destination,
 }
 
 impl NewLoginJob {
@@ -556,6 +573,7 @@ impl NewLoginJob {
          lines: Some(self.lines),
          line_count: self.line_count,
          public_share_percent: self.public_share_percent,
+         destination: self.destination,
          job_id: String::new(),
          seller_status: String::new(),
          processed: 0,
@@ -703,11 +721,13 @@ fn brief(row: &Row) -> Result<Order, tokio_postgres::Error> {
    let platform: String = row.try_get(6)?;
    let format_label: String = row.try_get(7)?;
    let parse_type: String = row.try_get(8)?;
+   let destination: String = row.try_get(27)?;
    Ok(Order {
       id:                row.try_get(0)?,
       created_at:        row.try_get(1)?,
       updated_at:        row.try_get(2)?,
       trigger:           Trigger::parse(&trigger),
+      destination:       Destination::from_stored(&destination),
       trial:             row.try_get(4)?,
       stage:             Stage::parse(&stage),
       line:              LineKey {
@@ -739,6 +759,7 @@ fn brief(row: &Row) -> Result<Order, tokio_postgres::Error> {
 /// left empty; [`login_full`] reads those too.
 fn login_brief(row: &Row) -> Result<LoginJob, tokio_postgres::Error> {
    let stage: String = row.try_get(3)?;
+   let destination: String = row.try_get(22)?;
    Ok(LoginJob {
       id:                   row.try_get(0)?,
       created_at:           row.try_get(1)?,
@@ -748,6 +769,7 @@ fn login_brief(row: &Row) -> Result<LoginJob, tokio_postgres::Error> {
       lines:                None,
       line_count:           from_i32(row.try_get(4)?),
       public_share_percent: row.try_get(5)?,
+      destination:          Destination::from_stored(&destination),
       job_id:               row.try_get(6)?,
       seller_status:        row.try_get(7)?,
       processed:            from_i32(row.try_get(8)?),
@@ -766,8 +788,8 @@ fn login_brief(row: &Row) -> Result<LoginJob, tokio_postgres::Error> {
 /// A login job from a row of [`LOGIN_FULL_COLUMNS`], key and lines included.
 fn login_full(row: &Row) -> Result<LoginJob, tokio_postgres::Error> {
    let mut job = login_brief(row)?;
-   job.idempotency_key = row.try_get(22)?;
-   job.lines = row.try_get::<_, Option<String>>(23)?;
+   job.idempotency_key = row.try_get(23)?;
+   job.lines = row.try_get::<_, Option<String>>(24)?;
    Ok(job)
 }
 
@@ -874,8 +896,9 @@ impl Ledger for PgLedger {
                db.query_one(
                   "INSERT INTO autobuy_orders
                       (created_at, updated_at, trigger, trial, stage, platform, format_label,
-                       parse_type, unit_price_usd, quantity, idempotency_key, request_body)
-                   VALUES ($1, $1, $2, $3, 'placing', $4, $5, $6, $7, $8, $9, $10)
+                       parse_type, unit_price_usd, quantity, idempotency_key, request_body,
+                       destination)
+                   VALUES ($1, $1, $2, $3, 'placing', $4, $5, $6, $7, $8, $9, $10, $11)
                    RETURNING id",
                   &[
                      &new.now,
@@ -888,6 +911,7 @@ impl Ledger for PgLedger {
                      &to_i32(new.quantity),
                      &new.idempotency_key,
                      &new.request_body,
+                     &new.destination.as_str(),
                   ],
                )
                .await?
@@ -962,9 +986,9 @@ impl Ledger for PgLedger {
                .iter()
                .map(|row| {
                   let mut order = brief(row)?;
-                  order.idempotency_key = row.try_get(27)?;
-                  order.request_body = row.try_get(28)?;
-                  order.delivery = row.try_get(29)?;
+                  order.idempotency_key = row.try_get(28)?;
+                  order.request_body = row.try_get(29)?;
+                  order.delivery = row.try_get(30)?;
                   Ok(order)
                })
                .collect()
@@ -1216,8 +1240,8 @@ impl Ledger for PgLedger {
                db.query_one(
                   "INSERT INTO autobuy_login_jobs
                       (created_at, updated_at, stage, idempotency_key, lines, line_count,
-                       public_share_percent)
-                   VALUES ($1, $1, 'creating', $2, $3, $4, $5)
+                       public_share_percent, destination)
+                   VALUES ($1, $1, 'creating', $2, $3, $4, $5, $6)
                    RETURNING id",
                   &[
                      &new.now,
@@ -1225,6 +1249,7 @@ impl Ledger for PgLedger {
                      &Secret(&new.lines),
                      &to_i32(new.line_count),
                      &new.public_share_percent,
+                     &new.destination.as_str(),
                   ],
                )
                .await?
@@ -1382,6 +1407,7 @@ mod tests {
       NewOrder {
          now:             created_at,
          trigger:         Trigger::Auto,
+         destination:     Destination::Search,
          trial:           false,
          line:            LineKey::new("web", "v2", "login:pass:auth_token:ct0"),
          unit_price_usd:  0.02,
@@ -1574,6 +1600,7 @@ mod tests {
          NewOrder {
             now:             at,
             trigger:         Trigger::Auto,
+            destination:     Destination::Search,
             trial:           false,
             line:            line.clone(),
             unit_price_usd:  0.02,
@@ -1830,6 +1857,7 @@ mod tests {
             lines:                "a:pass:SECRET\nb:pass:SECRET".to_owned(),
             line_count:           2,
             public_share_percent: 3.0,
+            destination:          Destination::Search,
          })
          .await
          .unwrap();
@@ -1843,6 +1871,7 @@ mod tests {
                lines: "x".to_owned(),
                line_count: 1,
                public_share_percent: 3.0,
+               destination: Destination::Search,
             })
             .await
             .is_err()
@@ -1906,6 +1935,7 @@ mod tests {
             lines: "c:pass:SECRET".to_owned(),
             line_count: 1,
             public_share_percent: 3.0,
+            destination: Destination::Search,
          })
          .await
          .unwrap();

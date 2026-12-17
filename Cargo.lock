@@ -75,6 +75,7 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "axum-macros",
+ "base64",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -93,8 +94,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1229,7 +1232,6 @@ dependencies = [
 [[package]]
 name = "koon-core"
 version = "2.2.0"
-source = "git+https://github.com/4cuck/koon.git?rev=e11c10cd6dfb71809c976243d0986e5974038276#e11c10cd6dfb71809c976243d0986e5974038276"
 dependencies = [
  "base64",
  "brotli",
@@ -1257,8 +1259,8 @@ dependencies = [
  "tokio",
  "tokio-btls",
  "tokio-socks",
- "tokio-tungstenite",
- "tungstenite",
+ "tokio-tungstenite 0.24.0",
+ "tungstenite 0.24.0",
  "url",
  "webpki-root-certs",
  "zstd",
@@ -1294,6 +1296,12 @@ checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -1676,7 +1684,6 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 [[package]]
 name = "quinn"
 version = "0.11.9"
-source = "git+https://github.com/4cuck/quinn.git?rev=2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01#2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -1712,7 +1719,6 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.13"
-source = "git+https://github.com/4cuck/quinn.git?rev=2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01#2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01"
 dependencies = [
  "bytes",
  "getrandom 0.3.4",
@@ -1732,7 +1738,6 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.14"
-source = "git+https://github.com/4cuck/quinn.git?rev=2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01#2f04b84aa93e7352fe2cf68e013e5f13e4ac8d01"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -1978,6 +1983,19 @@ name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+
+[[package]]
+name = "rustix"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "rustls"
@@ -2289,9 +2307,9 @@ dependencies = [
  "flate2",
  "form_urlencoded",
  "futures-core",
+ "futures-util",
  "http-body",
  "http-body-util",
- "indexmap",
  "koon-core",
  "lru",
  "maud",
@@ -2302,12 +2320,14 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tikv-jemallocator",
  "time",
  "tokio",
  "tokio-postgres",
  "tokio-test",
+ "tokio-tungstenite 0.29.0",
  "toml",
  "tower",
  "tower-http 0.7.0",
@@ -2316,6 +2336,19 @@ dependencies = [
  "tracing-subscriber",
  "xitter-txid",
  "zstd",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2548,7 +2581,19 @@ dependencies = [
  "futures-util",
  "log",
  "tokio",
- "tungstenite",
+ "tungstenite 0.24.0",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite 0.29.0",
 ]
 
 [[package]]
@@ -2773,6 +2818,22 @@ dependencies = [
  "sha1",
  "thiserror 1.0.69",
  "utf-8",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

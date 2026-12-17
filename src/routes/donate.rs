@@ -5,7 +5,10 @@ use axum::{
    Form,
    Router,
    body::Bytes,
-   extract::State,
+   extract::{
+      OriginalUri,
+      State,
+   },
    http::{
       HeaderMap,
       StatusCode,
@@ -31,6 +34,11 @@ use crate::{
       self,
       PayError,
    },
+   paygate,
+   paygate_ledger::{
+      CallbackUpdate,
+      NewInvoice,
+   },
    types::Prefs,
    views::{
       donate as donate_view,
@@ -43,7 +51,7 @@ pub fn router() -> Router<AppState> {
       .route("/donate", get(donate_page).post(start_donation))
       .route("/donate/thanks", get(thanks))
       .route("/donate/stripe/webhook", post(stripe_webhook))
-      .route("/donate/nowpayments/ipn", post(nowpayments_ipn))
+      .route("/donate/paygate/callback", get(paygate_callback))
       .route("/donate/lzt/callback", post(lzt_callback))
 }
 
@@ -64,6 +72,7 @@ struct ThanksQuery {
    provider:   Option<String>,
    session_id: Option<String>,
    payment_id: Option<String>,
+   id:         Option<String>,
 }
 
 async fn donate_page(
@@ -93,7 +102,8 @@ async fn page(
    let content = donate_view::render_donate_page(
       &progress,
       donations.stripe.configured(),
-      donations.nowpayments.configured(),
+      donations.paygate.card_configured(),
+      donations.paygate.crypto_configured(),
       donations.lzt.configured(),
       message,
       canceled,
@@ -102,6 +112,7 @@ async fn page(
       .description("Donate to keep xitter.cf online")
       .prefs(&prefs)
       .referer("/donate")
+      .no_ads()
       .render();
    let mut response = Html(markup.into_string()).into_response();
    response.headers_mut().insert(
@@ -130,8 +141,18 @@ async fn start_donation(
       )
       .await;
    }
+   if provider == "paygate_card" && cents < paygate::MIN_CARD_CENTS {
+      return page(
+         &state,
+         &jar,
+         Some("Card payments through PayGate require a minimum of $2."),
+         false,
+      )
+      .await;
+   }
    let id = donations::new_donation_id();
    let base = crate::utils::host::current_origin(state.config.url_prefix());
+   let callback_origin = state.config.url_prefix().trim_end_matches('/');
    let cancel = format!("{base}/donate?canceled=1");
    let result = match provider {
       "stripe" => {
@@ -146,17 +167,120 @@ async fn start_donation(
          )
          .await
       },
-      "nowpayments" => {
-         donations::nowpayments_invoice(
-            &state.config.donations.nowpayments.api_key,
-            &id,
+      "paygate_crypto" => {
+         let callback = format!("{callback_origin}/donate/paygate/callback?id={id}&mode=crypto");
+         let return_path = format!("/donate/thanks?provider=paygate_crypto&id={id}");
+         match paygate::crypto_checkout(
+            &state.config.donations.paygate,
             cents,
-            "Donation to nitter.cf",
-            &format!("{base}/donate/nowpayments/ipn"),
-            &format!("{base}/donate/thanks?provider=nowpayments"),
-            &cancel,
+            &base,
+            &callback,
+            Some(&return_path),
          )
          .await
+         {
+            Ok(checkout) => {
+               state
+                  .paygate_ledger
+                  .record_created(&NewInvoice {
+                     id:              &id,
+                     kind:            "donation",
+                     provider:        "paygate_crypto",
+                     requested_cents: cents,
+                     checkout_domain: &checkout.checkout_domain,
+                     origin:          &base,
+                     email:           "",
+                     ipn_token:       &checkout.ipn_token,
+                     address_in:      &checkout.address_in,
+                  })
+                  .await;
+               Ok(checkout.url)
+            },
+            Err(err) => {
+               let checkout_domain =
+                  paygate::checkout_domain_for_origin(&state.config.donations.paygate, &base)
+                     .unwrap_or_default();
+               state
+                  .paygate_ledger
+                  .record_failed(
+                     &NewInvoice {
+                        id:              &id,
+                        kind:            "donation",
+                        provider:        "paygate_crypto",
+                        requested_cents: cents,
+                        checkout_domain: &checkout_domain,
+                        origin:          &base,
+                        email:           "",
+                        ipn_token:       "",
+                        address_in:      "",
+                     },
+                     &err.0,
+                  )
+                  .await;
+               Err(err)
+            },
+         }
+      },
+      "paygate_card" => {
+         let callback = format!("{callback_origin}/donate/paygate/callback?id={id}&mode=card");
+         let return_path = format!("/donate/thanks?provider=paygate_card&id={id}");
+         let email = paygate::resolved_card_email(
+            "",
+            &state.config.donations.paygate,
+            &state.config.contact.email,
+            &state.config.server.hostname,
+         );
+         match paygate::card_checkout(
+            &state.config.donations.paygate,
+            cents,
+            &email,
+            &base,
+            &callback,
+            Some(&return_path),
+         )
+         .await
+         {
+            Ok(checkout) => {
+               state
+                  .paygate_ledger
+                  .record_created(&NewInvoice {
+                     id:              &id,
+                     kind:            "donation",
+                     provider:        "paygate_card",
+                     requested_cents: cents,
+                     checkout_domain: &checkout.checkout_domain,
+                     origin:          &base,
+                     email:           "",
+                     ipn_token:       &checkout.ipn_token,
+                     address_in:      &checkout.address_in,
+                  })
+                  .await;
+               Ok(checkout.url)
+            },
+            Err(err) => {
+               let checkout_domain =
+                  paygate::checkout_domain_for_origin(&state.config.donations.paygate, &base)
+                     .unwrap_or_default();
+               state
+                  .paygate_ledger
+                  .record_failed(
+                     &NewInvoice {
+                        id:              &id,
+                        kind:            "donation",
+                        provider:        "paygate_card",
+                        requested_cents: cents,
+                        checkout_domain: &checkout_domain,
+                        origin:          &base,
+                        email:           "",
+                        ipn_token:       "",
+                        address_in:      "",
+                     },
+                     &err.0,
+                  )
+                  .await;
+               Err(err)
+            },
+         }
       },
       "lzt" => {
          donations::lzt_invoice(
@@ -198,6 +322,7 @@ fn checkout_handoff(state: &AppState, jar: &CookieJar, url: &str) -> Response {
    )
    .prefs(&prefs)
    .referer("/donate")
+   .no_ads()
    .render();
    let mut response = Html(markup.into_string()).into_response();
    let headers = response.headers_mut();
@@ -232,14 +357,24 @@ async fn thanks(
    if provider == "lzt"
       && let Some(payment_id) = query.payment_id.as_deref()
       && donations::valid_donation_id(payment_id)
-      && let Ok(Some((cents, reference))) =
+      && let Ok(Some((converted, reference))) =
          donations::lzt_paid_invoice(&state.config.donations.lzt.access_token, payment_id).await
-      && cents > 0
    {
-      state
-         .donations
-         .mark_paid(payment_id, "lzt", &reference, cents)
-         .await;
+      let billed = state.donations.cents_for(payment_id).await.unwrap_or(0);
+      let cents = donations::lzt_settle_cents(billed, converted);
+      if cents > 0 {
+         state
+            .donations
+            .mark_paid(payment_id, "lzt", &reference, cents)
+            .await;
+         confirmed = true;
+      }
+   }
+   if matches!(provider.as_str(), "paygate_crypto" | "paygate_card")
+      && let Some(donation_id) = query.id.as_deref()
+      && donations::valid_donation_id(donation_id)
+      && state.paygate_ledger.is_paid(donation_id).await
+   {
       confirmed = true;
    }
    let prefs = Prefs::from_cookies(&jar, &state.config);
@@ -248,6 +383,7 @@ async fn thanks(
       .description("Thank you for donating to xitter.cf")
       .prefs(&prefs)
       .referer("/donate")
+      .no_ads()
       .render();
    Html(markup.into_string()).into_response()
 }
@@ -294,43 +430,109 @@ async fn stripe_webhook(
    StatusCode::OK.into_response()
 }
 
-async fn nowpayments_ipn(
+fn no_store(mut response: Response) -> Response {
+   response.headers_mut().insert(
+      header::CACHE_CONTROL,
+      header::HeaderValue::from_static("private, no-store"),
+   );
+   response
+}
+
+async fn paygate_callback(
    State(state): State<AppState>,
+   OriginalUri(uri): OriginalUri,
    headers: HeaderMap,
-   body: Bytes,
 ) -> Response {
-   let secret = &state.config.donations.nowpayments.ipn_secret;
-   if secret.is_empty() {
-      return StatusCode::SERVICE_UNAVAILABLE.into_response();
+   let paygate_cfg = &state.config.donations.paygate;
+   if !paygate_cfg.configured() {
+      return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
    }
-   let signature = headers
-      .get("x-nowpayments-sig")
-      .and_then(|value| value.to_str().ok())
-      .unwrap_or("");
-   if !donations::nowpayments_signature_ok(&body, signature, secret) {
-      tracing::warn!("nowpayments ipn rejected");
-      return StatusCode::UNAUTHORIZED.into_response();
+   let callback_base = format!(
+      "{}/donate/paygate/callback",
+      state.config.url_prefix().trim_end_matches('/')
+   );
+   if !paygate::verify_callback_signature(paygate_cfg, &callback_base, uri.query(), &headers).await
+   {
+      tracing::warn!("paygate donation callback signature rejected");
+      return no_store(StatusCode::FORBIDDEN.into_response());
    }
-   let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-      return StatusCode::BAD_REQUEST.into_response();
+   let Some(cb) = uri.query().and_then(|qs| paygate::parse_callback(qs, "id")) else {
+      return no_store(StatusCode::BAD_REQUEST.into_response());
    };
-   let Some(cents) = donations::nowpayments_received_cents(&payload) else {
-      return StatusCode::OK.into_response();
+   if !donations::valid_donation_id(&cb.id) {
+      return no_store(StatusCode::BAD_REQUEST.into_response());
+   }
+   let provider = if cb.mode == "card" {
+      "paygate_card"
+   } else {
+      "paygate_crypto"
    };
-   let id = payload["order_id"].as_str().unwrap_or("");
-   let reference = payload["payment_id"]
-      .as_i64()
-      .map(|value| value.to_string())
-      .or_else(|| payload["payment_id"].as_str().map(str::to_owned))
-      .unwrap_or_default();
-   if donations::valid_donation_id(id) && !reference.is_empty() {
+   if cb.pending {
+      let requested_cents = state.donations.cents_for(&cb.id).await.unwrap_or(0);
       state
-         .donations
-         .mark_paid(id, "nowpayments", &reference, cents)
+         .paygate_ledger
+         .record_sent(&CallbackUpdate {
+            id:                   &cb.id,
+            kind:                 "donation",
+            provider,
+            status:               "sent",
+            requested_cents,
+            received_cents:       0,
+            coin:                 &cb.coin,
+            value_coin:           &cb.value_coin_raw,
+            value_forwarded_coin: "",
+            txid_in:              &cb.txid_in,
+            txid_out:             "",
+            address_in:           &cb.address_in,
+            origin:               state.config.url_prefix(),
+         })
          .await;
-      tracing::info!(donation_id = id, cents, "nowpayments donation received");
+      return no_store((StatusCode::OK, "ok").into_response());
    }
-   StatusCode::OK.into_response()
+   let cents = match paygate::received_usd_cents(paygate_cfg, &cb.coin, cb.value_coin).await {
+      Ok(cents) => cents,
+      Err(err) => {
+         tracing::warn!(
+            donation_id = cb.id,
+            coin = cb.coin,
+            "paygate donation price lookup failed: {}",
+            err.0
+         );
+         return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
+      },
+   };
+   let requested_cents = state.donations.cents_for(&cb.id).await.unwrap_or(cents);
+   state
+      .donations
+      .mark_paid(&cb.id, provider, cb.reference(), cents)
+      .await;
+   state
+      .paygate_ledger
+      .record_callback(&CallbackUpdate {
+         id:                   &cb.id,
+         kind:                 "donation",
+         provider,
+         status:               "paid",
+         requested_cents,
+         received_cents:       cents,
+         coin:                 &cb.coin,
+         value_coin:           &cb.value_coin_raw,
+         value_forwarded_coin: &cb.value_forwarded_coin,
+         txid_in:              &cb.txid_in,
+         txid_out:             &cb.txid_out,
+         address_in:           &cb.address_in,
+         origin:               state.config.url_prefix(),
+      })
+      .await;
+   tracing::info!(
+      donation_id = cb.id,
+      provider,
+      coin = cb.coin,
+      address_in = cb.address_in,
+      cents,
+      "paygate donation received"
+   );
+   no_store((StatusCode::OK, "ok").into_response())
 }
 
 async fn lzt_callback(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -367,10 +569,23 @@ async fn lzt_callback(State(state): State<AppState>, headers: HeaderMap, body: B
       .map(|value| value.to_string())
       .or_else(|| invoice["invoice_id"].as_str().map(str::to_owned))
       .unwrap_or_else(|| id.to_owned());
-   let mut cents = donations::dollars_value_to_cents(invoice.get("amount").unwrap_or(&Value::Null));
-   if cents <= 0 {
-      cents = state.donations.cents_for(id).await.unwrap_or(0);
-   }
+   let billed = state.donations.cents_for(id).await.unwrap_or(0);
+   let cents = match donations::lzt_invoice_usd_cents(
+      &state.config.donations.lzt.access_token,
+      invoice,
+   )
+   .await
+   {
+      Ok(converted) => donations::lzt_settle_cents(billed, converted),
+      Err(err) => {
+         tracing::warn!(donation_id = id, "lzt donation amount not converted: {}", err.0);
+         if billed > 0 {
+            billed
+         } else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+         }
+      },
+   };
    if donations::valid_donation_id(id) && cents > 0 {
       state
          .donations

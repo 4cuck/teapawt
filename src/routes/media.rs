@@ -17,7 +17,6 @@ use axum::{
    routing::get,
 };
 use http_body_util::Limited;
-use tokio::fs;
 
 use crate::{
    AppState,
@@ -42,7 +41,6 @@ use crate::{
 
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_VIDEO_BYTES: usize = CLOUDFLARE_VIDEO_CACHE_BYTES as usize;
-const MAX_GIF_BYTES: u64 = 100 * 1024 * 1024;
 /// Largest playlist relayed. The recording of a three-hour Space lists 3,300
 /// segments in a third of a megabyte.
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
@@ -388,18 +386,8 @@ async fn serve_gif(state: &AppState, mp4_url: &str) -> Result<Response> {
       .as_ref()
       .ok_or_else(|| Error::Internal("GIF transcoding not enabled".into()))?;
 
-   match transcoder.get_or_transcode(mp4_url).await {
-      Ok(path) => {
-         let meta = fs::metadata(&path)
-            .await
-            .map_err(|err| Error::Internal(format!("stat cached GIF: {err}")))?;
-         if meta.len() > MAX_GIF_BYTES {
-            return Err(Error::Internal("cached GIF exceeds response limit".into()));
-         }
-         let bytes = fs::read(&path)
-            .await
-            .map_err(|err| Error::Internal(format!("read cached GIF: {err}")))?;
-
+   match transcoder.transcode(mp4_url).await {
+      Ok(bytes) => {
          Ok((
             StatusCode::OK,
             [

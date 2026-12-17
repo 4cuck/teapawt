@@ -1,11 +1,29 @@
 //! HTTP routes.
 
+mod admin_ads;
 mod admin_antiddos;
 mod admin_autobuy;
+mod admin_grok;
 mod admin_maintenance;
+mod admin_pacing;
+mod admin_paygate;
+mod admin_proxies;
+mod admin_recent;
 pub(crate) mod admin_stats;
+pub(crate) mod ads;
 pub(crate) mod agents;
 pub(crate) mod anti_ddos;
+pub(crate) use admin_recent::{
+   AccountHealthBucket,
+   BatchSummaryRow,
+   CohortSummary,
+   ProxyBreakdownRow,
+   RECENT_PATH,
+   RecentAccountRow,
+   RecentAccountsPageData,
+   RecentAccountsQuery,
+   RecentScope,
+};
 pub(crate) use admin_stats::{
    AccountData,
    InvestigationData,
@@ -53,6 +71,7 @@ mod unsupported;
 pub use agents::negotiate;
 pub use anti_ddos::gate;
 pub use app::router;
+pub(crate) use json_api::api_read_paths;
 pub use middleware::{
    client_middleware,
    prefs_middleware,

@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Infinite scroll regression tests</title>
+<pre id="results">Running…</pre>
+<script>
+// Open this file in a browser. Each frame runs the production script with
+// local responses; the page is scrollable but within the preload threshold.
+const card = (id, name = "OpenAI") =>
+    `<div class="timeline-item"><a class="tweet-link" href="/${name}/status/${id}#m"></a>${id}</div>`;
+const thread = (...ids) => `<div class="thread-line">${ids.map(id => card(id)).join("")}</div>`;
+const more = cursor =>
+    `<div class="show-more"><a href="/OpenAI?cursor=${encodeURIComponent(cursor)}">Load more</a></div>`;
+const timeline = (rows, cursor) =>
+    `<div class="timeline">${rows}${more(cursor)}<div class="top-ref"></div></div>`;
+const gallery = rows => `<div class="gallery-masonry">${rows}</div>`;
+const waitForTasks = () => new Promise(resolve => setTimeout(resolve, 50));
+
+function equal(actual, expected, label) {
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+        throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+    }
+}
+
+async function check(name, first, pages, expected, ids, next = null, afterScroll = expected) {
+    const frame = document.createElement("iframe");
+    const requests = [];
+    window.fetchPage = async input => {
+        const url = new URL(input);
+        const cursor = url.searchParams.get("cursor");
+        requests.push(url.searchParams.getAll("scroll").join() === "true" ? cursor : "bad scroll flag");
+        const page = pages[cursor];
+        if (page instanceof Response) return page;
+        return page ? new Response(page) : new Response(null, {status: 204});
+    };
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    frame.srcdoc = `<!doctype html><style>body {min-height: 500px}</style>
+        <script>
+            window.fetch = parent.fetchPage;
+            window.htmx = { process(node) { node.dataset.processed = "true"; } };
+        <\/script>
+        <script src="../public/js/infiniteScroll.js"><\/script>${first}`;
+    document.body.append(frame);
+    try {
+        await loaded;
+        await waitForTasks();
+        equal(requests, expected, `${name} requests without another scroll`);
+        frame.contentWindow.dispatchEvent(new Event("scroll"));
+        frame.contentWindow.dispatchEvent(new Event("resize"));
+        await waitForTasks();
+        equal(requests, afterScroll, `${name} requests after scroll and resize`);
+        const doc = frame.contentDocument;
+        const links = [...doc.querySelectorAll(".tweet-link")];
+        equal(links.map(link => link.pathname.split("/").pop()), ids, `${name} visible posts`);
+        equal(doc.querySelectorAll(".show-thread").length, 0, `${name} orphan thread links`);
+        const pagers = [...doc.querySelectorAll(".show-more:not(.timeline-item) a")];
+        equal(pagers.map(a => new URL(a.href).searchParams.get("cursor")), next ? [next] : [], `${name} pager`);
+        if (!next) equal(doc.querySelectorAll(".timeline-end").length, 1, `${name} end marker`);
+        return doc;
+    } finally {
+        frame.remove();
+    }
+}
+
+(async () => {
+    const first = timeline(card(30) + thread(20, 21), "A+/=");
+    await check("profile", first, {
+        "A+/=": timeline(card(30) + '<div class="show-thread">Show this thread</div>' + thread(20, 21), "B"),
+        B: timeline(thread(20, 22) + card(22) + card(15) + card(30, "openai"), "A+/="),
+    }, ["A+/=", "B"], ["30", "20", "21", "22", "15"]);
+    await check("repeated page", first, {"A+/=": first}, ["A+/="], ["30", "20", "21"]);
+    await check("empty page limit", first, {
+        "A+/=": timeline("", "B"), B: timeline(card(30), "C"),
+    }, ["A+/=", "B"], ["30", "20", "21"], "C");
+    await check("gallery", timeline(gallery(card(5)), "A"), {
+        A: timeline(gallery(card(5)), "B"), B: timeline(gallery(card(4) + card(4)), "B"),
+    }, ["A", "B"], ["5", "4"]);
+    await check("empty cursor", timeline(card(3), ""), {}, [], ["3"]);
+    await check("zero cursor", timeline(card(3), "0"), {}, [], ["3"]);
+    await check("end of feed", first, {}, ["A+/="], ["30", "20", "21"]);
+    const replies = await check("replies", `<div class="replies">${thread(1)}${more("A")}</div>`, {
+        A: `<div class="replies">${thread(1, 2)}${more("B")}</div>`,
+        B: `<div class="replies">${thread(3)}</div>`,
+    }, ["A"], ["1", "2", "3"], null, ["A", "B"]);
+    equal(replies.querySelectorAll(".thread-line[data-processed]").length, 2, "reply bindings");
+    const warning = '<aside class="search-notice">Cached results</aside>';
+    const cached = await check("cached fallback", timeline(card(3), "A"), {
+        A: warning + timeline(card(3), "B"),
+        B: warning + timeline(card(2), "C"),
+        C: new Response("Maintenance", {status: 503, headers: {"x-teapot-search": "cache-miss"}}),
+    }, ["A", "B"], ["3", "2"], null, ["A", "B", "C"]);
+    equal(cached.querySelectorAll(".search-notice").length, 1, "notice on the first degraded page");
+    equal(cached.querySelector(".timeline-end").textContent.includes("maintenance"), true, "cache miss");
+    document.getElementById("results").textContent = "PASS";
+})().catch(error => {
+    document.getElementById("results").textContent = `FAIL: ${error.message}`;
+    console.error(error);
+});
+</script>

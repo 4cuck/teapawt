@@ -5,7 +5,10 @@ use std::{
 };
 
 use data_encoding::BASE64;
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use serde_json::json;
 
 pub const CONSUMER_KEY: &str = "3nVuSoBZnx6U4vzUxf5w";
@@ -24,13 +27,27 @@ pub const BEARER_TOKEN_NO_TID: &str =
 // GraphQL endpoints
 pub const GRAPH_USER: &str = "-oaLodhGbbnzJBACb1kk2Q/UserByScreenName";
 pub const GRAPH_USER_BY_ID: &str = "VN33vKXrPT7p35DgNR27aw/UserResultByIdQuery";
+/// Screen name -> numeric user id lookup used by X's web client (500/15m,
+/// works on read-only suspended accounts too).
+pub const GRAPH_PROFILE_SPOTLIGHTS: &str = "mzoqrVGwk-YTSGME1dRfXQ/ProfileSpotlightsQuery";
+/// Related/recommended profiles for a `profileUserId`, returning full V2 user
+/// records (followers, following, tweets, media, bio, pinned tweet). Works on
+/// suspended view accounts as well.
+pub const GRAPH_SIDEBAR_USER_RECOMMENDATIONS: &str =
+   "BSYrSirC_dVN6R9Q0Mpmvg/SidebarUserRecommendations";
+pub const SIDEBAR_USER_RECOMMENDATIONS_FEATURES: &str = r#"{"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true}"#;
 pub const GRAPH_USER_TWEETS: &str = "N9_71NodX1yntoC5pa4IFw/UserTweets";
 pub const GRAPH_USER_MEDIA: &str = "36oKqyQ7E_9CmtONGjJRsA/UserMedia";
 pub const GRAPH_USER_MEDIA_V2: &str = "bp0e_WdXqgNBIwlLukzyYA/MediaTimelineV2";
 pub const GRAPH_TWEET_DETAIL: &str = "flqCy6kvOMolEquuRpOaHQ/TweetDetail";
-/// Web `SearchTimeline` query, from a logged-in Chrome 152 capture of Latest,
-/// Top, People, and Media.
+/// Web `SearchTimeline` query (`GET`, 50/15m bucket), from a logged-in Chrome
+/// 152 capture of Latest, Top, People, and Media.
 pub const GRAPH_SEARCH_TIMELINE: &str = "ph2fARFabkwfxqmSKQ1OPw/SearchTimeline";
+/// Separate rate-limit bucket key for `POST SearchTimeline` (187/15m). The
+/// `post:` prefix is stripped before building the wire path while preserving
+/// `operation_name(...) == "SearchTimeline"` and
+/// `.ends_with("/SearchTimeline")`.
+pub const GRAPH_SEARCH_TIMELINE_POST: &str = "post:ph2fARFabkwfxqmSKQ1OPw/SearchTimeline";
 /// Web `ExplorePage` query, from a logged-in Chrome capture of `/explore`.
 pub const GRAPH_EXPLORE_PAGE: &str = "BMib5Px-wibex8mYlOUhmQ/ExplorePage";
 /// Web `GenericTimelineById` query. Each Explore tab is one of these timelines.
@@ -53,13 +70,17 @@ pub const GRAPH_LIST_BY_SLUG: &str = "K6wihoTiTrzNzSF8y1aeKQ/ListBySlug";
 pub const GRAPH_LIST_TWEETS: &str = "wD-euF_1WoOc5VygdYIhYA/ListLatestTweetsTimeline";
 pub const GRAPH_LIST_MEMBERS: &str = "BQp2IEYkgxuSxqbTAr1e1g/ListMembers";
 pub const GRAPH_USER_TWEETS_AND_REPLIES: &str = "kkaJ0Mf34PZVarrxzLihjg/UserTweetsAndReplies";
+/// Web query for a profile's Replies tab (replaces `UserTweetsAndReplies` on
+/// X's current web client and works on read-only suspended accounts).
+pub const GRAPH_USER_REPLIES: &str = "wx8Axy-IrFCQnwCuW2NuRA/UserRepliesTimeline";
 /// Web query for a profile's Reposts tab, from a logged-in Chrome capture.
 pub const GRAPH_USER_REPOSTS: &str = "X3Yar4H4vE0i_QHX-mVGVg/UserRepostsTimeline";
 /// Web query for a profile's Articles tab, from a logged-in Chrome capture of
 /// `/prestonjbyrne/articles`.
 pub const GRAPH_USER_ARTICLES: &str = "px0ZuoJAreztxT8_nJr9Xg/UserArticlesTweets";
-/// Original posts only. The Posts item in the profile posts menu.
-pub const GRAPH_USER_ORIGINALS: &str = "Rf7jALCjMzGchW8lPvEIEw/UserOriginalsTimeline";
+/// Original posts. Chrome's profile timeline, including scroll, from the
+/// 2026-12-16 capture of `x.com/OpenAI` (`keNl-IeO-93-eEGwf92lug`).
+pub const GRAPH_USER_ORIGINALS: &str = "keNl-IeO-93-eEGwf92lug/UserOriginalsTimeline";
 /// The web client's `/{user}/highlights` and `/{user}/media?filter=live`.
 pub const GRAPH_USER_HIGHLIGHTS: &str = "FJucF1E-ZTqvcHgxiGghTQ/UserHighlightsTweets";
 pub const GRAPH_USER_LIVE: &str = "HYiLvzCZDY3WoTNBFv5elA/UserLiveTimeline";
@@ -88,6 +109,17 @@ pub const GRAPH_COMMUNITY_HASHTAGS: &str = "IMZEHGa1lyeldnXAJSIdCg/CommunityHash
 /// not read, so these ids stay as compiled.
 pub const GRAPH_COMMUNITY_MEMBERS: &str = "woAp_YdzAdqnWDrqLTNpAw/membersSliceTimeline_Query";
 pub const GRAPH_COMMUNITY_MODERATORS: &str = "0oYT9GRiWUhrz5xoqFE9uw/moderatorsSliceTimeline_Query";
+/// Global community post search, the degraded search fallback during
+/// maintenance. X still serves these to suspended accounts, so the view
+/// suspended pool answers them while non-suspended accounts are left alone.
+/// Query ids are the web client's (per codeberg.org/shitter/shitter); the
+/// variable set and response shape are not from a local capture, so the
+/// request sends the common search fields and the parser finds the timeline
+/// wherever X nests it.
+pub const GRAPH_GLOBAL_COMMUNITIES_SEARCH: &str =
+   "NmHwTyC9Og3VP8Kl5cMYcA/GlobalCommunitiesPostSearchTimeline";
+pub const GRAPH_GLOBAL_COMMUNITIES_SEARCH_LATEST: &str =
+   "LZT5Y3qRJDPEIvSXL7RyHg/GlobalCommunitiesLatestPostSearchTimeline";
 pub const FRIENDS_IDS_PATH: &str = "/i/api/1.1/friends/ids.json";
 pub const FRIENDS_LIST_PATH: &str = "/i/api/1.1/friends/list.json";
 pub const FOLLOWERS_LIST_PATH: &str = "/i/api/1.1/followers/list.json";
@@ -120,6 +152,9 @@ pub const USER_FIELD_TOGGLES: &str = r#"{"withPayments":false,"withAuxiliaryUser
 pub const USER_TWEETS_FIELD_TOGGLES: &str = r#"{"withArticlePlainText":false}"#;
 pub const USER_REPOSTS_FIELD_TOGGLES: &str =
    r#"{"withPayments":false,"withArticlePlainText":false}"#;
+/// Features Chrome sent with `UserOriginalsTimeline` on 2026-12-16. The query
+/// id above is paired with this set.
+pub const USER_ORIGINALS_FEATURES: &str = r#"{"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"responsive_web_jetfuel_supplementary_frame_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"x_elections_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":false,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_made_on_x_label_enabled":false,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false}"#;
 /// Field toggles Chrome sent with `UserArticlesTweets`, plus the rich article
 /// state so each row can link to the article itself.
 pub const USER_ARTICLES_FIELD_TOGGLES: &str =
@@ -199,6 +234,8 @@ static ENCODED_BROADCAST_FEATURES: LazyLock<String> =
    LazyLock::new(|| encode_query_value(&BROADCAST_FEATURES));
 static ENCODED_USER_REPOSTS_FEATURES: LazyLock<String> =
    LazyLock::new(|| encode_query_value(USER_REPOSTS_FEATURES));
+static ENCODED_USER_ORIGINALS_FEATURES: LazyLock<String> =
+   LazyLock::new(|| encode_query_value(USER_ORIGINALS_FEATURES));
 static ENCODED_EXPLORE_FEATURES: LazyLock<String> =
    LazyLock::new(|| encode_query_value(EXPLORE_FEATURES));
 static ENCODED_TWEET_RESULTS_FEATURES: LazyLock<String> =
@@ -227,6 +264,7 @@ pub fn encoded_features(raw: &str) -> Cow<'static, str> {
       "{}" => Cow::Borrowed("%7B%7D"),
       GQL_FEATURES => Cow::Borrowed(ENCODED_GQL_FEATURES.as_str()),
       USER_REPOSTS_FEATURES => Cow::Borrowed(ENCODED_USER_REPOSTS_FEATURES.as_str()),
+      USER_ORIGINALS_FEATURES => Cow::Borrowed(ENCODED_USER_ORIGINALS_FEATURES.as_str()),
       EXPLORE_FEATURES => Cow::Borrowed(ENCODED_EXPLORE_FEATURES.as_str()),
       TWEET_RESULTS_FEATURES => Cow::Borrowed(ENCODED_TWEET_RESULTS_FEATURES.as_str()),
       LIST_BY_ID_FEATURES => Cow::Borrowed(ENCODED_LIST_BY_ID_FEATURES.as_str()),
@@ -250,14 +288,57 @@ fn vars(mut value: serde_json::Value) -> String {
 
 // ── Builder functions ───────────────────────────────────────────────────
 
+/// `TweetDetail`'s variables as X's web client writes them: these names, in
+/// this order.
+///
+/// The order is on the wire, in the request URL, and `json!` sorts keys by
+/// name. Until 2026-12-16 this went out sorted, and with `withRuxInjections`
+/// where the web client has always written `with_rux_injections`: a
+/// variable no browser sends, on the query sent most. All nine `TweetDetail`
+/// requests of a Chrome session recorded that day have these keys in this
+/// order, `cursor` only on the pages after the first. X answered both
+/// shapes the same, entry for entry, when they were sent in turn.
+///
+/// Two values are not the browser's, on purpose: it asks for promoted posts,
+/// which a reader here is not shown, and names the page the reader came
+/// from, with that page's `controller_data` where it has any.
+#[derive(Serialize)]
+struct TweetDetailVars<'a> {
+   #[serde(rename = "focalTweetId")]
+   focal_tweet_id: &'a str,
+   /// Left out of the first page, as the web client leaves it out.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   cursor: Option<&'a str>,
+   referrer: &'static str,
+   with_rux_injections: bool,
+   #[serde(rename = "rankingMode")]
+   ranking_mode: &'a str,
+   #[serde(rename = "includePromotedContent")]
+   include_promoted_content: bool,
+   #[serde(rename = "withCommunity")]
+   with_community: bool,
+   #[serde(rename = "withQuickPromoteEligibilityTweetFields")]
+   with_quick_promote_eligibility_tweet_fields: bool,
+   #[serde(rename = "withBirdwatchNotes")]
+   with_birdwatch_notes: bool,
+   #[serde(rename = "withVoice")]
+   with_voice: bool,
+}
+
 pub fn tweet_detail_vars(focal_tweet_id: &str, cursor: Option<&str>, ranking_mode: &str) -> String {
-   vars(json!({
-      "focalTweetId": focal_tweet_id, "cursor": cursor,
-      "referrer": "profile", "withRuxInjections": false, "rankingMode": ranking_mode,
-      "includePromotedContent": false, "withCommunity": true,
-      "withQuickPromoteEligibilityTweetFields": true,
-      "withBirdwatchNotes": true, "withVoice": true,
-   }))
+   let variables = TweetDetailVars {
+      focal_tweet_id,
+      cursor,
+      referrer: "profile",
+      with_rux_injections: false,
+      ranking_mode,
+      include_promoted_content: false,
+      with_community: true,
+      with_quick_promote_eligibility_tweet_fields: true,
+      with_birdwatch_notes: true,
+      with_voice: true,
+   };
+   serde_json::to_string(&variables).expect("strings and flags always serialize")
 }
 
 pub fn user_tweets_vars(user_id: &str, cursor: Option<&str>) -> String {
@@ -277,14 +358,16 @@ pub fn user_tweets_sorted_vars(user_id: &str, cursor: Option<&str>, popular: boo
    vars(value)
 }
 
-/// Original posts (`UserOriginalsTimeline`), as the profile Posts filter sends
-/// them.
+/// Original posts (`UserOriginalsTimeline`), as Chrome sends them on a profile.
+/// The first page leaves `cursor` out; a later page puts it after `count`.
 pub fn user_originals_vars(user_id: &str, cursor: Option<&str>, popular: bool) -> String {
-   let mut value = json!({
-      "userId": user_id, "cursor": cursor, "count": 20,
-      "includePromotedContent": true,
-      "withQuickPromoteEligibilityTweetFields": true, "withVoice": true,
-   });
+   let mut value = json!({ "userId": user_id, "count": 20 });
+   if let Some(cursor) = cursor {
+      value["cursor"] = json!(cursor);
+   }
+   value["includePromotedContent"] = json!(true);
+   value["withQuickPromoteEligibilityTweetFields"] = json!(true);
+   value["withVoice"] = json!(true);
    if popular {
       value["sortByMostLiked"] = json!(true);
    }
@@ -349,15 +432,27 @@ pub fn user_by_id_vars(rest_id: &str) -> String {
    json!({ "rest_id": rest_id }).to_string()
 }
 
-pub fn list_members_vars(list_id: &str, cursor: Option<&str>) -> String {
-   vars(json!({ "listId": list_id, "cursor": cursor, "count": 20 }))
+pub fn profile_spotlights_vars(screen_name: &str) -> String {
+   json!({ "screen_name": screen_name }).to_string()
 }
 
-pub fn user_tweets_and_replies_vars(user_id: &str, cursor: Option<&str>) -> String {
+pub fn sidebar_user_recommendations_vars(profile_user_id: &str) -> String {
+   json!({ "profileUserId": profile_user_id }).to_string()
+}
+
+pub fn user_replies_vars(user_id: &str, cursor: Option<&str>) -> String {
    vars(json!({
-      "userId": user_id, "cursor": cursor, "count": 20,
-      "includePromotedContent": false, "withCommunity": true, "withVoice": true,
+      "userId": user_id,
+      "cursor": cursor,
+      "count": 20,
+      "includePromotedContent": true,
+      "withCommunity": true,
+      "withVoice": true,
    }))
+}
+
+pub fn list_members_vars(list_id: &str, cursor: Option<&str>) -> String {
+   vars(json!({ "listId": list_id, "cursor": cursor, "count": 20 }))
 }
 
 pub fn list_by_slug_vars(screen_name: &str, list_slug: &str) -> String {
@@ -426,7 +521,9 @@ pub fn following_vars(user_id: &str, cursor: Option<&str>) -> String {
 /// `friends/ids`, `friends/list`, and `followers/list`. `cursor` is the
 /// previous `next_cursor_str`. Ids are strings so a snowflake is not rounded.
 pub fn rest_graph_url(path: &str, user_id: &str, cursor: Option<&str>, count: u32) -> String {
-   let mut url = format!("https://x.com{path}?user_id={user_id}&count={count}&skip_status=true&include_user_entities=false&stringify_ids=true");
+   let mut url = format!(
+      "https://x.com{path}?user_id={user_id}&count={count}&skip_status=true&include_user_entities=false&stringify_ids=true"
+   );
    if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
       url.push_str("&cursor=");
       url.push_str(
@@ -566,33 +663,56 @@ pub fn explore_timeline_name(id: &str) -> Option<String> {
    Some(name.to_owned())
 }
 
-pub fn search_vars(raw_query: &str, cursor: Option<&str>, product: &str) -> String {
-   // The People tab asks X for translated bios; the tweet tabs do not. Every
-   // People page in the Chrome search capture sends `true` (10 of 10) and
-   // every Latest page sends `false`, so a request that sends `false` for
-   // People is a shape no browser produces.
-   let translated_bios = product == "People";
-   vars(json!({
-      "rawQuery": raw_query,
-      "count": 20,
-      "cursor": cursor,
-      "querySource": "typed_query",
-      "product": product,
-      "withGrokTranslatedBio": translated_bios,
-      "withQuickPromoteEligibilityTweetFields": false,
-   }))
+/// `SearchTimeline`'s variables, in the order the web client writes them.
+///
+/// The order is on the wire: the variables go out as written, in the request
+/// URL. `json!` sorts keys by name, which put `count` first where every
+/// search in the Chrome recordings starts with `rawQuery` (74 of 74).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchTimelineVars<'a> {
+   raw_query:                                   &'a str,
+   count:                                       u32,
+   /// Left out of the first page, as the web client leaves it out.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   cursor:                                      Option<&'a str>,
+   query_source:                                &'static str,
+   product:                                     &'a str,
+   with_grok_translated_bio:                    bool,
+   with_quick_promote_eligibility_tweet_fields: bool,
 }
 
-/// Characters `encodeURIComponent` leaves alone, which is how the web client
-/// writes `q=` into the search page URL.
-const URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+pub fn search_vars(raw_query: &str, cursor: Option<&str>, product: &str) -> String {
+   // Chrome asks X for translated bios on the Top and People tabs and on no
+   // other. In the search recordings every Top and People request sends
+   // `true` (15 of 15 and 11 of 11) and every Latest, Media and Lists request
+   // sends `false` (34, 8 and 6), so anything else is a shape no browser
+   // produces.
+   let variables = SearchTimelineVars {
+      raw_query,
+      count: 20,
+      cursor,
+      query_source: "typed_query",
+      product,
+      with_grok_translated_bio: matches!(product, "Top" | "People"),
+      with_quick_promote_eligibility_tweet_fields: false,
+   };
+   serde_json::to_string(&variables).expect("strings, a number and flags always serialize")
+}
+
+/// Characters the search page's URL carries unescaped in `q=`.
+///
+/// The web client writes the query with `encodeURIComponent`, and the
+/// browser's URL then escapes the one character of those it does not allow in
+/// a query, the apostrophe: a search that has one is sent from a page whose
+/// `q=` carries `%27` in the Chrome recordings.
+const SEARCH_PAGE_QUERY: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
    .remove(b'-')
    .remove(b'_')
    .remove(b'.')
    .remove(b'!')
    .remove(b'~')
    .remove(b'*')
-   .remove(b'\'')
    .remove(b'(')
    .remove(b')');
 
@@ -641,7 +761,7 @@ pub fn search_referer(endpoint: &str, variables: &str) -> Option<String> {
    };
    Some(format!(
       "https://x.com/search?q={}&src=typed_query{tab}",
-      percent_encoding::utf8_percent_encode(query, URI_COMPONENT)
+      percent_encoding::utf8_percent_encode(query, SEARCH_PAGE_QUERY)
    ))
 }
 
@@ -696,11 +816,18 @@ pub fn game_referer(endpoint: &str, variables: &str) -> Option<String> {
 /// Variables for the web client's Lists tab. `querySource` is `typed_query`
 /// on this query id, and the cursor is omitted on the first page.
 pub fn search_list_vars(raw_query: &str, cursor: Option<&str>) -> String {
+   search_vars(raw_query, cursor, "Lists")
+}
+
+/// Variables for the global community post search fallback. Not taken from a
+/// capture: it sends the core search fields (the cursor is dropped on the
+/// first page by [`vars`]).
+pub fn global_communities_search_vars(raw_query: &str, cursor: Option<&str>) -> String {
    vars(json!({
-      "rawQuery": raw_query, "cursor": cursor, "count": 20,
-      "querySource": "typed_query", "product": "Lists",
-      "withGrokTranslatedBio": false,
-      "withQuickPromoteEligibilityTweetFields": false,
+      "rawQuery": raw_query,
+      "count": 20,
+      "cursor": cursor,
+      "querySource": "typed_query",
    }))
 }
 
@@ -775,18 +902,61 @@ mod tests {
       assert!(first.get("cursor").is_none());
       assert!(first.get("withDownvotePerspective").is_none());
 
-      // The People tab is the one that asks for translated bios, as Chrome
-      // does on every People page.
-      let people: serde_json::Value =
-         serde_json::from_str(&search_vars("test", None, "People")).unwrap();
-      assert_eq!(people["withGrokTranslatedBio"], true);
-      assert_eq!(people["product"], "People");
+      // Top and People are the tabs that ask for translated bios, as Chrome
+      // does on every page of both and on no page of the others.
+      for (product, translated) in [
+         ("Top", true),
+         ("People", true),
+         ("Latest", false),
+         ("Media", false),
+         ("Lists", false),
+      ] {
+         let vars: serde_json::Value =
+            serde_json::from_str(&search_vars("test", None, product)).unwrap();
+         assert_eq!(vars["withGrokTranslatedBio"], translated, "{product}");
+         assert_eq!(vars["product"], product);
+      }
 
       let page: serde_json::Value =
          serde_json::from_str(&search_vars("test", Some("CURSOR"), "Media")).unwrap();
       assert_eq!(page["count"], 20);
       assert_eq!(page["cursor"], "CURSOR");
       assert_eq!(page["product"], "Media");
+   }
+
+   #[test]
+   fn tweet_detail_vars_are_written_as_the_web_client_writes_them() {
+      // As Chrome sent them on 2026-12-16, but for the two values this
+      // sets its own way: the names and their order.
+      assert_eq!(
+         tweet_detail_vars("20", None, RANK_RELEVANCE),
+         r#"{"focalTweetId":"20","referrer":"profile","with_rux_injections":false,"rankingMode":"Relevance","includePromotedContent":false,"withCommunity":true,"withQuickPromoteEligibilityTweetFields":true,"withBirdwatchNotes":true,"withVoice":true}"#
+      );
+      // A later page names its cursor second, and nothing else moves.
+      assert_eq!(
+         tweet_detail_vars("20", Some("DAAC\"x"), "Recency"),
+         r#"{"focalTweetId":"20","cursor":"DAAC\"x","referrer":"profile","with_rux_injections":false,"rankingMode":"Recency","includePromotedContent":false,"withCommunity":true,"withQuickPromoteEligibilityTweetFields":true,"withBirdwatchNotes":true,"withVoice":true}"#
+      );
+      // The name the web client never wrote is gone.
+      assert!(!tweet_detail_vars("20", None, RANK_RELEVANCE).contains("withRuxInjections"));
+   }
+
+   #[test]
+   fn search_vars_are_written_in_the_web_clients_order() {
+      // Chrome's own request for "lol" on the Top tab, as captured.
+      assert_eq!(
+         search_vars("lol", None, "Top"),
+         r#"{"rawQuery":"lol","count":20,"querySource":"typed_query","product":"Top","withGrokTranslatedBio":true,"withQuickPromoteEligibilityTweetFields":false}"#
+      );
+      // A later page carries its cursor after the count.
+      assert_eq!(
+         search_vars("lol", Some("CURSOR"), "Latest"),
+         r#"{"rawQuery":"lol","count":20,"cursor":"CURSOR","querySource":"typed_query","product":"Latest","withGrokTranslatedBio":false,"withQuickPromoteEligibilityTweetFields":false}"#
+      );
+      assert_eq!(
+         search_list_vars("lol", None),
+         search_vars("lol", None, "Lists")
+      );
    }
 
    #[test]
@@ -872,6 +1042,13 @@ mod tests {
          search_referer("x/SearchTimeline", &escaped).as_deref(),
          Some("https://x.com/search?q=hello%20%22world%22&src=typed_query&f=live")
       );
+      // The browser's URL escapes an apostrophe that `encodeURIComponent`
+      // leaves alone.
+      let apostrophe = search_vars("it's", None, "Top");
+      assert_eq!(
+         search_referer("x/SearchTimeline", &apostrophe).as_deref(),
+         Some("https://x.com/search?q=it%27s&src=typed_query")
+      );
       assert_eq!(
          trend_referer("x/AiTrendByRestId", &ai_trend_vars("12345")).as_deref(),
          Some("https://x.com/i/trending/12345")
@@ -914,6 +1091,7 @@ mod tests {
          &PROFILE_FEED_FEATURES,
          &BROADCAST_FEATURES,
          USER_REPOSTS_FEATURES,
+         USER_ORIGINALS_FEATURES,
          EXPLORE_FEATURES,
          TWEET_RESULTS_FEATURES,
          LIST_BY_ID_FEATURES,

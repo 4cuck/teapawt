@@ -113,27 +113,23 @@ pub fn nfl_game(id: &str, page: &str) -> String {
 }
 
 pub fn search(query: &str, product: &str, cursor: Option<&str>) -> String {
-   format!(
-      "search|{}|{product}|{}",
-      query.to_lowercase(),
-      cursor.unwrap_or("")
-   )
+   format!("search|{}|{product}|{}", query.to_lowercase(), cursor.unwrap_or(""))
+}
+
+pub fn search_cursor(query: &str, product: &str, cursor: &str) -> String {
+   search(query, product, Some(cursor))
 }
 
 pub fn search_users(query: &str, cursor: Option<&str>) -> String {
-   format!(
-      "search_users|{}|{}",
-      query.to_lowercase(),
-      cursor.unwrap_or("")
-   )
+   format!("search_users|{}|{}", query.to_lowercase(), cursor.unwrap_or(""))
+}
+
+pub fn search_users_cursor(query: &str, cursor: &str) -> String {
+   search_users(query, Some(cursor))
 }
 
 pub fn search_lists(query: &str, cursor: Option<&str>) -> String {
-   format!(
-      "search_lists|{}|{}",
-      query.to_lowercase(),
-      cursor.unwrap_or("")
-   )
+   format!("search_lists|{}|{}", query.to_lowercase(), cursor.unwrap_or(""))
 }
 
 pub fn article(id: &str) -> String {
@@ -146,6 +142,10 @@ pub fn edit_history(id: &str) -> String {
 
 pub fn user_by_id(id: &str) -> String {
    format!("user_id|{id}")
+}
+
+pub fn recommendations(user_id: &str) -> String {
+   format!("recs|{user_id}")
 }
 
 pub fn space(id: &str) -> String {

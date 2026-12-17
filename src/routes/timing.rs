@@ -47,7 +47,10 @@ use http_body::{
 };
 use serde::Serialize;
 use tokio::{
-   sync::Semaphore,
+   sync::{
+      OwnedSemaphorePermit,
+      Semaphore,
+   },
    time::{
       Instant,
       sleep_until,
@@ -59,9 +62,12 @@ const RECENT: Duration = Duration::from_secs(60);
 pub const SAMPLES: usize = 1024;
 
 pub struct Admission {
-   slots:  Semaphore,
+   slots:   Semaphore,
+   // Idle sockets must not hold the permits needed to serve HTTP or run
+   // their own operations. Bound them separately by the same server limit.
+   sockets: Arc<Semaphore>,
    // Only route templates, never raw URLs, query strings or visitor IDs.
-   recent: Mutex<BTreeMap<String, VecDeque<Sample>>>,
+   recent:  Mutex<BTreeMap<String, VecDeque<Sample>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -91,9 +97,14 @@ pub struct RouteTiming {
 impl Admission {
    pub fn new(max: usize) -> Self {
       Self {
-         slots:  Semaphore::new(max),
-         recent: Mutex::default(),
+         slots:   Semaphore::new(max),
+         sockets: Arc::new(Semaphore::new(max)),
+         recent:  Mutex::default(),
       }
+   }
+
+   pub(super) fn try_socket(&self) -> Option<OwnedSemaphorePermit> {
+      Arc::clone(&self.sockets).try_acquire_owned().ok()
    }
 
    fn record(&self, path: &str, sample: Sample) {

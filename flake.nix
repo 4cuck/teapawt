@@ -292,16 +292,6 @@
                 default = "local";
                 description = "GIF transcoding mode. 'local' requires ffmpeg, 'external' rewrites URLs to an external domain.";
               };
-              cacheDir = lib.mkOption {
-                type = lib.types.str;
-                default = "/var/lib/teapot/cache/gif";
-                description = "Cache directory for transcoded GIFs (local mode).";
-              };
-              cacheMaxMb = lib.mkOption {
-                type = lib.types.int;
-                default = 512;
-                description = "Maximum cache size in MB (local mode).";
-              };
               externalDomain = lib.mkOption {
                 type = lib.types.str;
                 default = "";

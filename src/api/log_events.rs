@@ -28,8 +28,12 @@ pub enum Event {
    BodyTimeout,
    /// X refused an account a call with a bare 429 and the account rests.
    Bare429,
-   /// X's edge refused a proxy exit with a 429.
+   /// X's edge refused a call with a 429 of its own: its rate-limit page,
+   /// which is never the account's doing, or an address it turned away.
    Edge429,
+   /// An answer came with a `backoff-policy` header, which X's web client
+   /// obeys by holding its calls back.
+   BackoffAsked,
    /// A 429 carrying the account's own window.
    Account429,
    /// An upstream 403 with no more specific classification.
@@ -53,7 +57,7 @@ pub enum Event {
 }
 
 impl Event {
-   const ALL: [Self; 22] = [
+   const ALL: [Self; 23] = [
       Self::HeaderStall,
       Self::LateHeaders,
       Self::StalledTwice,
@@ -64,6 +68,7 @@ impl Event {
       Self::BodyTimeout,
       Self::Bare429,
       Self::Edge429,
+      Self::BackoffAsked,
       Self::Account429,
       Self::UpstreamForbidden,
       Self::SessionRetry,
@@ -90,6 +95,7 @@ impl Event {
          Self::BodyTimeout => "body timeouts",
          Self::Bare429 => "bare 429s",
          Self::Edge429 => "edge 429s",
+         Self::BackoffAsked => "answers asking for backoff",
          Self::Account429 => "account 429s",
          Self::UpstreamForbidden => "unclassified 403s",
          Self::SessionRetry => "session retries",

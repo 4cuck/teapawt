@@ -10,6 +10,9 @@
 //! calls in hand were already making: a `set-cookie` on any answer replaces the
 //! value it names, and a value that is deleted or expired is dropped, which is
 //! what a browser does with the same header.
+//!
+//! One cookie is not sent back everywhere: Cloudflare's `cf_clearance`. See
+//! [`takes_clearance`].
 
 use std::{
    collections::{
@@ -62,6 +65,84 @@ const FLUSH_EVERY: Duration = Duration::from_secs(15);
 /// answering with the value the refresh was trying to replace, so neither is
 /// ever stored or replayed from here.
 const SESSION_OWNED: [&str; 2] = ["auth_token", "ct0"];
+
+/// The order Chrome sends x.com's cookies in on a logged-in visit.
+///
+/// A browser sends its cookies oldest first, so the order is the visit's
+/// history: what the first, logged-out page load set, then what login set.
+/// This is that order in a Chrome capture of a logged-in x.com, where
+/// `auth_token` is the tenth cookie of fifteen and `ct0` the thirteenth.
+/// `auth_token; ct0` followed by the rest by name, which is what went out
+/// before, is an order no visit leaves behind.
+const VISIT_ORDER: [&str; 11] = [
+   "__cuid",
+   "g_state",
+   "guest_id",
+   "guest_id_ads",
+   "guest_id_marketing",
+   "personalization_id",
+   "gt",
+   "auth_token",
+   "lang",
+   "twid",
+   "ct0",
+];
+
+/// Cloudflare's cookies, which come last in every capture.
+const CLOUDFLARE_ORDER: [&str; 2] = [CLEARANCE, "__cf_bm"];
+
+/// Cloudflare's clearance cookie: what a browser is handed for passing the
+/// JavaScript check on x.com, and what `clearance` mints for an account
+/// before it searches or writes its settings.
+const CLEARANCE: &str = "cf_clearance";
+
+/// Whether a request to `uri` is sent the account's `cf_clearance`.
+///
+/// Only the calls it is minted for are: a search, the settings writes, and
+/// Cloudflare's own challenge. Every other call goes out without it.
+///
+/// X's edge takes the calls that carry a clearance, from one address and
+/// one browser's fingerprint, for one visitor, whichever accounts' cookies
+/// they carry, and lets that visitor make about sixty calls of one query in
+/// a minute. Past that it answers every such call with Cloudflare's "Error
+/// 1015, you are being rate limited" page for a minute. A browser never
+/// gets there. A server with dozens of accounts behind each address did, on
+/// every busy query, within seconds of every ban ending: on 2026-12-16 each
+/// exit was banned from each of them forty to fifty times an hour, and of
+/// 47,000 such refusals in an hour, 59 were of a call that carried no
+/// clearance.
+///
+/// Measured that day through one exit, with a query nothing else sends: with
+/// the cookie, the ban came after some 85 calls at twelve a second, five
+/// times out of five; without it, 1,560 calls in eighty seconds, thirty a
+/// second at the end, were all answered. During a ban, an account that was
+/// being refused was answered at once when the same call left the cookie
+/// out, and went on being refused when it left out any other.
+///
+/// The cookie stays in the jar and stays fresh: it is only not sent where
+/// it was never asked for.
+#[must_use]
+pub fn takes_clearance(uri: &str) -> bool {
+   // The path alone: past the scheme and host, short of the query.
+   let after_scheme = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+   let path = after_scheme
+      .find('/')
+      .map_or("/", |slash| &after_scheme[slash..]);
+   let path = path.split(['?', '#']).next().unwrap_or(path);
+   path.ends_with("/SearchTimeline")
+      || path.ends_with("/account/settings.json")
+      || path.ends_with("/search/searchSafety")
+      || path.starts_with("/cdn-cgi/")
+}
+
+/// Where a cookie goes among the others on a request. One the capture does
+/// not show goes after the visit's own and before Cloudflare's.
+fn place(name: &str) -> usize {
+   let among = |order: &[&str]| order.iter().position(|known| *known == name);
+   among(&VISIT_ORDER).unwrap_or_else(|| {
+      among(&CLOUDFLARE_ORDER).map_or(VISIT_ORDER.len(), |last| VISIT_ORDER.len() + 1 + last)
+   })
+}
 
 /// Every account's cookies, keyed by session id.
 pub struct Jar {
@@ -217,18 +298,15 @@ impl Jar {
       }
    }
 
-   /// Add this account's cookies to a request that already carries a `cookie`
-   /// header. Values the call set itself (`auth_token`, `ct0`) win: they are
-   /// the ones the session is authenticated with.
-   pub async fn merge_into(&self, session: i64, headers: &mut HeaderMap) {
+   /// Add this account's cookies to a request for `uri` that already carries
+   /// a `cookie` header, and put the whole header in the order a browser
+   /// sends it ([`VISIT_ORDER`]). Values the call set itself (`auth_token`,
+   /// `ct0`) win: they are the ones the session is authenticated with.
+   /// `cf_clearance` is added only where [`takes_clearance`] says.
+   pub async fn merge_into(&self, session: i64, uri: &str, headers: &mut HeaderMap) {
       let Some(existing) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
          return;
       };
-      let mut names: Vec<&str> = existing
-         .split(';')
-         .filter_map(|pair| pair.split('=').next())
-         .map(str::trim)
-         .collect();
       let merged = {
          let bags = self
             .shard(session)
@@ -240,21 +318,49 @@ impl Jar {
          if cookies.is_empty() {
             return;
          }
-         let mut merged = existing.to_owned();
-         let mut appended = false;
+         // Each cookie as its name and, where it has one, its value.
+         let mut pairs: Vec<(&str, Option<&str>)> = existing
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+               match pair.split_once('=') {
+                  Some((name, value)) => (name.trim(), Some(value)),
+                  None => (pair, None),
+               }
+            })
+            .collect();
+         let own = pairs.len();
+         let clearance = takes_clearance(uri);
          for (name, value) in cookies {
-            if names.contains(&name.as_str()) || SESSION_OWNED.contains(&name.as_str()) {
-               continue;
+            let already = pairs.iter().any(|&(held, _)| held == name);
+            if !already
+               && !SESSION_OWNED.contains(&name.as_str())
+               && (clearance || name != CLEARANCE)
+            {
+               pairs.push((name, Some(value)));
             }
-            merged.push_str("; ");
-            merged.push_str(name);
-            merged.push('=');
-            merged.push_str(value);
-            names.push(name);
-            appended = true;
          }
-         if !appended {
+         if pairs.len() == own {
             return;
+         }
+         // A stable sort: cookies that share a place stay as they came, the
+         // request's own first and then the jar's by name.
+         pairs.sort_by_key(|&(name, _)| place(name));
+         let length = pairs
+            .iter()
+            .map(|&(name, value)| name.len() + value.map_or(0, |held| held.len() + 1) + 2)
+            .sum();
+         let mut merged = String::with_capacity(length);
+         for &(name, value) in &pairs {
+            if !merged.is_empty() {
+               merged.push_str("; ");
+            }
+            merged.push_str(name);
+            if let Some(held) = value {
+               merged.push('=');
+               merged.push_str(held);
+            }
          }
          merged
       };
@@ -344,6 +450,10 @@ fn parse(line: &str) -> Option<(String, Option<String>)> {
 mod tests {
    use super::*;
 
+   /// A call a visitor's page is read with, and a search.
+   const VIEW: &str = "https://x.com/i/api/graphql/abc/TweetDetail?variables=%7B%7D";
+   const SEARCH: &str = "https://x.com/i/api/graphql/abc/SearchTimeline?variables=%7B%7D";
+
    fn header_map(pairs: &[&str]) -> HeaderMap {
       let mut headers = HeaderMap::new();
       for line in pairs {
@@ -384,9 +494,128 @@ mod tests {
       .await;
       let mut headers = HeaderMap::new();
       headers.insert(header::COOKIE, "auth_token=t; ct0=fresh".parse().unwrap());
-      jar.merge_into(7, &mut headers).await;
+      jar.merge_into(7, VIEW, &mut headers).await;
       let sent = headers[header::COOKIE].to_str().unwrap();
-      assert_eq!(sent, "auth_token=t; ct0=fresh; twid=u%3D42");
+      assert_eq!(sent, "auth_token=t; twid=u%3D42; ct0=fresh");
+   }
+
+   #[tokio::test]
+   async fn cookies_go_out_in_the_order_chrome_sends_them() {
+      let jar = Jar::new(HashMap::new());
+      // Handed out in no particular order, as they are over many answers.
+      jar.absorb(
+         7,
+         &header_map(&[
+            "twid=u%3D42; Path=/",
+            "__cf_bm=bm; Path=/",
+            "lang=en; Path=/",
+            "guest_id_marketing=m; Path=/",
+            "cf_clearance=cl; Path=/",
+            "personalization_id=p; Path=/",
+            "guest_id_ads=a; Path=/",
+            "__cuid=u; Path=/",
+            "guest_id=g; Path=/",
+         ]),
+      )
+      .await;
+      let mut headers = HeaderMap::new();
+      headers.insert(header::COOKIE, "auth_token=t; ct0=c".parse().unwrap());
+      jar.merge_into(7, SEARCH, &mut headers).await;
+      // The same cookies in the Chrome capture's order: the logged-out visit's
+      // first, `auth_token` after them, `ct0` late and Cloudflare's last.
+      assert_eq!(
+         headers[header::COOKIE].to_str().unwrap(),
+         "__cuid=u; guest_id=g; guest_id_ads=a; guest_id_marketing=m; personalization_id=p; \
+          auth_token=t; lang=en; twid=u%3D42; ct0=c; cf_clearance=cl; __cf_bm=bm"
+      );
+   }
+
+   #[tokio::test]
+   async fn the_clearance_cookie_goes_only_where_it_was_minted_for() {
+      let jar = Jar::new(HashMap::new());
+      jar.absorb(
+         7,
+         &header_map(&[
+            "guest_id=g; Path=/",
+            "cf_clearance=cl; Path=/",
+            "__cf_bm=bm; Path=/",
+         ]),
+      )
+      .await;
+      let sent_to = |uri: &'static str| {
+         let jar = &jar;
+         async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, "auth_token=t; ct0=c".parse().unwrap());
+            jar.merge_into(7, uri, &mut headers).await;
+            headers[header::COOKIE].to_str().unwrap().to_owned()
+         }
+      };
+      let with = "guest_id=g; auth_token=t; ct0=c; cf_clearance=cl; __cf_bm=bm";
+      let without = "guest_id=g; auth_token=t; ct0=c; __cf_bm=bm";
+
+      // A search, as a GET and as a POST, and the settings an account writes.
+      for uri in [
+         SEARCH,
+         "https://x.com/i/api/graphql/abc/SearchTimeline",
+         "https://api.x.com/1.1/account/settings.json",
+         "https://api.x.com/1.1/account/settings.json?include_mention_filter=true",
+         "https://x.com/i/api/1.1/strato/column/User/42/search/searchSafety",
+         "https://x.com/cdn-cgi/challenge-platform/h/b/jsd/oneshot/abc/def",
+      ] {
+         assert!(takes_clearance(uri), "{uri}");
+         assert_eq!(sent_to(uri).await, with, "{uri}");
+      }
+      // Everything a visitor's page is read with goes without it: every
+      // other cookie as before, Cloudflare's other one included.
+      for uri in [
+         VIEW,
+         "https://x.com/i/api/graphql/abc/UserResultByIdQuery?variables=%7B%7D",
+         "https://x.com/i/api/graphql/abc/MediaTimelineV2",
+         "https://x.com/i/api/graphql/abc/UserByScreenName?variables=SearchTimeline",
+         "https://x.com/i/api/graphql/abc/SearchTimelineV2Other",
+         "https://x.com/i/api/1.1/strato/column/None/tweetId=1,destinationLanguage=None",
+         "https://api.x.com/1.1/account/verify_credentials.json",
+         "https://x.com/",
+         "https://x.com",
+         "https://x.com/home",
+         "x.com/i/api/graphql/abc/TweetDetail",
+      ] {
+         assert!(!takes_clearance(uri), "{uri}");
+         assert_eq!(sent_to(uri).await, without, "{uri}");
+      }
+
+      // A call that brings a clearance of its own keeps it: the challenge's
+      // own steps carry the one they were just handed.
+      let mut headers = HeaderMap::new();
+      headers.insert(
+         header::COOKIE,
+         "auth_token=t; ct0=c; cf_clearance=own".parse().unwrap(),
+      );
+      jar.merge_into(7, VIEW, &mut headers).await;
+      assert_eq!(
+         headers[header::COOKIE].to_str().unwrap(),
+         "guest_id=g; auth_token=t; ct0=c; cf_clearance=own; __cf_bm=bm"
+      );
+      // And the cookie is still the account's to send where it is wanted.
+      assert_eq!(jar.cookies_for(7).await["cf_clearance"], "cl");
+   }
+
+   #[tokio::test]
+   async fn a_cookie_the_capture_does_not_show_goes_before_cloudflares() {
+      let jar = Jar::new(HashMap::new());
+      jar.absorb(
+         7,
+         &header_map(&["kdt=k; Path=/", "__cf_bm=bm; Path=/", "att=a; Path=/"]),
+      )
+      .await;
+      let mut headers = HeaderMap::new();
+      headers.insert(header::COOKIE, "auth_token=t; ct0=c".parse().unwrap());
+      jar.merge_into(7, VIEW, &mut headers).await;
+      assert_eq!(
+         headers[header::COOKIE].to_str().unwrap(),
+         "auth_token=t; ct0=c; att=a; kdt=k; __cf_bm=bm"
+      );
    }
 
    #[tokio::test]
@@ -412,7 +641,7 @@ mod tests {
 
       let mut headers = HeaderMap::new();
       headers.insert(header::COOKIE, "auth_token=t".parse().unwrap());
-      jar.merge_into(7, &mut headers).await;
+      jar.merge_into(7, VIEW, &mut headers).await;
       assert_eq!(headers[header::COOKIE].to_str().unwrap(), "auth_token=t");
    }
 

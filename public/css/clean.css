@@ -1556,6 +1556,190 @@ nav.explore-tabbar {
 }
 .search-paywall-btn.is-primary:hover { opacity: 0.92; }
 
+/* Temporary, non-intrusive ad rails (desktop margins only) & footer slot.
+   Hidden below 1340px and on full-width media galleries so tweets are never
+   covered or shifted. Loaded only via uncached /.ads/loader.js for free
+   visitors (Search Pass holders and /search-pass* pages never load them). */
+.tp-ad-rail {
+  display: none;
+}
+@media (min-width: 1340px) {
+  .tp-ad-rail {
+    position: fixed;
+    top: 64px;
+    width: 170px;
+    max-width: 170px;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tp-ad-rail--left {
+    left: max(14px, calc(50% - 650px));
+  }
+  .tp-ad-rail--right {
+    right: max(14px, calc(50% - 650px));
+  }
+  body:has(.media-only) .tp-ad-rail {
+    display: none;
+  }
+}
+.tp-ad-slot {
+  width: 100%;
+  overflow: hidden;
+}
+.tp-ad-caption {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  text-align: center;
+}
+.tp-ad-caption a {
+  color: var(--accent);
+}
+.tp-ad-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.tp-ad-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tp-ad-eyebrow {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.tp-ad-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.tp-ad-close:hover {
+  color: var(--text);
+}
+.tp-ad-copy {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tp-ad-btn {
+  display: block;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  text-align: center;
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface-raised);
+}
+.tp-ad-btn:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+.tp-ad-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff !important;
+}
+.tp-ad-btn--primary:hover {
+  opacity: 0.92;
+}
+.tp-ad-link {
+  font-size: 11px;
+  text-align: center;
+  color: var(--accent);
+  text-decoration: none;
+}
+.tp-ad-link:hover {
+  text-decoration: underline;
+}
+.tp-ad-footer {
+  width: min(100%, 728px);
+  margin: 22px auto 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.tp-ad-mobile-bar {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.3;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+}
+@media (min-width: 1340px) {
+  .tp-ad-mobile-bar {
+    display: none;
+  }
+}
+.tp-ad-mobile-text {
+  color: var(--muted);
+  min-width: 0;
+}
+.tp-ad-mobile-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.tp-ad-mobile-btn {
+  display: inline-block;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-raised);
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.tp-ad-mobile-btn:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+.tp-ad-mobile-btn.is-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff !important;
+}
+
 .donate-drive {
   width: min(100%, 640px);
   margin: 0 auto 18px;

@@ -12,6 +12,7 @@ mod pages;
 
 pub use pack::Page;
 pub use pages::{
+   Answer,
    Audit,
    FIRST_PAGE_FOR,
    FirstPage,

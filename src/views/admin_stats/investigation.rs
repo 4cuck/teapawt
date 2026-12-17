@@ -18,7 +18,7 @@ use crate::{
    stats::Restriction,
 };
 
-const FILTERABLE_KINDS: [Restriction; 12] = [
+const FILTERABLE_KINDS: [Restriction; 13] = [
    Restriction::SearchOnly,
    Restriction::Suspended,
    Restriction::CredentialsRejected,
@@ -31,6 +31,7 @@ const FILTERABLE_KINDS: [Restriction; 12] = [
    Restriction::SearchRested,
    Restriction::Reinstated,
    Restriction::SearchEmptyStreak,
+   Restriction::Moved,
 ];
 
 fn kind_badge_class(kind: Restriction) -> &'static str {
@@ -44,9 +45,10 @@ fn kind_badge_class(kind: Restriction) -> &'static str {
       | Restriction::SearchBanned
       | Restriction::ProfileBanned
       | Restriction::SettingsRejected => "admin-badge admin-badge--warn",
-      Restriction::RateLimited | Restriction::OperationRefused | Restriction::SearchRested => {
-         "admin-badge admin-badge--neutral"
-      },
+      Restriction::RateLimited
+      | Restriction::OperationRefused
+      | Restriction::SearchRested
+      | Restriction::Moved => "admin-badge admin-badge--neutral",
    }
 }
 
@@ -146,6 +148,7 @@ pub(crate) fn restrictions(
                      option value="" { "All pools" }
                      option value="search" selected[query.pool.as_deref() == Some("search")] { "Search pool" }
                      option value="search-pass" selected[query.pool.as_deref() == Some("search-pass")] { "Search-pass pool" }
+                     option value="view-pass" selected[query.pool.as_deref() == Some("view-pass")] { "View-pass pool" }
                      option value="view" selected[query.pool.as_deref() == Some("view")] { "View pool" }
                      option value="ct0_dead" selected[query.pool.as_deref() == Some("ct0_dead")] { "Stale ct0 pool" }
                      option value="rejected" selected[query.pool.as_deref() == Some("rejected")] { "Rejected pool" }

@@ -45,13 +45,7 @@ use crate::{
       Error,
       Result,
    },
-   store::{
-      FIRST_PAGE_FOR,
-      GoodFor,
-      keys as store_keys,
-   },
    types::{
-      Conversation,
       Prefs,
       Tweet,
    },
@@ -231,7 +225,7 @@ async fn tweet_embed(
       StatusCode::OK,
       embed_view::render_tweet_embed(&tweet, &state.config, discord_activity, &prefs),
    );
-   if discord_activity {
+   if discord_activity || tweet.syndicated {
       super::import::no_store(response.headers_mut());
    }
    response
@@ -310,7 +304,8 @@ async fn mastodon_status(
 }
 
 async fn activity_response(state: &AppState, activity: ActivityId) -> Result<Response> {
-   let conversation = cached_conversation(state, &activity.tweet().to_string()).await?;
+   let conversation =
+      super::status::first_page(state, &activity.tweet().to_string(), "Relevance").await?;
    let reply_id = conversation.tweet.reply_id;
    let mut replied_to = if reply_id > 0 {
       conversation
@@ -362,22 +357,15 @@ async fn activity_response(state: &AppState, activity: ActivityId) -> Result<Res
       |original| embed_view::build_activity_pub_with_reply(&tweet, Some(original), &state.config),
    );
    note.id = activity.to_string();
-   Ok((
+   let mut response = (
       [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
       Json(note),
    )
-      .into_response())
-}
-
-async fn cached_conversation(state: &AppState, id: &str) -> Result<Conversation> {
-   let key = store_keys::thread(id, "Relevance", None);
-   let good = helpers::numeric_owner(id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
-   state
-      .store
-      .fetch_answer(&key, None, good, || {
-         state.api.get_conversation(id, None, "Relevance")
-      })
-      .await
+      .into_response();
+   if tweet.syndicated {
+      super::import::no_store(response.headers_mut());
+   }
+   Ok(response)
 }
 
 /// oEmbed JSON endpoint for engagement metrics in Discord embed footers.

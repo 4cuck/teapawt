@@ -1,0 +1,532 @@
+//! Exercise a real HTTP upgrade and WebSocket frames on loopback. Stand-ins
+//! for the data sources keep these tests independent of Postgres and X.
+
+use axum::routing::get;
+use serde_json::json;
+use tokio::{
+   net::{
+      TcpListener,
+      TcpStream,
+   },
+   sync::Notify,
+   time,
+};
+use tokio_tungstenite::{
+   MaybeTlsStream,
+   WebSocketStream,
+   connect_async,
+   tungstenite::{
+      Error as WsError,
+      Message as Wire,
+      client::IntoClientRequest as _,
+   },
+};
+
+use super::{
+   super::{
+      ApiQuery,
+      PageParams,
+      SearchParams,
+      Segment,
+      batch_ids,
+      check_query,
+      check_search_pass,
+      json_ok,
+   },
+   *,
+};
+
+type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const ORIGIN: &str = "https://www.teapawt.org";
+const LISTED: &str = "203.0.113.5";
+const UNLISTED: &str = "203.0.113.6";
+
+struct Fixture {
+   url:       String,
+   key:       String,
+   cookie:    String,
+   gate:      SearchGate,
+   passes:    Arc<PassStore>,
+   admission: Arc<timing::Admission>,
+   started:   Arc<Notify>,
+   release:   Arc<Notify>,
+}
+
+/// Report what reached the GET handler, after routing and query decoding.
+async fn echo_read(uri: Uri, ApiQuery(params): ApiQuery<PageParams>) -> Reply {
+   if uri.path() == "/api/tweets" {
+      batch_ids(params.ids.as_deref())?;
+   }
+   let query = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+      .into_owned()
+      .collect::<BTreeMap<_, _>>();
+   Ok(json_ok(&json!({
+      "path": uri.path(),
+      "query": query,
+      "paid": budget::has_search_pass(),
+   })))
+}
+
+impl Fixture {
+   async fn new(ip: &'static str) -> Self {
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let token = PassStore::test_token();
+      let fixture = Self {
+         url:       format!("ws://{}/api/ws", listener.local_addr().unwrap()),
+         key:       format!("tpk_{}", "ab".repeat(32)),
+         cookie:    format!("{}={token}", passes::SESSION_COOKIE),
+         gate:      SearchGate::for_tests(SearchGateMode::PassOnly),
+         passes:    Arc::new(PassStore::for_tests(Some(1), &[1, 2], &[(&token, 2)], &[(
+            LISTED, 2,
+         )])),
+         admission: Arc::new(timing::Admission::new(4)),
+         started:   Arc::new(Notify::new()),
+         release:   Arc::new(Notify::new()),
+      };
+      fixture.passes.set_test_key(&fixture.key, Some(2));
+      let started = Arc::clone(&fixture.started);
+      let release = Arc::clone(&fixture.release);
+      let search_passes = Arc::clone(&fixture.passes);
+      let search_gate = fixture.gate.clone();
+      let mut reads = Router::new()
+         .route("/api/search", get(move |ApiQuery(params): ApiQuery<SearchParams>| {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let passes = Arc::clone(&search_passes);
+            let gate = search_gate.clone();
+            async move {
+               // Exercise the HTTP search authorization inside the socket's
+               // key scope, as the real SearchPass extractor does.
+               check_search_pass(&HeaderMap::new(), &passes, &gate)?;
+               check_query(&params.search)?;
+               if params.search.query.as_deref() == Some("slow") {
+                  started.notify_one();
+                  release.notified().await;
+               }
+               Ok::<_, Refusal>(json_ok(&json!({
+                  "data": [], "meta": {"query": params.search.query, "cursor": params.search.cursor}
+               })))
+            }
+         }))
+         .route("/api/tweets/{id}", get(|Segment(id): Segment| async move {
+            json_ok(&json!({
+               "data": {"id": id},
+               "client": budget::current_client().unwrap().as_str(),
+               "paid": budget::has_search_pass(),
+               "owner": passes::presented_account_id(),
+               "origin": host::request_origin(),
+            }))
+         }))
+         .route("/api/tweets/{id}/replies", get(|ApiQuery(params): ApiQuery<PageParams>| async move {
+            params.post_fields()?;
+            Ok::<_, Refusal>(json_ok(&json!({"data": [], "meta": {"cursor": params.cursor()?}})))
+         }));
+      for (op, path) in api_read_paths() {
+         if !matches!(op, "search" | "tweet" | "replies") {
+            reads = reads.route(path, get(echo_read));
+         }
+      }
+      let passes = Arc::clone(&fixture.passes);
+      let gate = fixture.gate.clone();
+      let admission = Arc::clone(&fixture.admission);
+      let app = Router::new().route(
+         "/api/ws",
+         get(move |uri: Uri, headers: HeaderMap, ws: Upgrade| {
+            let endpoint = Endpoint {
+               passes:    Arc::clone(&passes),
+               gate:      gate.clone(),
+               admission: Arc::clone(&admission),
+               stats:     None,
+               origin:    ORIGIN.to_owned(),
+            };
+            let reads = reads.clone();
+            let client = budget::client_from(ip.parse().unwrap(), &headers, &[]);
+            budget::CLIENT.scope(client, async move {
+               endpoint.connect(&uri, &headers, ws, || reads)
+            })
+         }),
+      );
+      tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+      fixture
+   }
+
+   async fn connect(&self, headers: &[(&'static str, &str)]) -> Result<Client, WsError> {
+      let mut request = self.url.as_str().into_client_request().unwrap();
+      for &(name, value) in headers {
+         request.headers_mut().insert(name, value.parse().unwrap());
+      }
+      let (socket, response) = connect_async(request).await?;
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+      Ok(socket)
+   }
+
+   async fn refused(&self, headers: &[(&'static str, &str)], status: u16) {
+      let Err(WsError::Http(response)) = self.connect(headers).await else {
+         panic!("expected HTTP refusal {status}");
+      };
+      assert_eq!(response.status().as_u16(), status);
+      assert_eq!(
+         response.headers()["cloudflare-cdn-cache-control"],
+         "no-store"
+      );
+   }
+}
+
+async fn receive(socket: &mut Client) -> Wire {
+   timeout(Duration::from_secs(3), socket.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap()
+}
+
+async fn send(socket: &mut Client, request: Value) {
+   socket.send(Wire::text(request.to_string())).await.unwrap();
+}
+
+async fn response(socket: &mut Client) -> Value {
+   let Wire::Text(text) = receive(socket).await else {
+      panic!("expected text")
+   };
+   serde_json::from_str(&text).unwrap()
+}
+
+async fn ask(socket: &mut Client, request: Value) -> Value {
+   send(socket, request).await;
+   response(socket).await
+}
+
+#[tokio::test]
+async fn handshake_requires_key_or_trusted_ip_and_rejects_foreign_origins() {
+   let mut api = Fixture::new(UNLISTED).await;
+   api.refused(&[], 401).await;
+   api.refused(&[("x-forwarded-for", LISTED)], 401).await;
+   api.refused(&[("cookie", &api.cookie)], 401).await;
+   api.refused(&[("x-api-key", "bad")], 401).await;
+   api.refused(
+      &[("x-api-key", &api.key), ("origin", "https://other.example")],
+      403,
+   )
+   .await;
+   api.url.push_str("?q=rust");
+   api.refused(&[("x-api-key", &api.key)], 400).await;
+
+   let listed = Fixture::new(LISTED).await;
+   listed.refused(&[("origin", "null")], 403).await;
+   let mut client = listed.connect(&[("origin", ORIGIN)]).await.unwrap();
+   let result = ask(&mut client, json!({"op":"tweet","id":"20"})).await;
+   assert_eq!(result["status"], 200);
+   assert_eq!(result["body"]["client"], LISTED);
+   assert_eq!(result["body"]["paid"], true);
+   assert_eq!(result["body"]["origin"], ORIGIN);
+   assert!(result["body"]["owner"].is_null());
+   listed
+      .gate
+      .save(SearchGateMode::BrowserMaintenance)
+      .await
+      .unwrap();
+   // The whitelisted IP belongs to account 2, but approval requires its key.
+   listed
+      .gate
+      .set_maintenance_api_account(2, true)
+      .await
+      .unwrap();
+   let search = ask(&mut client, json!({"op":"search","q":"rust"})).await;
+   assert_eq!(search["status"], 503);
+   assert_eq!(search["body"]["errors"][0]["code"], "maintenance");
+
+   let bearer = format!("Bearer {}", listed.key);
+   let mut keyed = listed.connect(&[("authorization", &bearer)]).await.unwrap();
+   let operation = json!({"op":"search","q":"rust"});
+   assert_eq!(ask(&mut keyed, operation.clone()).await["status"], 200);
+   listed.passes.set_test_key(&listed.key, None);
+   assert_eq!(ask(&mut keyed, operation).await["status"], 503);
+   assert_eq!(
+      ask(&mut keyed, json!({"op":"user","username":"jack"})).await["status"],
+      200
+   );
+}
+
+#[tokio::test]
+async fn all_other_reads_route_to_their_get_during_search_maintenance() {
+   let api = Fixture::new(LISTED).await;
+   api.gate
+      .save(SearchGateMode::BrowserMaintenance)
+      .await
+      .unwrap();
+   let mut client = api.connect(&[]).await.unwrap();
+   for (op, path) in [
+      ("user", "/api/users/jack"),
+      ("user_by_id", "/api/users/id/20"),
+      ("user_tweets", "/api/users/jack/tweets"),
+      ("user_with_replies", "/api/users/jack/with_replies"),
+      ("about", "/api/users/jack/about"),
+      ("recommendations", "/api/users/jack/recommendations"),
+      ("following", "/api/users/jack/following"),
+      ("following_ids", "/api/users/jack/following/ids"),
+      ("followers", "/api/users/jack/followers"),
+      ("friends", "/api/users/jack/friends"),
+      ("retweeters", "/api/tweets/20/retweeters"),
+      ("list_tweets", "/api/lists/20/tweets"),
+      ("community_tweets", "/api/communities/20/tweets"),
+      ("tweets", "/api/tweets"),
+   ] {
+      let mut frame = json!({"op":op,"request_id":op});
+      if path.contains("/jack") {
+         frame["username"] = json!("@jack");
+      } else if op == "tweets" {
+         frame["ids"] = json!(["20", "9007199254740993"]);
+      } else {
+         frame["id"] = json!("20");
+      }
+      let answer = ask(&mut client, frame).await;
+      assert_eq!(answer["status"], 200, "{op}: {answer}");
+      assert_eq!(answer["request_id"], op);
+      assert_eq!(answer["body"]["paid"], true);
+      assert_eq!(answer["body"]["path"], path);
+      if op == "tweets" {
+         assert_eq!(
+            answer["body"]["query"],
+            json!({"ids":"20,9007199254740993"})
+         );
+      } else {
+         assert_eq!(answer["body"]["query"], json!({}));
+      }
+   }
+}
+
+#[tokio::test]
+async fn path_parameters_are_separate_from_fields_counts_and_opaque_cursors() {
+   let api = Fixture::new(UNLISTED).await;
+   let mut client = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
+   let cursor = "++a/b=&#?%";
+   let graph = ask(
+      &mut client,
+      json!({
+         "op":"followers", "username":"id", "user.fields":"verified,bio",
+         "cursor":cursor, "count":50, "request_id":"f1"
+      }),
+   )
+   .await;
+   assert_eq!(graph["body"]["path"], "/api/users/@id/followers");
+   assert_eq!(
+      graph["body"]["query"],
+      json!({
+         "user.fields":"verified,bio", "cursor":cursor, "count":"50"
+      })
+   );
+   let posts = ask(
+      &mut client,
+      json!({
+         "op":"community_tweets", "id":"123", "ranking":"top", "tweet.fields":"media,author"
+      }),
+   )
+   .await;
+   assert_eq!(
+      posts["body"]["query"],
+      json!({"ranking":"top","tweet.fields":"media,author"})
+   );
+   let batch = ask(&mut client, json!({"op":"tweets","ids":"20,21"})).await;
+   assert_eq!(batch["body"]["query"], json!({"ids":"20,21"}));
+}
+
+#[tokio::test]
+async fn reads_share_parameters_and_revocation_takes_effect_on_an_open_socket() {
+   let api = Fixture::new(UNLISTED).await;
+   let bearer = format!("Bearer {}", api.key);
+   let mut socket = api.connect(&[("authorization", &bearer)]).await.unwrap();
+   let tweet = json!({"op":"tweet", "id":"9007199254740993", "request_id":"read"});
+   let result = ask(&mut socket, tweet.clone()).await;
+   assert_eq!(result["request_id"], "read");
+   assert_eq!(result["body"]["data"]["id"], "9007199254740993");
+   assert_eq!(result["body"]["client"], UNLISTED);
+   assert_eq!(result["body"]["owner"], 2);
+   assert_eq!(result["body"]["paid"], true);
+   let query = "tea & coffee + #rust ☕";
+   let cursor = "a+b%&f=users";
+   let search = ask(
+      &mut socket,
+      json!({"op":"search","q":query,"cursor":cursor}),
+   )
+   .await;
+   assert_eq!(
+      search["body"]["meta"],
+      json!({"cursor":cursor, "query":query})
+   );
+   let replies = ask(
+      &mut socket,
+      json!({"op":"replies","id":"20","cursor":cursor}),
+   )
+   .await;
+   assert_eq!(replies["body"]["meta"]["cursor"], cursor);
+   for mut bad in [
+      json!({"op":"search","q":"x".repeat(513)}),
+      json!({"op":"replies","id":"20","tweet.fields":"nothing"}),
+      json!({"op":"tweet","id":"20/replies"}),
+      json!({"op":"tweet","id":20}),
+      json!({"op":"search","q":["rust"]}),
+      json!({"op":"user","username":"jack/following"}),
+      json!({"op":"user_tweets","username":"%2Fsearch"}),
+      json!({"op":"recommendations"}),
+      json!({"op":"user_by_id","id":"20?cursor=other"}),
+      json!({"op":"list_tweets","id":"a"}),
+      json!({"op":"community_tweets"}),
+      json!({"op":"followers","username":"jack","count":-1}),
+      json!({"op":"friends","username":"jack","count":"abc"}),
+      json!({"op":"tweets","ids":[20]}),
+      json!({"op":"tweets","ids":[]}),
+      json!({"op":"tweets","ids":["20,21"]}),
+      json!({"op":"/api/ws"}),
+      json!({"op":"/api/openapi.json"}),
+      json!({"op":"unsupported"}),
+   ] {
+      bad["request_id"] = json!("bad");
+      let rejected = ask(&mut socket, bad).await;
+      assert_eq!(rejected["request_id"], "bad");
+      assert_eq!(rejected["status"], 400);
+      assert_eq!(rejected["body"]["errors"][0]["code"], "invalid");
+   }
+   socket.send(Wire::text("not JSON")).await.unwrap();
+   assert_eq!(response(&mut socket).await["status"], 400);
+   api.passes.set_test_key(&api.key, None);
+   assert_eq!(ask(&mut socket, tweet).await["status"], 401);
+   assert!(
+      api.admission
+         .snapshot()
+         .iter()
+         .any(|row| row.route == "/api/tweets/{id}/replies")
+   );
+}
+
+#[tokio::test]
+async fn approvals_are_live_and_revocation_covers_pending_search_results() {
+   let api = Fixture::new(UNLISTED).await;
+   let mut client = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
+   let search = json!({"op":"search","q":"rust","format":"raw"});
+   api.gate
+      .save(SearchGateMode::BrowserMaintenance)
+      .await
+      .unwrap();
+   api.gate.set_maintenance_api_account(1, true).await.unwrap();
+   let denied = ask(&mut client, search.clone()).await;
+   assert_eq!(denied["status"], 503);
+   assert_eq!(denied["body"]["errors"][0]["code"], "maintenance");
+   api.gate.set_maintenance_api_account(2, true).await.unwrap();
+   assert_eq!(ask(&mut client, search.clone()).await["status"], 200);
+   send(
+      &mut client,
+      json!({"op":"search","q":"slow","request_id":"first"}),
+   )
+   .await;
+   timeout(Duration::from_secs(3), api.started.notified())
+      .await
+      .unwrap();
+   api.gate
+      .set_maintenance_api_account(2, false)
+      .await
+      .unwrap();
+   api.release.notify_one();
+   let pending = response(&mut client).await;
+   assert_eq!(pending["request_id"], "first");
+   assert_eq!(pending["status"], 503);
+   assert_eq!(ask(&mut client, search).await["status"], 503);
+   assert_eq!(
+      ask(&mut client, json!({"op":"replies","id":"20"})).await["status"],
+      200
+   );
+}
+
+#[tokio::test]
+async fn approval_cannot_override_admin_only_or_global_api_maintenance() {
+   let api = Fixture::new(UNLISTED).await;
+   api.gate.set_maintenance_api_account(2, true).await.unwrap();
+   let mut client = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
+   let search = json!({"op":"search","q":"rust"});
+   let read = json!({"op":"recommendations","username":"nasa"});
+   api.gate.save(SearchGateMode::AdminOnly).await.unwrap();
+   assert_eq!(ask(&mut client, search.clone()).await["status"], 503);
+   assert_eq!(ask(&mut client, read.clone()).await["status"], 200);
+   api.passes.set_test_key(&api.key, Some(1));
+   assert_eq!(ask(&mut client, search.clone()).await["status"], 503);
+   api.passes.set_test_key(&api.key, Some(2));
+   api.gate
+      .save(SearchGateMode::BrowserMaintenance)
+      .await
+      .unwrap();
+   assert_eq!(ask(&mut client, search.clone()).await["status"], 200);
+   api.gate.set_api_maintenance(true).await.unwrap();
+   assert_eq!(ask(&mut client, search).await["status"], 503);
+   assert_eq!(ask(&mut client, read).await["status"], 503);
+   api.refused(&[("x-api-key", &api.key)], 503).await;
+   advance(HEARTBEAT).await;
+   let Wire::Close(Some(frame)) = receive(&mut client).await else {
+      panic!("global maintenance should close connected sockets");
+   };
+   assert_eq!(u16::from(frame.code), close_code::AGAIN);
+}
+
+// Advance the server timers without waiting on wall time. Keep time running
+// for socket I/O so Tokio cannot auto-advance through a pending read.
+async fn advance(duration: Duration) {
+   time::pause();
+   time::advance(duration).await;
+   time::resume();
+}
+
+#[tokio::test]
+async fn sockets_that_never_read_pings_release_their_connection_slots() {
+   let api = Fixture::new(LISTED).await;
+   let mut idle = Vec::new();
+   for _ in 0..4 {
+      idle.push(api.connect(&[]).await.unwrap());
+   }
+   api.refused(&[], 429).await;
+   advance(PONG_LIMIT + Duration::from_secs(1)).await;
+   let mut fresh = api.connect(&[]).await.unwrap();
+   assert_eq!(
+      ask(&mut fresh, json!({"op":"tweet","id":"20"})).await["status"],
+      200
+   );
+   drop(idle);
+}
+
+#[tokio::test]
+async fn slow_calls_allow_heartbeat_and_are_bounded_by_capacity_and_http_deadline() {
+   let api = Fixture::new(LISTED).await;
+   let mut client = api.connect(&[]).await.unwrap();
+   for n in 0..MAX_IN_FLIGHT {
+      send(
+         &mut client,
+         json!({"op":"search","q":"slow","request_id":n.to_string()}),
+      )
+      .await;
+   }
+   let busy = ask(
+      &mut client,
+      json!({"op":"tweet","id":"20","request_id":"extra"}),
+   )
+   .await;
+   assert_eq!(busy["request_id"], "extra");
+   assert_eq!(busy["status"], 429);
+   assert_eq!(busy["retry_after"], 1);
+   client.send(Wire::Ping("client".into())).await.unwrap();
+   assert_eq!(receive(&mut client).await, Wire::Pong("client".into()));
+   for _ in 0..2 {
+      advance(HEARTBEAT).await;
+      assert!(matches!(receive(&mut client).await, Wire::Ping(_)));
+      client.flush().await.unwrap();
+   }
+   advance(Duration::from_secs(6)).await;
+   for _ in 0..MAX_IN_FLIGHT {
+      let result = response(&mut client).await;
+      assert_eq!(result["status"], 408);
+      assert_eq!(result["body"]["errors"][0]["code"], "timeout");
+   }
+   assert_eq!(
+      ask(&mut client, json!({"op":"tweet","id":"20"})).await["status"],
+      200
+   );
+}

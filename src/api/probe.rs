@@ -99,7 +99,7 @@ impl ApiClient {
       self
          .graphql_request_inner::<super::schema::SearchTimelineData>(
             &session,
-            endpoints::GRAPH_SEARCH_TIMELINE,
+            self.search_probe_endpoint(),
             &endpoints::search_vars("news", None, "Latest"),
             endpoints::SEARCH_FEATURES,
             None,
@@ -257,6 +257,17 @@ impl ApiClient {
                fresh_ct0:       None,
             })
          },
+         Err(Error::AccountRefused) => {
+            Ok(ProbeReport {
+               verdict:         ProbeVerdict::SettingsRefused,
+               detail:          Some(
+                  "SearchTimeline refused by suspended-users gate (LatestTabSrpDenySuspendedUsers)"
+                     .to_owned(),
+               ),
+               verified_search: false,
+               fresh_ct0:       None,
+            })
+         },
          Err(Error::SessionRejected(msg)) => {
             Ok(ProbeReport {
                verdict:         ProbeVerdict::CredentialsRejected,
@@ -322,6 +333,18 @@ impl ApiClient {
                   fresh_ct0:       None,
                })
             },
+            Err(Error::AccountRefused) => {
+               Ok(ProbeReport {
+                  verdict:         ProbeVerdict::SettingsRefused,
+                  detail:          Some(
+                     "account/settings refused (code 64/63) and SearchTimeline refused by \
+                      suspended-users gate (LatestTabSrpDenySuspendedUsers)"
+                        .to_owned(),
+                  ),
+                  verified_search: false,
+                  fresh_ct0:       None,
+               })
+            },
             Err(Error::SessionRejected(msg)) => {
                Ok(ProbeReport {
                   verdict:         ProbeVerdict::CredentialsRejected,
@@ -355,10 +378,13 @@ impl ApiClient {
       }
 
       let read_session = self.sessions.probe_lease(session_id).await?;
+      // Sent the way visitors' calls of this query are, and counted against
+      // that window.
+      let key = self.query_key(endpoints::GRAPH_USER);
       match self
          .graphql_request_inner::<serde_json::Value>(
             &read_session,
-            endpoints::GRAPH_USER,
+            &key,
             &endpoints::user_by_screen_name_vars("x"),
             endpoints::GQL_FEATURES,
             Some(endpoints::USER_FIELD_TOGGLES),

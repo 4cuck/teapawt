@@ -69,6 +69,7 @@ use crate::{
       Timeline,
       TimelineKind,
       User,
+      valid_timeline_cursor,
    },
    utils::formatters,
    views::{
@@ -77,7 +78,10 @@ use crate::{
          self,
          FollowList,
       },
-      search::render_search_panel_with_action,
+      search::{
+         render_search_panel_with_action,
+         with_notice,
+      },
       timeline,
       user_list,
    },
@@ -281,29 +285,11 @@ async fn fetch_profile(
    Ok((page.into_profile(user, !skip_rail), false))
 }
 
-/// Fetch a paginated cursor page of a profile timeline through Postgres
-/// `answers` (good for up to `answerHours`, since cursor positions do not
-/// move).
-async fn fetch_profile_cursor_timeline(
-   state: &AppState,
-   user_id: &str,
-   cursor: &str,
-) -> Result<Timeline> {
-   let key = store_keys::profile_cursor(user_id, cursor);
-   let owner = helpers::numeric_owner(user_id);
-   state
-      .store
-      .fetch_answer(&key, owner, GoodFor::Seconds(LATER_PAGE_FOR), || {
-         state.api.get_user_tweets(user_id, Some(cursor))
-      })
-      .await
-}
-
 /// A cursor page of a profile: header from `first_pages` when fresh/quiet or X,
 /// and posts from Postgres `answers` (good for up to a day).
 async fn load_profile_cursor(state: &AppState, username: &str, cursor: &str) -> Result<Profile> {
    let (mut user, tweets_res) = helpers::with_user(state, username, |user_id| {
-      async move { fetch_profile_cursor_timeline(state, &user_id, cursor).await }
+      async move { helpers::cached_profile_cursor(state, &user_id, cursor).await }
    })
    .await?;
    if user.protected || user.suspended {
@@ -588,14 +574,18 @@ async fn filtered_timeline(
    } else {
       FIRST_PAGE_FOR
    });
-   state
+   let mut page = state
       .store
       .fetch_answer(&key, owner, good, || {
          state
             .api
             .get_filtered_posts(user_id, cursor, filter, sort == "popular")
       })
-      .await
+      .await?;
+   if let Some(cursor) = cursor {
+      page.confine_to_cursor(cursor);
+   }
+   Ok(page)
 }
 
 /// One page of the posts menu from X, stored for the next view.
@@ -687,11 +677,20 @@ async fn user_timeline(
       .await;
    }
 
-   if is_scroll && let Some(cursor) = query.cursor.as_deref() {
+   let cursor = query.cursor.as_deref().filter(|value| valid_timeline_cursor(value));
+   if is_scroll {
+      // Infinite scroll only asks for continuations. A missing or exhausted
+      // token must never fall through to the stored first page.
+      let Some(cursor) = cursor else {
+         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+      };
       let user_id = helpers::user_id(&state, &username).await?;
-      return match fetch_profile_cursor_timeline(&state, &user_id, cursor).await {
+      return match helpers::cached_profile_cursor(&state, &user_id, cursor).await {
          Ok(data) => {
             let (mut tweets, next_cursor) = extract_timeline(data);
+            if tweets.iter().all(Vec::is_empty) && next_cursor.is_none() {
+               return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+            }
             helpers::enrich_tweet_groups(&state, &mut tweets).await;
             for group in &tweets {
                helpers::remember_tweets(&state, group);
@@ -706,43 +705,27 @@ async fn user_timeline(
                None,
             );
             let mut response = Html(content.into_string()).into_response();
-            helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+            if next_cursor.is_some() {
+               helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
+            } else {
+               super::import::no_store(response.headers_mut());
+            }
             Ok(response)
          },
          Err(err) => Ok(helpers::api_error_titled(&state.config, &err, "Error")),
       };
    }
 
-   let skip_rail = is_scroll || wants_markdown.is_some();
-   let profile_result = if let Some(cursor) = query.cursor.as_deref() {
+   let profile_result = if let Some(cursor) = cursor {
       load_profile_cursor(&state, &username, cursor)
          .await
          .map(|profile| (profile, false))
    } else {
-      fetch_profile(&state, &username, skip_rail).await
+      fetch_profile(&state, &username, wants_markdown.is_some()).await
    };
 
    match profile_result {
       Ok((profile_data, quiet)) => {
-         // For AJAX scroll requests, return only the tweets HTML
-         if is_scroll {
-            let (mut tweets, cursor) = extract_timeline(profile_data.tweets);
-            helpers::enrich_tweet_groups(&state, &mut tweets).await;
-            for group in &tweets {
-               helpers::remember_tweets(&state, group);
-            }
-            let base_url = format!("/{}", profile_data.user.username);
-            let content = timeline::render_timeline_with_prefs(
-               &tweets,
-               &state.config,
-               cursor.as_deref(),
-               Some(&base_url),
-               &prefs,
-               None,
-            );
-            return Ok(Html(content.into_string()).into_response());
-         }
-
          let origin = crate::utils::host::current_origin(state.config.url_prefix());
          let host = crate::utils::host::request_origin().map_or_else(
             || crate::utils::host::host_label(state.config.url_prefix()).to_owned(),
@@ -771,8 +754,7 @@ async fn user_timeline(
             ),
          );
          let head = profile_json_ld(&profile_data.user, &page_url, &og_image);
-         let newer = query
-            .cursor
+         let newer = cursor
             .is_some()
             .then(|| format!("/{}", profile_data.user.username));
          for group in &profile_data.tweets.content {
@@ -805,7 +787,7 @@ async fn user_timeline(
             .render();
 
          let mut response = Html(markup.into_string()).into_response();
-         if query.cursor.is_some() {
+         if cursor.is_some() {
             helpers::set_edge_ttl(&mut response, helpers::CURSOR_EDGE_TTL);
          } else if quiet {
             helpers::set_edge_ttl(&mut response, helpers::QUIET_PROFILE_EDGE_TTL);
@@ -889,12 +871,7 @@ async fn user_tab_handler(
                empty,
             );
             let mut response = Html(content.into_string()).into_response();
-            helpers::set_tab_cache(
-               &mut response,
-               cache_kind,
-               tweets.iter().all(Vec::is_empty),
-               None,
-            );
+            helpers::set_tab_cache(&mut response, cache_kind, tweets.iter().all(Vec::is_empty), None);
             Ok(response)
          },
          Err(err) => Ok(helpers::api_error(&state.config, &err)),
@@ -1371,103 +1348,95 @@ async fn user_search(
       .collect::<Vec<_>>();
    let base_url = search::path_with(&search_action, &page_fields);
 
-   if query.scroll.as_deref() == Some("true") {
-      return match helpers::get_cached_search(&state, &api_query, query.cursor.as_deref(), "Latest")
-         .await
-      {
-         Ok(results) => {
-            let (mut tweets, cursor) = extract_timeline(results);
-            helpers::enrich_tweet_groups(&state, &mut tweets).await;
-            for group in &tweets {
-               helpers::remember_tweets(&state, group);
-            }
-            let content = timeline::render_timeline_with_prefs(
-               &tweets,
-               &state.config,
-               cursor.as_deref(),
-               Some(&base_url),
-               &prefs,
-               None,
-            );
-            Ok(admin_stats::search_result(
-               Html(content.into_string()).into_response(),
-               tweets.iter().all(Vec::is_empty),
-            ))
-         },
-         Err(err) => {
-            Ok(helpers::api_error_titled(
-               &state.config,
-               &err,
-               "Search Error",
-            ))
-         },
-      };
-   }
-
-   // The search names the account, not its id, so it never waits on the user.
-   // The photo rail runs beside the search so a slow `UserMedia` call never
-   // holds up the search results.
-   let (state_ref, name) = (&state, username.as_str());
-   let ((user_res, search_result), photo_rail) = if query.cursor.is_some()
-      || wants_markdown.is_some()
-   {
-      (
-         tokio::join!(
-            helpers::get_cached_user(state_ref, name),
-            helpers::get_cached_search(state_ref, &api_query, query.cursor.as_deref(), "Latest"),
-         ),
-         Vec::new(),
+   // A scroll fragment needs no profile. In cache-only mode a missing
+   // header should neither start a live lookup nor hide a saved search.
+   let is_scroll = query.scroll.as_deref() == Some("true");
+   let cache_only = helpers::cache_only_search(&state);
+   let header = async {
+      if is_scroll {
+         Ok(None)
+      } else if cache_only {
+         Ok(state.store.account(&username).await)
+      } else {
+         helpers::get_cached_user(&state, &username).await.map(Some)
+      }
+   };
+   let results = async {
+      tokio::join!(
+         header,
+         helpers::get_cached_search(&state, &api_query, query.cursor.as_deref(), "Latest"),
       )
-   } else {
-      helpers::beside_rail(
-         async {
-            tokio::join!(
-               helpers::get_cached_user(state_ref, name),
-               helpers::get_cached_search(state_ref, &api_query, query.cursor.as_deref(), "Latest"),
-            )
-         },
-         async {
-            match helpers::user_id(state_ref, name).await {
-               Ok(user_id) => helpers::photo_rail(state_ref, name, &user_id).await,
+   };
+   let ((user_res, search_result), photo_rail) =
+      if is_scroll || cache_only || query.cursor.is_some() || wants_markdown.is_some() {
+         (results.await, Vec::new())
+      } else {
+         helpers::beside_rail(results, async {
+            match helpers::user_id(&state, &username).await {
+               Ok(user_id) => helpers::photo_rail(&state, &username, &user_id).await,
                Err(_) => Vec::new(),
             }
-         },
-      )
-      .await
-   };
+         })
+         .await
+      };
    let user = user_res?;
 
    match search_result {
-      Ok(results) => {
-         let (mut tweets, cursor) = extract_timeline(results);
-         helpers::enrich_tweet_groups(&state, &mut tweets).await;
+      Ok(helpers::SearchPage { page, notice }) => {
+         let (mut tweets, cursor) = extract_timeline(page);
+         if notice.is_none() {
+            helpers::enrich_tweet_groups(&state, &mut tweets).await;
+         }
          for group in &tweets {
             helpers::remember_tweets(&state, group);
          }
 
-         let newer = query.cursor.is_some().then_some(base_url.as_str());
+         let newer = (!is_scroll && query.cursor.is_some()).then_some(base_url.as_str());
+         let feed = timeline::render_timeline_with_prefs(
+            &tweets,
+            &state.config,
+            cursor.as_deref(),
+            Some(&base_url),
+            &prefs,
+            newer,
+         );
+         if is_scroll {
+            return Ok(admin_stats::search_result(
+               Html(with_notice(feed, notice).into_string()).into_response(),
+               tweets.iter().all(Vec::is_empty),
+            ));
+         }
          let timeline_content = html! {
              div class="timeline-header" {
                  (render_search_panel_with_action(search_query, Some(&filters), &search_action, "tweets", ""))
              }
-             (timeline::render_timeline_with_prefs(&tweets, &state.config, cursor.as_deref(), Some(&base_url), &prefs, newer))
+             (feed)
          };
-         let show_articles = helpers::user_has_articles(&user.id);
-         let menu = timeline::PostsMenu {
-            filter: "all",
-            sort: "recent",
-            show_articles,
+         let content = if let Some(user) = user {
+            let menu = timeline::PostsMenu {
+               filter:        "all",
+               sort:          "recent",
+               show_articles: helpers::user_has_articles(&user.id),
+            };
+            profile::render_profile_page(
+               &user,
+               &photo_rail,
+               &state.config,
+               &prefs,
+               TimelineKind::Search,
+               &timeline_content,
+               "",
+               &menu,
+            )
+         } else {
+            html! {
+                div class="timeline-container search-results" {
+                    h1 class="search-heading" { "Search @" (username) }
+                    (timeline_content)
+                }
+            }
          };
-         let content = profile::render_profile_page(
-            &user,
-            &photo_rail,
-            &state.config,
-            &prefs,
-            TimelineKind::Search,
-            &timeline_content,
-            "",
-            &menu,
-         );
+         let content = with_notice(content, notice);
 
          let title = if search_query.is_empty() {
             format!("Search @{username}")

@@ -1,25 +1,45 @@
 // @license http://www.gnu.org/licenses/agpl-3.0.html AGPL-3.0
 // SPDX-License-Identifier: AGPL-3.0-only
 
-function insertBeforeLast(node, elem) {
-    node.insertBefore(elem, node.childNodes[node.childNodes.length - 2]);
+function getLoadMore(container) {
+    return container.querySelector(":scope > .show-more:not(.timeline-item)");
 }
 
-function getLoadMore(doc) {
-    return doc.querySelector(".show-more:not(.timeline-item)");
+const CARD = ".timeline-item:not(.show-more, .more-replies, .more-replies-thread)";
+
+function itemKey(item) {
+    const href = item.querySelector(":scope > .tweet-link, :scope > .unavailable-box, :scope > .trend-link")
+        ?.getAttribute("href") || "";
+    // A post can occur under different handles. Keep its ID as a string;
+    // user and list rows have no status ID and are identified by their href.
+    return href.match(/\/status\/(\d+)/)?.[1] || href;
 }
 
-function getHrefs(selector) {
-    return new Set([...document.querySelectorAll(selector)].map(el => el.getAttribute("href")));
-}
+function newRows(root, seen) {
+    // A thread can repeat the parent but bring new replies. Deduplicate its
+    // individual cards, not the entire thread based on the first link.
+    for (const card of root.querySelectorAll(CARD)) {
+        const key = itemKey(card);
+        if (!key) continue;
+        if (!seen.has(key)) {
+            seen.add(key);
+            continue;
+        }
+        const after = card.nextElementSibling;
+        if (after?.matches(".show-thread, .more-replies, .more-replies-thread")) after.remove();
+        if (card.previousElementSibling?.matches(".more-replies-thread")) card.previousElementSibling.remove();
+        card.remove();
+    }
 
-function getTweetId(item) {
-    const m = item.querySelector(".tweet-link")?.getAttribute("href")?.match(/\/status\/(\d+)/);
-    return m ? m[1] : "";
-}
-
-function isDuplicate(item, hrefs) {
-    return hrefs.has(item.querySelector(".tweet-link")?.getAttribute("href"));
+    // Pager, footer and top links are never evidence of progress.
+    const rows = [];
+    for (const row of root.children) {
+        if (!row.matches(CARD) && !(row.matches(".thread-line") && row.querySelector(CARD))) continue;
+        if (row.previousElementSibling?.matches(".explore-section")) rows.push(row.previousElementSibling);
+        rows.push(row);
+        if (row.nextElementSibling?.matches(".show-thread")) rows.push(row.nextElementSibling);
+    }
+    return rows;
 }
 
 function setLoadMoreLabel(loadMore, text) {
@@ -122,7 +142,7 @@ class Masonry {
         }
 
         this._items.sort((a, b) => {
-            const idA = getTweetId(a), idB = getTweetId(b);
+            const idA = itemKey(a), idB = itemKey(b);
             if (idA.length !== idB.length) return idB.length - idA.length;
             return idB < idA ? -1 : idB > idA ? 1 : 0;
         });
@@ -168,18 +188,38 @@ class Masonry {
 }
 
 window.onload = function () {
-    const path = window.location.pathname;
-    const isEngagement = /\/status\/\d+\/(retweets|quotes)/.test(path);
-    const isTweet = !isEngagement && path.indexOf("/status/") !== -1;
-    const containerClass = isTweet ? ".replies" : ".timeline";
-    const itemClass = containerClass + " > div:not(.top-ref)";
     const html = document.documentElement;
-    const container = document.querySelector(containerClass);
-    const masonryEl = container?.querySelector(".gallery-masonry");
+    const container = document.querySelector(".replies, .timeline");
+    if (!container) return;
+    const containerClass = container.matches(".replies") ? ".replies" : ".timeline";
+    const masonryEl = container.querySelector(".gallery-masonry");
     const masonry = masonryEl ? new Masonry(masonryEl) : null;
+    const seen = new Set([...container.querySelectorAll(CARD)].map(itemKey));
+    const cursors = new Set(new URLSearchParams(window.location.search).getAll("cursor"));
     let loading = false;
-    let emptyPagePaused = false;
+    let paused = false;
+    let emptyPages = 0;
     let autoFilled = 0;
+
+    function nextPage(pager) {
+        const href = pager?.querySelector("a[href]")?.getAttribute("href");
+        if (!href) return null;
+        const url = new URL(href, document.baseURI);
+        const cursor = url.searchParams.get("cursor");
+        return cursor?.trim() && cursor !== "0" && !cursors.has(cursor) ? url : null;
+    }
+
+    function finish(pager, message = "No more items") {
+        const end = document.createElement("h2");
+        end.className = "timeline-end";
+        end.textContent = message;
+        pager.className = "timeline-footer";
+        if (masonry) pager.classList.add("masonry-visible");
+        pager.setAttribute("role", "status");
+        pager.replaceChildren(end);
+        loading = false;
+        paused = true;
+    }
 
     function fitsWithoutScrolling() {
         return html.scrollHeight <= html.clientHeight + 2;
@@ -188,7 +228,7 @@ window.onload = function () {
     // Wait until gallery images have a size, then measure. Checking too early
     // sees a short page and would keep requesting the whole timeline.
     function whenSettled(done) {
-        const root = masonry ? masonry.container : (container || document);
+        const root = masonryEl || container;
         const pending = [...root.querySelectorAll("img")].filter(img => !img.complete);
         let finished = false;
         const finish = () => {
@@ -213,142 +253,109 @@ window.onload = function () {
         setTimeout(finish, 1200);
     }
 
-    function continueIfShort(added) {
-        if (added <= 0) return;
+    function continueIfShort() {
         whenSettled(() => {
             if (!fitsWithoutScrolling() || autoFilled >= FILL_PAGE_LIMIT) return;
             autoFilled += 1;
-            handleScroll(0, 0);
+            handleScroll();
         });
     }
 
-    function handleScroll(failed, skipped) {
-        if (loading || emptyPagePaused) return;
+    async function handleScroll(failed = 0) {
+        if (loading || paused) return;
         const short = fitsWithoutScrolling();
         if (short && autoFilled >= FILL_PAGE_LIMIT) return;
         if (!short && html.scrollTop + html.clientHeight < html.scrollHeight - 3000) return;
 
-        const loadMore = getLoadMore(document);
+        const loadMore = getLoadMore(container);
         if (!loadMore) return;
+        const url = nextPage(loadMore);
+        if (!url) return finish(loadMore);
+        const cursor = url.searchParams.get("cursor");
+        url.searchParams.set("scroll", "true");
 
         loading = true;
         setLoadMoreLabel(loadMore, "Loading...");
-
-        const url = new URL(loadMore.children[0].href);
-        url.searchParams.append("scroll", "true");
-
-        fetch(url.toString()).then(function (response) {
+        try {
+            const response = await fetch(url.toString());
+            // An empty continuation is not proof the timeline is over. X
+            // answers that way for a cursor that still has older posts.
             if (response.status === 204) {
-                loadMore.remove();
-                loading = false;
-                return null;
-            }
-            if (!response.ok) throw "error";
-            return response.text();
-        }).then(function (htmlText) {
-            if (htmlText == null) return;
-
-            const doc = new DOMParser().parseFromString(htmlText, "text/html");
-            if (doc.querySelector(".error-panel")) throw "error";
-
-            if (masonry) {
-                masonry.syncHeights();
-                const newMasonry = doc.querySelector(".gallery-masonry");
-                const knownHrefs = getHrefs(".gallery-masonry .tweet-link");
-                const newItems = newMasonry
-                    ? [...newMasonry.querySelectorAll(".timeline-item")].filter(item => !isDuplicate(item, knownHrefs))
-                    : [];
-                masonry.addAll(newItems);
-
-                const newLoadMore = getLoadMore(doc);
-                if (newItems.length === 0 && newLoadMore == null) {
-                    if (doc.querySelector(".timeline-end, .timeline-none, .search-empty")) {
-                        loadMore.remove();
-                        loading = false;
-                        return;
-                    }
-                    throw "empty";
-                }
-                if (newLoadMore == null) {
-                    loadMore.remove();
-                } else {
-                    loadMore.replaceWith(newLoadMore);
-                    newLoadMore.classList.add("masonry-visible");
-                }
-                loading = false;
-                continueIfShort(newItems.length);
-                if (newItems.length === 0 && newLoadMore != null) {
-                    const emptyPages = (skipped || 0) + 1;
-                    if (emptyPages < EMPTY_PAGE_LIMIT) {
-                        setTimeout(() => handleScroll(0, emptyPages), 0);
-                    } else {
-                        emptyPagePaused = true;
-                        setLoadMoreLabel(newLoadMore, "Load more");
-                    }
-                }
-                return;
-            }
-
-            const knownHrefs = getHrefs(`${itemClass} .tweet-link`);
-            const items = [];
-            for (const item of doc.querySelectorAll(itemClass)) {
-                if (item.className === "timeline-item show-more") continue;
-                if (isDuplicate(item, knownHrefs)) continue;
-                items.push(item);
-            }
-
-            const newLoadMore = getLoadMore(doc);
-            if (items.length === 0 && newLoadMore == null) {
-                if (doc.querySelector(".timeline-end, .timeline-none, .search-empty")) {
-                    loadMore.remove();
+                if (failed < 2) {
                     loading = false;
+                    setLoadMoreLabel(loadMore, "Load more");
+                    setTimeout(() => handleScroll(failed + 1), 600);
                     return;
                 }
-                throw "empty";
+                return finish(loadMore);
+            }
+            if (response.status === 503 && response.headers.get("x-teapot-search") === "cache-miss") {
+                return finish(loadMore, "No more results for now. Search is in maintenance for free searches; Search Pass holders get full, live results.");
+            }
+            if ((response.status >= 400 && response.status < 500) ||
+                (response.redirected && new URL(response.url).searchParams.get("cursor") !== cursor)) {
+                // A redirect back to page one or an access prompt needs a
+                // manual visit. Keep the original link and stop auto-fetching.
+                loading = false;
+                paused = true;
+                setLoadMoreLabel(loadMore, "Load more");
+                return;
+            }
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+            const page = doc.querySelector(containerClass);
+            const root = masonry ? page?.querySelector(".gallery-masonry") : page;
+            if (!root || doc.querySelector(".error-panel")) throw new Error("Missing timeline");
+
+            const notice = doc.querySelector(".search-notice");
+            if (notice && !document.querySelector(".search-notice")) loadMore.before(notice);
+            const items = newRows(root, seen);
+            const next = getLoadMore(page);
+            cursors.add(cursor);
+            if (masonry) {
+                masonry.syncHeights();
+                masonry.addAll(items);
+            } else {
+                for (const item of items) {
+                    container.insertBefore(item, loadMore);
+                    activateInserted(item);
+                }
             }
 
-            for (const item of items) {
-                if (isTweet) {
-                    container.appendChild(item);
-                } else {
-                    container.insertBefore(item, loadMore);
-                }
-                activateInserted(item);
-            }
-            if (newLoadMore == null) {
-                loadMore.remove();
-            } else {
-                loadMore.replaceWith(newLoadMore);
-            }
             loading = false;
-            continueIfShort(items.length);
-            if (items.length === 0 && newLoadMore != null) {
-                const emptyPages = (skipped || 0) + 1;
-                if (emptyPages < EMPTY_PAGE_LIMIT) {
-                    setTimeout(() => handleScroll(0, emptyPages), 0);
-                } else {
-                    emptyPagePaused = true;
-                    setLoadMoreLabel(newLoadMore, "Load more");
-                }
+            if (nextPage(next)) {
+                loadMore.replaceWith(next);
+                if (masonry) next.classList.add("masonry-visible");
+            } else {
+                finish(loadMore);
             }
-        }).catch(function (err) {
+            if (items.length) {
+                emptyPages = 0;
+                continueIfShort();
+            } else if (!paused) {
+                emptyPages += 1;
+                if (emptyPages < EMPTY_PAGE_LIMIT) handleScroll();
+                else paused = true;
+            }
+        } catch (err) {
             console.warn("Something went wrong.", err);
-            const next = (failed || 0) + 1;
-            if (next > 3) {
-                setLoadMoreLabel(loadMore, "Error");
+            if (failed >= 3) {
                 loading = false;
+                paused = true;
+                setLoadMoreLabel(loadMore, "Retry");
                 return;
             }
             setLoadMoreLabel(loadMore, "Load more");
             setTimeout(function () {
                 loading = false;
-                handleScroll(next, skipped);
+                handleScroll(failed + 1);
             }, 1500);
-        });
+        }
     }
 
-    window.addEventListener("scroll", () => handleScroll(0, 0));
-    window.addEventListener("resize", () => handleScroll(0, 0));
-    whenSettled(() => handleScroll(0, 0));
+    window.addEventListener("scroll", () => handleScroll());
+    window.addEventListener("resize", () => handleScroll());
+    whenSettled(() => handleScroll());
 };
 // @license-end

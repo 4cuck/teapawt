@@ -49,7 +49,10 @@ use crate::{
       QueryKind,
       Tweet,
    },
-   views::rss as rss_view,
+   views::{
+      rss as rss_view,
+      search::SearchNotice,
+   },
 };
 
 #[derive(Debug, Deserialize)]
@@ -231,7 +234,10 @@ async fn user_rss_handler(
             }
          })
          .await?;
-         let timeline = timeline?;
+         let mut timeline = timeline?;
+         if let Some(cursor) = cursor {
+            timeline.confine_to_cursor(cursor);
+         }
          if first_page {
             state.store.keep_first_page(&user, &timeline, None);
          }
@@ -362,10 +368,16 @@ async fn search_rss(
    }
 
    let built = SearchQuery::parse(search_query, QueryKind::Posts).build();
-   let timeline = helpers::get_cached_search(&state, &built, None, "Latest").await?;
-   let tweets = timeline.content.into_iter().flatten().collect::<Vec<_>>();
+   let result = helpers::get_cached_search(&state, &built, None, "Latest").await?;
+   let tweets = result.page.content.into_iter().flatten().collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
-   let rss = rss_view::render_search_rss(search_query, &tweets, &state.config, proxy);
+   let rss = rss_view::render_search_rss(
+      search_query,
+      &tweets,
+      &state.config,
+      proxy,
+      result.notice.map(SearchNotice::text),
+   );
 
    Ok(admin_stats::search_result(
       rss_response(rss, &tweets),
@@ -399,14 +411,15 @@ async fn user_search_rss(
    }
 
    let api_query = format!("from:{username} {search_query}");
-   let timeline = helpers::get_cached_search(&state, &api_query, None, "Latest").await?;
-   let tweets = timeline.content.into_iter().flatten().collect::<Vec<_>>();
+   let result = helpers::get_cached_search(&state, &api_query, None, "Latest").await?;
+   let tweets = result.page.content.into_iter().flatten().collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_search_rss(
       &format!("from:{username} {search_query}"),
       &tweets,
       &state.config,
       proxy,
+      result.notice.map(SearchNotice::text),
    );
 
    Ok(admin_stats::search_result(
@@ -431,15 +444,7 @@ async fn thread_rss(
          ..Conversation::default()
       }
    } else {
-      let key = store_keys::thread(&id, ranking, None);
-      let good =
-         helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
-      state
-         .store
-         .fetch_answer(&key, None, good, || {
-            state.api.get_conversation(&id, None, ranking)
-         })
-         .await?
+      super::status::first_page(&state, &id, ranking).await?
    };
 
    // Collect thread tweet references: before → main → after
@@ -473,7 +478,11 @@ async fn thread_rss(
    let rss = rss_view::render_thread_rss(&conversation.tweet, &tweets, &state.config, proxy);
    let min_id = tweets.iter().map(|tweet| tweet.id).min();
    let mut response = rss_response_with_min_id(rss, min_id);
-   helpers::set_edge_ttl(&mut response, helpers::post_edge_ttl(&id));
+   if conversation.tweet.syndicated {
+      super::import::no_store(response.headers_mut());
+   } else {
+      helpers::set_edge_ttl(&mut response, helpers::post_edge_ttl(&id));
+   }
    Ok(response)
 }
 
@@ -501,11 +510,9 @@ async fn list_rss(
          .fetch_answer(&list_key, None, GoodFor::Seconds(list_ttl), || {
             state.api.get_list(&id)
          }),
-      state
-         .store
-         .fetch_answer(&tweets_key, None, tweets_good, || {
-            state.api.get_list_tweets(&id, cursor)
-         }),
+      state.store.fetch_answer(&tweets_key, None, tweets_good, || {
+         state.api.get_list_tweets(&id, cursor)
+      }),
    );
    let list = list?;
    let timeline = timeline?;

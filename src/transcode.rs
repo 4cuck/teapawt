@@ -1,177 +1,263 @@
 use std::{
    collections::HashMap,
-   fs as std_fs,
-   path::PathBuf,
+   io::{
+      self,
+      Write as _,
+   },
    process::Stdio,
-   sync::Arc,
+   sync::{
+      Arc,
+      Mutex,
+      PoisonError,
+   },
    time::Duration,
 };
 
-use data_encoding::HEXLOWER;
-use ring::digest;
+use bytes::Bytes;
+use tempfile::NamedTempFile;
 use tokio::{
-   fs,
+   io::{
+      AsyncRead,
+      AsyncReadExt as _,
+   },
    process::Command,
    sync::{
-      Mutex,
+      OnceCell,
       Semaphore,
    },
+   task::spawn_blocking,
    time::timeout,
 };
 
-use crate::{
-   api::HttpClient,
-   cache::GifCache,
-   config::GifTranscodingConfig,
-};
+use crate::api::HttpClient;
 
 const MAX_TRANSCODE_INPUT_BYTES: usize = 100 * 1024 * 1024;
+const MAX_GIF_BYTES: u64 = 100 * 1024 * 1024;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(90);
 
-struct TempFiles(Vec<PathBuf>);
+type Conversion = Arc<OnceCell<Result<Bytes, String>>>;
+type Inflight = Mutex<HashMap<String, Active>>;
 
-impl Drop for TempFiles {
+#[derive(Default)]
+struct Active {
+   result:  Conversion,
+   waiters: usize,
+}
+
+/// Only requests already waiting for the same conversion share its bytes.
+/// A cancelled initializer lets the next waiter start, and a cancelled
+/// last waiter leaves no entry behind.
+struct Request<'a> {
+   active: &'a Inflight,
+   url:    &'a str,
+   result: Conversion,
+}
+
+impl<'a> Request<'a> {
+   fn join(active: &'a Inflight, url: &'a str) -> Self {
+      let mut jobs = active.lock().unwrap_or_else(PoisonError::into_inner);
+      let job = jobs.entry(url.to_owned()).or_default();
+      job.waiters += 1;
+      let result = Arc::clone(&job.result);
+      drop(jobs);
+      Self {
+         active,
+         url,
+         result,
+      }
+   }
+}
+
+impl Drop for Request<'_> {
    fn drop(&mut self) {
-      for path in &self.0 {
-         let _ = std_fs::remove_file(path);
+      let mut jobs = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(job) = jobs.get_mut(self.url)
+         && Arc::ptr_eq(&job.result, &self.result)
+      {
+         job.waiters -= 1;
+         if job.waiters == 0 || job.result.initialized() {
+            jobs.remove(self.url);
+         }
       }
    }
 }
 
 pub struct GifTranscoder {
-   cache:       GifCache,
    http_client: HttpClient,
-   cache_dir:   PathBuf,
    semaphore:   Semaphore,
-   inflight:    Mutex<HashMap<String, Arc<Mutex<()>>>>,
+   inflight:    Inflight,
 }
 
 impl GifTranscoder {
-   pub async fn new(http_client: HttpClient, config: GifTranscodingConfig) -> eyre::Result<Self> {
-      let cache = GifCache::new(&config.cache_dir, config.cache_max_mb).await?;
-      Ok(Self {
-         cache,
+   pub fn new(http_client: HttpClient) -> Self {
+      Self {
          http_client,
-         cache_dir: PathBuf::from(config.cache_dir),
          semaphore: Semaphore::new(8),
-         inflight: Mutex::new(HashMap::new()),
-      })
-   }
-
-   /// Hash an MP4 URL to a cache key (truncated SHA-256, 32 hex chars).
-   fn hash_url(url: &str) -> String {
-      let hash = digest::digest(&digest::SHA256, url.as_bytes());
-      HEXLOWER.encode(hash.as_ref())[..32].to_owned()
-   }
-
-   /// Get a cached GIF or transcode the MP4. Returns the path to the GIF file.
-   pub async fn get_or_transcode(&self, mp4_url: &str) -> eyre::Result<PathBuf> {
-      let hash = Self::hash_url(mp4_url);
-
-      // Check cache
-      if let Some(path) = self.cache.get(&hash).await {
-         return Ok(path);
-      }
-
-      // Atomically register or join the per-URL operation. A mutex is
-      // cancellation safe. If the active task is dropped, the next waiter
-      // acquires it and resumes the work instead of missing a notification.
-      let operation = {
-         let mut map = self.inflight.lock().await;
-         Arc::clone(
-            map.entry(hash.clone())
-               .or_insert_with(|| Arc::new(Mutex::new(()))),
-         )
-      };
-      let operation_guard = operation.lock().await;
-
-      // Acquire semaphore
-      let _permit = self.semaphore.acquire().await?;
-
-      // Double-check cache after acquiring permit
-      if let Some(path) = self.cache.get(&hash).await {
-         drop(operation_guard);
-         self.remove_inflight_if_last(&hash, &operation).await;
-         return Ok(path);
-      }
-
-      let result = self.do_transcode(mp4_url, &hash).await;
-      drop(operation_guard);
-      self.remove_inflight_if_last(&hash, &operation).await;
-
-      result
-   }
-
-   async fn remove_inflight_if_last(&self, hash: &str, operation: &Arc<Mutex<()>>) {
-      let mut map = self.inflight.lock().await;
-      if Arc::strong_count(operation) == 2
-         && map
-            .get(hash)
-            .is_some_and(|current| Arc::ptr_eq(current, operation))
-      {
-         map.remove(hash);
+         inflight: Inflight::default(),
       }
    }
 
-   async fn do_transcode(&self, mp4_url: &str, hash: &str) -> eyre::Result<PathBuf> {
-      let cache_dir = &self.cache_dir;
-      let input = cache_dir.join(format!("{hash}.mp4.tmp"));
-      let output = cache_dir.join(format!("{hash}.gif.tmp"));
-      let _temp_files = TempFiles(vec![input.clone(), output.clone()]);
+   pub async fn transcode(&self, mp4_url: &str) -> Result<Bytes, String> {
+      let request = Request::join(&self.inflight, mp4_url);
+      request
+         .result
+         .get_or_init(|| {
+            async {
+               self
+                  .fetch_and_convert(mp4_url)
+                  .await
+                  .map_err(|err| err.to_string())
+            }
+         })
+         .await
+         .clone()
+   }
 
-      // Fetch MP4
+   async fn fetch_and_convert(&self, mp4_url: &str) -> eyre::Result<Bytes> {
+      let permit = self.semaphore.acquire().await?;
       let response = self
          .http_client
          .get(mp4_url)
          .await
          .map_err(|err| eyre::eyre!("Failed to fetch MP4: {err}"))?;
 
-      if !response.status().is_success() {
-         return Err(eyre::eyre!("MP4 fetch returned {}", response.status()));
+      let status = response.status();
+      if !status.is_success() {
+         drop(response);
+         eyre::bail!("MP4 fetch returned {status}");
       }
 
       let bytes = response
          .bytes_limited(MAX_TRANSCODE_INPUT_BYTES)
          .await
          .map_err(|err| eyre::eyre!("Failed to read MP4 body: {err}"))?;
-      fs::write(&input, &bytes).await?;
+      let result = timeout(FFMPEG_TIMEOUT, convert(bytes))
+         .await
+         .map_err(|_| eyre::eyre!("ffmpeg gif transcode timed out"))?;
+      drop(permit);
+      result
+   }
+}
 
-      // Single-pass palette generation + GIF encode
-      let mut gif_command = Command::new("ffmpeg");
-      gif_command
-         .kill_on_drop(true)
+async fn convert(mp4: Bytes) -> eyre::Result<Bytes> {
+   // MP4s with metadata at the end need seekable input. This private
+   // scratch file is removed on return, error, timeout or cancellation.
+   let input = spawn_blocking(move || {
+      let mut file = NamedTempFile::new()?;
+      file.write_all(&mp4)?;
+      Ok::<_, io::Error>(file)
+   })
+   .await??;
+   let mut child = Command::new("ffmpeg")
+      .kill_on_drop(true)
+      .args(["-nostdin", "-loglevel", "error", "-threads", "2", "-i"])
+      .arg(input.path())
+      .args([
+         "-filter_complex_threads",
+         "2",
+         "-filter_complex",
+         "[0:v]fps=15,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];\
+          [b][p]paletteuse=dither=bayer:bayer_scale=5",
+         "-threads",
+         "2",
+         "-f",
+         "gif",
+         "pipe:1",
+      ])
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()?;
+   // Drain both pipes concurrently. Stop ffmpeg as soon as either cap is
+   // exceeded; never write the resulting GIF to disk.
+   let stdout = child.stdout.take().expect("piped ffmpeg stdout");
+   let stderr = child.stderr.take().expect("piped ffmpeg stderr");
+   let (gif, errors, status) = tokio::try_join!(
+      read_limited(stdout, MAX_GIF_BYTES),
+      read_limited(stderr, 64 * 1024),
+      child.wait()
+   )?;
+   if !status.success() || gif.is_empty() {
+      eyre::bail!(
+         "ffmpeg gif transcode failed: {status}: {}",
+         String::from_utf8_lossy(&errors)
+      );
+   }
+   Ok(gif)
+}
+
+async fn read_limited(pipe: impl AsyncRead + Unpin, limit: u64) -> io::Result<Bytes> {
+   let mut data = Vec::new();
+   pipe.take(limit + 1).read_to_end(&mut data).await?;
+   if data.len() as u64 > limit {
+      return Err(io::Error::other("ffmpeg output exceeds size limit"));
+   }
+   Ok(Bytes::from(data))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_overlapping_requests_share_a_conversion() {
+      let active = Inflight::default();
+      let first = Request::join(&active, "url");
+      let waiter = Request::join(&active, "url");
+      assert!(Arc::ptr_eq(&first.result, &waiter.result));
+      drop(first); // cancelled; the other request can finish the job
+      let last = Request::join(&active, "url");
+      assert!(Arc::ptr_eq(&last.result, &waiter.result));
+      waiter.result.set(Ok(Bytes::from_static(b"gif"))).unwrap();
+      drop(waiter);
+      assert!(active.lock().unwrap().is_empty());
+      let next = Request::join(&active, "url");
+      assert!(!next.result.initialized());
+      drop(last); // must not remove the next request's new conversion
+      assert_eq!(active.lock().unwrap().len(), 1);
+      drop(next);
+      assert!(active.lock().unwrap().is_empty());
+   }
+
+   #[tokio::test]
+   async fn output_is_bounded_while_reading_the_pipe() {
+      assert_eq!(read_limited(&b"123"[..], 3).await.unwrap(), b"123"[..]);
+      let err = read_limited(&b"1234"[..], 3).await.unwrap_err();
+      assert_eq!(err.to_string(), "ffmpeg output exceeds size limit");
+   }
+
+   #[tokio::test]
+   #[ignore = "requires ffmpeg with lavfi and MPEG-4 support"]
+   async fn ffmpeg_returns_a_gif_on_stdout() {
+      let source = Command::new("ffmpeg")
          .args([
+            "-nostdin",
             "-loglevel",
             "error",
-            "-threads",
-            "2",
-            "-i",
-            &input.to_string_lossy(),
-            "-filter_complex_threads",
-            "2",
-            "-filter_complex",
-            "[0:v]fps=15,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];\
-             [b][p]paletteuse=dither=bayer:bayer_scale=5",
-            "-threads",
-            "2",
             "-f",
-            "gif",
-            "-y",
-            &output.to_string_lossy(),
+            "lavfi",
+            "-i",
+            "color=blue:s=32x32:d=0.2",
+            "-c:v",
+            "mpeg4",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            "-f",
+            "mp4",
+            "pipe:1",
          ])
-         .stdout(Stdio::null())
-         .stderr(Stdio::piped());
-      let gif_out = timeout(FFMPEG_TIMEOUT, gif_command.output())
+         .output()
          .await
-         .map_err(|_| eyre::eyre!("ffmpeg gif transcode timed out"))??;
-
-      if !gif_out.status.success() {
-         let stderr = String::from_utf8_lossy(&gif_out.stderr);
-         return Err(eyre::eyre!("ffmpeg gif transcode failed: {stderr}"));
-      }
-
-      // Read the output GIF and insert into cache
-      let gif_data = fs::read(&output).await?;
-      self.cache.put(hash, &gif_data).await
+         .unwrap();
+      assert!(
+         source.status.success(),
+         "{}",
+         String::from_utf8_lossy(&source.stderr)
+      );
+      let bytes = convert(source.stdout.into()).await.unwrap();
+      assert!(bytes.starts_with(b"GIF89a"));
+      assert!(bytes.ends_with(b";"));
+      let err = convert(Bytes::from_static(b"not video")).await.unwrap_err();
+      assert!(err.to_string().contains("ffmpeg gif transcode failed"));
    }
 }

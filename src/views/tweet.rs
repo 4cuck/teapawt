@@ -1069,6 +1069,11 @@ fn render_stats(stats: &TweetStats, username: &str, id: i64, extra: Option<&Mark
                }
            }
            span class="tweet-stat" { (icon("heart", &fmt(stats.likes), "", "", "")) }
+           @if stats.bookmarks > 0 {
+               span class="tweet-stat" title="Bookmarks" {
+                   (icon("bookmark", &fmt(stats.bookmarks), "Bookmarks", "", ""))
+               }
+           }
            span class="tweet-stat" { (icon("views", &fmt(stats.views), "", "", "")) }
            @if let Some(extra) = extra {
                (extra)

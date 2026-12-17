@@ -350,4 +350,62 @@ mod tests {
       .unwrap();
       assert!(!User::try_from(&empty).unwrap().has_highlights);
    }
+
+   #[test]
+   fn sidebar_user_recommendations_v2_record_parses_all_counts_and_fields() {
+      let payload = r#"{
+         "sidebar_user_recommendations": [
+            {
+               "token": "CgAB3jjISeQ3ppwIAAIAAAACCAAEAAAAgwA=",
+               "user_results": {
+                  "result": {
+                     "__typename": "User",
+                     "action_counts": { "favorites_count": 33861 },
+                     "avatar": { "image_url": "https://pbs.twimg.com/profile_images/1635597351711539201/dyh7qz1y_normal.jpg" },
+                     "banner": { "image_url": "https://pbs.twimg.com/profile_banners/1169573577454055424/1678790284" },
+                     "core": {
+                        "created_at": "Thu Sep 05 11:30:57 +0000 2019",
+                        "name": "DMK_Updates",
+                        "screen_name": "DMK_Updates"
+                     },
+                     "is_blue_verified": true,
+                     "location": { "location": "Chennai, India" },
+                     "pinned_items": { "tweet_ids_str": ["1664630200754225154"] },
+                     "privacy": { "protected": false },
+                     "profile_bio": { "description": "Tweets Are Personal", "entities": { "description": {} } },
+                     "relationship_counts": { "followers": 36871, "following": 2760 },
+                     "rest_id": "1169573577454055424",
+                     "tweet_counts": { "media_tweets": 7045, "tweets": 40440 },
+                     "verification": { "verified": false },
+                     "website": { "url": "https://example.org" }
+                  }
+               }
+            }
+         ]
+      }"#;
+      let data: crate::api::schema::SidebarUserRecommendationsData =
+         serde_json::from_str(payload).unwrap();
+      assert_eq!(data.sidebar_user_recommendations.len(), 1);
+      let raw = data.sidebar_user_recommendations[0]
+         .user_results
+         .as_ref()
+         .unwrap()
+         .result
+         .as_deref()
+         .unwrap();
+      let user = User::try_from(raw).unwrap();
+      assert_eq!(user.id, "1169573577454055424");
+      assert_eq!(user.username, "DMK_Updates");
+      assert_eq!(user.fullname, "DMK_Updates");
+      assert_eq!(user.followers, 36_871);
+      assert_eq!(user.following, 2_760);
+      assert_eq!(user.tweets, 40_440);
+      assert_eq!(user.media, 7_045);
+      assert_eq!(user.likes, 33_861);
+      assert_eq!(user.pinned_tweet, 1_664_630_200_754_225_154);
+      assert_eq!(user.location, "Chennai, India");
+      assert_eq!(user.website, "https://example.org");
+      assert_eq!(user.verified_type, VerifiedType::Blue);
+      assert!(!user.protected);
+   }
 }

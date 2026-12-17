@@ -23,6 +23,7 @@ pub fn render_with_api_maintenance(
       search_gate,
       SearchGateMode::BrowserMaintenance | SearchGateMode::AdminOnly
    );
+   let socket_origin = origin.replacen("http", "ws", 1);
    let example = if search_restricted {
       "/api/users/nasa"
    } else {
@@ -40,21 +41,21 @@ pub fn render_with_api_maintenance(
                    code { "/mcp" }
                    ", and "
                    code { "/a2a" }
-                   ") are temporarily in maintenance mode while fresh X accounts are being provisioned. Only administrators can call the API during maintenance; public browser pages remain available."
+                   ") are temporarily in maintenance mode. WebSockets are offline. Only administrators can call the HTTP API; public browser pages remain available."
                }
            } @else if search_gate == SearchGateMode::BrowserMaintenance {
                p class="pass-notice is-info" {
-                   "Search maintenance only affects "
+                   "During search maintenance, WebSocket search and "
                    code { "/api/search" }
-                   " (which requires an API key from an approved active Search Pass account) and "
+                   " require an API key from an approved, active Search Pass account. "
                    a href="/search" { "browser search" }
-                   " (which requires Turnstile). All other API endpoints — profiles, posts, lists, communities, and follows — work normally for every Search Pass."
+                   " requires Turnstile. All other API endpoints work normally."
                }
            } @else if search_gate == SearchGateMode::AdminOnly {
                p class="pass-notice is-info" {
                    "Search maintenance is active: "
                    code { "/api/search" }
-                   " is temporarily paused for everyone except administrators. All other API endpoints — profiles, posts, lists, communities, and follows — work normally for every Search Pass."
+                   " is restricted to administrators. WebSocket search is paused for everyone. All other API endpoints, including tweet and reply reads, work normally."
                }
            }
            p {
@@ -65,15 +66,15 @@ pub fn render_with_api_maintenance(
                a href="/api/openapi.json" { "OpenAPI" }
                ". A search can also answer with X's own response, unchanged: see Raw search below."
            }
-           @if open && !search_restricted {
+           @if open && !search_restricted && !api_maintenance {
                p class="pass-notice is-good" {
-                   "This browser's search pass can call the endpoints below."
+                   "This browser's Search Pass can call the HTTP endpoints below."
                }
-           } @else if open {
+           } @else if open && !api_maintenance {
                p class="pass-notice is-good" {
-                   "This browser's Search Pass can call all non-search endpoints below (profiles, posts, lists, communities, and follows)."
+                   "This browser's Search Pass can call the non-search HTTP endpoints below."
                }
-           } @else {
+           } @else if !open {
                p class="pass-notice is-info" {
                    "A search pass is required. "
                    a href="/search-pass" { "Get one" }
@@ -87,22 +88,22 @@ pub fn render_with_api_maintenance(
            p {
                "Create a key on "
                a href="/search-pass" { "the search pass page" }
-               ". It is 256 random bits, shown once. Send it on every call:"
+               ". It is 256 random bits, shown once. Send it on each HTTP request or once in the WebSocket handshake:"
            }
            pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) (example) "'" } }
            p {
                code { "X-Api-Key: tpk_…" }
                " is the same key. "
                @if search_gate == SearchGateMode::BrowserMaintenance {
-                   "Cookies and whitelisted addresses still authenticate all non-search endpoints. Keys do not bypass Turnstile on the browser search page."
+                   "Cookies and whitelisted addresses still authenticate non-search HTTP reads. Keys do not bypass Turnstile on the browser search page."
                } @else if search_gate == SearchGateMode::AdminOnly {
-                   "Cookies and whitelisted addresses still authenticate all non-search endpoints. Only "
+                   "Cookies and whitelisted addresses still authenticate non-search HTTP reads. "
                    code { "/api/search" }
                    " is restricted to administrators during search maintenance."
                } @else {
                    "A signed-in browser can use the "
                    code { "paid_search_pass" }
-                   " cookie instead, and a whitelisted address needs neither. "
+                   " cookie for HTTP reads, and a whitelisted address needs neither. "
                    "The same key unlocks "
                    a href="/search" { "/search" }
                    " and search RSS."
@@ -125,6 +126,69 @@ pub fn render_with_api_maintenance(
                " and "
                code { "&gt;" }
                " escaped."
+           }
+
+           h2 id="websocket" { "WebSocket" }
+           p {
+               "Connect to " code { (socket_origin) "/api/ws" } ". Send "
+               code { "Authorization: Bearer tpk_…" } " or " code { "X-Api-Key: tpk_…" }
+               " in the upgrade headers, or connect from a whitelisted IP. Cookies alone do not work. Never put keys in the URL or a message. Browser clients must be same-origin and use a whitelisted IP."
+           }
+           p {
+               "Every Search Pass data endpoint works on this connection. Send one JSON object per text message (up to 16 KiB). Set "
+               code { "op" } " from the table below. Put path parameters like " code { "username" }
+               " or " code { "id" } " and query parameters like " code { "user.fields" }
+               " at the top level. Use strings, including for IDs. " code { "count" }
+               " also accepts an integer. For a batch of up to 100 posts, send "
+               code { "ids" } " as a comma-separated string or an array of ID strings."
+           }
+           pre { code {
+               r#"{"op":"search","request_id":"s1","q":"rust","f":"latest"}"# "\n"
+               r#"{"op":"tweet","request_id":"t1","id":"20","tweet.fields":"id,text"}"# "\n"
+               r#"{"op":"replies","request_id":"r1","id":"20"}"# "\n"
+               r#"{"op":"replies","request_id":"r2","id":"20","cursor":"NEXT_CURSOR"}"# "\n"
+               r#"{"op":"tweets","request_id":"b1","ids":["20","21"]}"# "\n"
+               r#"{"op":"user","request_id":"u1","username":"nasa"}"# "\n"
+               r#"{"op":"user_with_replies","request_id":"u2","username":"nasa"}"# "\n"
+               r#"{"op":"followers","request_id":"f1","username":"nasa","count":50,"user.fields":"verified"}"#
+           } }
+           table {
+               thead { tr { th scope="col" { "WebSocket op" } th scope="col" { "Equivalent HTTP read" } } }
+               tbody {
+                   @for (op, path) in crate::routes::api_read_paths() {
+                       tr {
+                           td { code { (op) } }
+                           td { code { "GET " (path) } }
+                       }
+                   }
+               }
+           }
+           p {
+               "Each answer has the HTTP " code { "status" } " and the same JSON " code { "body" }
+               ". Up to four requests can be in flight per socket. Answers may arrive out of order; give each request a unique "
+               code { "request_id" } " to match it. If you omit it, wait for one answer before sending the next request."
+           }
+           pre { code {
+               r#"{"request_id":"r1","status":200,"body":{"data":[],"meta":{"result_count":0}}}"#
+           } }
+           p {
+               "For paginated results, send " code { "body.meta.cursor" } " back as "
+               code { "cursor" } " without URL encoding, keeping the other parameters unchanged. Stop when absent. "
+               "For machine-readable operation names see " code { "x-websocket-op" } " on each data GET in "
+               a href="/api/openapi.json" { "OpenAPI" } "."
+           }
+           p {
+               "Keep reading while a request runs. The server sends a WebSocket Ping every 20 seconds and closes after 60 seconds without a Pong. Most libraries answer automatically. A Ping is not a result and does not extend the 45-second request deadline, including queue time."
+           }
+           p {
+               "Cloudflare or a network restart can still disconnect you. Allow at least 60 seconds for each answer. On disconnect, reconnect with exponential backoff and jitter; resend only unanswered reads. There is no automatic replay. For 408, retry with backoff. For 429, wait "
+               code { "retry_after" } " seconds. For 401, check the pass or key before reconnecting."
+           }
+           p {
+               "During configurable search maintenance, use a key from an active account approved for "
+               code { "/api/search" } " to run " code { "search" } ". A whitelisted IP alone is not enough. "
+               "Approvals and revocations take effect on open connections. Admin-only mode pauses WebSocket search for everyone. "
+               "All other reads still work in either search mode. Global API maintenance blocks upgrades and closes existing connections."
            }
 
            h2 { "Search" }
@@ -356,13 +420,26 @@ pub fn render_with_api_maintenance(
                li { code { "GET /api/users/{username}/tweets" } " — that account's posts." }
                li { code { "GET /api/users/{username}/with_replies" } " — UserWithProfileTweetsAndRepliesQueryV2." }
                li { code { "GET /api/users/{username}/about" } " — AboutAccountQuery." }
+               li { code { "GET /api/users/{username}/recommendations" } " — suggested accounts, with optional " code { "user.fields" } " and no cursor." }
                li { code { "GET /api/users/{username}/following" } " — Following." }
                li { code { "GET /api/users/{username}/following/ids?count=5000" } " — 1.1/friends/ids. Ids only, up to 5000." }
                li { code { "GET /api/users/{username}/friends?count=200" } " — 1.1/friends/list." }
                li { code { "GET /api/users/{username}/followers?count=200" } " — 1.1/followers/list." }
-               li { code { "GET /api/tweets/{id}" } " — TweetDetail, as " code { "{ \"data\": { … } }" } "." }
+               li { code { "GET /api/tweets/{id}" } " — the focal post only, as " code { "{ \"data\": { … } }" } "." }
+               li { code { "GET /api/tweets/{id}/replies?cursor=…" } " — a page of replies to that post." }
                li { code { "GET /api/tweets?ids=1,2,3" } " — TweetResultsByRestIds, up to 100 ids." }
                li { code { "GET /api/tweets/{id}/retweeters" } " — Retweeters." }
+           }
+           p {
+               "For replies, omit " code { "cursor" } " on the first request. Pass "
+               code { "meta.cursor" } " back until it is absent. Keep the same "
+               code { "ranking" } " (default " code { "relevance" } ", or " code { "recency" } " or " code { "likes" } ")."
+           }
+           pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) "/api/tweets/20/replies?ranking=recency'" } }
+           p {
+               "The reply chains shown on the status page are flattened into " code { "data" }
+               ", including nested replies. The focal post, earlier posts and the author's separate thread continuation are excluded. To keep only direct replies, match "
+               code { "in_reply_to_status_id" } " to the requested id. Include " code { "reply" } " if selecting fields."
            }
            p {
                "A repost is the original post plus "
@@ -490,13 +567,14 @@ pub fn render_with_api_maintenance(
                tbody {
                    tr { td { code { "pass_required" } } td { "401" } td { "No paid pass on this request, or an API key that was not accepted: mistyped, revoked, or on a pass that has run out." } }
                    tr { td { code { "invalid" } } td { "400" } td { "A missing or malformed parameter, an unknown field, a bad username or id, or a query or cursor X would not take. The message says which." } }
-                   tr { td { code { "blocked" } } td { "400" } td { "X will not run that search." } }
+                   tr { td { code { "blocked" } } td { "400 / 403" } td { "X will not run that search, or the WebSocket origin is not allowed." } }
                    tr { td { code { "not_found" } } td { "404" } td { "No such account or post." } }
                    tr { td { code { "suspended" } } td { "403" } td { "The account is suspended." } }
                    tr { td { code { "protected" } } td { "403" } td { "The account's posts are private." } }
                    tr { td { code { "upstream_forbidden" } } td { "403" } td { "X denied access without specifying a reason." } }
+                   tr { td { code { "timeout" } } td { "408" } td { "The request exceeded 45 seconds, including queue time." } }
                    tr { td { code { "rate_limited" } } td { "429" } td { "The accounts are out of calls, or this address is calling faster than its budget refills. " code { "Retry-After" } " says how many seconds to wait." } }
-                   tr { td { code { "maintenance" } } td { "503" } td { "Search maintenance is active on " code { "/api/search" } ". Non-search endpoints are unaffected." } }
+                   tr { td { code { "maintenance" } } td { "503" } td { "Search requires an approved key or is paused. Global API maintenance also blocks other reads. Wait before retrying." } }
                    tr { td { code { "unavailable" } } td { "503" } td { "X returned nothing for this call. Try it again." } }
                    tr { td { code { "error" } } td { "500" } td { "The call failed on this side." } }
                }

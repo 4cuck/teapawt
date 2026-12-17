@@ -499,6 +499,7 @@ fn challenge(
    });
    let markup = PageLayout::new(&state.config, title, content)
       .prefs(&prefs)
+      .no_ads()
       .render();
    // 429 is the status nginx and Cloudflare keep out of the page cache.
    // A cached copy would show this page to every reader of the URL.
@@ -738,6 +739,8 @@ mod tests {
          "/api",
          "/api/openapi.json",
          "/api/search",
+         "/api/ws",
+         "/api/tweets/20/replies",
          "/api/users/jack/tweets",
       ] {
          assert!(is_open(open), "{open}");

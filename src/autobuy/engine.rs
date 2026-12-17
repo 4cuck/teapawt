@@ -66,8 +66,10 @@ use super::{
       Seller,
       SellerError,
       order_body,
+      order_coupon,
    },
    settings::{
+      Destination,
       Settings,
       X_PLATFORMS,
    },
@@ -76,7 +78,10 @@ use crate::{
    accounts::AccountStore,
    api::{
       ApiClient,
-      auth::SearchCapacity,
+      auth::{
+         SearchCapacity,
+         ViewCleanCapacity,
+      },
    },
    types::AccountPool,
 };
@@ -100,6 +105,9 @@ const SHOWN_LOGIN_JOBS: u32 = 15;
 /// can be run without a live pool.
 pub trait Pools: Send + Sync + 'static {
    fn capacity(&self) -> SearchCapacity;
+   fn view_capacity(&self) -> ViewCleanCapacity {
+      ViewCleanCapacity::default()
+   }
    /// Imported accounts that have not joined the live pool yet.
    fn lagging(&self) -> BoxFuture<'_, Result<u64, String>>;
    fn import<'a>(
@@ -107,6 +115,14 @@ pub trait Pools: Send + Sync + 'static {
       text: &'a str,
       pool: AccountPool,
    ) -> BoxFuture<'a, Result<Imported, String>>;
+   fn import_with_source<'a>(
+      &'a self,
+      text: &'a str,
+      pool: AccountPool,
+      _source: &'a str,
+   ) -> BoxFuture<'a, Result<Imported, String>> {
+      self.import(text, pool)
+   }
    /// Tell the pool that accounts were imported.
    fn wake(&self);
 }
@@ -120,6 +136,10 @@ pub struct LivePools {
 impl Pools for LivePools {
    fn capacity(&self) -> SearchCapacity {
       self.api.sessions.search_capacity()
+   }
+
+   fn view_capacity(&self) -> ViewCleanCapacity {
+      self.api.sessions.view_clean_capacity()
    }
 
    fn lagging(&self) -> BoxFuture<'_, Result<u64, String>> {
@@ -140,10 +160,19 @@ impl Pools for LivePools {
       text: &'a str,
       pool: AccountPool,
    ) -> BoxFuture<'a, Result<Imported, String>> {
+      self.import_with_source(text, pool, "autobuy")
+   }
+
+   fn import_with_source<'a>(
+      &'a self,
+      text: &'a str,
+      pool: AccountPool,
+      source: &'a str,
+   ) -> BoxFuture<'a, Result<Imported, String>> {
       Box::pin(async move {
          let summary = self
             .accounts
-            .import_text(text, pool)
+            .import_text_with_source(text, pool, source)
             .await
             .map_err(|err| err.to_string())?;
          let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
@@ -191,8 +220,13 @@ enum Step {
    /// Nothing more can be done for it now.
    Wait,
    /// It is over without accounts. `stock_race` when the stock changed
-   /// under it, which is worth another look at the stock.
-   Over { stock_race: bool },
+   /// under it, which is worth another look at the stock; `coupon_failed`
+   /// when the seller refused the attached coupon code, so the same order can
+   /// be placed again without one.
+   Over {
+      stock_race:    bool,
+      coupon_failed: bool,
+   },
    /// Its accounts are in the pools.
    Done,
 }
@@ -200,15 +234,18 @@ enum Step {
 /// What one round of orders did.
 #[derive(Debug, Default)]
 struct Round {
-   orders:     u32,
-   accounts:   u64,
-   public:     u64,
-   pass:       u64,
-   spent_usd:  f64,
+   orders:          u32,
+   accounts:        u64,
+   public:          u64,
+   pass:            u64,
+   spent_usd:       f64,
    /// Why it stopped short of what it wanted, if it did.
-   stopped:    Option<String>,
+   stopped:         Option<String>,
    /// The order it left unfinished, which now holds everything else up.
-   unfinished: Option<Order>,
+   unfinished:      Option<Order>,
+   /// A configured coupon that the seller refused in this round, causing a
+   /// fallback without it.
+   coupon_fallback: Option<String>,
 }
 
 pub struct Engine {
@@ -336,7 +373,8 @@ impl Engine {
       // Read after those orders: one of them may just have been imported,
       // and what it added must be counted before anything more is bought.
       let capacity = self.pools.capacity();
-      if plan::below_threshold(&settings, capacity) {
+      let view_capacity = self.pools.view_capacity();
+      if plan::below_threshold(&settings, capacity, view_capacity) {
          self.below_since.get_or_insert(now);
       } else {
          self.below_since = None;
@@ -365,14 +403,16 @@ impl Engine {
             ));
          }
          describe::blocker(order)
-      } else if let Some(quantity) = manual {
-         let round = self.round(quantity, Trigger::Manual).await;
-         self.after_round(&round, quantity, Trigger::Manual)
+      } else if let Some((quantity, override_dest)) = manual {
+         let destination = override_dest.unwrap_or(settings.destination);
+         let round = self.round(quantity, Trigger::Manual, destination).await;
+         self.after_round(&round, quantity, Trigger::Manual, destination)
       } else {
          let reading = Reading {
             now,
             settings: &settings,
             capacity,
+            view_capacity,
             below_since: self.below_since,
             last_order_at: totals.last_order_at,
             cooldown_seconds: plan::cooldown_seconds(&settings, totals.failed_streak),
@@ -384,20 +424,26 @@ impl Engine {
          match plan::decide(&reading) {
             Decision::Buy { want, .. } if settings.enabled => {
                tracing::info!(
+                  destination = settings.destination.as_str(),
                   ceiling = capacity.calls_per_minute(),
+                  view_clean = view_capacity.total(),
                   threshold = settings.threshold_per_minute,
+                  view_threshold = settings.view_threshold_accounts,
                   owned = capacity.owned(),
                   want,
-                  "search budget ceiling under the threshold; buying accounts"
+                  "pool capacity under threshold; buying accounts"
                );
-               let round = self.round(want, Trigger::Auto).await;
-               self.after_round(&round, want, Trigger::Auto)
+               let round = self
+                  .round(want, Trigger::Auto, settings.destination)
+                  .await;
+               self.after_round(&round, want, Trigger::Auto, settings.destination)
             },
             decision => {
                describe::decision(
                   &decision,
                   &settings,
                   capacity,
+                  view_capacity,
                   lagging.as_ref().ok().copied(),
                   self.seller_error.as_deref(),
                )
@@ -468,10 +514,11 @@ impl Engine {
 
    /// Place orders until `want` new accounts are in the pools, or nothing
    /// more can be bought.
-   async fn round(&mut self, want: u32, trigger: Trigger) -> Round {
+   async fn round(&mut self, want: u32, trigger: Trigger, destination: Destination) -> Round {
       let mut round = Round::default();
       let mut remaining = want;
       let mut stock_races = 0;
+      let mut skip_coupon = false;
       for _ in 0..ORDERS_PER_ROUND {
          if remaining == 0 {
             break;
@@ -508,15 +555,61 @@ impl Engine {
                break;
             },
          };
-         let Some(mut placed) = self.open(&order, trigger).await else {
+         let coupon = (!skip_coupon && !settings.coupon_code.is_empty())
+            .then_some(settings.coupon_code.as_str());
+         let Some(mut placed) = self.open(&order, trigger, destination, coupon).await else {
             round.stopped = Some("the order could not be written to the ledger".to_owned());
             break;
          };
          self.shared.set_busy(format!(
-            "Buying {} accounts ({} / {}) for about ${:.2}…",
-            order.quantity, order.line.key.platform, order.line.key.format_label, order.cost_usd
+            "Buying {} accounts ({} / {}) for about ${:.2}{}…",
+            order.quantity,
+            order.line.key.platform,
+            order.line.key.format_label,
+            order.cost_usd,
+            coupon.map_or_else(String::new, |code| format!(" with coupon {code}"))
          ));
-         let step = self.advance(&mut placed).await;
+         let mut step = self.advance(&mut placed).await;
+         if let Step::Over {
+            coupon_failed: true,
+            ..
+         } = step
+         {
+            // The seller refused the coupon and charged nothing. Skip the
+            // coupon for the rest of this round and retry this order once
+            // without it, under a fresh idempotency key.
+            skip_coupon = true;
+            if round.coupon_fallback.is_none() {
+               round.coupon_fallback = coupon.map(str::to_owned);
+            }
+            if trigger == Trigger::Auto && !self.shared.settings().enabled {
+               round.stopped = Some("auto-buy was switched off".to_owned());
+               break;
+            }
+            let code = coupon.unwrap_or("");
+            tracing::warn!(
+               order = placed.id,
+               coupon = code,
+               reason = %placed.note,
+               "auto-buy coupon refused; retrying order without coupon"
+            );
+            placed.note = if placed.note.is_empty() {
+               "Retried without coupon.".to_owned()
+            } else {
+               format!("{} Retried without coupon.", placed.note)
+            };
+            self.save(&mut placed).await;
+            let Some(mut retry) = self.open(&order, trigger, destination, None).await else {
+               round.stopped = Some("the order could not be written to the ledger".to_owned());
+               break;
+            };
+            self.shared.set_busy(format!(
+               "Coupon rejected; buying {} accounts ({} / {}) for about ${:.2} without coupon…",
+               order.quantity, order.line.key.platform, order.line.key.format_label, order.cost_usd
+            ));
+            step = self.advance(&mut retry).await;
+            placed = retry;
+         }
          // Whatever became of it, the wallet is what the seller last said.
          if let Some(balance_usd) = placed.balance_after_usd
             && let Some(market) = self.market.as_mut()
@@ -543,7 +636,9 @@ impl Engine {
                   break;
                }
             },
-            Step::Over { stock_race: true } if stock_races == 0 => {
+            Step::Over {
+               stock_race: true, ..
+            } if stock_races == 0 => {
                stock_races += 1;
             },
             Step::Over { .. } => {
@@ -580,7 +675,13 @@ impl Engine {
    }
 
    /// What a finished round means for the dashboard and the log.
-   fn after_round(&mut self, round: &Round, want: u32, trigger: Trigger) -> (Tone, String, String) {
+   fn after_round(
+      &mut self,
+      round: &Round,
+      want: u32,
+      trigger: Trigger,
+      destination: Destination,
+   ) -> (Tone, String, String) {
       let now = self.now();
       let by = match trigger {
          Trigger::Auto => "Auto-buy",
@@ -588,13 +689,15 @@ impl Engine {
       };
       let mut summary = if round.accounts > 0 || round.orders > 0 {
          format!(
-            "{by}: {} new accounts for ${:.2} in {} order{} ({} public, {} search-pass).",
+            "{by}: {} new accounts for ${:.2} in {} order{} ({} {}, {} {}).",
             round.accounts,
             round.spent_usd,
             round.orders,
             if round.orders == 1 { "" } else { "s" },
             round.public,
-            round.pass
+            destination.public_label(),
+            round.pass,
+            destination.pass_label(),
          )
       } else {
          format!("{by}: nothing was bought.")
@@ -602,6 +705,11 @@ impl Engine {
       let short = u64::from(want) > round.accounts;
       if let Some(stopped) = round.stopped.as_deref().filter(|_| short) {
          summary.push_str(&format!(" Stopped short of {want}: {stopped}."));
+      }
+      if let Some(code) = round.coupon_fallback.as_deref()
+         && round.accounts > 0
+      {
+         summary.push_str(&format!(" Coupon {code} was refused; bought without it."));
       }
       tracing::info!(
          trigger = trigger.as_str(),
@@ -627,18 +735,25 @@ impl Engine {
    }
 
    /// Write an order down, under a new key, before the seller hears of it.
-   async fn open(&self, plan: &OrderPlan, trigger: Trigger) -> Option<Order> {
+   async fn open(
+      &self,
+      plan: &OrderPlan,
+      trigger: Trigger,
+      destination: Destination,
+      coupon_code: Option<&str>,
+   ) -> Option<Order> {
       let mut bytes = [0_u8; 16];
       SystemRandom::new().fill(&mut bytes).ok()?;
       let new = NewOrder {
          now: self.now(),
          trigger,
+         destination,
          trial: plan.trial,
          line: plan.line.key.clone(),
          unit_price_usd: plan.line.unit_price,
          quantity: plan.quantity,
          idempotency_key: format!("tp-{}", data_encoding::HEXLOWER.encode(&bytes)),
-         request_body: order_body(&plan.line, plan.quantity),
+         request_body: order_body(&plan.line, plan.quantity, coupon_code),
       };
       match self.ledger.open_order(new).await {
          Ok(order) => Some(order),
@@ -671,7 +786,12 @@ impl Engine {
             Stage::Paid => self.fetch(order).await,
             Stage::Delivered => self.import(order).await,
             Stage::Imported => Step::Done,
-            Stage::Failed => Step::Over { stock_race: false },
+            Stage::Failed => {
+               Step::Over {
+                  stock_race:    false,
+                  coupon_failed: false,
+               }
+            },
             Stage::Review | Stage::Dismissed => Step::Wait,
          };
          if step != Step::Next {
@@ -724,6 +844,7 @@ impl Engine {
                   seller_order = %order.seller_order_code,
                   quantity = order.paid_quantity,
                   total_usd = order.total_usd,
+                  coupon = order_coupon(&order.request_body).as_deref().unwrap_or(""),
                   "auto-buy order placed"
                );
                return Step::Next;
@@ -736,9 +857,16 @@ impl Engine {
                if err.is_refused_key() {
                   self.seller_error = Some(err.summary());
                }
-               tracing::info!(order = order.id, "auto-buy order refused: {err}");
+               let coupon_failed =
+                  order_coupon(&order.request_body).is_some() && err.is_coupon_error();
+               tracing::info!(
+                  order = order.id,
+                  coupon_failed,
+                  "auto-buy order refused: {err}"
+               );
                return Step::Over {
                   stock_race: err.is_stock_race(),
+                  coupon_failed,
                };
             },
          }
@@ -798,7 +926,10 @@ impl Engine {
                      status = %info.status,
                      "auto-buy order was paid and not delivered"
                   );
-                  return Step::Over { stock_race: false };
+                  return Step::Over {
+                     stock_race:    false,
+                     coupon_failed: false,
+                  };
                }
                ready = info.download_ready || info.status == "DELIVERED";
             },
@@ -879,14 +1010,17 @@ impl Engine {
       let lines = plan::delivery_lines(&text);
       let quota = usize::try_from(order.public_quota.unwrap_or(0)).unwrap_or(0);
       let (public, pass) = plan::split_delivery(&lines, quota);
+      let public_pool = order.destination.public_pool();
+      let pass_pool = order.destination.pass_pool();
       let pools = Arc::clone(&self.pools);
-      for (part, pool) in [
-         (public, AccountPool::Search),
-         (pass, AccountPool::SearchPass),
+      for (part, pool, is_public_part) in [
+         (public, public_pool, true),
+         (pass, pass_pool, false),
       ] {
-         let done = match pool {
-            AccountPool::Search => order.public.is_some(),
-            _ => order.pass.is_some(),
+         let done = if is_public_part {
+            order.public.is_some()
+         } else {
+            order.pass.is_some()
          };
          if done {
             continue;
@@ -894,7 +1028,7 @@ impl Engine {
          let imported = if part.is_empty() {
             Imported::default()
          } else {
-            match pools.import(&part, pool).await {
+            match pools.import_with_source(&part, pool, "autobuy").await {
                Ok(imported) => imported,
                Err(err) => {
                   order.note = format!(
@@ -906,9 +1040,10 @@ impl Engine {
                },
             }
          };
-         match pool {
-            AccountPool::Search => order.public = Some(imported),
-            _ => order.pass = Some(imported),
+         if is_public_part {
+            order.public = Some(imported);
+         } else {
+            order.pass = Some(imported);
          }
          self.save(order).await;
       }
@@ -931,6 +1066,9 @@ impl Engine {
       let duplicates = u64::from(usable).saturating_sub(fresh);
       if duplicates > 0 {
          remarks.push(format!("{duplicates} were already in the pools"));
+      }
+      if let Some(coupon) = order_coupon(&order.request_body) {
+         remarks.push(format!("coupon {coupon}"));
       }
       // Whatever was said while it was on its way no longer holds.
       order.note = if remarks.is_empty() {
@@ -996,6 +1134,7 @@ impl Engine {
       panel.checked_at = Some(now);
       panel.settings = self.shared.settings();
       panel.capacity = self.pools.capacity();
+      panel.view_capacity = self.pools.view_capacity();
       self.log_change(&panel.state, &panel.headline);
       self.shared.set_panel(panel);
    }
@@ -1004,6 +1143,7 @@ impl Engine {
    async fn publish(&mut self, now: i64, tone: Tone, state: String, headline: String) {
       let settings = self.shared.settings();
       let capacity = self.pools.capacity();
+      let view_capacity = self.pools.view_capacity();
       let totals = self.ledger.totals(self.now()).await;
       let orders = self.ledger.recent(SHOWN_ORDERS).await;
       let verdicts = self.ledger.verdicts().await;
@@ -1026,7 +1166,8 @@ impl Engine {
          headline,
          last_round: self.last_round.clone(),
          capacity,
-         shortfall: plan::shortfall(&settings, capacity),
+         view_capacity,
+         shortfall: plan::shortfall(&settings, capacity, view_capacity),
          below_since: self.below_since,
          checked_at: Some(now),
          seller: self.seller_panel(),
@@ -1221,13 +1362,16 @@ impl Engine {
       let quota = (lines.len() as f64 * share).round() as usize;
       let quota = quota.min(lines.len());
       let (public, pass) = plan::split_delivery(&lines, quota);
-      for (part, pool) in [
-         (public, AccountPool::Search),
-         (pass, AccountPool::SearchPass),
+      let public_pool = job.destination.public_pool();
+      let pass_pool = job.destination.pass_pool();
+      for (part, pool, is_public_part) in [
+         (public, public_pool, true),
+         (pass, pass_pool, false),
       ] {
-         let done = match pool {
-            AccountPool::Search => job.public.is_some(),
-            _ => job.pass.is_some(),
+         let done = if is_public_part {
+            job.public.is_some()
+         } else {
+            job.pass.is_some()
          };
          if done {
             continue;
@@ -1235,7 +1379,7 @@ impl Engine {
          let imported = if part.is_empty() {
             Imported::default()
          } else {
-            match self.pools.import(&part, pool).await {
+            match self.pools.import_with_source(&part, pool, "x-login").await {
                Ok(imported) => imported,
                Err(err) => {
                   job.note = format!(
@@ -1248,9 +1392,10 @@ impl Engine {
                },
             }
          };
-         match pool {
-            AccountPool::Search => job.public = Some(imported),
-            _ => job.pass = Some(imported),
+         if is_public_part {
+            job.public = Some(imported);
+         } else {
+            job.pass = Some(imported);
          }
          self.save_login(job).await;
       }
@@ -1263,8 +1408,10 @@ impl Engine {
       let duplicates = usable.saturating_sub(fresh);
       job.stage = LoginStage::Imported;
       job.note = format!(
-         "{} signed in → {public} public, {pass} search-pass{}.",
+         "{} signed in → {public} {}, {pass} {}{}.",
          job.success,
+         job.destination.public_label(),
+         job.destination.pass_label(),
          if duplicates > 0 {
             format!(" ({duplicates} already held)")
          } else {

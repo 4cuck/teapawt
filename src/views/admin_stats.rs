@@ -12,23 +12,45 @@ use time::{
 };
 
 mod account;
+mod ads;
 mod antiddos;
 mod autobuy;
 mod fingerprints;
+mod grok;
 mod investigation;
 mod maintenance;
 mod out;
+mod pacing;
+mod paygate;
+mod proxies;
+mod recent;
+mod refused;
 pub(crate) use account::account;
+pub(crate) use ads::{
+   ADS_ADMIN_PATH,
+   AdsAdminPage,
+   ads,
+};
 pub(crate) use antiddos::antiddos;
 pub(crate) use autobuy::autobuy;
 pub(crate) use fingerprints::fingerprints;
+pub(crate) use grok::grok as grok_accounts;
 pub(crate) use investigation::restrictions;
 pub(crate) use maintenance::{
+   DegradedSearchPanel,
    MAINTENANCE_PATH,
    MaintenancePage,
    maintenance,
 };
 pub(crate) use out::out_accounts;
+pub(crate) use pacing::pacing;
+pub(crate) use paygate::{
+   PAYGATE_ADMIN_PATH,
+   PAYGATE_CHECK_PATH,
+   paygate,
+};
+pub(crate) use proxies::proxies;
+pub(crate) use recent::recent_accounts;
 
 use crate::{
    api::{
@@ -366,8 +388,14 @@ pub(crate) fn frame(
    let mode = theme_mode(theme);
    let nav_overview = active == "dashboard" || active == "overview";
    let nav_autobuy = active == "autobuy";
+   let nav_recent = active == "recent";
+   let nav_ads = active == "ads";
+   let nav_paygate = active == "paygate";
    let nav_antiddos = active == "antiddos";
    let nav_maintenance = active == "maintenance";
+   let nav_pacing = active == "pacing";
+   let nav_proxies = active == "proxies";
+   let nav_grok = active == "grok";
    let nav_out = active == "out";
    let nav_restrictions = active == "restrictions" || active == "account";
    let nav_fingerprints = active == "fingerprints";
@@ -379,8 +407,8 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=22";
-            script src="/js/admin-stats.js?v=35" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=23";
+            script src="/js/admin-stats.js?v=38" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
@@ -396,7 +424,13 @@ pub(crate) fn frame(
                   }
                   a href="/admin/stats" aria-current=[nav_overview.then_some("page")] { "Overview & pools" }
                   a href="/admin/stats/autobuy" aria-current=[nav_autobuy.then_some("page")] { "Account auto-buy" }
+                  a href="/admin/stats/recent" aria-current=[nav_recent.then_some("page")] { "Recently imported" }
+                  a href="/admin/stats/ads" aria-current=[nav_ads.then_some("page")] { "Ads" }
+                  a href=(PAYGATE_ADMIN_PATH) aria-current=[nav_paygate.then_some("page")] { "PayGate" }
                   a href="/admin/stats/antiddos" aria-current=[nav_antiddos.then_some("page")] { "Anti-DDoS" }
+                  a href="/admin/stats/pacing" aria-current=[nav_pacing.then_some("page")] { "Pacing" }
+                  a href="/admin/stats/proxies" aria-current=[nav_proxies.then_some("page")] { "Residential proxies" }
+                  a href="/admin/stats/grok" aria-current=[nav_grok.then_some("page")] { "Grok Plus accounts" }
                   a href=(MAINTENANCE_PATH) aria-current=[nav_maintenance.then_some("page")] { "Search maintenance" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
                   a href="/admin/stats/restrictions" aria-current=[nav_restrictions.then_some("page")] { "Restrictions" }
@@ -782,6 +816,8 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
                      &dashboard.search_gate,
                      dashboard.census.search,
                      dashboard.census.search_pass,
+                     dashboard.census.view_clean,
+                     dashboard.census.view_pass,
                   ))
                   (clearance_card(&dashboard.clearance))
                }
@@ -1081,12 +1117,13 @@ fn gate_card(gate: &GateStatus, now_unix: i64) -> Markup {
    }
 }
 
-/// Live Search Gate, API Maintenance, and Pool Transfer control card on
-/// `/admin/stats`.
+/// Live Search Gate, API Maintenance, and Pool Transfer control card on `/admin/stats`.
 fn search_gate_card(
    status: &SearchGateStatus,
    public_search_accounts: usize,
    pass_search_accounts: usize,
+   public_view_clean_accounts: usize,
+   pass_view_accounts: usize,
 ) -> Markup {
    use crate::config::SearchGateMode;
    let (tone, badge, label, detail) = match status.mode {
@@ -1133,8 +1170,7 @@ fn search_gate_card(
             "Maintenance (admin only)",
             "Search maintenance mode is active. Only authenticated administrators (admin session \
              or admin API key) can search; all other web, RSS, agent, and /api/search callers \
-             receive HTTP 503. Non-search /api endpoints stay open for all active Search Pass \
-             holders.",
+             receive HTTP 503.",
          )
       },
       SearchGateMode::BrowserMaintenance => {
@@ -1154,6 +1190,7 @@ fn search_gate_card(
       }
    };
    let default_move = pass_search_accounts.clamp(1, 10);
+   let default_view_move = public_view_clean_accounts.max(pass_view_accounts).clamp(1, 10);
 
    html! {
       div id="search-gate-card" class=(format!("admin-gate-card admin-gate-card--{tone}")) {
@@ -1170,7 +1207,11 @@ fn search_gate_card(
          }
          p class="admin-gate-detail" {
             @if status.api_maintenance {
-               strong { "All JSON API (/api/*, /mcp, /a2a) access is in maintenance mode (administrators only). " }
+               strong { "HTTP APIs (/api/*, /mcp, /a2a) are in maintenance mode (administrators only). All WebSockets are disabled. " }
+            } @else if status.mode == SearchGateMode::BrowserMaintenance {
+               strong { "HTTP and WebSocket search require an approved account's API key. Other reads remain available. " }
+            } @else if status.mode == SearchGateMode::AdminOnly {
+               strong { "WebSocket search is paused for everyone. Other reads remain available. " }
             }
             (detail)
             @if status.public_search_enabled() && public_search_accounts == 0 {
@@ -1195,6 +1236,10 @@ fn search_gate_card(
                dd { (public_search_accounts) " / " (pass_search_accounts) }
             }
             div {
+               dt { "View-clean / view-pass" }
+               dd { (public_view_clean_accounts) " / " (pass_view_accounts) }
+            }
+            div {
                dt { "Settings from" }
                dd {
                   @if let Some(at) = status.saved_at {
@@ -1210,7 +1255,7 @@ fn search_gate_card(
             }
             @if status.mode == SearchGateMode::BrowserMaintenance {
                div {
-                  dt { "Approved /api/search accounts" }
+                  dt { "Approved API search accounts" }
                   dd { (status.maintenance_api_accounts.len()) }
                }
             }
@@ -1320,6 +1365,117 @@ fn search_gate_card(
                }
             }
          }
+         div class="admin-pool-transfer" {
+            label for="view-pool-move-count" { "View-clean pools" }
+            input
+               id="view-pool-move-count"
+               type="number"
+               min="1"
+               max="50000"
+               step="1"
+               value=(default_view_move)
+               inputmode="numeric"
+               aria-label="Number of clean view accounts to move between view-clean and view-pass";
+            button
+               class="admin-btn"
+               type="button"
+               data-pool-move-to="view-clean"
+               disabled[pass_view_accounts == 0]
+               title="Move clean view accounts from view-pass back into the public view-clean pool"
+            {
+               "→ View-clean"
+            }
+            button
+               class="admin-btn"
+               type="button"
+               data-pool-move-to="view-pass"
+               disabled[public_view_clean_accounts == 0]
+               title="Move clean view accounts from public view-clean into the search-pass-only view-pass pool"
+            {
+               "→ View-pass"
+            }
+            @if public_view_clean_accounts > 0 {
+               button
+                  class="admin-btn"
+                  type="button"
+                  data-pool-move-to="view-pass"
+                  data-pool-move-all=(public_view_clean_accounts)
+                  title="Move all clean view accounts from public view-clean into view-pass"
+               {
+                  "Move all → view-pass"
+               }
+            }
+            @if pass_view_accounts > 0 {
+               button
+                  class="admin-btn"
+                  type="button"
+                  data-pool-move-to="view-clean"
+                  data-pool-move-all=(pass_view_accounts)
+                  title="Move all clean view accounts from view-pass back into public view-clean"
+               {
+                  "Move all → view-clean"
+               }
+            }
+         }
+         div class="admin-pool-transfer" {
+            label for="pool-move-from" { "Move between any pools" }
+            select id="pool-move-from" aria-label="Source pool" {
+               option value="search-pass" data-pool-count=(pass_search_accounts) selected[pass_search_accounts > 0] {
+                  "From: Search-pass (" (pass_search_accounts) ")"
+               }
+               option value="search" data-pool-count=(public_search_accounts) selected[pass_search_accounts == 0 && public_search_accounts > 0] {
+                  "From: Public search (" (public_search_accounts) ")"
+               }
+               option value="view-clean" data-pool-count=(public_view_clean_accounts) selected[pass_search_accounts == 0 && public_search_accounts == 0 && public_view_clean_accounts > 0] {
+                  "From: Public view-clean (" (public_view_clean_accounts) ")"
+               }
+               option value="view-pass" data-pool-count=(pass_view_accounts) selected[pass_search_accounts == 0 && public_search_accounts == 0 && public_view_clean_accounts == 0] {
+                  "From: View-pass (" (pass_view_accounts) ")"
+               }
+            }
+            select id="pool-move-to" aria-label="Destination pool" {
+               option value="view-pass" selected[pass_search_accounts > 0 || public_view_clean_accounts > 0] {
+                  "→ To: View-pass (" (pass_view_accounts) ")"
+               }
+               option value="view-clean" selected[pass_search_accounts == 0 && public_view_clean_accounts == 0] {
+                  "→ To: Public view-clean (" (public_view_clean_accounts) ")"
+               }
+               option value="search-pass" {
+                  "→ To: Search-pass (" (pass_search_accounts) ")"
+               }
+               option value="search" {
+                  "→ To: Public search (" (public_search_accounts) ")"
+               }
+            }
+            input
+               id="pool-move-any-count"
+               type="number"
+               min="1"
+               max="50000"
+               step="1"
+               value=(default_move.max(default_view_move))
+               inputmode="numeric"
+               aria-label="Number of accounts to move between selected pools";
+            button
+               id="pool-move-any-btn"
+               class="admin-btn admin-btn--primary"
+               type="button"
+               title="Move the specified number of active clean accounts from the selected source pool to the destination pool"
+            {
+               "Move"
+            }
+            button
+               id="pool-move-any-all-btn"
+               class="admin-btn"
+               type="button"
+               title="Move all eligible active accounts from the selected source pool to the destination pool"
+            {
+               "Move all"
+            }
+            a class="admin-btn" href="/admin/stats/recent?pool=search-pass" { "View search-pass" }
+            a class="admin-btn" href="/admin/stats/recent?pool=view-pass" { "View view-pass" }
+            a class="admin-btn" href="/admin/stats/recent?pool=view-clean" { "View view-clean" }
+         }
       }
    }
 }
@@ -1414,15 +1570,15 @@ fn clearance_card(status: &ClearanceStatus) -> Markup {
    }
 }
 
-pub(super) fn pool_badge_class(pool: &str) -> &'static str {
-   match pool {
-      "search" => "admin-badge admin-badge--search",
-      "search-pass" => "admin-badge admin-badge--ok",
-      "ct0_dead" => "admin-badge admin-badge--warn",
-      "rejected" => "admin-badge admin-badge--bad",
-      _ => "admin-badge admin-badge--view",
+   pub(super) fn pool_badge_class(pool: &str) -> &'static str {
+      match pool {
+         "search" => "admin-badge admin-badge--search",
+         "search-pass" | "view-clean" | "view-pass" => "admin-badge admin-badge--ok",
+         "ct0_dead" => "admin-badge admin-badge--warn",
+         "rejected" => "admin-badge admin-badge--bad",
+         _ => "admin-badge admin-badge--view",
+      }
    }
-}
 
 fn pools_section(
    census: &PoolCensus,
@@ -1450,10 +1606,12 @@ fn pools_section(
                "Active search / view",
                Some(pool_value),
                &format!(
-                  "{} loaded ({} search · {} search-pass · {} view · {} ct0_dead · {} rejected)",
+                  "{} loaded ({} search · {} search-pass · {} view-clean · {} view-pass · {} view · {} ct0_dead · {} rejected)",
                   census.total,
                   census.search,
                   census.search_pass,
+                  census.view_clean,
+                  census.view_pass,
                   census.view,
                   census.ct0_dead_pool,
                   census.rejected_pool
@@ -2348,6 +2506,7 @@ mod tests {
          store_error:               None,
          keys:                      true,
          maintenance_public_search: true,
+         maintenance_cache_only:    false,
          api_maintenance:           false,
          maintenance_api_accounts:  Default::default(),
       }
@@ -2617,14 +2776,14 @@ mod tests {
          clearance: sample_clearance(),
          dropped_events: 0,
          origin_timings: vec![RouteTiming {
-            route:      "/{username}".into(),
-            samples:    10,
-            timeouts:   1,
+            route: "/{username}".into(),
+            samples: 10,
+            timeouts: 1,
             incomplete: 0,
-            queue_ms:   [0, 20, 50],
+            queue_ms: [0, 20, 50],
             handler_ms: [50, 200, 500],
-            body_ms:    [1, 2, 3],
-            total_ms:   [51, 222, 553],
+            body_ms: [1, 2, 3],
+            total_ms: [51, 222, 553],
          }],
          buckets: (0..=120)
             .map(|index| bucket(index * 60, 12, 10, 1, 240))
@@ -2652,8 +2811,10 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=22"));
-      assert!(markup.contains("/js/admin-stats.js?v=35"));
+      assert!(markup.contains("/css/admin-stats.css?v=23"));
+      assert!(markup.contains("/js/admin-stats.js?v=38"));
+      assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));
+      assert!(markup.contains("<a href=\"/admin/stats/ads\">Ads</a>"));
       assert!(markup.contains("id=\"search-gate-card\""));
       assert!(markup.contains("data-search-gate-mode=\"pass_only\""));
       assert!(markup.contains("data-search-gate-mode=\"off\""));
@@ -2842,12 +3003,15 @@ mod tests {
    fn the_search_gate_card_renders_modes_warning_and_reset() {
       use crate::config::SearchGateMode;
       let paid = sample_search_gate();
-      let html = search_gate_card(&paid, 0, 25).into_string();
+      let html = search_gate_card(&paid, 0, 25, 20, 8).into_string();
       assert!(html.contains("Paid pass only"));
       assert!(html.contains("data-search-gate-mode=\"pass_only\""));
       assert!(html.contains("data-search-gate-mode=\"off\""));
       assert!(html.contains("<dt>Public / search-pass</dt><dd>0 / 25</dd>"));
+      assert!(html.contains("<dt>View-clean / view-pass</dt><dd>20 / 8</dd>"));
       assert!(html.contains("data-pool-move-to=\"search\""));
+      assert!(html.contains("data-pool-move-to=\"view-pass\""));
+      assert!(html.contains("data-pool-move-to=\"view-clean\""));
       assert!(!html.contains("public search pool currently has 0 accounts"));
       assert!(!html.contains("id=\"search-gate-reset\""));
       assert!(!html.contains("Move all → search-pass"));
@@ -2860,16 +3024,17 @@ mod tests {
          store_error:               None,
          keys:                      false,
          maintenance_public_search: true,
+         maintenance_cache_only:    false,
          api_maintenance:           false,
          maintenance_api_accounts:  Default::default(),
       };
-      let html = search_gate_card(&open, 0, 12).into_string();
+      let html = search_gate_card(&open, 0, 12, 0, 0).into_string();
       assert!(html.contains("Off — Open"));
       assert!(html.contains("public search pool currently has 0 accounts"));
       assert!(html.contains("id=\"search-gate-reset\""));
       assert!(html.contains("data-search-gate-mode=\"turnstile\" disabled"));
 
-      let mixed = search_gate_card(&open, 8, 12).into_string();
+      let mixed = search_gate_card(&open, 8, 12, 5, 10).into_string();
       assert!(mixed.contains("<dt>Public / search-pass</dt><dd>8 / 12</dd>"));
       assert!(mixed.contains("Move all → search-pass"));
    }

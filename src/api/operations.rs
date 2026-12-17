@@ -43,8 +43,10 @@ use super::http::{
 /// replies V2 query come from the Android app and keep their compiled ids.
 const WEB_OPERATIONS: &[&str] = &[
    "UserByScreenName",
+   "ProfileSpotlightsQuery",
    "UserTweets",
    "UserTweetsAndReplies",
+   "UserRepliesTimeline",
    "UserRepostsTimeline",
    "UserArticlesTweets",
    "UserOriginalsTimeline",

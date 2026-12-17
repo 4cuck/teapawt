@@ -8,8 +8,12 @@ use std::{
    sync::{
       Arc,
       LazyLock,
+      Mutex as StdMutex,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use data_encoding::HEXLOWER;
@@ -24,10 +28,7 @@ use serde::{
    Deserialize,
    Serialize,
 };
-use serde_json::{
-   Map,
-   Value,
-};
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::config::DonationsConfig;
@@ -403,7 +404,6 @@ pub fn allowed_checkout_url(provider: &str, url: &str) -> bool {
    };
    match provider {
       "stripe" => host == "checkout.stripe.com",
-      "nowpayments" => host == "nowpayments.io" || host.ends_with(".nowpayments.io"),
       "lzt" => host == "lzt.market" || host.ends_with(".lzt.market"),
       _ => false,
    }
@@ -530,84 +530,6 @@ pub fn stripe_signature_ok(payload: &[u8], header: &str, secret: &str) -> bool {
    })
 }
 
-pub async fn nowpayments_invoice(
-   api_key: &str,
-   order_id: &str,
-   cents: i64,
-   description: &str,
-   ipn_url: &str,
-   success_url: &str,
-   cancel_url: &str,
-) -> Result<String, PayError> {
-   let payload = serde_json::json!({
-      "price_amount": dollars_string(cents).parse::<f64>().unwrap_or(0.0),
-      "price_currency": "usd",
-      "order_id": order_id,
-      "order_description": description,
-      "ipn_callback_url": ipn_url,
-      "success_url": success_url,
-      "cancel_url": cancel_url,
-   });
-   let response = HTTP
-      .post("https://api.nowpayments.io/v1/invoice")
-      .header("x-api-key", api_key)
-      .json(&payload)
-      .send()
-      .await
-      .map_err(|err| PayError::new(format!("nowpayments request failed: {err}")))?;
-   let status = response.status();
-   let body: Value = response.json().await.unwrap_or(Value::Null);
-   if !status.is_success() {
-      let message = body["message"]
-         .as_str()
-         .unwrap_or("NOWPayments rejected the invoice");
-      return Err(PayError::new(format!("nowpayments {status}: {message}")));
-   }
-   body["invoice_url"]
-      .as_str()
-      .filter(|url| allowed_checkout_url("nowpayments", url))
-      .map(str::to_owned)
-      .ok_or_else(|| PayError::new("nowpayments did not return an invoice url"))
-}
-
-pub fn nowpayments_signature_ok(raw: &[u8], header: &str, secret: &str) -> bool {
-   if secret.is_empty() || header.is_empty() {
-      return false;
-   }
-   let key = hmac::Key::new(hmac::HMAC_SHA512, secret.as_bytes());
-   let candidates = [raw.to_vec(), sorted_json(raw)];
-   candidates.into_iter().any(|body| {
-      let digest = hmac::sign(&key, &body);
-      let expected = HEXLOWER.encode(digest.as_ref());
-      constant_hex_eq(&expected, header.trim())
-   })
-}
-
-/// USD cents actually received. A partial crypto payment counts only the share
-/// of the invoice that arrived, not the full `price_amount`.
-pub fn nowpayments_received_cents(body: &Value) -> Option<i64> {
-   let status = body["payment_status"]
-      .as_str()
-      .unwrap_or("")
-      .to_ascii_lowercase();
-   if matches!(status.as_str(), "failed" | "expired" | "refunded") {
-      return None;
-   }
-   let price = json_f64(&body["price_amount"])?;
-   let expected = json_f64(&body["pay_amount"])?;
-   let received = json_f64(&body["actually_paid"]).unwrap_or(0.0);
-   if price <= 0.0 || expected <= 0.0 || received <= 0.0 {
-      return None;
-   }
-   let ratio = (received / expected).clamp(0.0, 1.0);
-   let cents = if ratio >= 0.999 && matches!(status.as_str(), "finished" | "confirmed") {
-      (price * 100.0).round() as i64
-   } else {
-      (ratio * price * 100.0).round() as i64
-   };
-   (cents > 0).then_some(cents)
-}
-
 pub async fn lzt_invoice(
    config: &crate::config::LztDonationConfig,
    order_id: &str,
@@ -674,7 +596,7 @@ pub async fn lzt_paid_invoice(
       .unwrap_or("")
       .eq_ignore_ascii_case("paid")
    {
-      let cents = dollars_value_to_cents(invoice.get("amount").unwrap_or(&Value::Null));
+      let cents = lzt_invoice_usd_cents(access_token, invoice).await?;
       let reference = invoice["invoice_id"]
          .as_i64()
          .map(|id| id.to_string())
@@ -685,48 +607,148 @@ pub async fn lzt_paid_invoice(
    Ok(None)
 }
 
-pub fn lzt_secret_ok(header: &str, secret: &str) -> bool {
-   bytes_eq(header.as_bytes(), secret.as_bytes())
+/// USD cents of an LZT invoice.
+///
+/// The invoice is created in USD, but LZT stores `amount` in rubles and the
+/// read API usually leaves `currency` off. A missing currency means rubles.
+/// An explicit `usd` amount is already dollars.
+pub async fn lzt_invoice_usd_cents(access_token: &str, invoice: &Value) -> Result<i64, PayError> {
+   let Some(amount) = lzt_amount_major(invoice.get("amount").unwrap_or(&Value::Null)) else {
+      return Err(PayError::new("lzt invoice amount missing"));
+   };
+   let currency = invoice
+      .get("currency")
+      .and_then(Value::as_str)
+      .unwrap_or("rub")
+      .trim()
+      .to_ascii_lowercase();
+   let usd_per_unit = match currency.as_str() {
+      "usd" => 1.0,
+      "rub" | "" => lzt_usd_per_rub(access_token).await?,
+      other => return Err(PayError::new(format!("unsupported lzt currency: {other}"))),
+   };
+   lzt_usd_cents(amount, usd_per_unit).ok_or_else(|| PayError::new("lzt amount is out of range"))
 }
 
-pub fn dollars_value_to_cents(value: &Value) -> i64 {
-   if let Some(number) = value.as_f64() {
-      return (number * 100.0).round() as i64;
+/// Keep the USD price we billed when it still matches the ruble balance.
+///
+/// Exchange-rate drift is a few cents. A stored amount that is the ruble
+/// figure written down as dollars is not close, and the converted value
+/// replaces it.
+pub fn lzt_settle_cents(billed_cents: i64, converted_cents: i64) -> i64 {
+   if converted_cents <= 0 {
+      return billed_cents.max(0);
    }
-   if let Some(number) = value.as_i64() {
-      return number.saturating_mul(100);
+   if billed_cents <= 0 {
+      return converted_cents;
    }
-   if let Some(text) = value.as_str() {
-      return parse_amount_cents(text).unwrap_or(0);
+   let gap = billed_cents.abs_diff(converted_cents);
+   let slack = (u64::try_from(converted_cents).unwrap_or(0) / 10).max(5);
+   if gap <= slack {
+      billed_cents
+   } else {
+      converted_cents
    }
-   0
+}
+
+fn lzt_amount_major(value: &Value) -> Option<f64> {
+   let amount = if let Some(number) = value.as_f64() {
+      number
+   } else if let Some(number) = value.as_i64() {
+      #[expect(clippy::cast_precision_loss, reason = "invoice amounts fit in the f64 mantissa")]
+      let amount = number as f64;
+      amount
+   } else if let Some(text) = value.as_str() {
+      text.trim().parse().ok()?
+   } else {
+      return None;
+   };
+   (amount.is_finite() && amount > 0.0).then_some(amount)
+}
+
+fn lzt_usd_cents(amount_major: f64, usd_per_unit: f64) -> Option<i64> {
+   if !amount_major.is_finite()
+      || amount_major <= 0.0
+      || !usd_per_unit.is_finite()
+      || usd_per_unit <= 0.0
+   {
+      return None;
+   }
+   let cents = (amount_major * usd_per_unit * 100.0).round();
+   #[expect(clippy::cast_precision_loss, reason = "only the magnitude is compared")]
+   if !cents.is_finite() || cents <= 0.0 || cents > i64::MAX as f64 {
+      return None;
+   }
+   #[expect(clippy::cast_possible_truncation, reason = "bounded positive USD cents")]
+   Some(cents as i64)
+}
+
+struct RubRate {
+   usd_per_rub: f64,
+   at:          Instant,
+}
+
+static RUB_RATE: StdMutex<Option<RubRate>> = StdMutex::new(None);
+const RUB_RATE_TTL: Duration = Duration::from_secs(60);
+
+async fn lzt_usd_per_rub(access_token: &str) -> Result<f64, PayError> {
+   if let Some(rate) = cached_usd_per_rub() {
+      return Ok(rate);
+   }
+   let response = HTTP
+      .get("https://prod-api.lzt.market/currency")
+      .bearer_auth(access_token)
+      .send()
+      .await
+      .map_err(|err| PayError::new(format!("lzt currency request failed: {err}")))?;
+   if !response.status().is_success() {
+      return Err(PayError::new(format!(
+         "lzt currency lookup failed: {}",
+         response.status()
+      )));
+   }
+   let body: Value = response.json().await.unwrap_or(Value::Null);
+   let Some(rate) = usd_per_rub_rate(&body) else {
+      return Err(PayError::new("lzt ruble rate missing"));
+   };
+   if let Ok(mut slot) = RUB_RATE.lock() {
+      *slot = Some(RubRate {
+         usd_per_rub: rate,
+         at: Instant::now(),
+      });
+   }
+   Ok(rate)
+}
+
+fn cached_usd_per_rub() -> Option<f64> {
+   let slot = RUB_RATE.lock().ok()?;
+   let rate = slot.as_ref()?;
+   (rate.at.elapsed() < RUB_RATE_TTL).then_some(rate.usd_per_rub)
+}
+
+/// `currencyList.RUB.rate` is USD for one ruble. Reject a rate that cannot be
+/// a ruble quote, so a changed payload cannot be applied as dollars.
+fn usd_per_rub_rate(body: &Value) -> Option<f64> {
+   let rate = body["currencyList"]["RUB"]["rate"].as_f64()?;
+   (rate.is_finite() && (0.005..=0.05).contains(&rate)).then_some(rate)
+}
+
+pub fn lzt_secret_ok(header: &str, secret: &str) -> bool {
+   bytes_eq(header.as_bytes(), secret.as_bytes())
 }
 
 pub fn provider_ready(config: &DonationsConfig, provider: &str) -> bool {
    match provider {
       "stripe" => config.stripe.configured(),
-      "nowpayments" => config.nowpayments.configured(),
+      "paygate_crypto" => config.paygate.crypto_configured(),
+      "paygate_card" => config.paygate.card_configured(),
       "lzt" => config.lzt.configured(),
       _ => false,
    }
 }
 
-fn json_f64(value: &Value) -> Option<f64> {
-   value
-      .as_f64()
-      .or_else(|| value.as_i64().map(|number| number as f64))
-      .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-}
-
 fn urlencoding_path(value: &str) -> String {
    form_urlencoded::byte_serialize(value.as_bytes()).collect()
-}
-
-fn constant_hex_eq(expected_hex: &str, provided: &str) -> bool {
-   bytes_eq(
-      expected_hex.as_bytes(),
-      provided.to_ascii_lowercase().as_bytes(),
-   )
 }
 
 fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
@@ -740,34 +762,26 @@ fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
    diff == 0
 }
 
-fn sorted_json(raw: &[u8]) -> Vec<u8> {
-   let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-      return Vec::new();
-   };
-   serde_json::to_vec(&sort_json(value)).unwrap_or_default()
-}
-
-fn sort_json(value: Value) -> Value {
-   match value {
-      Value::Object(map) => {
-         let mut keys: Vec<String> = map.keys().cloned().collect();
-         keys.sort();
-         let mut sorted = Map::new();
-         for key in keys {
-            if let Some(child) = map.get(&key) {
-               sorted.insert(key, sort_json(child.clone()));
-            }
-         }
-         Value::Object(sorted)
-      },
-      Value::Array(items) => Value::Array(items.into_iter().map(sort_json).collect()),
-      other => other,
-   }
-}
-
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn lzt_rubles_are_not_counted_as_dollars() {
+      let rate = 0.012_075_75;
+      assert_eq!(lzt_usd_cents(524.99, rate), Some(634));
+      assert_eq!(lzt_usd_cents(82.81, rate), Some(100));
+      assert_eq!(lzt_amount_major(&serde_json::json!("524.99")), Some(524.99));
+      assert_eq!(lzt_amount_major(&serde_json::json!("828022.86")), Some(828_022.86));
+      let quote = serde_json::json!({"currencyList": {"RUB": {"rate": rate}}});
+      assert_eq!(usd_per_rub_rate(&quote), Some(rate));
+      assert_eq!(usd_per_rub_rate(&serde_json::json!({"currencyList": {"RUB": {"rate": 1.0}}})), None);
+      // The price the visitor chose survives a few cents of rate drift.
+      assert_eq!(lzt_settle_cents(2500, 2492), 2500);
+      // A ruble total previously stored as dollars is replaced.
+      assert_eq!(lzt_settle_cents(52_499, 634), 634);
+      assert_eq!(lzt_settle_cents(0, 634), 634);
+   }
 
    #[test]
    fn amount_bounds() {
@@ -793,39 +807,6 @@ mod tests {
       let header = format!("t={timestamp},v1={digest}");
       assert!(stripe_signature_ok(payload, &header, secret));
       assert!(!stripe_signature_ok(payload, &header, "whsec_other"));
-   }
-
-   #[test]
-   fn partial_crypto_payment_counts_only_what_arrived() {
-      let body = serde_json::json!({
-         "payment_status": "partially_paid",
-         "price_amount": 25,
-         "pay_amount": 0.4069642,
-         "actually_paid": 0.02107742,
-         "invoice_status": "finished"
-      });
-      assert_eq!(nowpayments_received_cents(&body), Some(129));
-   }
-
-   #[test]
-   fn finished_crypto_payment_counts_the_invoice() {
-      let body = serde_json::json!({
-         "payment_status": "finished",
-         "price_amount": 25,
-         "pay_amount": 0.4,
-         "actually_paid": 0.4
-      });
-      assert_eq!(nowpayments_received_cents(&body), Some(2500));
-   }
-   #[test]
-   fn nowpayments_accepts_sorted_body() {
-      let raw = br#"{"b":1,"a":{"d":2,"c":3}}"#;
-      let secret = "ipn-secret";
-      let sorted = sorted_json(raw);
-      let key = hmac::Key::new(hmac::HMAC_SHA512, secret.as_bytes());
-      let digest = HEXLOWER.encode(hmac::sign(&key, &sorted).as_ref());
-      assert!(nowpayments_signature_ok(raw, &digest, secret));
-      assert!(!nowpayments_signature_ok(raw, "00", secret));
    }
 
    #[test]

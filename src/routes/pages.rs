@@ -172,6 +172,8 @@ async fn pool_counts(State(state): State<AppState>) -> impl IntoResponse {
                "search": stats.search,
                "search_pass": stats.search_pass,
                "view": stats.view,
+               "view_clean": stats.view_clean,
+               "view_pass": stats.view_pass,
                "ct0_dead": stats.ct0_dead,
                "rejected": stats.rejected,
                "total": stats.total,
@@ -223,6 +225,12 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
                }
                @if stats.search_pass > 0 {
                    span class="pool-counter-item" title="Accounts in the search-pass pool" { (stats.search_pass) " search-pass" }
+                   span class="pool-counter-sep" aria-hidden="true" { "·" }
+               }
+               span class="pool-counter-item" title="Non-suspended accounts in the public view-clean pool (timelines & posts)" { (stats.view_clean) " view-clean" }
+               span class="pool-counter-sep" aria-hidden="true" { "·" }
+               @if stats.view_pass > 0 {
+                   span class="pool-counter-item" title="Non-suspended view-clean accounts reserved for Search Pass holders" { (stats.view_pass) " view-pass" }
                    span class="pool-counter-sep" aria-hidden="true" { "·" }
                }
                span class="pool-counter-item" title="Accounts in the view pool" { (stats.view) " view" }
@@ -286,20 +294,36 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
       crate::views::anti_ddos::gate_notice(check_minutes)
    });
    let price = crate::donations::format_usd(state.passes.price_cents());
+   let ads_enabled = state.ads.settings().enabled;
    let notice = Some(html! {
+       @if ads_enabled {
+           (temporary_ads_announcement(&price))
+       }
+       (search_funding_announcement(search_access.maintenance_cache_only))
        @if browser_maintenance {
            (search_browser_maintenance_announcement(
                state.config.turnstile.configured(),
                search_access.maintenance_public_search,
+               search_access.api_maintenance,
            ))
        } @else if admin_maintenance {
-           (search_admin_maintenance_announcement())
+           (search_admin_maintenance_announcement(search_access.api_maintenance))
        } @else {
            @if paid_search_only {
                (search_paid_only_announcement(&price))
            } @else {
                (search_pass_pool_announcement(&price))
            }
+       }
+       @if search_access.api_maintenance {
+           aside class="home-announce" {
+               strong { "API maintenance" }
+               p {
+                   "Customer HTTP and WebSocket access is paused for maintenance. See "
+                   a href="/api" { "API status and documentation" } "."
+               }
+           }
+       } @else if !browser_maintenance && !admin_maintenance {
            (api_announcement(&price))
        }
        @if let Some(gate_note) = gate_note { (gate_note) }
@@ -330,7 +354,53 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    response
 }
 
-fn search_browser_maintenance_announcement(keys: bool, allow_public: bool) -> maud::Markup {
+fn temporary_ads_announcement(price: &str) -> maud::Markup {
+   html! {
+       aside class="home-announce" {
+           strong { "Temporary, experimental ads" }
+           p {
+               "Unfortunately we aren't getting enough money to cover servers, proxies, and X accounts, so I am testing ads on the site."
+           }
+           p {
+               "Ads are only temporary and experimental to see how much I will get. People signed into a "
+               a href="/search-pass" { "Search Pass" }
+               " (" (price) " a month) will not see ads, and Search Pass pages stay ad-free. You can also "
+               a href="/donate" { "donate directly" }
+               " to help keep things running."
+           }
+       }
+   }
+}
+
+/// `degraded` is whether free searches are being answered from the cache and
+/// the community search. The funding note stands either way.
+fn search_funding_announcement(degraded: bool) -> maud::Markup {
+   html! {
+       aside class="home-announce" {
+           strong { "Search maintenance ends once we reach 20,000 X accounts" }
+           p {
+               "Search maintenance will be turned off once we reach 20,000 X accounts — getting there will cost $1,000, and at that scale we'll be able to handle 6,667 searches per minute. Until then, paying customers can search in the browser at low volume, however API search is still being worked on."
+           }
+           @if degraded {
+               p {
+                   "Free searches are limited for now: while search is in maintenance, a free search shows cached results, or limited results from X's community search. This is temporary and applies only to free searches. "
+                   a href="/search-pass" { "Search Pass" }
+                   " holders get full, live results."
+               }
+           }
+           p {
+               "After extensive testing, X is simply tracking search volume per account along with the bot score from Cloudflare Enterprise. "
+               a href="/donate" { "Donate to help fund the 20,000 accounts." }
+           }
+       }
+   }
+}
+
+fn search_browser_maintenance_announcement(
+   keys: bool,
+   allow_public: bool,
+   api_maintenance: bool,
+) -> maud::Markup {
    html! {
        aside class="home-announce" {
            strong { "Search maintenance" }
@@ -352,27 +422,34 @@ fn search_browser_maintenance_announcement(keys: bool, allow_public: bool) -> ma
            } @else {
                p { "Browser search is paused while verification is unavailable. Browsing profiles and posts still works." }
            }
-           p {
-               "Only approved Search Pass accounts can use "
-               code { "/api/search" }
-               ", and search RSS and agent search are paused. All other "
-               a href="/api" { "JSON API" }
-               " endpoints (profiles, posts, lists, communities, follows) still work normally for every Search Pass."
+           @if !api_maintenance {
+               p {
+                   "Use a key from an approved Search Pass account for "
+                   code { "/api/search" }
+                   " or "
+                   a href="/api#websocket" { "WebSocket search" }
+                   ". Search RSS and agent search are paused. Non-search "
+                   a href="/api" { "JSON API" }
+                   " endpoints still work normally for every Search Pass."
+               }
            }
        }
    }
 }
 
-fn search_admin_maintenance_announcement() -> maud::Markup {
+fn search_admin_maintenance_announcement(api_maintenance: bool) -> maud::Markup {
    html! {
        aside class="home-announce" {
            strong { "Search maintenance" }
            p {
-               "Search (web, search RSS, agent search, and "
+               "Search (web, WebSocket, search RSS, agent search, and "
                code { "/api/search" }
-               ") is temporarily paused during maintenance. Browsing public profiles, timelines, lists, and posts — plus all non-search "
-               a href="/api" { "JSON API" }
-               " endpoints for Search Pass holders — remains available."
+               ") is temporarily paused during maintenance. Browsing public profiles, timelines, lists, and posts remains available."
+               @if !api_maintenance {
+                   " Search Pass holders can still use non-search "
+                   a href="/api" { "JSON API" }
+                   " endpoints."
+               }
            }
        }
    }
@@ -387,7 +464,10 @@ fn api_announcement(price: &str) -> maud::Markup {
                a href="/search-pass" { "search pass" }
                " (" (price) " a month) can call the "
                a href="/api" { "JSON API" }
-               " for search, profiles, posts, lists, communities, and follows. "
+               " for search, profiles, posts, replies, lists, communities, and follows. "
+               "Every read is also available over "
+               a href="/api#websocket" { "WebSocket" }
+               ". "
                "Create a key on the pass page. The description is "
                a href="/api/openapi.json" { "OpenAPI" }
                "."
@@ -399,29 +479,10 @@ fn api_announcement(price: &str) -> maud::Markup {
 fn search_paid_only_announcement(price: &str) -> maud::Markup {
    html! {
        aside class="home-announce" {
-           strong { "Search now requires a Search Pass" }
            p {
-               "Public free search has been retired, and all search accounts have been "
-               "consolidated into the dedicated "
-               a href="/search-pass" { "Search Pass" }
-               " pool (" (price) " a month). Browsing public profiles and posts remains free."
-           }
-           p {
-               "Unlike other Nitter instances that do not offer proper search, full search runs "
-               "directly against X's authenticated search endpoint. Maintaining it requires "
-               "paying for accounts, email addresses, and proxies, keeping up with X's evolving "
-               "anti-bot systems, and replacing accounts suspended due to abusive and illegal "
-               "queries from open public traffic. Absorbing those ongoing costs and engineering "
-               "labor for unpaid public access is no longer sustainable."
-           }
-           p {
-               "Subscribers get web search, profile and quote search, search RSS, and the "
-               a href="/api" { "JSON API" }
-               ". "
-               a href="/search-pass" { "Get a Search Pass" }
-               " or "
-               a href="/search-pass/login" { "log in" }
-               "."
+               "Search is only for people who pay. This is only temporarily. No ETA. It is "
+               a href="/search-pass" { (price) " a month" }
+               ", on sale for 6 days and 7 hours."
            }
        }
    }
@@ -513,7 +574,11 @@ async fn about(State(state): State<AppState>, jar: CookieJar) -> impl IntoRespon
            }
 
            ul {
-               li { "No third-party JavaScript or ads" }
+               @if state.ads.settings().enabled {
+                   li { "Normally ad-free (currently testing temporary non-intrusive ads; Search Pass holders browse ad-free)" }
+               } @else {
+                   li { "No third-party JavaScript or ads" }
+               }
                li { "All requests go through the backend, client never talks to Twitter" }
                li { "Prevents Twitter from tracking your IP or JavaScript fingerprint" }
                li { "Uses Twitter's unofficial API (no developer account required)" }
@@ -616,14 +681,13 @@ mod tests {
 
    #[test]
    fn front_page_announces_paid_only_search_professionally() {
-      let html = search_paid_only_announcement("$15").into_string();
-      assert!(html.contains("Search now requires a Search Pass"));
-      assert!(html.contains("consolidated into the dedicated"));
-      assert!(html.contains("authenticated search endpoint"));
-      assert!(html.contains("anti-bot systems"));
-      assert!(html.contains("abusive and illegal"));
+      let html = search_paid_only_announcement("$6.70").into_string();
+      assert!(html.contains("Search is only for people who pay."));
+      assert!(html.contains("This is only temporarily."));
+      assert!(html.contains("No ETA."));
+      assert!(html.contains("on sale for 6 days and 7 hours"));
       assert!(html.contains("href=\"/search-pass\""));
-      assert!(html.contains("$15 a month"));
+      assert!(html.contains("$6.70 a month"));
    }
 
    #[test]
@@ -635,6 +699,16 @@ mod tests {
       assert!(html.contains("href=\"/search-pass\""));
       assert!(html.contains("$15 a month"));
       assert!(html.contains("Create a key on the pass page."));
+   }
+
+   #[test]
+   fn front_page_announces_temporary_experimental_ads() {
+      let html = temporary_ads_announcement("$6.70").into_string();
+      assert!(html.contains("Unfortunately we aren't getting enough money"));
+      assert!(html.contains("temporary and experimental"));
+      assert!(html.contains("href=\"/search-pass\""));
+      assert!(html.contains("will not see ads"));
+      assert!(html.contains("href=\"/donate\""));
    }
 
    #[test]

@@ -13,6 +13,7 @@ use super::{
 use crate::{
    accounts::RecentAccount,
    autobuy::{
+      Destination,
       LoginJob,
       LoginStage,
       Order,
@@ -89,6 +90,9 @@ fn content(panel: &Panel, recent: &[RecentAccount], now: i64) -> Markup {
                      span class="admin-badge admin-badge--ok" { "Auto-buy on" }
                   } @else {
                      span class="admin-badge admin-badge--neutral" { "Auto-buy off" }
+                  }
+                  span class=(if panel.settings.destination == Destination::View { "admin-badge admin-badge--ok" } else { "admin-badge admin-badge--search" }) {
+                     (panel.settings.destination.label())
                   }
                   span id="autobuy-state" class=(tone_badge(panel.tone)) { (panel.state) }
                } @else {
@@ -309,6 +313,19 @@ fn figures(panel: &Panel) -> Markup {
             "",
          ))
          (kpi(
+            "View-clean / view-pass held",
+            &count(panel.view_capacity.total() as u64),
+            html! {
+               (count(panel.view_capacity.public_ready as u64)) " view-clean · "
+               (count(panel.view_capacity.pass_ready as u64)) " view-pass"
+               @if settings.destination == Destination::View {
+                  " · buys under " (format_with_commas(i64::from(settings.view_threshold_accounts)))
+                  ", refills to " (format_with_commas(i64::from(settings.view_target_accounts)))
+               }
+            },
+            if settings.destination == Destination::View && under { "warn" } else { "" },
+         ))
+         (kpi(
             "Spent, last 24 h",
             &money(totals.day.spent_usd),
             html! {
@@ -359,6 +376,45 @@ fn trim_percent(value: f64) -> String {
 /// The search pools against the threshold and the target, in accounts.
 fn gauge(panel: &Panel) -> Markup {
    let settings = &panel.settings;
+   if settings.destination == Destination::View {
+      let vc = panel.view_capacity;
+      let pub_clean = vc.public_ready as f64;
+      let pass_clean = vc.pass_ready as f64;
+      let threshold = f64::from(settings.view_threshold_accounts);
+      let target = f64::from(settings.view_target_accounts);
+      let scale = ((pub_clean + pass_clean).max(target) * 1.06).max(1.0);
+      let at = |accounts: f64| (accounts * 100.0 / scale).clamp(0.0, 100.0);
+      let bar = |from: f64, width: f64| (format!("{:.2}", at(from)), format!("{:.2}", at(width)));
+      let (pub_x, pub_w) = bar(0.0, pub_clean);
+      let (pass_x, pass_w) = bar(pub_clean, pass_clean);
+      let mark = |accounts: f64| format!("{:.2}", (at(accounts) - 0.3).max(0.0));
+      return html! {
+         div class="autobuy-gauge" {
+            svg
+               class="admin-bar-svg autobuy-gauge-svg"
+               viewBox="0 0 100 10"
+               preserveAspectRatio="none"
+               role="img"
+               aria-label="Clean view accounts held against the threshold and the target"
+            {
+               rect x=(pub_x) y="0" width=(pub_w) height="10" class="admin-bar-fill--free" {}
+               rect x=(pass_x) y="0" width=(pass_w) height="10" class="admin-bar-fill--busy" {}
+               rect x=(mark(threshold)) y="0" width="0.6" height="10" class="autobuy-mark autobuy-mark--threshold" {
+                  title { "Buys under " (count(threshold as u64)) " clean view accounts" }
+               }
+               rect x=(mark(target)) y="0" width="0.6" height="10" class="autobuy-mark autobuy-mark--target" {
+                  title { "Refills to " (count(target as u64)) " clean view accounts" }
+               }
+            }
+            div class="admin-bar-legend" {
+               span { i class="admin-legend-swatch admin-legend-swatch--free" {} (count(vc.public_ready as u64)) " public view-clean" }
+               span { i class="admin-legend-swatch admin-legend-swatch--busy" {} (count(vc.pass_ready as u64)) " view-pass" }
+               span { i class="admin-legend-swatch autobuy-swatch--threshold" {} "threshold " (count(threshold as u64)) }
+               span { i class="admin-legend-swatch autobuy-swatch--target" {} "target " (count(target as u64)) }
+            }
+         }
+      };
+   }
    let capacity = panel.capacity;
    let ready = capacity.ready() as f64;
    let resting = (capacity.public.recovering + capacity.pass.recovering) as f64;
@@ -475,6 +531,7 @@ fn products(rows: &[ProductPanel]) -> Markup {
 
 fn manual(panel: &Panel) -> Markup {
    let settings = &panel.settings;
+   let dest = settings.destination;
    html! {
       div id="autobuy-manual" class="autobuy-manual" {
          label for="autobuy-quantity" { "Buy now" }
@@ -487,11 +544,24 @@ fn manual(panel: &Panel) -> Markup {
             inputmode="numeric"
             placeholder="accounts"
             aria-describedby="autobuy-manual-hint";
+         select id="autobuy-buy-destination" aria-label="Destination pools for manual order" {
+            option value="view" selected[dest == Destination::View] {
+               "View pools (view-clean / view-pass)"
+            }
+            option value="search" selected[dest == Destination::Search] {
+               "Search pools (search / search-pass)"
+            }
+         }
          button id="autobuy-buy" class="admin-btn" type="button" { "Buy" }
          p id="autobuy-manual-hint" class="admin-hint" {
             "Orders this many accounts now, whatever the ceiling. The price cap, the daily budget and the wallet reserve still hold, and the delivery is split "
-            (trim_percent(settings.public_share_percent)) "% public, "
-            (trim_percent(100.0 - settings.public_share_percent)) "% search-pass."
+            (trim_percent(settings.public_share_percent)) "% " (dest.public_label()) ", "
+            (trim_percent(100.0 - settings.public_share_percent)) "% " (dest.pass_label()) "."
+            @if !settings.coupon_code.is_empty() {
+               " Attaches coupon "
+               strong { (settings.coupon_code) }
+               " (retries without it if refused)."
+            }
          }
       }
    }
@@ -527,10 +597,23 @@ fn settings_form(panel: &Panel) -> Markup {
    html! {
       details id="autobuy-settings" class="admin-details" {
          summary {
-            "Settings — buy under " (format_with_commas(i64::from(settings.threshold_per_minute)))
-            "/min, refill to " (format_with_commas(i64::from(settings.target_per_minute)))
-            "/min, " (money(settings.daily_budget_usd)) " a day, "
-            (trim_percent(settings.public_share_percent)) "% public"
+            @if settings.destination == Destination::View {
+               "Settings — View pools, buy under "
+               (format_with_commas(i64::from(settings.view_threshold_accounts)))
+               " clean accounts, refill to "
+               (format_with_commas(i64::from(settings.view_target_accounts)))
+               ", " (money(settings.daily_budget_usd)) " a day, "
+               (trim_percent(settings.public_share_percent)) "% view-clean / "
+               (trim_percent(100.0 - settings.public_share_percent)) "% view-pass"
+            } @else {
+               "Settings — buy under " (format_with_commas(i64::from(settings.threshold_per_minute)))
+               "/min, refill to " (format_with_commas(i64::from(settings.target_per_minute)))
+               "/min, " (money(settings.daily_budget_usd)) " a day, "
+               (trim_percent(settings.public_share_percent)) "% public"
+            }
+            @if !settings.coupon_code.is_empty() {
+               ", coupon " (settings.coupon_code)
+            }
          }
          div class="autobuy-form" {
             label class="autobuy-check autobuy-check--main" for="autobuy-enabled" {
@@ -541,6 +624,24 @@ fn settings_form(panel: &Panel) -> Markup {
                }
             }
 
+            h3 class="autobuy-group" { "Where accounts go" }
+            div class="autobuy-grid" {
+               label class="autobuy-field autobuy-field--wide" for="autobuy-destination" {
+                  span class="autobuy-label" { "Destination pools" }
+                  select id="autobuy-destination" data-autobuy="destination" {
+                     option value="view" selected[settings.destination == Destination::View] {
+                        "View-clean pools — public view-clean + search-pass view-pass"
+                     }
+                     option value="search" selected[settings.destination == Destination::Search] {
+                        "Search pools — public search + search-pass"
+                     }
+                  }
+                  span class="autobuy-hint" {
+                     "Controls which pools auto-buy monitors and imports deliveries into. Public pool share (%) splits each delivery between public view-clean and view-pass (in View mode), or between public search and search-pass (in Search mode)."
+                  }
+               }
+            }
+
             h3 class="autobuy-group" { "When to buy" }
             div class="autobuy-grid" {
                (number(
@@ -548,14 +649,28 @@ fn settings_form(panel: &Panel) -> Markup {
                   "Buy under (searches/min)",
                   settings.threshold_per_minute.to_string(),
                   ("1", "1000000", "1"),
-                  "The search budget ceiling that triggers an order.",
+                  "The search budget ceiling that triggers an order (Search mode).",
                ))
                (number(
                   "target_per_minute",
                   "Refill to (searches/min)",
                   settings.target_per_minute.to_string(),
                   ("1", "1000000", "1"),
-                  "Accounts are bought until the pools hold enough for this.",
+                  "Accounts are bought until the search pools hold enough for this (Search mode).",
+               ))
+               (number(
+                  "view_threshold_accounts",
+                  "View-clean buy under (accounts)",
+                  settings.view_threshold_accounts.to_string(),
+                  ("1", "1000000", "1"),
+                  "Clean view account count (view-clean + view-pass) that triggers an order (View mode).",
+               ))
+               (number(
+                  "view_target_accounts",
+                  "View-clean refill to (accounts)",
+                  settings.view_target_accounts.to_string(),
+                  ("1", "1000000", "1"),
+                  "Accounts are bought until view-clean + view-pass hold this many clean accounts (View mode).",
                ))
                (number(
                   "sustain_minutes",
@@ -608,7 +723,7 @@ fn settings_form(panel: &Panel) -> Markup {
                   "Public pool share (%)",
                   trim_percent(settings.public_share_percent),
                   ("0", "100", "0.1"),
-                  "Of each delivery. The rest goes to search-pass.",
+                  "Of each delivery: % to public search (or public view-clean in View mode); the rest goes to search-pass (or view-pass).",
                ))
             }
 
@@ -642,6 +757,19 @@ fn settings_form(panel: &Panel) -> Markup {
                   ("0", "1000000", "0.01"),
                   "The balance is flagged here once it is lower.",
                ))
+               label class="autobuy-field" for="autobuy-coupon_code" {
+                  span class="autobuy-label" { "Coupon code" }
+                  input
+                     id="autobuy-coupon_code"
+                     type="text"
+                     data-autobuy="coupon_code"
+                     value=(settings.coupon_code)
+                     maxlength="64"
+                     autocomplete="off"
+                     spellcheck="false"
+                     placeholder="none";
+                  span class="autobuy-hint" { "Attached to each order. If rejected, the order is retried without it." }
+               }
             }
 
             h3 class="autobuy-group" { "What to buy" }
@@ -725,7 +853,10 @@ fn recent_imports(rows: &[RecentAccount]) -> Markup {
          p class="admin-hint" {
             "The newest accounts in the store — from auto-buy orders, X Login jobs and manual \
              imports. Inspect one to see its status, cookies and search history without searching \
-             the other panels."
+             the other panels. "
+            a class="admin-text-link" href="/admin/stats/recent" {
+               "Open full Recently imported page →"
+            }
          }
          @if rows.is_empty() {
             p class="admin-empty" { "No account has been imported yet." }
@@ -916,6 +1047,14 @@ fn logins(panel: &Panel) -> Markup {
                data-login-unit=(unit)
                data-login-max=(max_lines) {}
             div class="autobuy-actions" {
+               select id="autobuy-login-destination" aria-label="Destination pools for X Login job" {
+                  option value="view" selected[panel.settings.destination == Destination::View] {
+                     "View pools (view-clean / view-pass)"
+                  }
+                  option value="search" selected[panel.settings.destination == Destination::Search] {
+                     "Search pools (search / search-pass)"
+                  }
+               }
                button id="autobuy-login-start" class="admin-btn admin-btn--primary" type="button" {
                   "Sign in"
                }
@@ -954,7 +1093,7 @@ fn login_jobs(rows: &[LoginJob]) -> Markup {
                table class="admin-table" {
                   thead {
                      tr {
-                        th scope="col" { "Started (UTC)" }
+                        th scope="col" { "Started (local)" }
                         th scope="col" { "Lines" }
                         th scope="col" { "State" }
                         th scope="col" { "Signed in" }
@@ -1040,7 +1179,7 @@ fn orders(rows: &[Order]) -> Markup {
                table class="admin-table" {
                   thead {
                      tr {
-                        th scope="col" { "Placed (UTC)" }
+                        th scope="col" { "Placed (local)" }
                         th scope="col" { "By" }
                         th scope="col" { "Product" }
                         th scope="col" { "Accounts" }
@@ -1079,6 +1218,10 @@ fn order_row(order: &Order) -> Markup {
          }
          td class="admin-nowrap" {
             (match order.trigger { Trigger::Auto => "auto", Trigger::Manual => "manual" })
+            " "
+            span class=(if order.destination == Destination::View { "admin-badge admin-badge--ok" } else { "admin-badge admin-badge--neutral" }) {
+               (order.destination.as_str())
+            }
             @if order.trial {
                " "
                span class="admin-badge admin-badge--search" { "trial" }
@@ -1238,6 +1381,7 @@ mod tests {
       }
       assert!(!markup.contains("data-autobuy-platform=\"email\""));
       assert!(markup.contains("data-autobuy=\"product_filter\" value=\"\""));
+      assert!(markup.contains("data-autobuy=\"coupon_code\" value=\"\""));
       for control in [
          "id=\"autobuy-save\"",
          "id=\"autobuy-discard\"",
@@ -1249,11 +1393,12 @@ mod tests {
          assert!(markup.contains(control), "{control}");
       }
 
-      // Switched off, with one platform and a filter: the form says so.
+      // Switched off, with one platform, a filter, and a coupon: the form says so.
       let mut panel = panels::sold_out().await;
       panel.settings.enabled = false;
       panel.settings.platforms = vec!["ios".to_owned()];
       panel.settings.product_filter = "auth\"token".to_owned();
+      panel.settings.coupon_code = "SAVE10".to_owned();
       panel.settings.public_share_percent = 2.5;
       let markup = rendered(&panel);
       assert!(markup.contains("Auto-buy off"));
@@ -1264,6 +1409,9 @@ mod tests {
       assert!(markup.contains("<input type=\"checkbox\" data-autobuy-platform=\"web\">"));
       assert!(markup.contains("<input type=\"checkbox\" data-autobuy-platform=\"ios\" checked>"));
       assert!(markup.contains("value=\"auth&quot;token\""));
+      assert!(markup.contains("data-autobuy=\"coupon_code\" value=\"SAVE10\""));
+      assert!(markup.contains(", coupon SAVE10"));
+      assert!(markup.contains("Attaches coupon <strong>SAVE10</strong>"));
       assert!(markup.contains("2.5% public, 97.5% search-pass"));
    }
 

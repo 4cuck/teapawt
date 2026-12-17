@@ -499,12 +499,10 @@ Disallow: /*/status/*/quotes
    let mut body = format!(
       "\
 # nitter.cf / xitter.cf — public Twitter/X frontend. Crawl profiles and posts.
-# Search requires \
-       a paid Search Pass and is disallowed for automated crawlers.
+# Search requires a paid Search Pass and is disallowed for automated crawlers.
 
 User-agent: *
-# Cloudflare Content \
-       Signals. Bing does not parse this line; crawlers ignore it.
+# Cloudflare Content Signals. Bing does not parse this line; crawlers ignore it.
 # https://contentsignals.org/
 Content-Signal: ai-train=yes, search=yes, ai-input=yes
 {RULES}"
@@ -544,9 +542,10 @@ async fn sitemap_index(State(state): State<AppState>, headers: HeaderMap) -> Res
    let origin = public_origin(&headers, &state.config);
    let lastmod = today();
    let body = format!(
-      r#"<?xml version="1.0" encoding="UTF-8"?>
-<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <sitemap>
+      "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sitemap>\
+       
     <loc>{origin}/sitemap-static.xml</loc>
     <lastmod>{lastmod}</lastmod>
   </sitemap>
@@ -555,7 +554,7 @@ async fn sitemap_index(State(state): State<AppState>, headers: HeaderMap) -> Res
     <lastmod>{lastmod}</lastmod>
   </sitemap>
 </sitemapindex>
-"#
+"
    );
    text_response(body, XML_CONTENT_TYPE)
 }
