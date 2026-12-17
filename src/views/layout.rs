@@ -13,7 +13,7 @@ use crate::{
    types::Prefs,
 };
 
-pub const STYLE_CSS: &str = "/css/style.css?teapawt12";
+pub const STYLE_CSS: &str = "/css/style.css?teapawt13";
 pub const CLEAN_CSS: &str = "/css/clean.css?teapawt56";
 pub const FONTELLO_CSS: &str = "/css/fontello.css?teapawt1";
 pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=9";

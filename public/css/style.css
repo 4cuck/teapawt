@@ -26,6 +26,11 @@ body {
 	font-weight: 400;
 }
 
+/* Clamp HDR avatars and other images to SDR white. The file is unchanged. */
+img {
+  dynamic-range-limit: standard;
+}
+
 h1 {
   display: inline;
 }
