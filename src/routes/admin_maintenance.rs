@@ -1,4 +1,4 @@
-//! Administrator controls for public browser search and customer API approvals.
+//! Administrator controls for free search results, browser access and API approvals.
 
 use std::time::Duration;
 
@@ -102,10 +102,8 @@ fn notice(value: Option<&str>) -> Option<&'static str> {
       Some("activated") => Some("Configurable search maintenance is active."),
       Some("public_on") => Some("Public browser search is allowed during maintenance."),
       Some("public_off") => Some("Public browser search is blocked during maintenance."),
-      Some("cache_on") => {
-         Some("Degraded search is on: free searches use the cache and community fallback.")
-      },
-      Some("cache_off") => Some("Degraded search is off: free searches use live search."),
+      Some("cache_on") => Some("Degraded search enabled for free visitors. Access mode unchanged."),
+      Some("cache_off") => Some("Degraded search disabled. Access mode unchanged."),
       Some("approved") => {
          Some("Approved HTTP and WebSocket search during configurable maintenance.")
       },
@@ -177,7 +175,7 @@ async fn page(
    let now = time::OffsetDateTime::now_utc().unix_timestamp();
    let directory = state
       .passes
-      .maintenance_customers(
+      .pass_customers(
          &approved,
          &filter,
          now,

@@ -67,7 +67,13 @@ use super::{
 use crate::{
    AppState,
    config::SearchGateMode,
-   error::Error,
+   error::{
+      Error,
+      RETRY_AFTER_SECS,
+      Throttle,
+   },
+   passes::limits::Endpoint,
+   search_gate::SearchSource,
    store::{
       FIRST_PAGE_FOR,
       FirstPage,
@@ -239,8 +245,8 @@ struct Refusal {
    status:      StatusCode,
    code:        &'static str,
    message:     Cow<'static, str>,
-   /// Seconds to wait, sent as `Retry-After` with a 429.
-   retry_after: Option<u64>,
+   /// Seconds to wait and the internal source of a non-quota 429.
+   retry_after: Option<(u64, Throttle)>,
 }
 
 impl Refusal {
@@ -308,10 +314,10 @@ impl From<Error> for Refusal {
          Error::ProtectedUser(_) => "protected",
          Error::UpstreamForbidden => "upstream_forbidden",
          Error::SearchDenylisted => "blocked",
-         Error::SearchCacheMiss => "maintenance",
          Error::InvalidUrl(_) => "invalid",
          Error::RateLimited | Error::IpThrottled | Error::ClientBudgetExhausted => "rate_limited",
          Error::TransientUpstream
+         | Error::SearchCacheMiss
          | Error::SearchRefused
          | Error::SearchTimelineFailed
          | Error::NoSessions
@@ -336,7 +342,7 @@ impl From<Error> for Refusal {
          status,
          code,
          message: Cow::Owned(message.to_owned()),
-         retry_after: err.retry_after(),
+         retry_after: err.throttle().map(|cause| (RETRY_AFTER_SECS, cause)),
       }
    }
 }
@@ -347,6 +353,7 @@ impl IntoResponse for Refusal {
          errors: [FailureItem {
             code:    self.code,
             message: &self.message,
+            quota:   None,
          }],
       });
       let headers = response.headers_mut();
@@ -354,8 +361,9 @@ impl IntoResponse for Refusal {
          // A 401 names the scheme that would have been accepted.
          headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
       }
-      if let Some(seconds) = self.retry_after {
+      if let Some((seconds, cause)) = self.retry_after {
          headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+         response.extensions_mut().insert(cause);
       }
       if self.code == "maintenance" {
          super::search_gate::denied(response)
@@ -374,6 +382,8 @@ struct Failure<'a> {
 struct FailureItem<'a> {
    code:    &'static str,
    message: &'a str,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   quota:   Option<serde_json::Value>,
 }
 
 /// The search pass, checked before anything else is read from the request.
@@ -415,16 +425,17 @@ impl FromRequestParts<AppState> for Pass {
 
 /// Check the search gate before parsing a query or consulting the cache.
 /// Used exclusively by `/api/search`.
-struct SearchPass;
+struct SearchPass {
+   jar:      CookieJar,
+   endpoint: Endpoint,
+}
 
 fn check_search_pass(
    headers: &HeaderMap,
    passes: &crate::passes::PassStore,
    search_gate: &crate::search_gate::SearchGate,
 ) -> Checked<()> {
-   if search_gate.api_maintenance()
-      && !passes.is_admin_request(&CookieJar::from_headers(headers))
-   {
+   if search_gate.api_maintenance() && !passes.is_admin_request(&CookieJar::from_headers(headers)) {
       return Err(Refusal::api_maintenance());
    }
    let access = search_gate.access(crate::passes::presented_account_id());
@@ -449,8 +460,30 @@ impl FromRequestParts<AppState> for SearchPass {
 
    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Checked<Self> {
       check_search_pass(&parts.headers, &state.passes, &state.search_gate)?;
-      Ok(Self)
+      Ok(Self {
+         jar:      CookieJar::from_headers(&parts.headers),
+         endpoint: parts
+            .extensions
+            .get::<Endpoint>()
+            .copied()
+            .unwrap_or(Endpoint::Api),
+      })
    }
+}
+
+/// HTTP and WebSocket use the same API budget, separate from browser usage.
+fn search_limit(passes: &crate::passes::PassStore, pass: &SearchPass) -> Option<Response> {
+   let limit = passes
+      .take_search(Some(&pass.jar), pass.endpoint, SearchSource::Live)
+      .err()?;
+   let response = json_body(StatusCode::TOO_MANY_REQUESTS, &Failure {
+      errors: [FailureItem {
+         code:    "rate_limited",
+         message: &format!("API search: {limit} See /search-pass for your allowance."),
+         quota:   Some(super::search_gate::quota_details(limit)),
+      }],
+   });
+   Some(super::search_gate::limited(limit, response))
 }
 
 /// Query parameters. A string that cannot be read, such as a repeated name
@@ -634,7 +667,7 @@ impl Format {
 }
 
 async fn search(
-   _: SearchPass,
+   pass: SearchPass,
    State(state): State<AppState>,
    ApiQuery(params): ApiQuery<SearchParams>,
 ) -> Reply {
@@ -646,7 +679,7 @@ async fn search(
    if Format::parse(params.format.as_deref())? == Format::Raw {
       // Boxed, so the raw call does not widen the future every compact
       // search is served from.
-      return Box::pin(raw_search(&state, &params, tab)).await;
+      return Box::pin(raw_search(&state, &pass, &params, tab)).await;
    }
    let tweets = TweetFields::parse(params.tweet_fields.as_deref())?;
    let users = UserFields::parse(
@@ -657,31 +690,38 @@ async fn search(
          UserFields::stub()
       },
    )?;
-   check_query(query)?;
-   let after = cursor(query.cursor.as_deref())?;
+   let (text, after) = search_target(query, tab)?;
+   if let Some(response) = search_limit(&state.passes, &pass) {
+      return Ok(response);
+   }
 
    match tab {
       Tab::Users => {
-         let text = search_text(query)?;
-         let result = helpers::get_cached_search_users(&state, text, after).await?;
+         let result =
+            helpers::get_cached_search_users(&state, SearchSource::Live, &text, after).await?;
          let empty = result.page.content.is_empty();
          let body = accounts_page(&state, result.page, &users, after).with_notice(result.notice);
          Ok(admin_stats::search_result(json_ok(&body), empty))
       },
       Tab::Lists => {
-         let text = search_text(query)?;
-         let result = helpers::get_cached_search_lists(&state, text, after).await?;
+         let result =
+            helpers::get_cached_search_lists(&state, SearchSource::Live, &text, after).await?;
          let empty = result.page.content.is_empty();
          // As with accounts, a page of no lists is the end of them.
          let next = result.page.bottom.filter(|_| !empty);
-         let body = Page::new(result.page.content.iter().map(list_row).collect(), next, after)
-            .with_notice(result.notice);
+         let body = Page::new(
+            result.page.content.iter().map(list_row).collect(),
+            next,
+            after,
+         )
+         .with_notice(result.notice);
          Ok(admin_stats::search_result(json_ok(&body), empty))
       },
       Tab::Latest | Tab::Top | Tab::Media => {
-         let built = post_search_text(query)?;
+         let built = text.into_owned();
          let product = tab.product();
-         let result = helpers::get_cached_search(&state, &built, after, product).await?;
+         let result =
+            helpers::get_cached_search(&state, SearchSource::Live, &built, after, product).await?;
          let next = result.page.bottom;
          let mut posts =
             super::search::dedup_search_tweets(result.page.content.into_iter().flatten().collect());
@@ -709,11 +749,10 @@ async fn search(
 ///
 /// The body is not stored for the next call. It is the largest answer this
 /// API gives, and the page store is capped by entries, not by bytes.
-async fn raw_search(state: &AppState, params: &SearchParams, tab: Tab) -> Reply {
+async fn raw_search(state: &AppState, pass: &SearchPass, params: &SearchParams, tab: Tab) -> Reply {
    let (text, after) = raw_request(params, tab)?;
-   if helpers::cache_only_search(state) {
-      helpers::note_degraded_search(state, crate::stats::DegradedEvent::Unavailable);
-      return Err(Error::SearchCacheMiss.into());
+   if let Some(response) = search_limit(&state.passes, pass) {
+      return Ok(response);
    }
    let found = state.api.search_raw(&text, after, tab.product()).await?;
    Ok(admin_stats::search_result(
@@ -735,7 +774,10 @@ fn raw_request(params: &SearchParams, tab: Tab) -> Checked<(Cow<'_, str>, Option
           format=raw.",
       ));
    }
-   let query = &params.search;
+   search_target(&params.search, tab)
+}
+
+fn search_target(query: &SearchQuery, tab: Tab) -> Checked<(Cow<'_, str>, Option<&str>)> {
    check_query(query)?;
    let after = cursor(query.cursor.as_deref())?;
    let text = match tab {
@@ -2832,6 +2874,7 @@ mod tests {
          (Error::RateLimited, 429, "rate_limited"),
          (Error::ClientBudgetExhausted, 429, "rate_limited"),
          (Error::TransientUpstream, 503, "unavailable"),
+         (Error::SearchCacheMiss, 503, "unavailable"),
          (Error::NoSessions, 503, "unavailable"),
          (Error::AccountRefused, 503, "unavailable"),
          (Error::Internal("x".into()), 500, "error"),
@@ -3086,9 +3129,15 @@ mod tests {
 
       let limited = Refusal::from(Error::RateLimited).into_response();
       assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+      assert_eq!(
+         limited.extensions().get::<Throttle>(),
+         Some(&Throttle::Upstream)
+      );
       assert_eq!(limited.headers()[header::RETRY_AFTER], "60");
       assert!(limited.headers().get(header::WWW_AUTHENTICATE).is_none());
-      assert_eq!(body_of(limited).await["errors"][0]["code"], "rate_limited");
+      let failure = body_of(limited).await;
+      assert_eq!(failure["errors"][0]["code"], "rate_limited");
+      assert!(failure["errors"][0].get("quota").is_none());
 
       let denied = Refusal::from(Error::UpstreamForbidden).into_response();
       assert_eq!(denied.status(), StatusCode::FORBIDDEN);

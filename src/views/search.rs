@@ -9,6 +9,10 @@ use super::timeline::{
 };
 use crate::{
    config::Config,
+   passes::limits::{
+      Limited,
+      Market,
+   },
    types::{
       List,
       Prefs,
@@ -63,6 +67,7 @@ pub fn render_search_page(
    notice: Option<Markup>,
    extra: Option<Markup>,
    paid_search_only: bool,
+   search_paused: bool,
 ) -> Markup {
    html! {
        section class="landing-page" aria-labelledby="landing-title" {
@@ -72,14 +77,11 @@ pub fn render_search_page(
            div class="landing-copy" {
                span class="landing-kicker" { "Private by default" }
                h1 id="landing-title" { "Find what people are talking about." }
-               @let ads_active = crate::ads::current_page_context().include_loader;
-               @if paid_search_only {
-                   @if ads_active {
-                       p { "Browse public profiles and posts without an X account. Search requires a Search Pass (which also removes temporary ads)." }
-                   } @else {
-                       p { "Browse public profiles and posts without ads, tracking, or an account. Search requires a Search Pass." }
-                   }
-               } @else if ads_active {
+               @if search_paused {
+                   p { "Public profiles and posts are still available while search is paused." }
+               } @else if paid_search_only {
+                   p { "Browse public profiles and posts for free. Search requires a Search Pass." }
+               } @else if crate::ads::current_page_context().include_loader {
                    p { "Search public posts without an X account." }
                } @else {
                    p { "Search public posts without ads, tracking, or an account." }
@@ -90,19 +92,19 @@ pub fn render_search_page(
                    input type="hidden" name="f" value="tweets";
                    label for="home-search" class="sr-only" { "Search public posts" }
                    span class="icon-search landing-search-icon" aria-hidden="true" {}
-                   input id="home-search" type="text" name="q" autofocus=""
-                       placeholder=(if paid_search_only { "Search posts (Search Pass required)" } else { "Search posts, people, or topics" })
+                   // Autofocus scrolls past the donation goal on short screens.
+                   input id="home-search" type="text" name="q"
+                       placeholder="Search posts, people, or topics"
                        dir="auto";
                    button type="submit" { "Search" }
                }
-               @if paid_search_only {
+               @if paid_search_only && !search_paused {
                    p class="landing-hint" {
-                       "Search requires a "
-                       a href="/search-pass" { "Search Pass" }
+                       a href="/search-pass" { "Get a Search Pass" }
                        " · "
                        a href="/search-pass/login" { "Log in" }
                    }
-               } @else {
+               } @else if !search_paused {
                    p class="landing-hint" { "Try a phrase, @username, or #topic" }
                }
            }
@@ -527,10 +529,10 @@ pub fn render_search_panel_with_action(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchNotice {
    /// Degraded search is on, and nothing has been searched for yet.
-   Maintenance,
-   /// A page an earlier live search stored, served during maintenance.
+   FreeSearch,
+   /// A page an earlier live search stored, served to a free visitor.
    Cached,
-   /// Community-search results, served during maintenance.
+   /// Community-search results for a free visitor.
    Degraded,
    /// A stored page, served because X failed just now. Not part of degraded
    /// search: a Search Pass holder can be shown one too.
@@ -545,20 +547,18 @@ impl SearchNotice {
    #[must_use]
    pub const fn text(self) -> &'static str {
       match self {
-         Self::Maintenance => {
-            "Search is in maintenance, so free searches show cached or limited community-search \
-             results for now. This is temporary and applies only to free searches: Search Pass \
-             holders get full, live results."
+         Self::FreeSearch => {
+            "Free searches show cached results or a limited selection of community posts. This is \
+             temporary and applies only to free searches: Search Pass holders get full, live \
+             results."
          },
          Self::Cached => {
-            "Search is in maintenance, so these are cached results and may be incomplete or out of \
-             date. This is temporary and applies only to free searches: Search Pass holders get \
-             full, live results."
+            "These cached results may be incomplete or out of date. This is temporary and applies \
+             only to free searches: Search Pass holders get full, live results."
          },
          Self::Degraded => {
-            "Search is in maintenance, so these are limited community-search results and may be \
-             incomplete. This is temporary and applies only to free searches: Search Pass holders \
-             get full, live results."
+            "These results include only community posts and may be incomplete. This is temporary \
+             and applies only to free searches: Search Pass holders get full, live results."
          },
          Self::Stale => {
             "Live search is temporarily unavailable. These cached results may be incomplete or out \
@@ -599,6 +599,42 @@ pub fn with_notice(content: Markup, notice: Option<SearchNotice>) -> Markup {
    }
 }
 
+fn wait_label(seconds: u64) -> String {
+   match (seconds / 60, seconds % 60) {
+      (0, seconds) => format!("{seconds} sec"),
+      (minutes, 0) => format!("{minutes} min"),
+      (minutes, seconds) => format!("{minutes} min {seconds} sec"),
+   }
+}
+
+pub fn render_search_limit(limit: Limited) -> Markup {
+   let (minute_wait, hour_wait) = limit.waits();
+   html! {
+       section class="turnstile-panel search-paywall" aria-labelledby="search-limit-title" {
+           span class="search-paywall-eyebrow" { (limit.cause.message()) }
+           h1 id="search-limit-title" { "Try again in " (wait_label(limit.retry_after)) }
+           p {
+               @if limit.network {
+                   "Other passes on this network share your IP allowance. Switching passes does not reset it. "
+               }
+               "Your browser allowance is " strong { (limit.rates.minute) " searches per minute" }
+               " and " strong { (limit.rates.hour) " per hour" } ". API usage is separate."
+           }
+           @if minute_wait > 0 && hour_wait > 0 {
+               p {
+                   "Minute window: " (wait_label(minute_wait)) " left. Hour window: " (wait_label(hour_wait)) " left. Both need room."
+               }
+           }
+           p { "This attempt didn’t use a search. Refresh after the wait to try again." }
+           div class="search-paywall-actions" {
+               a class="search-paywall-btn is-primary" href="/search-pass#search-limits" { "View usage or add searches" }
+               a class="search-paywall-btn" href="/" { "Back to home" }
+           }
+           p class="turnstile-pass" { (super::contact::higher_search_limits()) }
+       }
+   }
+}
+
 /// Notice for visitors who do not meet the active maintenance policy.
 pub fn render_search_maintenance(paid_only: bool) -> Markup {
    html! {
@@ -636,36 +672,23 @@ pub fn render_search_maintenance(paid_only: bool) -> Markup {
 
 /// Notice shown on search routes when free search is disabled and the visitor
 /// does not hold an active Search Pass.
-pub fn render_search_pass_required(price: &str) -> Markup {
+pub fn render_search_pass_required(price: &str, market: Market) -> Markup {
+   let rates = market.settings.rates(0);
    html! {
        section class="turnstile-panel search-paywall" aria-labelledby="search-paywall-title" {
            span class="search-paywall-eyebrow" { "Search Pass required" }
-           h1 id="search-paywall-title" { "Search is available to Search Pass subscribers only" }
+           h1 id="search-paywall-title" { "Sign in to search" }
            p {
-               "Public free search has been discontinued. Browsing public profiles, timelines, "
-               "and individual posts remains free, while search (posts, users, lists, hashtags, "
-               "profile search, quote search, and search RSS) requires an active "
-               a href="/search-pass" { "Search Pass" }
-               " (" (price) " a month)."
+               "Standard pass: " strong { "Browser " (rates.browser.minute) "/min · " (rates.browser.hour) "/hour" }
+               " and a separate " strong { "API / WebSocket " (rates.api.minute) "/min · " (rates.api.hour) "/hour" }
+               ". Browsing profiles and posts is free."
            }
-           p {
-               "Unlike other Nitter instances—most of which do not offer working search at all—"
-               "full search here calls X's authenticated search endpoint directly. Keeping that "
-               "endpoint functional requires continuously purchasing and replacing X accounts, "
-               "email addresses, and proxy infrastructure."
-           }
-           p {
-               "X's increasingly aggressive anti-bot systems demand substantial ongoing "
-               "engineering and operational work to keep accounts usable. Open public search also "
-               "attracted abusive and illegal queries that repeatedly triggered waves of account "
-               "suspensions. Absorbing both the financial cost and the maintenance labor for "
-               "unpaid public traffic is no longer sustainable."
-           }
-           p {
-               "All search accounts have been consolidated into the dedicated Search Pass pool "
-               "so paying subscribers get reliable search, search RSS feeds, and full "
-               a href="/api" { "JSON API" }
-               " access."
+           @if market.settings.sell_boost {
+               p {
+                   "For higher limits, "
+                   a href="/search-pass#search-limits" { "add Search Boost packs" }
+                   " to your pass after signing in."
+               }
            }
            div class="search-paywall-actions" {
                a class="search-paywall-btn is-primary" href="/search-pass" {
@@ -755,14 +778,18 @@ mod tests {
       let promise = "This is temporary and applies only to free searches: Search Pass holders get \
                      full, live results.";
       for notice in [
-         SearchNotice::Maintenance,
+         SearchNotice::FreeSearch,
          SearchNotice::Cached,
          SearchNotice::Degraded,
       ] {
          assert!(notice.free_only(), "{notice:?}");
          assert!(notice.text().ends_with(promise), "{notice:?}");
+         assert!(!notice.text().to_lowercase().contains("maintenance"));
          let page = with_notice(html! { p { "results" } }, Some(notice)).into_string();
-         assert!(page.contains(r#"class="home-announce search-notice""#), "{page}");
+         assert!(
+            page.contains(r#"class="home-announce search-notice""#),
+            "{page}"
+         );
          assert!(page.contains("Limited results for free searches"), "{page}");
          assert!(page.contains(promise), "{page}");
          assert!(

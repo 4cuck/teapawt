@@ -54,6 +54,7 @@ use crate::{
       Listing,
       NewOrder,
       Payment,
+      limits::Market,
    },
    paygate,
    paygate_ledger::CallbackUpdate,
@@ -74,6 +75,7 @@ pub fn router() -> Router<AppState> {
    Router::new()
       .route("/search-pass", get(page))
       .route("/search-pass/buy", guarded(buy))
+      .route("/search-pass/boost", guarded(buy_boost))
       .route("/search-pass/return", get(back_from_checkout))
       .route("/search-pass/login", guarded(login).get(login_page))
       .route("/search-pass/logout", guarded(logout))
@@ -163,6 +165,14 @@ fn note(key: &str) -> Option<Notice> {
          )
       },
       "renews" => (Info, "This pass already renews by card."),
+      "boost-login" => (Bad, "Sign in with an active pass to buy Boost packs."),
+      "boost-offer" => {
+         (
+            Info,
+            "The price or available packs changed. Review the current offer before trying again. \
+             No checkout was started.",
+         )
+      },
       "added" => (Good, "Address added."),
       "removed" => (Good, "Address removed."),
       "listed" => (Info, "That address is already on the list."),
@@ -352,10 +362,27 @@ async fn page(
       && let Ok(Some(order)) = state.passes.order(order_id).await
       && order.paid
       && !order.renewal
+      && order.boost_packs.is_none()
    {
       return see(&format!("/search-pass/return?order={order_id}"));
    }
    buy_page(&state, jar, message)
+}
+
+/// Don't sell an upgrade while all customer search is paused. This only
+/// affects new purchases, never the limits or a customer's existing boost.
+pub(super) fn customer_market(state: &AppState) -> Market {
+   use crate::config::SearchGateMode;
+
+   let mut market = state.passes.boost_market();
+   let mode = state.search_gate.effective_mode();
+   if mode == SearchGateMode::AdminOnly
+      || (mode == SearchGateMode::BrowserMaintenance && !state.config.turnstile.configured())
+      || !methods(state).any()
+   {
+      market.settings.sell_boost = false;
+   }
+   market
 }
 
 fn buy_page(state: &AppState, jar: CookieJar, notice: Option<Notice>) -> Response {
@@ -364,6 +391,7 @@ fn buy_page(state: &AppState, jar: CookieJar, notice: Option<Notice>) -> Respons
    let access = state.search_gate.access(None);
    let content = view::render_buy(&view::BuyPage {
       price: &price,
+      market: customer_market(state),
       methods: &methods,
       mail: state.passes.mail_enabled(),
       max_addresses: passes::MAX_ADDRESSES,
@@ -395,12 +423,10 @@ fn account_page(
    let paid_until = passes::date(account.paid_until);
    let current = passes::current_address();
    let search_gate = state.search_gate.status();
-   let active = account.paid_until > now();
-   let maintenance_api_allowed = active
-      && state
-         .passes
-         .signed_in(jar)
-         .is_some_and(|id| search_gate.maintenance_api_accounts.contains(&id));
+   let at = now();
+   let active = account.paid_until > at;
+   let maintenance_api_allowed =
+      active && search_gate.maintenance_api_accounts.contains(&account.id);
    let (public_search_count, pass_search_count) = state.api.sessions.search_pool_counts();
    let admin = account.is_admin().then_some(view::Admin {
       default_days: passes::PASS_DAYS,
@@ -411,6 +437,7 @@ fn account_page(
       pass_search_count,
    });
    let content = view::render_account(&view::AccountPage {
+      account_id: account.id,
       username: &account.username,
       email: &account.email,
       paid_until: &paid_until,
@@ -423,6 +450,10 @@ fn account_page(
       keys: &account.keys,
       max_keys: passes::MAX_KEYS,
       price: &price,
+      market: customer_market(state),
+      search_override: state.passes.account_override(account.id),
+      usage: state.passes.search_usage(account.id),
+      boost: account.boost_status(at),
       methods: &methods,
       search_gate: search_gate.mode,
       api_maintenance: search_gate.api_maintenance,
@@ -443,6 +474,7 @@ fn refuse(state: &AppState, jar: CookieJar, signed_in: bool, key: &str) -> Respo
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BuyForm {
    #[serde(default)]
    provider: String,
@@ -451,59 +483,95 @@ struct BuyForm {
 }
 
 async fn buy(State(state): State<AppState>, jar: CookieJar, Form(form): Form<BuyForm>) -> Response {
-   let provider = form.provider.as_str();
+   checkout(&state, jar, &form.provider, &form.email, None).await
+}
+
+// A missing pack selection must never start a normal monthly subscription.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoostForm {
+   provider: String,
+   boost:    String,
+}
+
+async fn buy_boost(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Form(form): Form<BoostForm>,
+) -> Response {
+   checkout(&state, jar, &form.provider, "", Some(&form.boost)).await
+}
+
+async fn checkout(
+   state: &AppState,
+   jar: CookieJar,
+   provider: &str,
+   email: &str,
+   boost: Option<&str>,
+) -> Response {
    let account_id = state.passes.signed_in(&jar);
    let signed_in = account_id.is_some();
    if !donations::provider_ready(&state.config.donations, provider) {
-      return refuse(&state, jar, signed_in, "method");
+      return refuse(state, jar, signed_in, "method");
    }
-   let email = if signed_in { "" } else { form.email.trim() };
-   if let Some(id) = account_id {
+   let email = if signed_in { "" } else { email.trim() };
+   if boost.is_some() {
+      if !account_id.is_some_and(|id| state.passes.account_active(id)) {
+         return refuse(state, jar, signed_in, "boost-login");
+      }
+      // The store checks the owner, quantity and price against the database.
+      // The access gate and provider configuration live here.
+      if !customer_market(state).settings.sell_boost {
+         return see_note("boost-offer");
+      }
+   } else if let Some(id) = account_id {
       if provider == "stripe"
          && matches!(state.passes.account(id).await, Ok(Some(account)) if account.renews)
       {
          return see_note("renews");
       }
    } else if !email.is_empty() && !passes::plausible_email(email) {
-      return refuse(&state, jar, false, "bad-email");
+      return refuse(state, jar, false, "bad-email");
    } else if email.is_empty() && jar.get(passes::CHECK_COOKIE).is_none() {
-      return refuse(&state, jar, false, "cookies");
+      return refuse(state, jar, false, "cookies");
    }
    if !state.passes.allow_checkout() {
-      return refuse(&state, jar, signed_in, "busy");
+      return refuse(state, jar, signed_in, "busy");
    }
    let origin = current_origin(state.config.url_prefix());
    let order = NewOrder {
       provider,
       email,
       account_id,
+      boost,
       origin: &origin,
    };
    let (order_id, claim) = match state.passes.create_order(&order).await {
-      Ok(created) => created,
+      Ok(Some(created)) => created,
+      Ok(None) => return see_note("boost-offer"),
       Err(err) => {
          tracing::warn!("search pass order not stored: {err}");
-         return refuse(&state, jar, signed_in, "unavailable");
+         return refuse(state, jar, signed_in, "unavailable");
       },
    };
    match state
       .passes
-      .checkout(&order_id, provider, email, &origin, &state.paygate_ledger)
+      .checkout(&order_id, &origin, &state.paygate_ledger)
       .await
    {
       Ok(url) => {
          let jar = jar.add(cookie(
-            &state,
+            state,
             passes::ORDER_COOKIE,
             format!("{order_id}.{claim}"),
             "/search-pass",
             Duration::days(7),
          ));
-         checkout_handoff(&state, jar, &url)
+         checkout_handoff(state, jar, &url)
       },
       Err(err) => {
          tracing::warn!(provider, "search pass checkout failed: {err}");
-         refuse(&state, jar, signed_in, "checkout")
+         refuse(state, jar, signed_in, "checkout")
       },
    }
 }
@@ -589,6 +657,9 @@ async fn back_from_checkout(
       .filter(|(id, _)| *id == order.id)
       .map(|(_, claim)| claim.to_owned());
    let jar = jar.remove(Cookie::build((passes::ORDER_COOKIE, "")).path("/search-pass"));
+   if let Some(packs) = order.boost_packs {
+      return show_return(&state, jar, &view::Return::Boosted { packs });
+   }
    if order.renewal {
       let paid_until = match order.account_id {
          Some(id) => state.passes.account(id).await.ok().flatten(),
@@ -1217,7 +1288,7 @@ async fn paygate_callback(
       );
       return private((StatusCode::OK, "ok").into_response());
    };
-   state
+   let settled = state
       .passes
       .settle(
          &Payment {
@@ -1230,6 +1301,11 @@ async fn paygate_callback(
          true,
       )
       .await;
+   // Do not acknowledge a callback or mark the invoice paid until the pass
+   // or boost is committed. A provider retry is safe for a settled order.
+   if !settled {
+      return private(StatusCode::SERVICE_UNAVAILABLE.into_response());
+   }
    state
       .paygate_ledger
       .record_callback(&CallbackUpdate {
@@ -1286,4 +1362,54 @@ async fn lzt_callback(State(state): State<AppState>, headers: HeaderMap, body: B
       state.passes.check_order(&order, None, true).await;
    }
    StatusCode::OK.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+   use axum::{
+      body::Body,
+      extract::{
+         FromRequest as _,
+         Request,
+      },
+   };
+
+   use super::*;
+
+   #[tokio::test]
+   async fn subscription_and_boost_forms_are_not_interchangeable() {
+      let post = |data: &'static str| {
+         Request::post("/search-pass/boost")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(data))
+            .unwrap()
+      };
+      let ordinary = "provider=stripe";
+      let upgrade = "provider=stripe&boost=offer";
+      assert!(
+         Form::<BuyForm>::from_request(post(ordinary), &())
+            .await
+            .is_ok()
+      );
+      assert!(
+         Form::<BuyForm>::from_request(post(upgrade), &())
+            .await
+            .is_err()
+      );
+      assert!(
+         Form::<BoostForm>::from_request(post(ordinary), &())
+            .await
+            .is_err()
+      );
+      let Form(parsed) = Form::<BoostForm>::from_request(post(upgrade), &())
+         .await
+         .unwrap();
+      assert_eq!(parsed.boost, "offer");
+      let extra = "provider=stripe&boost=offer&cents=1&account_id=3";
+      assert!(
+         Form::<BoostForm>::from_request(post(extra), &())
+            .await
+            .is_err()
+      );
+   }
 }

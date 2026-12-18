@@ -547,6 +547,7 @@ select,
 input[type="text"],
 input[type="search"],
 input[type="number"],
+.limit-editor input[type="date"],
 textarea {
   min-height: 38px;
   padding: 7px 11px;
@@ -984,6 +985,104 @@ button:disabled,
 .admin-gate-card--ok { border-left-color: var(--admin-ok-strong); }
 .admin-gate-card--warn { border-left-color: var(--admin-warn); }
 .admin-gate-card--bad { border-left-color: var(--admin-bad); }
+
+/* Visitor search limits */
+.limit-plans,
+.limit-fields {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+}
+
+.limit-plans fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 18px 18px;
+  border: 1px solid var(--admin-border);
+  border-radius: 9px;
+}
+
+.limit-plans legend {
+  padding: 0 6px;
+  color: var(--admin-fg-strong);
+  font-weight: 650;
+}
+
+.limit-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 138px), 1fr));
+}
+
+.limit-fields label {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  color: var(--admin-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.limit-fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.limit-traffic :is(th, td):not(:first-child) { text-align: right; }
+.limit-traffic th:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--admin-surface);
+  border-right: 1px solid var(--admin-border);
+}
+.limit-traffic th small { display: block; font-weight: 400; color: var(--admin-muted); }
+.limit-blocks { color: var(--admin-warn-fg); font-weight: 650; }
+.limit-usage { display: block; }
+#search-429s, #limit-activity, #account-limits, #paid-limits, #public-limits, #save-limits {
+  scroll-margin-top: 16px;
+}
+.limit-event-log { max-height: min(62vh, 540px); }
+.limit-events { font-variant-numeric: tabular-nums; }
+.limit-events :is(th, td) { padding: 10px 12px; }
+.limit-events td:not(.limit-other) { white-space: nowrap; }
+.limit-events td div + div { margin-top: 3px; }
+.limit-events .limit-other { min-width: 230px; color: var(--admin-muted); }
+.limit-events td:last-child { text-align: right; }
+.limit-accounts { display: grid; gap: 8px; min-width: 0; }
+.limit-account.admin-details > summary {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) 115px minmax(210px, 1.3fr) auto auto;
+  font-variant-numeric: tabular-nums;
+}
+.limit-identity { min-width: 0; overflow-wrap: anywhere; }
+.limit-identity small { display: block; color: var(--admin-muted); font-weight: 400; }
+.limit-account .admin-badge { justify-self: start; }
+.limit-edit-label { color: var(--admin-accent); }
+.limit-editor { display: grid; gap: 12px; padding: 16px 18px; }
+.limit-editor input[type="date"] { color-scheme: dark; }
+[data-theme="light"] .limit-editor input[type="date"] { color-scheme: light; }
+
+@media (max-width: 1040px) {
+  .limit-account.admin-details > summary {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 6px 10px;
+  }
+  .limit-account summary .admin-hint { grid-row: 2; grid-column: 1 / -1; }
+  .limit-edit-label { display: none; }
+}
+
+@media (max-width: 640px) {
+  #limit-activity .admin-range-tabs {
+    display: grid;
+    width: 100%;
+    grid-template-columns: 1fr 1fr;
+  }
+  .limit-traffic th:first-child { white-space: normal; min-width: 104px; }
+  .limit-editor { padding: 12px; }
+  .limit-editor .admin-btn { flex: 1 1 auto; }
+}
 
 .admin-gate-header {
   display: flex;

@@ -69,7 +69,7 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "searchTimeline",
                "SearchTimeline",
-               "Search posts, people, or lists. The same filters as the search page apply. format=raw answers with X's SearchTimeline response instead of this API's JSON.",
+               "Search posts, people, or lists. The same filters as the search page apply. format=raw answers with X's SearchTimeline response instead of this API's JSON. Each page uses one search against the pass's rolling API minute and hour limits, shared across keys, HTTP API, WebSocket, RSS and agents. Browser searches have separate limits. A shared IP limit may also apply across passes on one IPv4 address or IPv6 /64. See /search-pass for usage and upgrades. On 429, wait Retry-After seconds (retry_after on WebSocket). Only local search quota errors contain errors[0].quota.",
                search_parameters(),
                &["PostPage", "AccountPage", "ListPage", "RawSearchTimeline"],
                "Search results. Posts unless f is users or lists. With format=raw, the body X sent, on any f.",
@@ -446,10 +446,31 @@ fn components() -> Value {
          "required": ["code", "message"],
          "properties": {
             "code": { "type": "string" },
-            "message": { "type": "string" }
+            "message": { "type": "string" },
+            "quota": { "$ref": "#/components/schemas/SearchQuota" }
          }
       }),
    );
+   schemas.insert("SearchQuota".into(), json!({
+      "type": "object",
+      "description": "Present only on local search quota 429s. The attempt did not spend a search.",
+      "required": ["window", "shared_ip", "retry_after", "minute", "hour"],
+      "properties": {
+         "window": { "type": "string", "enum": ["minute", "hour", "both"] },
+         "shared_ip": { "type": "boolean", "description": "A shared IP window was full." },
+         "retry_after": { "type": "integer", "minimum": 1, "description": "Longest wait across both windows, in seconds." },
+         "minute": { "$ref": "#/components/schemas/SearchQuotaWindow" },
+         "hour": { "$ref": "#/components/schemas/SearchQuotaWindow" }
+      }
+   }));
+   schemas.insert("SearchQuotaWindow".into(), json!({
+      "type": "object",
+      "required": ["limit", "retry_after"],
+      "properties": {
+         "limit": { "type": "integer", "minimum": 1 },
+         "retry_after": { "type": "integer", "minimum": 0, "description": "Seconds until this window has room. Zero means it was not full." }
+      }
+   }));
    schemas.insert("Meta".into(), json!({
       "type": "object",
       "required": ["result_count"],
@@ -457,7 +478,7 @@ fn components() -> Value {
          "result_count": { "type": "integer", "minimum": 0 },
          "cursor": { "type": "string" },
          "query": { "type": "string", "description": "The search text after filters were applied." },
-         "notice": { "type": "string", "description": "Present when search returned a cached page during maintenance or an upstream outage." }
+         "notice": { "type": "string", "description": "Present when search returned a fallback page during an upstream outage." }
       }
    }));
    schemas.insert("PostPage".into(), page_schema("Post"));
@@ -653,6 +674,10 @@ fn components() -> Value {
                "Retry-After": {
                   "description": "Seconds to wait before calling again. Sent with 429.",
                   "schema": { "type": "integer" }
+               },
+               "X-Teapot-Search-Window": {
+                  "description": "The full rolling window(s) on a local search quota 429.",
+                  "schema": { "type": "string", "enum": ["minute", "hour", "both"] }
                }
             },
             "content": {
@@ -799,6 +824,24 @@ fn envelope(item: &str) -> Value {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn local_quota_details_are_optional_and_match_the_window_header() {
+      let doc = document("https://teapot.test");
+      let components = &doc["components"];
+      let item = &components["schemas"]["FailureItem"];
+      assert_eq!(item["required"], json!(["code", "message"]));
+      assert_eq!(
+         item["properties"]["quota"]["$ref"],
+         "#/components/schemas/SearchQuota"
+      );
+      let windows = &components["schemas"]["SearchQuota"]["properties"]["window"]["enum"];
+      assert_eq!(windows, &json!(["minute", "hour", "both"]));
+      assert_eq!(
+         windows,
+         &components["responses"]["Error"]["headers"]["X-Teapot-Search-Window"]["schema"]["enum"]
+      );
+   }
 
    #[test]
    fn the_spec_names_every_pass_endpoint() {

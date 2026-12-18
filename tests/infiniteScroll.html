@@ -13,7 +13,7 @@ const more = cursor =>
 const timeline = (rows, cursor) =>
     `<div class="timeline">${rows}${more(cursor)}<div class="top-ref"></div></div>`;
 const gallery = rows => `<div class="gallery-masonry">${rows}</div>`;
-const waitForTasks = () => new Promise(resolve => setTimeout(resolve, 50));
+const waitForTasks = (delay = 50) => new Promise(resolve => setTimeout(resolve, delay));
 
 function equal(actual, expected, label) {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
@@ -21,7 +21,7 @@ function equal(actual, expected, label) {
     }
 }
 
-async function check(name, first, pages, expected, ids, next = null, afterScroll = expected) {
+async function check(name, first, pages, expected, ids, next = null, afterScroll = expected, afterBackoff = null) {
     const frame = document.createElement("iframe");
     const requests = [];
     window.fetchPage = async input => {
@@ -48,6 +48,11 @@ async function check(name, first, pages, expected, ids, next = null, afterScroll
         frame.contentWindow.dispatchEvent(new Event("resize"));
         await waitForTasks();
         equal(requests, afterScroll, `${name} requests after scroll and resize`);
+        if (afterBackoff) {
+            // A 204 gets two delayed retries, not a new request per scroll.
+            await waitForTasks(1350);
+            equal(requests, afterBackoff, `${name} requests after backoff`);
+        }
         const doc = frame.contentDocument;
         const links = [...doc.querySelectorAll(".tweet-link")];
         equal(links.map(link => link.pathname.split("/").pop()), ids, `${name} visible posts`);
@@ -76,7 +81,7 @@ async function check(name, first, pages, expected, ids, next = null, afterScroll
     }, ["A", "B"], ["5", "4"]);
     await check("empty cursor", timeline(card(3), ""), {}, [], ["3"]);
     await check("zero cursor", timeline(card(3), "0"), {}, [], ["3"]);
-    await check("end of feed", first, {}, ["A+/="], ["30", "20", "21"]);
+    await check("end of feed", first, {}, ["A+/="], ["30", "20", "21"], null, ["A+/="], ["A+/=", "A+/=", "A+/="]);
     const replies = await check("replies", `<div class="replies">${thread(1)}${more("A")}</div>`, {
         A: `<div class="replies">${thread(1, 2)}${more("B")}</div>`,
         B: `<div class="replies">${thread(3)}</div>`,
@@ -86,10 +91,28 @@ async function check(name, first, pages, expected, ids, next = null, afterScroll
     const cached = await check("cached fallback", timeline(card(3), "A"), {
         A: warning + timeline(card(3), "B"),
         B: warning + timeline(card(2), "C"),
-        C: new Response("Maintenance", {status: 503, headers: {"x-teapot-search": "cache-miss"}}),
+        C: new Response("Free search results unavailable", {status: 503, headers: {"x-teapot-search": "cache-miss"}}),
     }, ["A", "B"], ["3", "2"], null, ["A", "B", "C"]);
     equal(cached.querySelectorAll(".search-notice").length, 1, "notice on the first degraded page");
-    equal(cached.querySelector(".timeline-end").textContent.includes("maintenance"), true, "cache miss");
+    const end = cached.querySelector(".timeline-end").textContent;
+    equal(end.includes("free search results"), true, "free search cache miss");
+    equal(end.includes("maintenance"), false, "degraded search is independent of maintenance");
+    const limited = await check("search limit", timeline(card(3), "next"), {
+        next: new Response("", {status: 429, headers: {"x-teapot-search": "limit", "retry-after": "45"}}),
+    }, ["next"], ["3"], "next");
+    equal(limited.querySelector(".show-more a").textContent, "Search limit reached. Try again in 45s", "quota notice");
+    for (const [period, seconds, message] of [
+        ["minute", "45", "Per-minute search limit reached. Try again in 45s"],
+        ["hour", "1802", "Hourly search limit reached. Try again in 30 min 2s"],
+        ["both", "120", "Minute and hourly search limits reached. Try again in 2 min"],
+    ]) {
+        const denied = await check(period, timeline(card(3), "next"), {
+            next: new Response("", {status: 429, headers: {
+                "x-teapot-search": "limit", "x-teapot-search-window": period, "retry-after": seconds,
+            }}),
+        }, ["next"], ["3"], "next");
+        equal(denied.querySelector(".show-more a").textContent, message, period);
+    }
     document.getElementById("results").textContent = "PASS";
 })().catch(error => {
     document.getElementById("results").textContent = `FAIL: ${error.message}`;

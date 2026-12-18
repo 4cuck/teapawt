@@ -1,7 +1,11 @@
 //! Exercise a real HTTP upgrade and WebSocket frames on loopback. Stand-ins
 //! for the data sources keep these tests independent of Postgres and X.
 
-use axum::routing::get;
+use axum::{
+   Extension,
+   routing::get,
+};
+use axum_extra::extract::CookieJar;
 use serde_json::json;
 use tokio::{
    net::{
@@ -27,13 +31,20 @@ use super::{
       ApiQuery,
       PageParams,
       SearchParams,
+      SearchPass,
       Segment,
       batch_ids,
       check_query,
       check_search_pass,
       json_ok,
+      search_limit,
    },
    *,
+};
+use crate::passes::limits::{
+   Channel,
+   Tier,
+   Trigger,
 };
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -89,7 +100,7 @@ impl Fixture {
       let search_passes = Arc::clone(&fixture.passes);
       let search_gate = fixture.gate.clone();
       let mut reads = Router::new()
-         .route("/api/search", get(move |ApiQuery(params): ApiQuery<SearchParams>| {
+         .route("/api/search", get(move |Extension(endpoint): Extension<SearchEndpoint>, ApiQuery(params): ApiQuery<SearchParams>| {
             let started = Arc::clone(&started);
             let release = Arc::clone(&release);
             let passes = Arc::clone(&search_passes);
@@ -99,6 +110,13 @@ impl Fixture {
                // key scope, as the real SearchPass extractor does.
                check_search_pass(&HeaderMap::new(), &passes, &gate)?;
                check_query(&params.search)?;
+               let pass = SearchPass { jar: CookieJar::new(), endpoint };
+               if let Some(limited) = search_limit(&passes, &pass) {
+                  return Ok(limited);
+               }
+               if params.search.query.as_deref() == Some("upstream-limit") {
+                  return Err(Refusal::from(crate::error::Error::RateLimited));
+               }
                if params.search.query.as_deref() == Some("slow") {
                   started.notify_one();
                   release.notified().await;
@@ -402,6 +420,100 @@ async fn reads_share_parameters_and_revocation_takes_effect_on_an_open_socket() 
 }
 
 #[tokio::test]
+async fn sockets_share_the_http_quota_across_maintenance_changes() {
+   let api = Fixture::new(LISTED).await;
+   let mut keyed = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
+   let mut listed = api.connect(&[]).await.unwrap();
+   let search = json!({"op":"search","q":"rust","request_id":"s1"});
+   api.gate
+      .save(SearchGateMode::BrowserMaintenance)
+      .await
+      .unwrap();
+   assert_eq!(ask(&mut keyed, search.clone()).await["status"], 503);
+   api.gate.set_maintenance_api_account(2, true).await.unwrap();
+   assert_eq!(ask(&mut keyed, search.clone()).await["status"], 200);
+   assert_eq!(api.passes.search_usage(2).api.minute, 1);
+   api.gate.save(SearchGateMode::Off).await.unwrap();
+   let jar = CookieJar::from_headers(&HeaderMap::from_iter([(
+      header::COOKIE,
+      api.cookie.parse().unwrap(),
+   )]));
+   let pass = SearchPass {
+      jar,
+      endpoint: SearchEndpoint::Api,
+   };
+   for _ in 1..14 {
+      assert!(search_limit(&api.passes, &pass).is_none());
+   }
+   assert_eq!(ask(&mut listed, search.clone()).await["status"], 200);
+   let denied = ask(
+      &mut keyed,
+      json!({"op":"search","q":"x","format":"raw","request_id":"last"}),
+   )
+   .await;
+   assert_eq!(denied["request_id"], "last");
+   assert_eq!(denied["status"], 429);
+   assert_eq!(denied["body"]["errors"][0]["code"], "rate_limited");
+   assert!((1..=60).contains(&denied["retry_after"].as_u64().unwrap()));
+   let quota = &denied["body"]["errors"][0]["quota"];
+   assert_eq!(quota["window"], "minute");
+   assert_eq!(quota["minute"]["limit"], 15);
+   assert_eq!(quota["minute"]["retry_after"], denied["retry_after"]);
+   assert_eq!(quota["hour"], json!({"limit": 60, "retry_after": 0}));
+   assert!(quota.get("account").is_none());
+   assert!(quota.get("used").is_none());
+   let http = search_limit(&api.passes, &pass).unwrap();
+   assert_eq!(http.status(), 429);
+   assert_eq!(http.headers()["x-teapot-search-window"], "minute");
+   assert_eq!(http.headers()["cache-control"], "private, no-store");
+   assert_eq!(http.headers()["cloudflare-cdn-cache-control"], "no-store");
+   let panel = api.passes.limits_panel(60);
+   assert_eq!(panel.events.len(), 2);
+   assert_eq!(panel.events[0].endpoint, SearchEndpoint::Api);
+   assert_eq!(panel.events[1].endpoint, SearchEndpoint::WebSocket);
+   let Trigger::Quota {
+      account: Some(2),
+      tier: Tier::Standard,
+      limit,
+   } = panel.events[1].trigger
+   else {
+      panic!()
+   };
+   assert_eq!(limit.own.used.minute, 15);
+   assert_eq!(limit.own.used.hour, 15);
+   assert_eq!(api.passes.search_usage(2).browser.minute, 0);
+   let traffic = panel.traffic;
+   assert_eq!(traffic.channels[Channel::WebSocket as usize].allowed, 2);
+   assert_eq!(traffic.channels[Channel::WebSocket as usize].minute_only, 1);
+   assert_eq!(traffic.channels[Channel::Api as usize].allowed, 13);
+   assert_eq!(traffic.channels[Channel::Api as usize].blocked(), 1);
+   assert_eq!(
+      ask(&mut keyed, json!({"op":"tweet","id":"20"})).await["status"],
+      200
+   );
+   api.gate.save(SearchGateMode::AdminOnly).await.unwrap();
+   assert_eq!(ask(&mut keyed, search).await["status"], 503);
+}
+
+#[tokio::test]
+async fn socket_upstream_429_is_not_a_local_quota_or_http_api_denial() {
+   let api = Fixture::new(LISTED).await;
+   let mut socket = api.connect(&[]).await.unwrap();
+   let denied = ask(&mut socket, json!({"op":"search", "q":"upstream-limit"})).await;
+   assert_eq!(denied["status"], 429);
+   assert!(denied["body"]["errors"][0].get("quota").is_none());
+   let panel = api.passes.limits_panel(60);
+   assert_eq!(panel.traffic.total().allowed, 1);
+   assert_eq!(panel.traffic.total().blocked(), 0);
+   assert_eq!(panel.events.len(), 1);
+   assert_eq!(panel.events[0].endpoint, SearchEndpoint::WebSocket);
+   assert_eq!(panel.events[0].trigger, Trigger::Other {
+      cause:       Throttle::Upstream,
+      retry_after: Some(60),
+   });
+}
+
+#[tokio::test]
 async fn approvals_are_live_and_revocation_covers_pending_search_results() {
    let api = Fixture::new(UNLISTED).await;
    let mut client = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
@@ -512,6 +624,15 @@ async fn slow_calls_allow_heartbeat_and_are_bounded_by_capacity_and_http_deadlin
    assert_eq!(busy["request_id"], "extra");
    assert_eq!(busy["status"], 429);
    assert_eq!(busy["retry_after"], 1);
+   assert!(api.passes.limits_panel(60).events.is_empty());
+   let busy_search = ask(&mut client, json!({"op":"search","q":"busy"})).await;
+   assert_eq!(busy_search["status"], 429);
+   let panel = api.passes.limits_panel(60);
+   assert_eq!(panel.traffic.total().blocked(), 0);
+   assert_eq!(panel.events[0].trigger, Trigger::Other {
+      cause:       Throttle::Socket,
+      retry_after: Some(1),
+   });
    client.send(Wire::Ping("client".into())).await.unwrap();
    assert_eq!(receive(&mut client).await, Wire::Pong("client".into()));
    for _ in 0..2 {

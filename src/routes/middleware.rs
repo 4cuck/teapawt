@@ -33,14 +33,15 @@ use time::Duration;
 
 use super::search_gate::{
    BROWSER_ONLY_MESSAGE,
-   SearchRoute,
    denied,
+   search_endpoint,
 };
 use crate::{
    AppState,
    api::budget,
    config::SearchGateMode,
    error::Error,
+   passes::limits::Channel,
    types::Prefs,
 };
 
@@ -77,8 +78,10 @@ pub async fn client_middleware(
    request: Request,
    next: Next,
 ) -> Response {
-   let guarded_search = state.search_gate.effective_mode() == SearchGateMode::BrowserMaintenance
-      && SearchRoute::from_path(request.uri().path()) == Some(SearchRoute::Browser);
+   let access = state.search_gate.access(None);
+   let search_route = search_endpoint(request.uri().path());
+   let guarded_search = access.mode == SearchGateMode::BrowserMaintenance
+      && search_route.is_some_and(|route| route.channel() == Channel::Browser);
    if guarded_search {
       let verified_bot = state.trusted_proxies.contains(&peer.ip())
          && request
@@ -152,11 +155,14 @@ pub async fn client_middleware(
          .headers_mut()
          .insert(header::CONTENT_SECURITY_POLICY, policy);
    }
-   if guarded_search {
-      // Neither a checked browser's results nor its prompt may be served to
-      // other visitors by a cache that honors the origin's headers.
+   if guarded_search || (access.maintenance_cache_only && search_route.is_some()) {
+      // The same URL can yield a challenge, a free limited page or a pass
+      // holder's normal results. Only the internal page store can share data.
       super::import::no_store(response.headers_mut());
-   } else if !response.headers().contains_key("cloudflare-cdn-cache-control") {
+   } else if !response
+      .headers()
+      .contains_key("cloudflare-cdn-cache-control")
+   {
       let private_or_cookie = response.headers().contains_key(header::SET_COOKIE)
          || response
             .headers()

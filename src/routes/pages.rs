@@ -24,9 +24,24 @@ use maud::{
 use super::import::no_store;
 use crate::{
    AppState,
+   accounts::Stats,
    config::SearchGateMode,
+   passes::{
+      BOOST_DAYS,
+      limits::{
+         Allowances,
+         Group,
+         Market,
+      },
+   },
+   search_gate::{
+      SearchAccess,
+      SearchSource,
+   },
    types::Prefs,
+   utils::formatters::format_with_commas,
    views::{
+      contact::higher_search_limits,
       donate as donate_view,
       layout::PageLayout,
       search as search_view,
@@ -185,12 +200,37 @@ async fn pool_counts(State(state): State<AppState>) -> impl IntoResponse {
    }
 }
 
+fn account_counter(stats: Option<Stats>) -> maud::Markup {
+   html! {
+       section class="pool-counter" aria-label="Account inventory" {
+           @if let Some(stats) = stats {
+               a class="pool-counter-total" href="/import" title="View account details" {
+                   (format_with_commas(stats.total)) " accounts"
+               }
+               @if stats.search > 0 {
+                   span title="Public search pool" { (format_with_commas(stats.search)) " search" }
+               }
+               @if stats.search_pass > 0 {
+                   span title="Search Pass search pool" { (format_with_commas(stats.search_pass)) " search-pass" }
+               }
+               span title="Public view pool" { (format_with_commas(stats.view)) " view" }
+               span title="Non-suspended accounts in the public view pool" { (format_with_commas(stats.view_clean)) " view-clean" }
+               @if stats.view_pass > 0 {
+                   span title="Non-suspended accounts in the Search Pass view pool" { (format_with_commas(stats.view_pass)) " view-pass" }
+               }
+           } @else {
+               a href="/import" { "Account stats" }
+           }
+       }
+   }
+}
+
 async fn contact(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let (_, host) = request_host(&state.config);
    let title = format!("Contact {host}");
    let description =
-      format!("Support and contact details for {host}, and how donors get a search pass.");
+      format!("Contact {host} about custom search limits, support or a past donation.");
    let price = crate::donations::format_usd(state.passes.price_cents());
    let content = crate::views::contact::render_contact(&state.config.contact, &price);
    let markup = PageLayout::new(&state.config, &title, content)
@@ -213,39 +253,14 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    let search_access = state.search_gate.access(None);
    let browser_maintenance = search_access.mode == SearchGateMode::BrowserMaintenance;
    let admin_maintenance = search_access.mode == SearchGateMode::AdminOnly;
+   let search_paused =
+      admin_maintenance || (browser_maintenance && !state.config.turnstile.configured());
    let paid_search_only = search_access.mode == SearchGateMode::PassOnly
       || (browser_maintenance && !search_access.maintenance_public_search);
-   let pool_counts = state.accounts.stats().await.ok();
+   let public_search = !paid_search_only && !search_paused;
    let hub = html! {
-       @if let Some(stats) = pool_counts {
-           section class="pool-counter" aria-label="Account inventory" {
-               @if stats.search > 0 {
-                   span class="pool-counter-item" title="Accounts in the search pool" { (stats.search) " search" }
-                   span class="pool-counter-sep" aria-hidden="true" { "·" }
-               }
-               @if stats.search_pass > 0 {
-                   span class="pool-counter-item" title="Accounts in the search-pass pool" { (stats.search_pass) " search-pass" }
-                   span class="pool-counter-sep" aria-hidden="true" { "·" }
-               }
-               span class="pool-counter-item" title="Non-suspended accounts in the public view-clean pool (timelines & posts)" { (stats.view_clean) " view-clean" }
-               span class="pool-counter-sep" aria-hidden="true" { "·" }
-               @if stats.view_pass > 0 {
-                   span class="pool-counter-item" title="Non-suspended view-clean accounts reserved for Search Pass holders" { (stats.view_pass) " view-pass" }
-                   span class="pool-counter-sep" aria-hidden="true" { "·" }
-               }
-               span class="pool-counter-item" title="Accounts in the view pool" { (stats.view) " view" }
-               span class="pool-counter-sep" aria-hidden="true" { "·" }
-               span class="pool-counter-item pool-counter-total" { (stats.total) " accounts" }
-               a class="pool-counter-link" href="/import" { "details" }
-           }
-       }
        section class="landing-hub" aria-label="Popular profiles" {
            h2 { "Browse public profiles" }
-           @if paid_search_only {
-               p { "Every public profile and post is free to browse directly at /{username}. Start with these:" }
-           } @else {
-               p { "Every public timeline is crawlable. Start with these, or search any @username." }
-           }
            ul class="landing-hub-list" {
                @for handle in HOME_PROFILES {
                    li {
@@ -256,28 +271,21 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
            p class="landing-hub-more" {
                a href="/explore" { "Explore" }
                " · "
-               a href="/about" { "About this instance" }
+               a href="/api" { "API docs" }
+               " · "
+               a href="/about" { "About" }
                " · "
                a href="/contact" { "Contact" }
-               " · "
-               @if paid_search_only {
-                   a href="/search-pass" { "Search Pass" }
-                   " · "
-               }
-               a href="/search" { "Search posts" }
                " · "
                a href="/sitemap.xml" { "Sitemap" }
            }
        }
    };
    let (origin, host) = request_host(&state.config);
-   let progress =
-      crate::donations::month_progress(&state.donations, state.config.donations.goal_cents).await;
-   let below = html! {
-       (mirror_announcement(&host))
-       (hub)
-   };
-   let drive = Some(donate_view::donate_drive_banner(&progress));
+   let (progress, counts) = tokio::join!(
+      crate::donations::month_progress(&state.donations, state.config.donations.goal_cents),
+      state.accounts.stats(),
+   );
    let firefox_note = (firefox && !prefs.proxy_media && !warning_hidden)
       .then(|| crate::views::preferences::firefox_media_warning(false));
    // The settings in force, which an operator changes while the site runs.
@@ -294,46 +302,23 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
       crate::views::anti_ddos::gate_notice(check_minutes)
    });
    let price = crate::donations::format_usd(state.passes.price_cents());
-   let ads_enabled = state.ads.settings().enabled;
+   let public_source = public_search.then(|| search_access.public_source());
    let notice = Some(html! {
-       @if ads_enabled {
-           (temporary_ads_announcement(&price))
-       }
-       (search_funding_announcement(search_access.maintenance_cache_only))
-       @if browser_maintenance {
-           (search_browser_maintenance_announcement(
-               state.config.turnstile.configured(),
-               search_access.maintenance_public_search,
-               search_access.api_maintenance,
-           ))
-       } @else if admin_maintenance {
-           (search_admin_maintenance_announcement(search_access.api_maintenance))
-       } @else {
-           @if paid_search_only {
-               (search_paid_only_announcement(&price))
-           } @else {
-               (search_pass_pool_announcement(&price))
-           }
-       }
-       @if search_access.api_maintenance {
-           aside class="home-announce" {
-               strong { "API maintenance" }
-               p {
-                   "Customer HTTP and WebSocket access is paused for maintenance. See "
-                   a href="/api" { "API status and documentation" } "."
-               }
-           }
-       } @else if !browser_maintenance && !admin_maintenance {
-           (api_announcement(&price))
-       }
+       (donate_view::donate_drive_banner(&progress))
+       (maintenance_notice(search_access, search_paused))
        @if let Some(gate_note) = gate_note { (gate_note) }
-       @if let Some(drive) = drive { (drive) }
        @if let Some(firefox_note) = firefox_note { (firefox_note) }
    });
-   let content = search_view::render_search_page(notice, Some(below), paid_search_only);
+   let below = html! {
+       (account_counter(counts.ok()))
+       (search_tiers(&price, super::pass::customer_market(&state), public_source))
+       (hub)
+   };
+   let content =
+      search_view::render_search_page(notice, Some(below), paid_search_only, search_paused);
    let title = format!("{host} — Nitter replacement");
    let description = home_description(&host);
-   let json_ld = home_json_ld(&origin, &host, !paid_search_only && !admin_maintenance);
+   let json_ld = home_json_ld(&origin, &host, public_search);
    let head = html! {
        meta property="og:type" content="website";
        script type="application/ld+json" {
@@ -354,185 +339,101 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
    response
 }
 
-fn temporary_ads_announcement(price: &str) -> maud::Markup {
+/// Only the live gate can put a maintenance notice on the landing page.
+fn maintenance_notice(access: SearchAccess, paused: bool) -> maud::Markup {
+   let guarded = access.mode == SearchGateMode::BrowserMaintenance;
    html! {
-       aside class="home-announce" {
-           strong { "Temporary, experimental ads" }
-           p {
-               "Unfortunately we aren't getting enough money to cover servers, proxies, and X accounts, so I am testing ads on the site."
-           }
-           p {
-               "Ads are only temporary and experimental to see how much I will get. People signed into a "
-               a href="/search-pass" { "Search Pass" }
-               " (" (price) " a month) will not see ads, and Search Pass pages stay ad-free. You can also "
-               a href="/donate" { "donate directly" }
-               " to help keep things running."
-           }
-       }
-   }
-}
-
-/// `degraded` is whether free searches are being answered from the cache and
-/// the community search. The funding note stands either way.
-fn search_funding_announcement(degraded: bool) -> maud::Markup {
-   html! {
-       aside class="home-announce" {
-           strong { "Search maintenance ends once we reach 20,000 X accounts" }
-           p {
-               "Search maintenance will be turned off once we reach 20,000 X accounts — getting there will cost $1,000, and at that scale we'll be able to handle 6,667 searches per minute. Until then, paying customers can search in the browser at low volume, however API search is still being worked on."
-           }
-           @if degraded {
+       @if paused || guarded || access.api_maintenance {
+           aside class="home-announce" role="status" {
+               strong { "Maintenance" }
                p {
-                   "Free searches are limited for now: while search is in maintenance, a free search shows cached results, or limited results from X's community search. This is temporary and applies only to free searches. "
-                   a href="/search-pass" { "Search Pass" }
-                   " holders get full, live results."
-               }
-           }
-           p {
-               "After extensive testing, X is simply tracking search volume per account along with the bot score from Cloudflare Enterprise. "
-               a href="/donate" { "Donate to help fund the 20,000 accounts." }
-           }
-       }
-   }
-}
-
-fn search_browser_maintenance_announcement(
-   keys: bool,
-   allow_public: bool,
-   api_maintenance: bool,
-) -> maud::Markup {
-   html! {
-       aside class="home-announce" {
-           strong { "Search maintenance" }
-           @if keys {
-               @if allow_public {
-                   p {
-                       a href="/search" { "Search in your browser" }
-                       " after completing Turnstile. The check lasts 5 minutes for public users or 10 minutes with an active "
-                       a href="/search-pass" { "Search Pass" }
-                       "."
-                   }
-               } @else {
-                   p {
-                       "Public search is paused. "
-                       a href="/search-pass/login" { "Log in with an active Search Pass" }
-                       " to search in your browser after completing Turnstile. The check lasts 10 minutes."
-                   }
-               }
-           } @else {
-               p { "Browser search is paused while verification is unavailable. Browsing profiles and posts still works." }
-           }
-           @if !api_maintenance {
-               p {
-                   "Use a key from an approved Search Pass account for "
-                   code { "/api/search" }
-                   " or "
-                   a href="/api#websocket" { "WebSocket search" }
-                   ". Search RSS and agent search are paused. Non-search "
-                   a href="/api" { "JSON API" }
-                   " endpoints still work normally for every Search Pass."
-               }
-           }
-       }
-   }
-}
-
-fn search_admin_maintenance_announcement(api_maintenance: bool) -> maud::Markup {
-   html! {
-       aside class="home-announce" {
-           strong { "Search maintenance" }
-           p {
-               "Search (web, WebSocket, search RSS, agent search, and "
-               code { "/api/search" }
-               ") is temporarily paused during maintenance. Browsing public profiles, timelines, lists, and posts remains available."
-               @if !api_maintenance {
-                   " Search Pass holders can still use non-search "
-                   a href="/api" { "JSON API" }
-                   " endpoints."
-               }
-           }
-       }
-   }
-}
-
-fn api_announcement(price: &str) -> maud::Markup {
-   html! {
-       aside class="home-announce" {
-           strong { "Search pass holders now have an API" }
-           p {
-               "A "
-               a href="/search-pass" { "search pass" }
-               " (" (price) " a month) can call the "
-               a href="/api" { "JSON API" }
-               " for search, profiles, posts, replies, lists, communities, and follows. "
-               "Every read is also available over "
-               a href="/api#websocket" { "WebSocket" }
-               ". "
-               "Create a key on the pass page. The description is "
-               a href="/api/openapi.json" { "OpenAPI" }
-               "."
-           }
-       }
-   }
-}
-
-fn search_paid_only_announcement(price: &str) -> maud::Markup {
-   html! {
-       aside class="home-announce" {
-           p {
-               "Search is only for people who pay. This is only temporarily. No ETA. It is "
-               a href="/search-pass" { (price) " a month" }
-               ", on sale for 6 days and 7 hours."
-           }
-       }
-   }
-}
-
-fn search_pass_pool_announcement(price: &str) -> maud::Markup {
-   html! {
-       aside class="home-announce" {
-           strong { "Dedicated account pool for search pass holders" }
-           p {
-               "People who pay for a "
-               a href="/search-pass" { "search pass" }
-               " (" (price) " a month) now get a dedicated search-pass account pool for better "
-               "response times and eventually zero rate limits. If the search-pass pool ever "
-               "hits its rate limit, searches fall back to the public pool automatically."
-           }
-           p {
-               "Right now accounts keep getting suspended on X, so keeping a separate pool makes "
-               "sure paid users always have a good experience without competing with the public pool."
-           }
-       }
-   }
-}
-
-fn mirror_announcement(host: &str) -> maud::Markup {
-   let mirrors = mirror_hosts(host);
-   html! {
-       aside class="home-announce" {
-           strong { "Spare addresses" }
-           p {
-               @if !mirrors.is_empty() {
-                   "This site is also "
-                   @for (i, mirror) in mirrors.iter().enumerate() {
-                       @if i > 0 {
-                           @if i + 1 == mirrors.len() {
-                               @if mirrors.len() > 2 { ", and " } @else { " and " }
-                           } @else {
-                               ", "
-                           }
+                   @if paused {
+                       "Browser search is temporarily paused. "
+                   } @else if guarded {
+                       "Browser search requires verification. "
+                       @if !access.maintenance_public_search {
+                           "An active Search Pass is required. "
                        }
-                       a href=(format!("https://{mirror}")) { (*mirror) }
                    }
-                   ". If a spam filter blocks this address, open one of those. "
+                   @if access.api_maintenance {
+                       "API and WebSocket access is paused. "
+                   } @else if guarded {
+                       "API and WebSocket search require an approved key. "
+                   } @else if paused {
+                       "API search is paused for customers. "
+                   }
+                   @if guarded || paused { "Search RSS and agent search are paused. " }
+                   a href="/api" { "API status" }
                }
-               a href="https://d420.net/" { "d420.net" }
-               " lists which names are up."
+           }
+       }
+   }
+}
+
+fn tier_rates(rates: Allowances, prefix: &str) -> maud::Markup {
+   html! {
+       @for group in Group::ALL {
+           @let rate = rates.get(group);
+           strong {
+               span { (if group == Group::Browser { "Browser" } else { "API / WS" }) }
+               span {
+                   (prefix) (format_with_commas(rate.minute as i64)) "/min · "
+                   (prefix) (format_with_commas(rate.hour as i64)) "/hour"
+               }
+           }
+       }
+   }
+}
+
+/// Public plan information only: the signed-in allowance lives on the
+/// uncached pass page. Both prices and rates come from the live checkout.
+fn search_tiers(price: &str, market: Market, public: Option<SearchSource>) -> maud::Markup {
+   let limits = market.settings;
+   let extra = limits.increment();
+   html! {
+       section class="home-tiers" aria-labelledby="search-plans-title" {
+           div class="home-tiers-heading" {
+               h2 id="search-plans-title" { "Search plans & limits" }
+               a href="/search-pass#search-limits" { "Usage & upgrades →" }
+           }
+           div class="home-tiers-grid" {
+               div {
+                   h3 { a href="/search-pass" { "Search Pass" } " · " (price) "/month" }
+                   (tier_rates(limits.rates(0), ""))
+                   p { "Ad-free browsing and API access. Browser and API limits are separate." }
+               }
+               div {
+                   h3 {
+                       "Search Boost"
+                       @if limits.sell_boost { " · " (crate::donations::format_usd(market.unit_cents())) "/pack" }
+                   }
+                   (tier_rates(extra, "+"))
+                   @if limits.sell_boost {
+                       p {
+                           a href="/search-pass#search-limits" { "Add packs to your pass" }
+                           " for " (BOOST_DAYS) " active pass days each. No auto-renewal."
+                           @if limits.full_price_at > 0 { " Prices rise with demand." }
+                       }
+                   } @else {
+                       p { "New pack sales are paused. Existing packs still work." }
+                   }
+               }
            }
            p {
-               "429s from X are watched. When they start, more accounts and proxy IPs go into rotation."
+               @if let Some(source) = public {
+                   @let rates = limits.public_rates(source).browser;
+                   strong {
+                       "Free browser search: " (format_with_commas(rates.minute as i64)) "/min · "
+                       (format_with_commas(rates.hour as i64)) "/hour per IP. "
+                   }
+                   @if source == SearchSource::Degraded {
+                       "Free results are cached or limited community posts. Search Pass holders get live search. "
+                   }
+               }
+               "Each page counts once. WebSocket, RSS and agents share API limits. "
+               @if limits.share_pass_ip { "Separate passes on one IP don’t stack." }
            }
+           p class="home-tiers-contact" { (higher_search_limits()) }
        }
    }
 }
@@ -656,6 +557,7 @@ async fn about(State(state): State<AppState>, jar: CookieJar) -> impl IntoRespon
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::search_gate::SearchGate;
 
    #[test]
    fn mirror_lists_exclude_current_apex_and_www_host() {
@@ -674,51 +576,131 @@ mod tests {
          assert!(json_ld.contains("SearchAction"));
          let no_search = home_json_ld(&format!("https://{host}"), host, false);
          assert!(!no_search.contains("SearchAction"));
-         let announce = mirror_announcement(host).into_string();
-         assert!(!announce.contains(excluded), "{host}");
       }
    }
 
    #[test]
-   fn front_page_announces_paid_only_search_professionally() {
-      let html = search_paid_only_announcement("$6.70").into_string();
-      assert!(html.contains("Search is only for people who pay."));
-      assert!(html.contains("This is only temporarily."));
-      assert!(html.contains("No ETA."));
-      assert!(html.contains("on sale for 6 days and 7 hours"));
-      assert!(html.contains("href=\"/search-pass\""));
-      assert!(html.contains("$6.70 a month"));
+   fn homepage_shows_the_inventory_total_and_pool_counts() {
+      let stats = Stats {
+         total: 15_000,
+         search: 90,
+         search_pass: 2_977,
+         view: 9_842,
+         view_clean: 1_682,
+         view_pass: 244,
+         ..Stats::default()
+      };
+      let html = account_counter(Some(stats)).into_string();
+      for text in [
+         "15,000 accounts",
+         "90 search",
+         "2,977 search-pass",
+         "9,842 view",
+         "1,682 view-clean",
+         "244 view-pass",
+         "href=\"/import\"",
+      ] {
+         assert!(html.contains(text), "{text}");
+      }
+
+      let unavailable = account_counter(None).into_string();
+      assert!(unavailable.contains("href=\"/import\""));
+      assert!(!unavailable.contains("0 accounts"));
    }
 
    #[test]
-   fn front_page_announces_the_search_pass_api() {
-      let html = api_announcement("$15").into_string();
-      assert!(html.contains("Search pass holders now have an API"));
-      assert!(html.contains("href=\"/api\""));
-      assert!(html.contains("href=\"/api/openapi.json\""));
+   fn front_page_shows_the_standard_and_boost_allowances_and_contact_link() {
+      let market = Market {
+         buyers:   0,
+         settings: Default::default(),
+      };
+      let html = search_tiers("$6.70", market, None).into_string();
       assert!(html.contains("href=\"/search-pass\""));
-      assert!(html.contains("$15 a month"));
-      assert!(html.contains("Create a key on the pass page."));
+      assert!(html.contains("$6.70/month"));
+      assert!(html.contains("Browser"));
+      assert!(html.contains("API / WS"));
+      assert!(html.contains("30/min · 120/hour"));
+      assert!(html.contains("+30/min · +120/hour"));
+      assert!(html.contains("15/min · 60/hour"));
+      assert!(html.contains("+15/min · +60/hour"));
+      assert!(html.contains("$5.36/pack"));
+      assert!(html.contains("Add packs to your pass"));
+      assert!(html.contains("Prices rise with demand"));
+      assert!(html.contains("Need a lot more?"));
+      assert!(html.contains("href=\"https://nitter.cf/contact\""));
+      assert!(html.contains("Contact me personally"));
+      assert!(!html.contains("Free browser search"));
+      assert!(!html.to_lowercase().contains("maintenance"));
+   }
+
+   #[tokio::test]
+   async fn notices_follow_only_active_maintenance() {
+      let gate = SearchGate::for_tests(SearchGateMode::BrowserMaintenance);
+      gate.set_maintenance_cache_only(true).await.unwrap();
+      let notice = || maintenance_notice(gate.access(None), false).into_string();
+      assert!(notice().contains("Browser search requires verification"));
+      for mode in [
+         SearchGateMode::Off,
+         SearchGateMode::PassOnly,
+         SearchGateMode::Turnstile,
+      ] {
+         gate.save(mode).await.unwrap();
+         assert!(notice().is_empty());
+         let market = Market {
+            buyers:   0,
+            settings: Default::default(),
+         };
+         let public = gate
+            .status()
+            .public_search_enabled()
+            .then(|| gate.access(None).public_source());
+         let plans = search_tiers("$6.70", market, public).into_string();
+         assert_eq!(
+            plans.contains("limited community posts"),
+            mode != SearchGateMode::PassOnly
+         );
+         assert_eq!(
+            plans.contains("300/min · 3,600/hour per IP"),
+            public.is_some()
+         );
+         assert!(!plans.to_lowercase().contains("maintenance"));
+      }
+      gate.set_api_maintenance(true).await.unwrap();
+      assert!(notice().contains("API and WebSocket access is paused"));
+      assert!(!notice().contains("Browser search"));
    }
 
    #[test]
-   fn front_page_announces_temporary_experimental_ads() {
-      let html = temporary_ads_announcement("$6.70").into_string();
-      assert!(html.contains("Unfortunately we aren't getting enough money"));
-      assert!(html.contains("temporary and experimental"));
-      assert!(html.contains("href=\"/search-pass\""));
-      assert!(html.contains("will not see ads"));
-      assert!(html.contains("href=\"/donate\""));
-   }
-
-   #[test]
-   fn front_page_announces_dedicated_search_pass_pool() {
-      let html = search_pass_pool_announcement("$15").into_string();
-      assert!(html.contains("Dedicated account pool for search pass holders"));
-      assert!(html.contains("better response times and eventually zero rate limits"));
-      assert!(html.contains("accounts keep getting suspended"));
-      assert!(html.contains("paid users always have a good experience"));
-      assert!(html.contains("href=\"/search-pass\""));
-      assert!(html.contains("$15 a month"));
+   fn front_page_reflects_live_rates_and_paused_boost_sales() {
+      let mut market = Market {
+         buyers:   25,
+         settings: Default::default(),
+      };
+      market.settings.standard.hour = 75;
+      market.settings.boost.minute = 45;
+      market.settings.browser_standard.minute = 28;
+      market.settings.browser_boost.hour = 280;
+      market.settings.boost_price_cents = 1295;
+      market.settings.public.minute = 83;
+      market.settings.public_degraded.hour = 5000;
+      let html = search_tiers("$15", market, Some(SearchSource::Live)).into_string();
+      assert!(html.contains("15/min · 75/hour"));
+      assert!(html.contains("+30/min · +45/hour"));
+      assert!(html.contains("28/min · 120/hour"));
+      assert!(html.contains("+32/min · +160/hour"));
+      assert!(html.contains("Free browser search: 83/min · 600/hour per IP"));
+      assert!(!html.contains("limited community posts"));
+      assert!(html.contains("$12.95/pack"));
+      assert!(html.contains("$15/month"));
+      let degraded = search_tiers("$15", market, Some(SearchSource::Degraded)).into_string();
+      assert!(degraded.contains("Free browser search: 300/min · 5,000/hour per IP"));
+      assert!(!degraded.contains("83/min"));
+      assert!(degraded.contains("15/min · 75/hour"));
+      market.settings.sell_boost = false;
+      market.settings.share_pass_ip = false;
+      let paused = search_tiers("$15", market, None).into_string();
+      assert!(paused.contains("New pack sales are paused"));
+      assert!(!paused.contains("$12.95/pack"));
+      assert!(!paused.contains("one IP"));
    }
 }

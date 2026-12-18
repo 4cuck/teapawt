@@ -50,6 +50,7 @@ use crate::{
       Error,
       Result,
    },
+   search_gate::SearchSource,
    store::{
       FIRST_PAGE_FOR,
       FirstPage,
@@ -1320,21 +1321,23 @@ async fn user_search(
    let search_action = format!("/{username}/search");
    let fields = search::search_fields(&query);
    let resume = search::path_with(&search_action, &fields);
-   if let Err(response) = super::search_gate::admit(
+   let source = match super::search_gate::admit(
       &state,
       &jar,
       &prefs,
       query.turnstile.as_deref(),
       super::search_gate::Prompt {
-         resume: &resume,
-         action: &search_action,
-         fields: &fields,
+         endpoint: crate::passes::limits::Endpoint::Profile,
+         resume:   &resume,
+         action:   &search_action,
+         fields:   &fields,
       },
    )
    .await
    {
-      return Ok(response);
-   }
+      Ok(source) => source,
+      Err(response) => return Ok(response),
+   };
 
    // Empty search shows this account's posts, including retweets, unless the
    // visitor asked to hide them. Filter fields stay in the page URL so the
@@ -1351,7 +1354,7 @@ async fn user_search(
    // A scroll fragment needs no profile. In cache-only mode a missing
    // header should neither start a live lookup nor hide a saved search.
    let is_scroll = query.scroll.as_deref() == Some("true");
-   let cache_only = helpers::cache_only_search(&state);
+   let cache_only = source == SearchSource::Degraded;
    let header = async {
       if is_scroll {
          Ok(None)
@@ -1364,7 +1367,13 @@ async fn user_search(
    let results = async {
       tokio::join!(
          header,
-         helpers::get_cached_search(&state, &api_query, query.cursor.as_deref(), "Latest"),
+         helpers::get_cached_search(
+            &state,
+            source,
+            &api_query,
+            query.cursor.as_deref(),
+            "Latest"
+         ),
       )
    };
    let ((user_res, search_result), photo_rail) =

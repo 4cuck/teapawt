@@ -137,6 +137,43 @@ The running `teapot` process automatically reconciles newly imported accounts fr
 
 **Never commit** a real `sessions.jsonl`, `config/teapot.toml`, `proxies.txt`, `session-proxies.json`, or `donations.json`. Those paths are gitignored.
 
+## Search limits
+
+The search gate decides who may search. **Search limits** (`/admin/stats/search-limits`) apply in every mode, including maintenance and `off`. Each allowance has two rolling caps: the last 60 seconds and the last 60 minutes. Both must have room. Browser and API usage are independent.
+
+| Default plan | Browser (minute / hour) | API group (minute / hour) |
+| --- | ---: | ---: |
+| Public · live, per IP | 60 / 600 | 15 / 60 |
+| Public · degraded, per IP | 300 / 3,600 | 60 / 600 |
+| Standard Search Pass | 30 / 120 | 15 / 60 |
+| Search Pass with one Boost pack | 60 / 240 | 30 / 120 |
+
+Browser includes search, hashtags, profile search and quotes. The API group combines HTTP JSON (compact and raw), WebSocket, search RSS and agent search. Public API-group limits apply only to RSS and agents where permitted; JSON and WebSocket still require a pass. Public live and degraded histories are separate. Enabling [degraded search](#page-store) does not change access or pass limits.
+
+Change `[searchLimits]` on the admin page, pause new purchases or restore file settings without resetting usage. Changes are saved in PostgreSQL separately from the gate. Older saved settings keep their `standard` and `boost` API limits. Missing browser and public limits use the configuration file or the defaults above.
+
+**Search activity** shows quota decisions by plan and interface over the last minute, 15 minutes, hour or since restart. **Allowed through** means the local quota let the request proceed, not that X returned results. **Blocked by quota** means the request was stopped here with HTTP 429 and a `Retry-After` in seconds (`retry_after` on WebSocket). Minute only, Hour only and Both sum to total blocks. Shared IP is the subset where the network required a longer wait than the individual pass. A retry is another check, not another user.
+
+**Recent search 429s** (`/admin/stats/search-limits#search-429s`) shows when and where a request was blocked. Filter by interface, trigger or pass ID. For quota blocks, the log preserves the plan, minute and hour usage, limits and wait times at the decision, including the shared IP window if enabled. Other causes such as upstream throttling, verification and WebSocket concurrency are labeled separately. The log holds at most 512 events from the last hour in memory and records route templates, not search text, keys or IP addresses. It starts empty on restart.
+
+Each admitted search counts once, including cached results, empty results, failed fetches and each cursor page. Challenges, gate and quota refusals, internal retries and non-search reads do not consume slots. On a local quota 429, `X-Teapot-Search-Window` and the API's `errors[0].quota.window` identify `minute`, `hour` or `both`. The quota object gives the limit and wait in seconds for each window; `retry_after` is the longer wait. On WebSocket, read `body.errors[0].quota`.
+
+For private arrangements, open **Account overrides** on the same page and find an active Search Pass by username, email or `#ID`. Set browser and API caps separately (up to 10,000/minute and 60,000/hour each) or **Set unlimited** for both. Older custom limits apply to each group until edited. The optional last day is inclusive in UTC; blank means until removed. Changes are stored on `pass_accounts` and take effect immediately, including on existing sockets. They do not reset usage, extend a pass, change billing, grant maintenance access or remove upstream and infrastructure limits. The override applies only while the pass is active. Removing it or reaching the end date restores the current plan. An existing Boost keeps its normal clock; new Boost sales are unavailable on overridden accounts.
+
+### Search Boost packs
+
+Active customers can buy additional capacity on `/search-pass#search-limits`. `browserBoost` and `boost` specify the **totals with one pack**. Each pack adds the difference from `browserStandard` and `standard` respectively: by default +30/minute and +120/hour for the browser, +15/minute and +60/hour for the API. The default maximum is 16 packs. A pack lasts 31 active pass days, pauses if the pass lapses, and resumes on renewal. Packs expire independently and never renew automatically or extend the base subscription.
+
+The price per pack starts at 80% of `boostPriceCents` and rises linearly to that ceiling at `fullPriceAt` active Boost customers ($5.36 to $6.70 at 20 by default, rounded to cents, $1 minimum). Each active buyer counts once, regardless of quantity. Pending orders and lapsed passes do not count. Set `fullPriceAt = 0` for fixed pricing. The server rechecks the offer before checkout; a changed offer must be reviewed again. Each order locks the quantity and total price. Only verified payments grant packs. Pausing sales or reducing `maxPacks` does not revoke paid packs. If concurrent paid orders exceed the cap, surplus packs extend the earliest expiring slots.
+
+### Shared limits
+
+An active pass shares each allowance across its keys, sessions and whitelisted addresses. A verified key takes precedence over a signed-in session, then a listed address. With `sharePassIp = true` (default), ordinary paid passes also share per-IP histories (IPv6 /64), one per group, checked against the requesting pass's limits. Switching passes on one connection does not add their allowances together. This can affect independent customers behind the same NAT and cannot link unrelated accounts on different networks. Public searches use separate IP allowances. Make sure `trustedProxies` is correctly configured.
+
+The bounded rolling histories are per server process and start empty on restart; they store timestamps, not search terms. Requests served entirely at the CDN do not reach this limiter.
+
+[X API pricing](https://docs.x.com/x-api/getting-started/pricing) lists $0.005 per billable post, not per request. Twenty billable posts would cost $0.10, or about 67 full pages for $6.70. The 60/hour default is a local capacity policy, not an X quota or a monthly cost guarantee.
+
 ## Search Pass: WebSocket and replies
 
 `GET /api/tweets/{id}` returns the focal post. `GET /api/tweets/{id}/replies` returns a `data` array of reply chains flattened in display order, including nested replies. It excludes the focal post, ancestors and the separate author continuation. Use `in_reply_to_status_id` to identify direct replies. The usual `tweet.fields` and `user.fields` apply. Omit `cursor` initially; then URL-encode `meta.cursor` for the next GET, keeping `ranking` (`relevance`, `recency` or `likes`) fixed. Stop when the cursor is absent.
@@ -345,7 +382,7 @@ All tables are created automatically in the target database (default: `host=/var
 | `session_limits` | Yes | One JSONB row per account for rate limits, refusals, suspensions, and filter flags (batched upserts) |
 | `user_ids` | Best-effort | Lowercase screen name ↔ numeric id directory so profiles can request header and posts in parallel; loaded in the background into sharded maps (stays in-memory only if unavailable). With `[pageStore]` enabled it is kept in the page store's database instead, or wherever `TEAPOT_IDS_DATABASE_URL` says |
 | `stats_minute_buckets`, `stats_restrictions`, `stats_account_events`, `stats_search_account_minutes` | Best-effort | 30-day operational telemetry for `/admin/stats` (optional separate DB via `TEAPOT_STATS_DATABASE_URL`) |
-| `pass_accounts`, `pass_orders`, `pass_sessions`, `pass_ips` | Best-effort | Optional paid search passes (`/search-pass`), whitelisted IPs, and the `admin` login used for `/admin/import` and `/admin/stats` |
+| `pass_accounts`, `pass_orders`, `pass_sessions`, `pass_ips`, `pass_keys`, `pass_search_limits` | Best-effort | Paid search passes and boosts (`/search-pass`), search limits, whitelisted IPs, keys and the `admin` login |
 | `autobuy_settings`, `autobuy_orders`, `autobuy_products`, `autobuy_login_jobs` | Only with `[autobuy]` | Account auto-buy settings, the ledger of every order, which seller products import, and X Login jobs. Nothing is bought while this cannot be written |
 | `anti_ddos_settings` | Best-effort | The Anti-DDoS settings saved on `/admin/stats/antiddos`, one JSONB row, read over `[antiDdos]` at start. Without it the gate runs on the configuration file |
 | `first_pages`, `answers`, `store_minutes` | Only with `[pageStore]` | The page store, in the separate database `TEAPOT_STORE_DATABASE_URL` names. See [Page store](#page-store) |
@@ -354,7 +391,7 @@ All tables are created automatically in the target database (default: `host=/var
 
 The store uses two sets of daily partitions. `first_pages` holds compressed snapshots of profiles, including their posts and photo rails. `answers` holds other parsed results. Reads use the newest applicable row, skipping future partitions.
 
-- **Search during maintenance.** Set `maintenanceCacheOnly = true` under `[searchGate]` to turn off live searches while `browser_maintenance` is active. This is opt-in and does not change access checks. Admitted browser and compact API searches can only read a saved page for the same query, tab and cursor within `pageStore.answerHours` (at most 24 hours). A missing page, a disabled or unavailable store, and `format=raw` return HTTP 503. Cached-only results and stale results served during a temporary outage carry a warning (`meta.notice` for JSON and WebSocket clients).
+- **Degraded search for free visitors.** Enable it on `/admin/stats/search-gate/maintenance#degraded-search` or set `maintenanceCacheOnly = true` under `[searchGate]`. Despite the historical name, this setting is independent of maintenance and survives mode switches. In `turnstile`, visitors still complete verification; in `off`, search is open. In `browser_maintenance` it applies when public search is allowed. It never opens a restricted mode or changes Search Pass access to live search. Free searches use a stored page for the same query, tab and cursor within `pageStore.answerHours` (at most 24 hours). Post searches can fall back to limited community results. People and lists require a cached page. If no results are available, the server returns HTTP 503 with `X-Teapot-Search: cache-miss`.
 - **Memory tier.** `memoryMb` is a per-process budget in MiB, off by default. When enabled and serving, a sharded LRU holds compressed copies for at most three minutes. It charges for bytes and entry overhead, grows on demand, and does not cache HTML. Database writes invalidate the affected copy. Original timestamps, opaque keys, checksums and account visibility still apply on hits. A writer can reuse a recent comparison or a confirmed database miss; a reader never treats that hint as a negative cache entry.
 - **Profile headers and reposts.** Recently verified account records can serve other tabs for three minutes without loading the entire timeline. With answer caching on, an empty first Reposts page can be remembered for 60 seconds in memory only. This requires a matching verified header, explicit public visibility, and an empty entry list followed by bottom termination. Hints, cursor-only pages and partial responses do not qualify. Empty HTML, scroll and RSS responses are always `no-store`.
 - **Optional profile details.** A stored page missing thumbnails checks the cached media tab, without reading the profile again or making a media request. This lookup and cached author details share 20 ms. If the tab is unavailable, the page can show thumbnails from the author's own visible posts.
@@ -454,6 +491,7 @@ Donation providers can also be configured via environment variables instead of `
 - `/import` — public pool totals and recent import batch counts (`/pool-counts` returns JSON)
 - `/admin/import` — live account upload form (requires signing in via `/search-pass/login` as the `admin` account in `pass_accounts`)
 - `/admin/stats` — operational dashboard, search account health, out/unverified account inspector, live probes, pool switching, and `ct0` replacement (same `admin` login)
+- `/admin/stats/search-limits` — [search limits](#search-limits), account overrides, quota activity by tier and interface, and Search Boost pricing and sales (same `admin` login)
 - `/admin/stats/autobuy` — account auto-buy: wallet balance, seller stock, spend, orders, its settings, and the **X Login** tool for signing `username:password:2fa_secret` lines into `auth_token`/`ct0` (same `admin` login)
 - `/admin/stats/antiddos` — Anti-DDoS gate: what it is doing and why, every setting, the switch that turns it off, and the lift of a check that is up, all without a restart (same `admin` login)
 - `/.health`, `/.sessions` — JSON debug endpoints when `config.enableDebug = true` and `config.debugToken` (≥32 chars) is sent as `Authorization: Bearer <token>`

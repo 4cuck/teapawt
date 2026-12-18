@@ -15,6 +15,7 @@ use axum::{
       header,
    },
    response::{
+      Html,
       IntoResponse,
       Redirect,
       Response,
@@ -39,6 +40,14 @@ use crate::{
    AppState,
    api::budget,
    config::SearchGateMode,
+   passes::limits::{
+      Endpoint,
+      Limited,
+   },
+   search_gate::{
+      SearchAccess,
+      SearchSource,
+   },
    types::Prefs,
    views::{
       layout,
@@ -54,36 +63,29 @@ const BROWSER_ACTION: &str = "browser_search";
 pub(super) const BROWSER_ONLY_MESSAGE: &str =
    "This search interface is unavailable during maintenance. Open /search in your browser.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SearchRoute {
-   Browser,
-   Json,
-   Rss,
-}
-
-impl SearchRoute {
-   pub(super) fn from_path(path: &str) -> Option<Self> {
-      let path = path.strip_suffix("/index.md").unwrap_or(path);
-      let mut segments = path.split('/').skip(1);
-      match (
-         segments.next(),
-         segments.next(),
-         segments.next(),
-         segments.next(),
-      ) {
-         (Some("api"), Some("search"), None, None) => Some(Self::Json),
-         (Some("search"), Some("rss"), None, None)
-         | (Some(_), Some("search"), Some("rss"), None) => Some(Self::Rss),
-         (Some("search"), None, None, None)
-         | (Some("hashtag"), Some(_), None, None)
-         | (Some(_), Some("search"), None, None) => Some(Self::Browser),
-         (Some(_), Some("status" | "statuses"), Some(_), Some("quotes"))
-            if segments.next().is_none() =>
-         {
-            Some(Self::Browser)
-         },
-         _ => None,
-      }
+/// Classify responses including those issued before the search handler.
+/// A WebSocket read carries a separate, server-set endpoint extension.
+pub(super) fn search_endpoint(path: &str) -> Option<Endpoint> {
+   let path = path.strip_suffix("/index.md").unwrap_or(path);
+   let mut segments = path.split('/').skip(1);
+   match (
+      segments.next(),
+      segments.next(),
+      segments.next(),
+      segments.next(),
+   ) {
+      (Some("api"), Some("search"), None, None) => Some(Endpoint::Api),
+      (Some("search"), Some("rss"), None, None) => Some(Endpoint::Rss),
+      (Some(_), Some("search"), Some("rss"), None) => Some(Endpoint::ProfileRss),
+      (Some("search"), None, None, None) => Some(Endpoint::Search),
+      (Some("hashtag"), Some(_), None, None) => Some(Endpoint::Hashtag),
+      (Some(_), Some("search"), None, None) => Some(Endpoint::Profile),
+      (Some(_), Some("status" | "statuses"), Some(_), Some("quotes"))
+         if segments.next().is_none() =>
+      {
+         Some(Endpoint::Quotes)
+      },
+      _ => None,
    }
 }
 
@@ -145,21 +147,47 @@ struct Siteverify {
 
 /// Where to send the visitor after the checkbox, and the form that posts it.
 pub struct Prompt<'a> {
-   pub resume: &'a str,
-   pub action: &'a str,
-   pub fields: &'a [(&'a str, &'a str)],
+   pub endpoint: Endpoint,
+   pub resume:   &'a str,
+   pub action:   &'a str,
+   pub fields:   &'a [(&'a str, &'a str)],
 }
 
-/// `Ok` means search may call X. `Err` is a refusal, a Turnstile prompt, or
-/// the redirect that stores a solved check.
+/// Return the result source whose quota was charged. `Err` is a refusal,
+/// a Turnstile prompt, or the redirect that stores a solved check.
 pub async fn admit(
    state: &AppState,
    jar: &CookieJar,
    prefs: &Prefs,
    token: Option<&str>,
    prompt: Prompt<'_>,
-) -> Result<(), Response> {
+) -> Result<SearchSource, Response> {
+   // Challenges, redirects and gate refusals are not searches. Charge once
+   // before any profile work, cache lookup or upstream retry can start.
    let access = state.search_gate.access(None);
+   check_browser(state, jar, prefs, token, &prompt, access).await?;
+   state
+      .passes
+      .take_search(Some(jar), prompt.endpoint, access.public_source())
+      .map_err(|limit| {
+         let content = search_view::render_search_limit(limit);
+         let markup = layout::PageLayout::new(&state.config, "Search limit reached", content)
+            .prefs(prefs)
+            .referer(prompt.resume)
+            .no_ads()
+            .render();
+         limited(limit, Html(markup.into_string()))
+      })
+}
+
+async fn check_browser(
+   state: &AppState,
+   jar: &CookieJar,
+   prefs: &Prefs,
+   token: Option<&str>,
+   prompt: &Prompt<'_>,
+   access: SearchAccess,
+) -> Result<(), Response> {
    let client = (access.mode == SearchGateMode::BrowserMaintenance)
       .then(budget::current_client)
       .flatten();
@@ -214,7 +242,7 @@ pub async fn admit(
       };
    }
    let Some(token) = token else {
-      return Err(challenge(state, prefs, &prompt, check, false));
+      return Err(challenge(state, prefs, prompt, check, false));
    };
    let fresh = verify_action(&state.config.turnstile.secret_key, token, check.action()).await;
    // Maintenance only accepts a fresh token for this widget. A token used in
@@ -231,7 +259,7 @@ pub async fn admit(
    }
    let codes = fresh.unwrap_err();
    tracing::info!(errors = %codes.join(","), "search check failed");
-   Err(challenge(state, prefs, &prompt, check, true))
+   Err(challenge(state, prefs, prompt, check, true))
 }
 
 /// Whether this visitor may use non-interactive search feeds (search RSS).
@@ -269,6 +297,32 @@ pub(super) fn denied(mut response: Response) -> Response {
    response
 }
 
+/// This is an intentional local refusal, not an upstream rate-limit event.
+pub(super) fn limited(limit: Limited, body: impl IntoResponse) -> Response {
+   let mut response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
+   let headers = response.headers_mut();
+   headers.insert(header::RETRY_AFTER, HeaderValue::from(limit.retry_after));
+   headers.insert("x-teapot-search", HeaderValue::from_static("limit"));
+   headers.insert(
+      "x-teapot-search-window",
+      HeaderValue::from_static(limit.cause.code()),
+   );
+   denied(response)
+}
+
+/// Safe for public clients, including agent calls. No pass ID, IP address
+/// or shared usage counts. A wait of zero means that window still has room.
+pub(super) fn quota_details(limit: Limited) -> serde_json::Value {
+   let (minute, hour) = limit.waits();
+   serde_json::json!({
+      "window": limit.cause.code(),
+      "shared_ip": limit.shared_full(),
+      "retry_after": limit.retry_after,
+      "minute": { "limit": limit.rates.minute, "retry_after": minute },
+      "hour": { "limit": limit.rates.hour, "retry_after": hour }
+   })
+}
+
 /// Maintenance-mode refusal page for HTML search routes (HTTP 503, no-store).
 pub fn maintenance(state: &AppState, prefs: &Prefs, referer: &str) -> Response {
    maintenance_page(state, prefs, referer, false)
@@ -302,7 +356,8 @@ fn maintenance_page(state: &AppState, prefs: &Prefs, referer: &str, paid_only: b
 /// key, or a freshly signed-in session.
 pub fn pass_required(state: &AppState, prefs: &Prefs, referer: &str) -> Response {
    let price = crate::donations::format_usd(state.passes.price_cents());
-   let content = search_view::render_search_pass_required(&price);
+   let content =
+      search_view::render_search_pass_required(&price, super::pass::customer_market(state));
    let markup = layout::PageLayout::new(&state.config, "Search requires a Search Pass", content)
       .description("Search requires an active Search Pass subscription.")
       .prefs(prefs)
@@ -498,6 +553,80 @@ mod tests {
 
    fn jar_with(value: &str) -> CookieJar {
       CookieJar::new().add(Cookie::new(COOKIE, value.to_owned()))
+   }
+
+   #[test]
+   fn quota_refusals_are_private_and_distinct_from_upstream_failures() {
+      use crate::passes::limits::{
+         Cause,
+         Rates,
+         SearchLimits,
+         WindowState,
+      };
+      let limit = Limited {
+         rates:       SearchLimits::default().browser_standard,
+         cause:       Cause::Hour,
+         network:     false,
+         retry_after: 1802,
+         own:         WindowState {
+            used:        Rates {
+               minute: 2,
+               hour:   120,
+            },
+            minute_wait: 0,
+            hour_wait:   1802,
+         },
+         shared:      None,
+      };
+      let body = search_view::render_search_limit(limit).into_string();
+      assert!(body.contains("Try again in 30 min 2 sec"));
+      assert!(body.contains("Hourly search limit reached"));
+      assert!(body.contains("/search-pass#search-limits"));
+      assert!(body.contains("https://nitter.cf/contact"));
+      let both = Limited {
+         cause: Cause::Both,
+         network: true,
+         retry_after: 1803,
+         shared: Some(WindowState {
+            used:        Rates {
+               minute: 33,
+               hour:   141,
+            },
+            minute_wait: 16,
+            hour_wait:   1803,
+         }),
+         ..limit
+      };
+      let shared = search_view::render_search_limit(both).into_string();
+      assert!(shared.contains("Other passes on this network"));
+      assert!(shared.contains("Minute window: 16 sec left. Hour window: 30 min 3 sec left."));
+      assert!(!shared.contains("141"));
+      assert_eq!(
+         quota_details(both),
+         serde_json::json!({
+            "window": "both", "shared_ip": true, "retry_after": 1803,
+            "minute": { "limit": 30, "retry_after": 16 },
+            "hour": { "limit": 120, "retry_after": 1803 },
+         })
+      );
+      assert_eq!(
+         limited(both, ()).headers()["x-teapot-search-window"],
+         "both"
+      );
+      let response = limited(limit, Html(body));
+      assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+      assert_eq!(response.headers()[header::RETRY_AFTER], "1802");
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+      assert_eq!(response.headers()["cdn-cache-control"], "no-store");
+      assert_eq!(response.headers()["x-teapot-search"], "limit");
+      assert_eq!(response.headers()["x-teapot-search-window"], "hour");
+      assert!(matches!(
+         response.extensions().get::<crate::stats::Outcome>(),
+         Some(crate::stats::Outcome::Rejected)
+      ));
    }
 
    #[test]

@@ -3,8 +3,10 @@
 //!
 //! Postgres holds every account, order, session and address. This process
 //! keeps a copy of who may search, so the gate never waits on the database
-//! and a flood of searches never reaches it.
+//! and a flood of searches never reaches it. Visitor search limits share
+//! that index, but are enforced in every search-gate mode.
 
+pub(crate) mod limits;
 mod mail;
 mod pay;
 mod secret;
@@ -67,6 +69,8 @@ pub const SESSION_DAYS: i64 = 180;
 /// What one payment adds. Longer than any month, so a card renewal is in
 /// before the pass would lapse.
 pub const PASS_DAYS: i64 = 31;
+/// A one-time add-on. Only days covered by a paid pass consume this time.
+pub const BOOST_DAYS: i64 = 31;
 pub const MAX_ADDRESSES: usize = 5;
 /// Keys one pass can hold. Each is 256 random bits; the table stores the hash.
 pub const MAX_KEYS: usize = 5;
@@ -90,6 +94,14 @@ const SLOW_ROUNDS: u64 = 15;
 const DESCRIPTION: &str = "Search pass, one month";
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
 
+// All pack clocks stop at paid_until. Move each unexpired slot forward by
+// the unpaid gap, whether the pass is renewed, gifted or extended by Stripe.
+// $2 is the resumption time.
+const RESUME_BOOST: &str = "boost_until = CASE WHEN boost_until > paid_until
+   THEN boost_until + GREATEST($2 - paid_until, 0) ELSE boost_until END,
+   boost_ends = ARRAY(SELECT slot + GREATEST($2 - paid_until, 0)
+                      FROM unnest(boost_ends) AS slot WHERE slot > LEAST(paid_until, $2))";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pass_accounts (
    id bigserial PRIMARY KEY,
@@ -103,6 +115,13 @@ CREATE TABLE IF NOT EXISTS pass_accounts (
    created_at bigint NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pass_accounts_email ON pass_accounts (lower(email)) WHERE email <> '';
+ALTER TABLE pass_accounts ADD COLUMN IF NOT EXISTS boost_until bigint NOT NULL DEFAULT 0;
+ALTER TABLE pass_accounts ADD COLUMN IF NOT EXISTS boost_ends bigint[] NOT NULL DEFAULT '{}';
+ALTER TABLE pass_accounts ADD COLUMN IF NOT EXISTS search_override jsonb;
+CREATE TABLE IF NOT EXISTS pass_search_limits (
+   id smallint PRIMARY KEY CHECK (id = 1),
+   body jsonb NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pass_orders (
    id text PRIMARY KEY,
    provider text NOT NULL,
@@ -118,6 +137,10 @@ CREATE TABLE IF NOT EXISTS pass_orders (
    created_at bigint NOT NULL,
    paid_at bigint NOT NULL DEFAULT 0
 );
+ALTER TABLE pass_orders ADD COLUMN IF NOT EXISTS boost boolean NOT NULL DEFAULT false
+   CHECK (NOT boost OR (account_id IS NOT NULL AND NOT renewal));
+ALTER TABLE pass_orders ADD COLUMN IF NOT EXISTS boost_packs smallint
+   CHECK (boost_packs IS NULL OR (boost AND boost_packs BETWEEN 1 AND 16));
 CREATE UNIQUE INDEX IF NOT EXISTS pass_orders_payment ON pass_orders (provider, provider_ref)
    WHERE provider_ref <> '';
 CREATE INDEX IF NOT EXISTS pass_orders_pending ON pass_orders (created_at) WHERE status = \
@@ -166,8 +189,10 @@ impl From<PayError> for PassError {
 pub struct NewOrder<'a> {
    pub provider:   &'a str,
    pub email:      &'a str,
-   /// Set when a signed-in pass is buying more time.
+   /// Set when a signed-in pass is buying more time or a boost.
    pub account_id: Option<i64>,
+   /// The offer displayed to the customer, absent for normal pass orders.
+   pub boost:      Option<&'a str>,
    pub origin:     &'a str,
 }
 
@@ -178,6 +203,7 @@ pub struct Order {
    pub email:        String,
    pub account_id:   Option<i64>,
    pub renewal:      bool,
+   pub boost_packs:  Option<i16>,
    pub checkout_ref: String,
    pub paid:         bool,
 }
@@ -195,7 +221,7 @@ pub struct Payment<'a> {
 struct Settled {
    account_id: i64,
    fresh:      bool,
-   renewal:    bool,
+   new_pass:   bool,
    email:      String,
    origin:     String,
 }
@@ -207,9 +233,11 @@ struct Login {
 }
 
 pub struct Account {
+   pub id:         i64,
    pub username:   String,
    pub email:      String,
    pub paid_until: i64,
+   pub boosts:     limits::Boosts,
    pub renews:     bool,
    pub card:       bool,
    pub addresses:  Vec<String>,
@@ -218,17 +246,22 @@ pub struct Account {
 }
 
 /// Administrator's directory entry. Never includes credentials or key hashes.
-pub(crate) struct MaintenanceCustomer {
+pub(crate) struct PassCustomer {
    pub id:          i64,
    pub username:    String,
    pub email:       String,
    pub paid_until:  i64,
+   pub boost_packs: usize,
    pub has_api_key: bool,
 }
 
 impl Account {
    pub fn is_admin(&self) -> bool {
       self.username == ADMIN_USERNAME
+   }
+
+   pub(crate) fn boost_status(&self, at: i64) -> limits::BoostStatus {
+      self.boosts.status(at.min(self.paid_until))
    }
 }
 
@@ -274,12 +307,15 @@ pub struct Granted {
 
 #[derive(Default)]
 struct Index {
-   admin_id:   Option<i64>,
-   paid_until: HashMap<i64, i64>,
-   sessions:   HashMap<String, i64>,
-   addresses:  HashMap<String, Vec<i64>>,
+   admin_id:     Option<i64>,
+   paid_until:   HashMap<i64, i64>,
+   boosts:       HashMap<i64, limits::Boosts>,
+   saved_limits: Option<limits::SearchLimits>,
+   overrides:    HashMap<i64, limits::SearchOverride>,
+   sessions:     HashMap<String, i64>,
+   addresses:    HashMap<String, Vec<i64>>,
    /// SHA-256 of an API key, mapped to the pass that minted it.
-   keys:       HashMap<String, i64>,
+   keys:         HashMap<String, i64>,
 }
 
 tokio::task_local! {
@@ -349,10 +385,27 @@ impl Index {
          .is_some_and(|until| *until > now)
    }
 
-   fn address_active(&self, now: i64) -> bool {
-      budget::current_client()
-         .and_then(|client| self.addresses.get(client.as_str()))
-         .is_some_and(|accounts| accounts.iter().any(|id| self.active(*id, now)))
+   fn address_account(&self, now: i64) -> Option<i64> {
+      // The same address may be listed on multiple passes. A reload must
+      // not change which allowance it draws from based on SQL row order.
+      let client = budget::current_client()?;
+      self
+         .addresses
+         .get(client.as_str())?
+         .iter()
+         .copied()
+         .filter(|&id| self.active(id, now))
+         .min()
+   }
+
+   fn request_account(&self, jar: Option<&CookieJar>, now: i64) -> Option<i64> {
+      presented_account_id()
+         .or_else(|| {
+            jar.and_then(session_hash)
+               .and_then(|hash| self.sessions.get(&hash).copied())
+               .filter(|&id| self.active(id, now))
+         })
+         .or_else(|| self.address_account(now))
    }
 
    /// Whether `hash` is an API key for a pass that is still paid up,
@@ -373,6 +426,7 @@ pub struct PassStore {
    config:    Arc<Config>,
    db:        Mutex<Option<Client>>,
    index:     RwLock<Index>,
+   searches:  std::sync::Mutex<limits::Counters>,
    /// PBKDF2 runs on blocking threads. This keeps a flood of logins from
    /// taking all of them.
    hashing:   Semaphore,
@@ -417,6 +471,7 @@ impl PassStore {
          config,
          db: Mutex::new(None),
          index: RwLock::default(),
+         searches: std::sync::Mutex::default(),
          hashing: Semaphore::new(4),
          checkouts: std::sync::Mutex::default(),
       });
@@ -445,8 +500,13 @@ impl PassStore {
       let loaded = self
          .with(async |db| {
             let mut index = Index::default();
+            index.read_limits(db, self.config.search_limits).await?;
             for row in db
-               .query("SELECT id, username, paid_until FROM pass_accounts", &[])
+               .query(
+                  "SELECT id, username, paid_until, boost_until, search_override, boost_ends FROM \
+                   pass_accounts",
+                  &[],
+               )
                .await?
             {
                let id: i64 = row.get(0);
@@ -456,6 +516,25 @@ impl PassStore {
                   index.admin_id = Some(id);
                }
                index.paid_until.insert(id, paid_until);
+               let boost_until: i64 = row.get(3);
+               if boost_until > now && paid_until > now {
+                  index
+                     .boosts
+                     .insert(id, limits::Boosts::from_db(boost_until, row.get(5)));
+               }
+               if let Some(body) = row.get::<_, Option<serde_json::Value>>(4) {
+                  match serde_json::from_value::<limits::SearchOverride>(body) {
+                     Ok(rule) if rule.validate().is_ok() => {
+                        index.overrides.insert(id, rule);
+                     },
+                     _ => {
+                        tracing::warn!(
+                           account_id = id,
+                           "invalid search override; using plan limits"
+                        )
+                     },
+                  }
+               }
             }
             for row in db
                .query(
@@ -482,27 +561,24 @@ impl PassStore {
             {
                index.keys.insert(row.get(0), row.get(1));
             }
-            Ok(index)
+            *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
+            Ok(())
          })
          .await;
-      match loaded {
-         Ok(index) => *self.index.write().unwrap_or_else(PoisonError::into_inner) = index,
-         Err(err) => tracing::warn!("search passes were not reloaded: {err}"),
+      if let Err(err) = loaded {
+         tracing::warn!("search passes were not reloaded: {err}");
       }
    }
 
    /// Whether this request may search without the checkbox: a signed-in pass,
    /// an API key, or a whitelisted address, any of them still paid up.
    pub fn admits(&self, jar: &CookieJar) -> bool {
-      if holds_key() {
-         return true;
-      }
-      let now = now();
-      let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
-      let by_session = session_hash(jar)
-         .and_then(|hash| index.sessions.get(&hash).copied())
-         .is_some_and(|id| index.active(id, now));
-      by_session || index.address_active(now)
+      self
+         .index
+         .read()
+         .unwrap_or_else(PoisonError::into_inner)
+         .request_account(Some(jar), now())
+         .is_some()
    }
 
    /// Whether `key` belongs to a pass that is still paid up, returning its
@@ -564,7 +640,8 @@ impl PassStore {
          .index
          .read()
          .unwrap_or_else(PoisonError::into_inner)
-         .address_active(now())
+         .address_account(now())
+         .is_some()
    }
 
    /// The account this browser is signed in to, paid up or not.
@@ -587,38 +664,45 @@ impl PassStore {
          .active(id, now())
    }
 
-   /// Active customers plus any approved accounts whose pass has expired.
-   pub(crate) async fn maintenance_customers(
+   /// Active customers plus any pinned accounts whose pass has expired.
+   /// Maintenance approvals and search allowances pin different sets of IDs.
+   pub(crate) async fn pass_customers(
       &self,
-      approved: &[i64],
+      pinned: &[i64],
       search: &str,
       active_after: i64,
       limit: i64,
       offset: i64,
-   ) -> Result<Vec<MaintenanceCustomer>, PassError> {
+   ) -> Result<Vec<PassCustomer>, PassError> {
       self
          .with(async |db| {
             let rows = db
                .query(
-                  "SELECT a.id, a.username, a.email, a.paid_until,
-                          EXISTS (SELECT 1 FROM pass_keys k WHERE k.account_id = a.id)
+                  "SELECT a.id, a.username, a.email, a.paid_until, a.boost_until,
+                          EXISTS (SELECT 1 FROM pass_keys k WHERE k.account_id = a.id), \
+                   a.boost_ends
                    FROM pass_accounts a
                    WHERE (a.paid_until > $1 OR a.id = ANY($2))
-                     AND ($3 = '' OR strpos(lower(a.username), lower($3)) > 0
+                     AND ($3 = '' OR a.id::text = ltrim($3, '#')
+                                  OR strpos(lower(a.username), lower($3)) > 0
                                   OR strpos(lower(a.email), lower($3)) > 0)
-                   ORDER BY (a.id = ANY($2)) DESC, a.username, a.id LIMIT $4 OFFSET $5",
-                  &[&active_after, &approved, &search, &limit, &offset],
+                   ORDER BY (a.id::text = ltrim($3, '#')) DESC, (a.id = ANY($2)) DESC,
+                            a.username, a.id LIMIT $4 OFFSET $5",
+                  &[&active_after, &pinned, &search, &limit, &offset],
                )
                .await?;
             Ok(rows
                .into_iter()
                .map(|row| {
-                  MaintenanceCustomer {
+                  PassCustomer {
                      id:          row.get(0),
                      username:    row.get(1),
                      email:       row.get(2),
                      paid_until:  row.get(3),
-                     has_api_key: row.get(4),
+                     boost_packs: limits::Boosts::from_db(row.get(4), row.get(6))
+                        .status(active_after)
+                        .packs,
+                     has_api_key: row.get(5),
                   }
                })
                .collect())
@@ -657,19 +741,36 @@ impl PassStore {
       true
    }
 
-   /// Store a new order. Returns its id and the claim token for the buyer's
-   /// cookie.
-   pub async fn create_order(&self, order: &NewOrder<'_>) -> Result<(String, String), PassError> {
+   /// Freeze both price and quantity before handing off to the provider.
+   /// None means the displayed upgrade is no longer available; do not start
+   /// a checkout at another price or substitute an ordinary subscription.
+   pub async fn create_order(
+      &self,
+      order: &NewOrder<'_>,
+   ) -> Result<Option<(String, String)>, PassError> {
       let id = secret::order_id();
       let claim = secret::token();
       let claim_hash = secret::digest(&claim);
-      let now = now();
-      let cents = self.price_cents();
       self
          .with(async |db| {
+            let at = now();
+            let (cents, packs) = if let Some(offer) = order.boost {
+               let Some(owner) = order.account_id else {
+                  return Ok(None);
+               };
+               let Some(quote) =
+                  limits::match_offer(db, self.config.search_limits, owner, offer, at).await?
+               else {
+                  return Ok(None);
+               };
+               (quote.cents, Some(quote.packs as i16))
+            } else {
+               (self.price_cents(), None)
+            };
             db.execute(
                "INSERT INTO pass_orders (id, provider, cents, email, origin, claim_hash, \
-                account_id, renewal, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                account_id, renewal, created_at, boost, boost_packs) VALUES ($1, $2, $3, $4, $5, \
+                $6, $7, $8, $9, $10, $11)",
                &[
                   &id,
                   &order.provider,
@@ -678,38 +779,43 @@ impl PassStore {
                   &order.origin,
                   &claim_hash,
                   &order.account_id,
-                  &order.account_id.is_some(),
-                  &now,
+                  &(order.account_id.is_some() && packs.is_none()),
+                  &at,
+                  &packs.is_some(),
+                  &packs,
                ],
             )
             .await?;
-            Ok(())
+            Ok(Some((id, claim)))
          })
-         .await?;
-      Ok((id, claim))
+         .await
    }
 
    /// Open the provider's payment page for an order. Returns its URL.
    pub async fn checkout(
       &self,
       order_id: &str,
-      provider: &str,
-      email: &str,
       origin: &str,
       paygate_ledger: &PayGateLedger,
    ) -> Result<String, PassError> {
-      let cents = self.price_cents();
+      // The admin can change the offer between order creation and checkout.
+      // The provider and settlement must agree on the frozen order price.
+      let order = self
+         .order(order_id)
+         .await?
+         .filter(|order| !order.paid)
+         .ok_or_else(|| PassError("no pending order".into()))?;
+      let cents = order.cents;
+      let email = order.email.as_str();
       let keys = &self.config.donations;
       let back = format!("{origin}/search-pass/return?order={order_id}");
       let cancel = format!("{origin}/search-pass?note=canceled");
       let callback_origin = self.config.url_prefix().trim_end_matches('/');
-      match provider {
+      match order.provider.as_str() {
          "stripe" => {
             let (url, session) = pay::checkout(
                &keys.stripe.secret_key,
-               order_id,
-               cents,
-               email,
+               &order,
                &format!("{back}&session_id={{CHECKOUT_SESSION_ID}}"),
                &cancel,
             )
@@ -862,7 +968,11 @@ impl PassStore {
                &keys.lzt,
                order_id,
                cents,
-               DESCRIPTION,
+               if order.boost_packs.is_some() {
+                  "Search Boost, one-time add-on"
+               } else {
+                  DESCRIPTION
+               },
                &back,
                &format!("{origin}/search-pass/lzt/callback"),
             )
@@ -877,8 +987,9 @@ impl PassStore {
          .with(async |db| {
             Ok(db
                .query_opt(
-                  "SELECT provider, cents, email, account_id, renewal, checkout_ref, status FROM \
-                   pass_orders WHERE id = $1",
+                  "SELECT provider, cents, email, account_id, renewal, checkout_ref, status, CASE \
+                   WHEN boost THEN COALESCE(boost_packs, 1::smallint) END FROM pass_orders WHERE \
+                   id = $1",
                   &[&id],
                )
                .await?)
@@ -894,6 +1005,7 @@ impl PassStore {
             renewal:      row.get(4),
             checkout_ref: row.get(5),
             paid:         row.get::<_, &str>(6) == "paid",
+            boost_packs:  row.get(7),
          }
       }))
    }
@@ -908,7 +1020,7 @@ impl PassStore {
             let session = session_id
                .filter(|id| !id.is_empty())
                .unwrap_or(&order.checkout_ref);
-            match pay::paid_checkout(&keys.stripe.secret_key, session, &order.id).await {
+            match pay::paid_checkout(&keys.stripe.secret_key, session, order).await {
                Ok(Some(paid)) => {
                   self
                      .settle(
@@ -917,7 +1029,7 @@ impl PassStore {
                            provider:     "stripe",
                            reference:    session,
                            cents:        paid.cents,
-                           subscription: Some(&paid.subscription),
+                           subscription: paid.subscription.as_deref(),
                         },
                         mail,
                      )
@@ -963,7 +1075,7 @@ impl PassStore {
    pub async fn settle(&self, payment: &Payment<'_>, mail: bool) -> bool {
       match self.record(payment).await {
          Ok(Some(settled)) => {
-            if mail && settled.fresh && !settled.renewal && !settled.email.is_empty() {
+            if mail && settled.fresh && settled.new_pass && !settled.email.is_empty() {
                self
                   .deliver(settled.account_id, &settled.email, &settled.origin)
                   .await;
@@ -990,8 +1102,8 @@ impl PassStore {
             let tx = db.transaction().await?;
             let Some(row) = tx
                .query_opt(
-                  "SELECT provider, cents, email, account_id, renewal, status, origin FROM \
-                   pass_orders WHERE id = $1 FOR UPDATE",
+                  "SELECT provider, cents, email, account_id, renewal, status, origin, boost, \
+                   boost_packs FROM pass_orders WHERE id = $1 FOR UPDATE",
                   &[&payment.order_id],
                )
                .await?
@@ -1003,6 +1115,8 @@ impl PassStore {
             let account_id: Option<i64> = row.get(3);
             let renewal: bool = row.get(4);
             let origin: String = row.get(6);
+            let boost: bool = row.get(7);
+            let new_pass = !renewal && !boost;
             if row.get::<_, &str>(0) != payment.provider {
                return Ok(None);
             }
@@ -1011,7 +1125,7 @@ impl PassStore {
                   Settled {
                      account_id,
                      fresh: false,
-                     renewal,
+                     new_pass,
                      email,
                      origin,
                   }
@@ -1027,16 +1141,53 @@ impl PassStore {
                return Ok(None);
             }
             let account_id = match account_id {
+               Some(id) if boost => {
+                  // Concurrent callbacks for different orders must not lose
+                  // each other's slots. A delayed payment on an expired pass
+                  // starts at the frozen pass clock, not wall time.
+                  let account = tx
+                     .query_one(
+                        "SELECT paid_until, boost_until, boost_ends FROM pass_accounts WHERE id = \
+                         $1 FOR UPDATE",
+                        &[&id],
+                     )
+                     .await?;
+                  let clock = now.min(account.get(0));
+                  let boosts = limits::Boosts::from_db(account.get(1), account.get(2));
+                  let packs = row.get::<_, Option<i16>>(8);
+                  let slots = if packs.is_some() {
+                     self
+                        .index
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .saved_limits
+                        .unwrap_or(self.config.search_limits)
+                        .max_packs
+                  } else {
+                     // Invoices created before pack selection bought one
+                     // period of the original single Boost.
+                     1
+                  };
+                  let (last, others) = boosts.credit(clock, packs.unwrap_or(1) as usize, slots);
+                  tx.execute(
+                     "UPDATE pass_accounts SET boost_until = $2, boost_ends = $3 WHERE id = $1",
+                     &[&id, &last, &others],
+                  )
+                  .await?;
+                  id
+               },
                Some(id) if renewal => {
                   tx.execute(
-                     "UPDATE pass_accounts SET paid_until = GREATEST(paid_until, $2) + $3 WHERE \
-                      id = $1",
+                     &format!(
+                        "UPDATE pass_accounts SET {RESUME_BOOST}, paid_until = \
+                         GREATEST(paid_until, $2) + $3 WHERE id = $1"
+                     ),
                      &[&id, &now, &days],
                   )
                   .await?;
                   id
                },
-               _ => {
+               None if new_pass => {
                   tx.query_one(
                      "INSERT INTO pass_accounts (username, email, paid_until, created_at) VALUES \
                       ($1, $2, $3, $4) RETURNING id",
@@ -1045,8 +1196,9 @@ impl PassStore {
                   .await?
                   .get(0)
                },
+               _ => return Ok(None),
             };
-            if let Some(subscription) = payment.subscription.filter(|id| !id.is_empty()) {
+            if !boost && let Some(subscription) = payment.subscription.filter(|id| !id.is_empty()) {
                tx.execute(
                   "UPDATE pass_accounts SET stripe_subscription = $2, renews = true WHERE id = $1",
                   &[&account_id, &subscription],
@@ -1063,7 +1215,7 @@ impl PassStore {
             Ok(Some(Settled {
                account_id,
                fresh: true,
-               renewal,
+               new_pass,
                email,
                origin,
             }))
@@ -1085,6 +1237,7 @@ impl PassStore {
    pub async fn send_login(&self, order: &Order, origin: &str) {
       if let Some(account_id) = order.account_id
          && !order.renewal
+         && order.boost_packs.is_none()
          && !order.email.is_empty()
       {
          self.deliver(account_id, &order.email, origin).await;
@@ -1159,7 +1312,7 @@ impl PassStore {
             Ok(db
                .query_opt(
                   "SELECT account_id, email, origin FROM pass_orders WHERE id = $1 AND claim_hash \
-                   = $2 AND status = 'paid' AND NOT renewal",
+                   = $2 AND status = 'paid' AND NOT renewal AND NOT boost",
                   &[&order_id, &claim_hash],
                )
                .await?)
@@ -1266,8 +1419,8 @@ impl PassStore {
          .with(async |db| {
             let Some(row) = db
                .query_opt(
-                  "SELECT username, email, paid_until, renews, stripe_subscription <> '' FROM \
-                   pass_accounts WHERE id = $1",
+                  "SELECT username, email, paid_until, renews, stripe_subscription <> '', \
+                   boost_until, boost_ends FROM pass_accounts WHERE id = $1",
                   &[&id],
                )
                .await?
@@ -1293,11 +1446,13 @@ impl PassStore {
                .map(|key| key.get(0))
                .collect();
             Ok(Some(Account {
+               id,
                username: row.get(0),
                email: row.get(1),
                paid_until: row.get(2),
                renews: row.get(3),
                card: row.get(4),
+               boosts: limits::Boosts::from_db(row.get(5), row.get(6)),
                addresses,
                keys,
             }))
@@ -1558,9 +1713,12 @@ impl PassStore {
             .with(async |db| {
                Ok(db
                   .query_opt(
-                     "UPDATE pass_accounts SET paid_until = GREATEST(paid_until, $2) + $3 WHERE \
-                      id = (SELECT id FROM pass_accounts WHERE lower(email) = lower($1) ORDER BY \
-                      id LIMIT 1) RETURNING username, paid_until",
+                     &format!(
+                        "UPDATE pass_accounts SET {RESUME_BOOST}, paid_until = \
+                         GREATEST(paid_until, $2) + $3 WHERE id = (SELECT id FROM pass_accounts \
+                         WHERE lower(email) = lower($1) ORDER BY id LIMIT 1) RETURNING username, \
+                         paid_until"
+                     ),
                      &[&email, &now, &length],
                   )
                   .await?)
@@ -1701,9 +1859,11 @@ impl PassStore {
                self
                   .with(async |db| {
                      db.execute(
-                        "UPDATE pass_accounts SET paid_until = GREATEST(paid_until, $2), renews = \
-                         $3 WHERE id = $1",
-                        &[&id, &until, &state.renews],
+                        &format!(
+                           "UPDATE pass_accounts SET {RESUME_BOOST}, paid_until = \
+                            GREATEST(paid_until, $3), renews = $4 WHERE id = $1"
+                        ),
+                        &[&id, &now().min(until), &until, &state.renews],
                      )
                      .await?;
                      Ok(())
@@ -1776,6 +1936,7 @@ impl PassStore {
          config:    Arc::new(Config::for_tests()),
          db:        Mutex::new(None),
          index:     RwLock::new(index),
+         searches:  std::sync::Mutex::default(),
          hashing:   Semaphore::new(1),
          checkouts: std::sync::Mutex::new(HashMap::new()),
       }
@@ -1874,6 +2035,7 @@ pub fn masked_email(email: &str) -> String {
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::search_gate::SearchSource;
 
    #[test]
    fn whitelist_keys_follow_the_request_side() {
@@ -1963,11 +2125,467 @@ mod tests {
    }
 
    #[tokio::test]
+   #[ignore = "requires TEAPOT_LIMITS_DATABASE_URL pointing at a fresh pg_virtualenv -t cluster"]
+   async fn search_boost_settlement_and_limit_settings_survive_reload() {
+      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
+      let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+      tokio::spawn(connection);
+      let dir: String = db
+         .query_one("SHOW data_directory", &[])
+         .await
+         .unwrap()
+         .get(0);
+      assert!(dir.starts_with("/tmp/pg_virtualenv."));
+
+      let config = Arc::new(Config::for_tests());
+      let store = PassStore::open(Arc::clone(&config)).await;
+      let mut order = NewOrder {
+         provider:   "stripe",
+         email:      "pass@example.org",
+         account_id: None,
+         boost:      None,
+         origin:     "https://teapot.test",
+      };
+      let (first, _) = store.create_order(&order).await.unwrap().unwrap();
+      let customer = store
+         .record(&Payment {
+            order_id:     &first,
+            provider:     "stripe",
+            reference:    "first",
+            cents:        store.price_cents(),
+            subscription: Some("sub_base"),
+         })
+         .await
+         .unwrap()
+         .unwrap();
+      let id = customer.account_id;
+      let before = store.account(id).await.unwrap().unwrap();
+      assert!(customer.new_pass && before.renews && before.boost_status(now()).packs == 0);
+
+      let mut policy = config.search_limits;
+      policy.public = limits::Rates {
+         minute: 2,
+         hour:   13,
+      };
+      policy.public_degraded = limits::Rates {
+         minute: 5,
+         hour:   27,
+      };
+      policy.public_api = limits::Rates {
+         minute: 1,
+         hour:   12,
+      };
+      policy.public_degraded_api = limits::Rates {
+         minute: 3,
+         hour:   18,
+      };
+      policy.browser_standard = limits::Rates {
+         minute: 4,
+         hour:   20,
+      };
+      policy.browser_boost = limits::Rates {
+         minute: 9,
+         hour:   50,
+      };
+      policy.standard.minute = 1;
+      policy.boost_price_cents = 995;
+      store.set_search_limits(Some(policy)).await.unwrap();
+      let quote = store.boost_market().quotes(id, 0).nth(1).unwrap();
+      assert_eq!(quote.cents, 1592);
+      let offer = quote.offer();
+      order.boost = Some(&offer);
+      assert!(store.create_order(&order).await.unwrap().is_none());
+      order.account_id = Some(id);
+      for invalid in [
+         String::new(),
+         quote.offer().replace(":1592:", ":100:"),
+         store
+            .boost_market()
+            .quotes(id + 1, 0)
+            .next()
+            .unwrap()
+            .offer(),
+      ] {
+         let wrong = NewOrder {
+            boost: Some(&invalid),
+            ..order
+         };
+         assert!(store.create_order(&wrong).await.unwrap().is_none());
+      }
+      let (boost, token) = store.create_order(&order).await.unwrap().unwrap();
+      let saved = store.order(&boost).await.unwrap().unwrap();
+      assert_eq!(saved.boost_packs, Some(2));
+      assert!(!saved.renewal && !saved.paid);
+      assert_eq!(saved.cents, quote.cents);
+      assert_eq!(store.boost_market().buyers, 0);
+      scope_presented(id, async {
+         store
+            .take_search(None, limits::Endpoint::Api, SearchSource::Live)
+            .unwrap();
+         assert!(
+            store
+               .take_search(None, limits::Endpoint::Api, SearchSource::Live)
+               .is_err()
+         );
+         store
+            .take_search(None, limits::Endpoint::Search, SearchSource::Live)
+            .unwrap();
+      })
+      .await;
+
+      // In-flight invoices keep their original price. Do not accept a stale
+      // offer for a new order, or grant anything on a short payment.
+      policy.browser_boost.minute += 1;
+      store.set_search_limits(Some(policy)).await.unwrap();
+      assert!(store.create_order(&order).await.unwrap().is_none());
+      policy.boost_price_cents = 1200;
+      store.set_search_limits(Some(policy)).await.unwrap();
+      assert!(store.create_order(&order).await.unwrap().is_none());
+      policy.sell_boost = false;
+      store.set_search_limits(Some(policy)).await.unwrap();
+      let mut payment = Payment {
+         order_id:     &boost,
+         provider:     "stripe",
+         reference:    "one-off",
+         cents:        quote.cents - 1,
+         subscription: None,
+      };
+      assert!(!store.settle(&payment, false).await);
+      assert_eq!(
+         store
+            .account(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .boost_status(now())
+            .packs,
+         0
+      );
+      payment.cents = quote.cents;
+      let start = now();
+      assert!(store.settle(&payment, false).await);
+      assert!(store.settle(&payment, false).await);
+      let after = store.account(id).await.unwrap().unwrap();
+      assert_eq!(before.paid_until, after.paid_until);
+      assert!(after.renews && after.card);
+      let status = after.boost_status(start);
+      assert_eq!((status.packs, status.expiring), (2, 2));
+      assert!((start..=now()).contains(&(start + status.next_seconds - BOOST_DAYS * DAY)));
+      assert!(matches!(
+         store.claim(&boost, &token).await.unwrap(),
+         Claim::Refused
+      ));
+      assert_eq!(store.search_usage(id).api.minute, 1);
+      assert_eq!(store.search_usage(id).browser.minute, 1);
+      scope_presented(id, async {
+         store
+            .take_search(None, limits::Endpoint::Api, SearchSource::Live)
+            .unwrap()
+      })
+      .await;
+
+      let restarted = PassStore::open(Arc::clone(&config)).await;
+      assert_eq!(restarted.boost_market().settings, policy);
+      assert_eq!(restarted.limits_panel(60).market.buyers, 1);
+      for source in [SearchSource::Live, SearchSource::Degraded] {
+         let rates = policy.public_rates(source);
+         for (endpoint, rates) in [
+            (limits::Endpoint::Search, rates.browser),
+            (limits::Endpoint::Rss, rates.api),
+         ] {
+            for _ in 0..rates.minute {
+               restarted.take_search(None, endpoint, source).unwrap();
+            }
+            let blocked = restarted.take_search(None, endpoint, source).unwrap_err();
+            assert_eq!(blocked.rates, rates);
+         }
+      }
+      restarted.set_search_limits(None).await.unwrap();
+      assert_eq!(restarted.boost_market().settings, config.search_limits);
+      assert_eq!(restarted.limits_panel(60).market.buyers, 1);
+      assert_eq!(restarted.boost_market().unit_cents(), 543);
+      scope_presented(id, async {
+         for _ in 0..45 {
+            restarted
+               .take_search(None, limits::Endpoint::Api, SearchSource::Live)
+               .unwrap();
+         }
+         let block = restarted
+            .take_search(None, limits::Endpoint::Api, SearchSource::Live)
+            .unwrap_err();
+         assert_eq!(block.rates, config.search_limits.rates(2).api);
+      })
+      .await;
+
+      // A lapse longer than both remaining packs must still preserve each
+      // independent clock when the base pass is renewed.
+      let expired = now() - 20 * DAY;
+      db.execute(
+         "UPDATE pass_accounts SET paid_until = $2, boost_until = $3, boost_ends = $4 WHERE id = \
+          $1",
+         &[&id, &expired, &(expired + 3 * DAY), &vec![expired + DAY]],
+      )
+      .await
+      .unwrap();
+      restarted.reload().await;
+      assert_eq!(restarted.limits_panel(60).market.buyers, 0);
+      assert_eq!(restarted.boost_market().unit_cents(), 536);
+      let unlimited = limits::SearchOverride {
+         limit:   limits::AccountLimit::Unlimited,
+         through: None,
+      };
+      assert!(
+         !restarted
+            .set_account_override(id, Some(unlimited))
+            .await
+            .unwrap()
+      );
+      assert_eq!(
+         restarted
+            .account(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .boost_status(now()),
+         limits::BoostStatus {
+            packs:        2,
+            expiring:     1,
+            next_seconds: DAY,
+         }
+      );
+      order.boost = None;
+      let (renewal, _) = restarted.create_order(&order).await.unwrap().unwrap();
+      let resumed = now();
+      assert!(
+         restarted
+            .settle(
+               &Payment {
+                  order_id:     &renewal,
+                  provider:     "stripe",
+                  reference:    "renewal",
+                  cents:        restarted.price_cents(),
+                  subscription: None,
+               },
+               false
+            )
+            .await
+      );
+      let active = restarted.account(id).await.unwrap().unwrap();
+      let status = active.boost_status(resumed);
+      assert_eq!(status.packs, 2);
+      assert!((resumed..=now()).contains(&(resumed + status.next_seconds - DAY)));
+      assert_eq!(active.boost_status(resumed + 2 * DAY).packs, 1);
+      assert_eq!(restarted.limits_panel(60).market.buyers, 1);
+      let previous = restarted
+         .boost_market()
+         .quotes(id, 2)
+         .next()
+         .unwrap()
+         .offer();
+      check_private_limits(&db, config, &restarted, id).await;
+
+      // The second customer has now lapsed. A pending single-Boost invoice
+      // from the old checkout has no pack count. Once paid, it must resume
+      // as one pack and invalidate other customers' old quotes.
+      let other: i64 = db
+         .query_one(
+            "INSERT INTO pass_accounts (username, paid_until, created_at) VALUES ('pass-legacy', \
+             $1, $2) RETURNING id",
+            &[&(now() + DAY), &now()],
+         )
+         .await
+         .unwrap()
+         .get(0);
+      db.execute(
+         "INSERT INTO pass_orders (id, provider, cents, claim_hash, account_id, boost, \
+          created_at) VALUES ('legacy', 'stripe', 670, '', $1, true, $2)",
+         &[&other, &now()],
+      )
+      .await
+      .unwrap();
+      assert_eq!(
+         restarted
+            .order("legacy")
+            .await
+            .unwrap()
+            .unwrap()
+            .boost_packs,
+         Some(1)
+      );
+      let payment = Payment {
+         order_id:     "legacy",
+         provider:     "stripe",
+         reference:    "legacy-payment",
+         cents:        670,
+         subscription: None,
+      };
+      assert!(restarted.settle(&payment, false).await);
+      assert_eq!(
+         restarted
+            .account(other)
+            .await
+            .unwrap()
+            .unwrap()
+            .boost_status(now())
+            .packs,
+         1
+      );
+      let market = restarted.boost_market();
+      assert_eq!(market.buyers, 2);
+      order.boost = Some(&previous);
+      assert!(restarted.create_order(&order).await.unwrap().is_none());
+      let fresh = market.quotes(id, 2).next().unwrap().offer();
+      order.boost = Some(&fresh);
+      let (top_up, _) = restarted.create_order(&order).await.unwrap().unwrap();
+      let payment = Payment {
+         order_id: &top_up,
+         reference: "top-up",
+         cents: market.unit_cents(),
+         ..payment
+      };
+      assert!(restarted.settle(&payment, false).await);
+      assert_eq!(
+         restarted
+            .account(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .boost_status(now())
+            .packs,
+         3
+      );
+      assert_eq!(restarted.boost_market().buyers, 2);
+   }
+
+   // Exercise the second customer in the same disposable database so these
+   // changes can also be checked against the first customer's paid Boost.
+   async fn check_private_limits(db: &Client, config: Arc<Config>, store: &PassStore, other: i64) {
+      use limits::{
+         AccountLimit,
+         Allowances,
+         Endpoint,
+         Rates,
+         SearchOverride,
+      };
+
+      let paid = now() + 5 * DAY;
+      let id: i64 = db
+         .query_one(
+            "INSERT INTO pass_accounts (username, email, paid_until, boost_until, created_at) \
+             VALUES ('pass-special', 'private@example.org', $1, $1, $2) RETURNING id",
+            &[&paid, &now()],
+         )
+         .await
+         .unwrap()
+         .get(0);
+      store.reload().await;
+      for query in ["PASS-special", "PRIVATE@example.org", &format!("#{id}")] {
+         let rows = store
+            .pass_customers(&[], query, now(), 10, 0)
+            .await
+            .unwrap();
+         assert_eq!(rows[0].id, id);
+      }
+      let custom = SearchOverride {
+         limit:   AccountLimit::Custom(Allowances {
+            browser: Rates {
+               minute: 800,
+               hour:   2100,
+            },
+            api:     Rates {
+               minute: 1_000,
+               hour:   20_000,
+            },
+         }),
+         through: time::OffsetDateTime::now_utc().date().next_day(),
+      };
+      assert!(
+         !store
+            .set_account_override(i64::MAX, Some(custom))
+            .await
+            .unwrap()
+      );
+      assert!(store.set_account_override(id, Some(custom)).await.unwrap());
+      assert_eq!(store.account_override(id), Some(custom));
+      assert_eq!(store.account_override(other), None);
+      store.set_search_limits(None).await.unwrap();
+      let restarted = PassStore::open(config).await;
+      assert_eq!(restarted.account_override(id), Some(custom));
+      // The override doesn't cancel a previously paid Boost.
+      assert_eq!(restarted.limits_panel(60).market.buyers, 2);
+      let offer = restarted
+         .boost_market()
+         .quotes(id, 1)
+         .next()
+         .unwrap()
+         .offer();
+      let order = NewOrder {
+         provider:   "stripe",
+         email:      "",
+         account_id: Some(id),
+         boost:      Some(&offer),
+         origin:     "https://teapot.test",
+      };
+      assert!(restarted.create_order(&order).await.unwrap().is_none());
+      let unlimited = SearchOverride {
+         limit:   AccountLimit::Unlimited,
+         through: None,
+      };
+      assert!(
+         restarted
+            .set_account_override(id, Some(unlimited))
+            .await
+            .unwrap()
+      );
+      restarted.reload().await;
+      assert_eq!(restarted.account_override(id), Some(unlimited));
+      scope_presented(id, async {
+         for _ in 0..31 {
+            restarted
+               .take_search(None, Endpoint::Api, SearchSource::Live)
+               .unwrap();
+         }
+         assert!(restarted.set_account_override(id, None).await.unwrap());
+         let blocked = restarted
+            .take_search(None, Endpoint::WebSocket, SearchSource::Live)
+            .unwrap_err();
+         assert_eq!(blocked.rates, restarted.boost_market().settings.boost);
+      })
+      .await;
+      restarted.reload().await;
+      assert_eq!(restarted.account_override(id), None);
+      let account = restarted.account(id).await.unwrap().unwrap();
+      assert_eq!(account.boost_status(paid - 1).packs, 1);
+      assert_eq!(account.paid_until, paid);
+      assert!(
+         restarted
+            .set_account_override(id, Some(unlimited))
+            .await
+            .unwrap()
+      );
+      db.execute("UPDATE pass_accounts SET paid_until = 0 WHERE id = $1", &[
+         &id,
+      ])
+      .await
+      .unwrap();
+      restarted.reload().await;
+      assert_eq!(restarted.account_override(id), None);
+      let pinned = restarted
+         .pass_customers(&[id], "", now(), 1, 0)
+         .await
+         .unwrap();
+      assert_eq!(pinned[0].id, id);
+      assert!(restarted.set_account_override(id, None).await.unwrap());
+      assert!(!restarted.limits_panel(60).overrides.contains_key(&id));
+   }
+
+   #[tokio::test]
    async fn admin_only_check_admits_admin_session_or_admin_key_only() {
       let store = PassStore {
          config:    Arc::new(Config::for_tests()),
          db:        Mutex::new(None),
          index:     RwLock::new(Index::default()),
+         searches:  std::sync::Mutex::default(),
          hashing:   Semaphore::new(1),
          checkouts: std::sync::Mutex::new(HashMap::new()),
       };

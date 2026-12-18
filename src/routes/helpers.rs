@@ -46,6 +46,7 @@ use crate::{
       Error,
       Result,
    },
+   search_gate::SearchSource,
    stats::DegradedEvent,
    store::{
       Answer,
@@ -991,26 +992,18 @@ pub(super) struct SearchPage<T> {
    pub notice: Option<SearchNotice>,
 }
 
-/// A free, admitted search that must not spend a live `SearchTimeline` call.
-///
-/// Only during configurable maintenance with the cache-only option on, and
-/// only for callers without a Search Pass: a Search Pass holder still searches
-/// live, which is what keeps the cache warm for everyone else.
-pub(super) fn cache_only_search(state: &AppState) -> bool {
-   state.search_gate.access(None).maintenance_cache_only && !crate::api::budget::has_search_pass()
-}
-
 /// Count how one free search was answered, for the maintenance dashboard.
-pub(super) fn note_degraded_search(state: &AppState, event: DegradedEvent) {
+fn note_degraded_search(state: &AppState, event: DegradedEvent) {
    if let Some(stats) = &state.stats {
       stats.degraded_search(event);
    }
 }
 
-/// Called after admission. A maintenance lookup still uses the exact tab,
+/// Called after admission. A degraded lookup still uses the exact tab,
 /// query and cursor and is bounded by the store's rolling `answerHours`.
 async fn search_page<T, Fut>(
    state: &AppState,
+   source: SearchSource,
    key: &str,
    cursor: Option<&str>,
    fetch: impl FnOnce() -> Fut,
@@ -1019,7 +1012,7 @@ where
    PaginatedResult<T>: Answer,
    Fut: Future<Output = Result<PaginatedResult<T>>>,
 {
-   let cache_only = cache_only_search(state);
+   let cache_only = source == SearchSource::Degraded;
    let good = GoodFor::Seconds(if cache_only {
       LATER_PAGE_FOR
    } else if cursor.is_some() {
@@ -1085,12 +1078,13 @@ where
 
 pub(super) async fn get_cached_search(
    state: &AppState,
+   source: SearchSource,
    query: &str,
    cursor: Option<&str>,
    product: &str,
 ) -> Result<SearchPage<Tweets>> {
    let key = store_keys::search(query, product, cursor);
-   if cache_only_search(state) {
+   if source == SearchSource::Degraded {
       // Serve a real page first — e.g. one a Search Pass holder just populated
       // for this exact query, tab, and cursor.
       if let Some(KeptAnswer::Good(page)) = state
@@ -1113,7 +1107,10 @@ pub(super) async fn get_cached_search(
       });
       return page;
    }
-   search_page(state, &key, cursor, || state.api.search(query, cursor, product)).await
+   search_page(state, source, &key, cursor, || {
+      state.api.search(query, cursor, product)
+   })
+   .await
 }
 
 /// The degraded fallback for a free search miss: the global community post
@@ -1148,7 +1145,7 @@ async fn global_communities_fallback(
          notice: Some(SearchNotice::Degraded),
       }),
       // No cache, no suspended account, or an empty/failed fallback: the
-      // visitor gets the maintenance notice rather than a blank page.
+      // visitor gets the free-search notice rather than a blank page.
       _ => Err(Error::SearchCacheMiss),
    }
 }
@@ -1156,21 +1153,29 @@ async fn global_communities_fallback(
 /// Search users (page 1 and cursor pages) through Postgres `answers`.
 pub(super) async fn get_cached_search_users(
    state: &AppState,
+   source: SearchSource,
    query: &str,
    cursor: Option<&str>,
 ) -> Result<SearchPage<User>> {
    let key = store_keys::search_users(query, cursor);
-   search_page(state, &key, cursor, || state.api.search_users(query, cursor)).await
+   search_page(state, source, &key, cursor, || {
+      state.api.search_users(query, cursor)
+   })
+   .await
 }
 
 /// Search Twitter lists (page 1 and cursor pages) through Postgres `answers`.
 pub(super) async fn get_cached_search_lists(
    state: &AppState,
+   source: SearchSource,
    query: &str,
    cursor: Option<&str>,
 ) -> Result<SearchPage<List>> {
    let key = store_keys::search_lists(query, cursor);
-   search_page(state, &key, cursor, || state.api.search_lists(query, cursor)).await
+   search_page(state, source, &key, cursor, || {
+      state.api.search_lists(query, cursor)
+   })
+   .await
 }
 
 /// Translate a tweet once per backend and keep the result in Postgres.
@@ -1392,11 +1397,51 @@ mod tests {
    use super::{
       beside_rail,
       content_security_policy,
+      search_after_lookup,
    };
-   use crate::types::{
-      GalleryPhoto,
-      PhotoRail,
+   use crate::{
+      config::{
+         PageStoreConfig,
+         SearchGateMode,
+      },
+      error::Error,
+      search_gate::SearchGate,
+      store::{
+         KeptAnswer,
+         PageStore,
+      },
+      types::{
+         GalleryPhoto,
+         PhotoRail,
+         Timeline,
+      },
+      views::search::SearchNotice,
    };
+
+   #[tokio::test]
+   async fn turnstile_free_search_cannot_refresh_a_miss_but_paid_search_can() {
+      let gate = SearchGate::for_tests(SearchGateMode::Turnstile);
+      gate.set_maintenance_cache_only(true).await.unwrap();
+      let store = PageStore::open(&PageStoreConfig::default());
+      let lookup = |paid, answer| {
+         let degraded = gate.access(None).degraded_for(paid);
+         search_after_lookup(&store, "search", degraded, answer, move || {
+            async move {
+               assert!(paid, "a free lookup must not start a live search");
+               Ok(Timeline::default())
+            }
+         })
+      };
+      let cached = lookup(false, Some(KeptAnswer::Good(Timeline::default())))
+         .await
+         .unwrap();
+      assert_eq!(cached.notice, Some(SearchNotice::Cached));
+      assert!(matches!(
+         lookup(false, None).await,
+         Err(Error::SearchCacheMiss)
+      ));
+      assert_eq!(lookup(true, None).await.unwrap().notice, None);
+   }
 
    /// The site's policy, written out in full. A change to what every page is
    /// sent with has to be made here as well, on purpose.

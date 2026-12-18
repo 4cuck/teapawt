@@ -414,8 +414,7 @@ pub enum DegradedOutcome {
    Failed,
 }
 
-/// One thing that happened on the degraded search path: the global community
-/// post search that answers free searches during maintenance.
+/// One event on the degraded search path for free visitors, across gate modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DegradedEvent {
    /// A call sent on `session_id`. It is only ever sent on an account the

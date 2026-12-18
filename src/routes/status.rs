@@ -1030,27 +1030,45 @@ async fn quotes(
          percent_encoding::utf8_percent_encode(fields[0].1, percent_encoding::NON_ALPHANUMERIC)
       )
    };
-   if let Err(response) = super::search_gate::admit(
+   let source = match super::search_gate::admit(
       &state,
       &jar,
       &prefs,
       query.turnstile.as_deref(),
       super::search_gate::Prompt {
-         resume: &resume,
-         action: &action,
-         fields: &fields,
+         endpoint: crate::passes::limits::Endpoint::Quotes,
+         resume:   &resume,
+         action:   &action,
+         fields:   &fields,
       },
    )
    .await
    {
-      return Ok(response);
-   }
+      Ok(source) => source,
+      Err(response) => return Ok(response),
+   };
 
-   let helpers::SearchPage { page: timeline, notice } =
-      match helpers::get_cached_search(&state, &search_query, query.cursor.as_deref(), "Latest").await {
-         Ok(results) => results,
-         Err(err) => return Ok(helpers::api_error_titled(&state.config, &err, "Search Error")),
-      };
+   let results = helpers::get_cached_search(
+      &state,
+      source,
+      &search_query,
+      query.cursor.as_deref(),
+      "Latest",
+   )
+   .await;
+   let helpers::SearchPage {
+      page: timeline,
+      notice,
+   } = match results {
+      Ok(results) => results,
+      Err(err) => {
+         return Ok(helpers::api_error_titled(
+            &state.config,
+            &err,
+            "Search Error",
+         ));
+      },
+   };
 
    let mut groups = timeline.content;
    let empty = groups.iter().all(Vec::is_empty);

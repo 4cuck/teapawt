@@ -81,6 +81,10 @@ pub struct Config {
    /// in Postgres.
    #[serde(default, rename = "searchGate")]
    pub search_gate:         SearchGateConfig,
+   /// Per-visitor search quotas. Independent of the access gate and upstream
+   /// pacing.
+   #[serde(default, rename = "searchLimits")]
+   pub search_limits:       crate::passes::limits::SearchLimits,
    /// Per-account pacing, daily caps, and warm-up ramp for `SearchTimeline`.
    #[serde(default, rename = "searchPacing")]
    pub search_pacing:       SearchPacingConfig,
@@ -384,12 +388,9 @@ pub struct SearchGateConfig {
    /// Whether free visitors may use browser search during maintenance.
    #[serde(default, rename = "maintenancePublicSearch")]
    pub maintenance_public_search: Option<bool>,
-   /// Starting value for degraded search during configurable maintenance: keep
-   /// free searches off live `SearchTimeline` calls, serving the page store
-   /// first and then the global community post search through the suspended view
-   /// pool. Search Pass holders still search live and warm the cache. An
-   /// administrator toggles this live on `/admin/stats/search-gate/maintenance`;
-   /// the saved choice is kept in Postgres over this file until reset.
+   /// Degraded results for free searches, independent of the access mode.
+   /// The historical name is retained for existing installations. Toggle on
+   /// `/admin/stats/search-gate/maintenance`; saved choices override this file.
    #[serde(default, rename = "maintenanceCacheOnly")]
    pub maintenance_cache_only:    bool,
    /// Whether all JSON API (`/api/*`) and agent tool (`/mcp`, `/a2a`) access is
@@ -1982,6 +1983,9 @@ impl Config {
          return Err(Error::InvalidConfig(
             "pass.priceCents must be at least 100".into(),
          ));
+      }
+      if let Err(why) = config.search_limits.validate() {
+         return Err(Error::InvalidConfig(format!("searchLimits: {why}")));
       }
       if !config.search_pacing.warmup_start_fraction.is_finite()
          || !(0.05..=1.0).contains(&config.search_pacing.warmup_start_fraction)

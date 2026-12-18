@@ -6,7 +6,22 @@ use maud::{
    html,
 };
 
-use crate::config::SearchGateMode;
+use crate::{
+   config::SearchGateMode,
+   donations::format_usd,
+   passes::{
+      BOOST_DAYS,
+      DAY,
+      limits::{
+         Allowances,
+         BoostStatus,
+         Group,
+         Market,
+         SearchOverride,
+         Tier,
+      },
+   },
+};
 
 /// Payment methods this instance has keys for.
 pub struct Methods {
@@ -17,7 +32,7 @@ pub struct Methods {
 }
 
 impl Methods {
-   const fn any(&self) -> bool {
+   pub(crate) const fn any(&self) -> bool {
       self.card || self.paygate_card || self.crypto || self.lzt
    }
 }
@@ -48,6 +63,7 @@ pub struct Notice {
 
 pub struct BuyPage<'a> {
    pub price:           &'a str,
+   pub market:          Market,
    pub methods:         &'a Methods,
    pub mail:            bool,
    pub max_addresses:   usize,
@@ -57,6 +73,7 @@ pub struct BuyPage<'a> {
 }
 
 pub struct AccountPage<'a> {
+   pub account_id:              i64,
    pub username:                &'a str,
    pub email:                   &'a str,
    pub paid_until:              &'a str,
@@ -69,6 +86,10 @@ pub struct AccountPage<'a> {
    pub keys:                    &'a [String],
    pub max_keys:                usize,
    pub price:                   &'a str,
+   pub market:                  Market,
+   pub search_override:         Option<SearchOverride>,
+   pub usage:                   Allowances,
+   pub boost:                   BoostStatus,
    pub methods:                 &'a Methods,
    pub search_gate:             SearchGateMode,
    pub api_maintenance:         bool,
@@ -113,6 +134,9 @@ pub enum Return<'a> {
    },
    Renewed {
       paid_until: &'a str,
+   },
+   Boosted {
+      packs: i16,
    },
    Emailed {
       to: &'a str,
@@ -180,8 +204,13 @@ fn optional_label(id: &str, text: &str) -> Markup {
    html! { label for=(id) { (text) " " span class="pass-optional" { "optional" } } }
 }
 
-fn methods_form(methods: &Methods, price: &str, card: bool) -> Markup {
-   let stripe_shown = methods.card && card;
+enum Purchase {
+   Pass { renews: bool },
+   Boost,
+}
+
+fn methods_form(methods: &Methods, price: &str, purchase: Purchase) -> Markup {
+   let stripe_shown = methods.card && !matches!(purchase, Purchase::Pass { renews: true });
    let both_cards = stripe_shown && methods.paygate_card;
    let tiles = [
       (
@@ -213,7 +242,11 @@ fn methods_form(methods: &Methods, price: &str, card: bool) -> Markup {
            @for (_, provider, name, terms) in tiles.iter().filter(|tile| tile.0) {
                button type="submit" class="pass-method" name="provider" value=(provider) {
                    strong { (name) }
-                   span { (terms) }
+                   @if matches!(purchase, Purchase::Boost) {
+                       span { "One-time payment" }
+                   } @else {
+                       span { (terms) }
+                   }
                }
            }
        }
@@ -235,6 +268,7 @@ fn login_box(username: &str, password: &str) -> Markup {
 // Purchase
 
 pub fn render_buy(page: &BuyPage<'_>) -> Markup {
+   let limits = page.market.settings;
    let checkout = Card {
       title: "Get a pass",
       hint: Some(html! {
@@ -254,7 +288,7 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
                    p class="pass-hint" { "Your login is sent there in case you lose it. Leave it empty to buy anonymously." }
                }
            }
-           (methods_form(page.methods, page.price, true))
+           (methods_form(page.methods, page.price, Purchase::Pass { renews: false }))
            p class="pass-hint" {
                "Anonymous passes live in this browser's cookies. The login is shown once after payment, "
                "so do not block cookies for this site."
@@ -274,10 +308,9 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
       },
       SearchGateMode::PassOnly => {
          (
-            "Unlock full X search",
-            "Get full access to web search, profile search, quote search, search RSS, and the \
-             JSON API on our consolidated search-pass account pool.",
-            "Full search access",
+            "Search X with a Search Pass",
+            "Search in your browser, read RSS feeds and use the JSON API with one pass.",
+            "Web search",
             "Search posts, media, users, lists, profiles, quotes, and search RSS directly in this \
              browser.",
          )
@@ -302,13 +335,12 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
              maintenance.",
          )
       },
-      _ => {
+      SearchGateMode::Off | SearchGateMode::Turnstile => {
          (
-            "Search without the checkbox",
-            "Skip the Cloudflare check on search, search RSS, and the JSON API, with a dedicated \
-             search-pass account pool for better response times and fewer rate limits.",
-            "No checkbox",
-            "Search and search RSS open straight away in this browser.",
+            "Search in your browser and through the API",
+            "One pass for ad-free browsing, search RSS, the JSON API and WebSocket.",
+            "Browser search",
+            "Search posts, profiles, people, lists and media.",
          )
       },
    };
@@ -324,6 +356,24 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
            h1 { (hero_title) }
            p class="pass-lede" { (hero_lede) }
            p class="pass-price" { strong { (page.price) } span { "a month" } }
+           p id="search-limits" class="pass-hint" {
+               "Standard limits: " strong { (rate_label(limits.rates(0))) }
+               ". The two allowances are separate. WebSocket, RSS and agent searches count toward API usage."
+           }
+           @if limits.share_pass_ip {
+               (network_notice())
+           }
+           @if limits.sell_boost && page.methods.any() {
+               @let extra = limits.increment();
+               p class="pass-hint" {
+                   "Need more? " a href="/search-pass/login" { "Sign in" }
+                   " to add Search Boost packs. Each adds "
+                   strong { (rate_label(extra)) }
+                   " for " (BOOST_DAYS) " active pass days. "
+                   (pack_price(page.market))
+               }
+           }
+           p class="pass-hint" { (super::contact::higher_search_limits()) }
        }
        ul class="pass-perks" {
            li {
@@ -381,6 +431,7 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
 pub fn render_account(page: &AccountPage<'_>) -> Markup {
    let blocks = [
       Some(status(page)),
+      Some(search_limits(page)),
       page.admin.as_ref().map(admin_search_gate_card),
       page.admin.as_ref().map(admin_card),
       page.admin.is_none().then(|| add_time(page)),
@@ -393,6 +444,178 @@ pub fn render_account(page: &AccountPage<'_>) -> Markup {
        (notice(page.notice))
        @for block in blocks.into_iter().flatten() { (block) }
    })
+}
+
+fn rate_label(rates: Allowances) -> String {
+   format!(
+      "Browser {}/min, {}/hr · API {}/min, {}/hr",
+      rates.browser.minute, rates.browser.hour, rates.api.minute, rates.api.hour
+   )
+}
+
+fn remaining(seconds: i64) -> String {
+   if seconds >= DAY {
+      format!("{}d {}h", seconds / DAY, seconds.rem_euclid(DAY) / 3600)
+   } else if seconds >= 3600 {
+      format!("{}h {}m", seconds / 3600, seconds.rem_euclid(3600) / 60)
+   } else {
+      format!("{}m", (seconds + 59) / 60)
+   }
+}
+
+fn network_notice() -> Markup {
+   html! {
+       p class="pass-hint" {
+           "Passes on the same IP (IPv6 /64) share a network limit. Buying separate passes won’t add their limits together."
+       }
+   }
+}
+
+fn pack_price(market: Market) -> Markup {
+   let ceiling = market.settings.boost_price_cents;
+   html! {
+       strong { (format_usd(market.unit_cents())) " per pack" }
+       @if market.settings.full_price_at == 0 {
+           "."
+       } @else {
+           " now. Prices rise with the number of active Boost customers, up to "
+           (format_usd(ceiling)) " per pack. Your total is fixed at checkout."
+       }
+   }
+}
+
+fn boost_form(page: &AccountPage<'_>) -> Markup {
+   let market = page.market;
+   let limits = market.settings;
+   let extra = limits.increment();
+   let owned = page.boost.packs;
+   if owned >= limits.max_packs {
+      return html! { p class="pass-hint" { "You’re at the self-service pack limit." } };
+   }
+   html! {
+       form class="pass-stack pass-boost" method="post" action="/search-pass/boost" {
+           div {
+               h2 { "Add Search Boost" }
+               p class="pass-hint" {
+                   "Each pack adds " strong { (rate_label(extra)) }
+                   " for " (BOOST_DAYS) " active pass days. " (pack_price(market))
+               }
+           }
+           fieldset class="pass-pack-options" {
+               legend { "Packs to add · one-time price · new limits" }
+               div id="boost-packs" {
+                   @for quote in market.quotes(page.account_id, owned) {
+                       label {
+                           input type="radio" name="boost" required checked[quote.packs == 1] value=(quote.offer());
+                           span {
+                               strong {
+                                   (quote.packs) (if quote.packs == 1 { " pack" } else { " packs" })
+                                   " · " (format_usd(quote.cents))
+                               }
+                               @for group in Group::ALL {
+                                   @let cap = quote.total.get(group);
+                                   span { (group.label()) " " (cap.minute) "/min, " (cap.hour) "/hr" }
+                               }
+                           }
+                       }
+                   }
+               }
+           }
+           p class="pass-hint" {
+               "Packs pause if your pass expires. They never auto-renew, extend your pass or reset usage."
+               @if owned > 0 { " Your existing packs keep their own end dates." }
+           }
+           (methods_form(page.methods, "", Purchase::Boost))
+       }
+   }
+}
+
+fn search_limits(page: &AccountPage<'_>) -> Markup {
+   let limits = page.market.settings;
+   let (tier, rates) = limits.for_pass(page.boost.packs, page.search_override);
+   html! {
+       section class="pass-card" id="search-limits" aria-labelledby="limits-heading" {
+           header class="pass-card-head" {
+               div {
+                   h2 id="limits-heading" { "Search limits" }
+                   p class="pass-hint" {
+                       "Browser and API searches have separate limits across all devices, keys and whitelisted addresses. "
+                       "HTTP API, WebSocket, RSS and agent searches share the API allowance."
+                   }
+               }
+               @if page.active {
+                   span class="pass-tag" { (tier.label()) }
+               }
+           }
+           @if !page.active {
+               p class="pass-hint" { "Standard limits: " (rate_label(limits.rates(0))) "." }
+           } @else if let Some(rates) = rates {
+               @for group in Group::ALL {
+                   @let usage = page.usage.get(group);
+                   @let cap = rates.get(group);
+                   dl class="pass-facts" {
+                       @for (window, used, max) in [
+                           ("last minute", usage.minute, cap.minute),
+                           ("last hour", usage.hour, cap.hour),
+                       ] {
+                           @let label = format!("{} · {window}", group.label());
+                           div {
+                               dt { (label) }
+                               dd {
+                                   (used) " / " (max) " used"
+                                   @if used >= max { " · Limit reached" }
+                                   meter min="0" max=(max) value=(used.min(max)) aria-label=(label) {}
+                               }
+                           }
+                       }
+                   }
+               }
+               p class="pass-hint" { "Each page counts once, even for a cached or failed search. Quota blocks don’t count. Older searches drop out after 60 seconds and 60 minutes. Refresh to update usage." }
+           } @else {
+               p class="pass-notice is-good" {
+                   "No local minute or hour cap. Maintenance, service capacity and X’s own limits still apply."
+               }
+           }
+           @if let Some(rule) = page.search_override {
+               p class="pass-hint" {
+                   "Your account has a custom allowance "
+                   @if let Some(day) = rule.through {
+                       "through " (day) " UTC."
+                   } @else {
+                       "with no scheduled end date."
+                   }
+                   " It requires an active Search Pass."
+               }
+           }
+           @if limits.share_pass_ip && page.search_override.is_none() {
+               (network_notice())
+           }
+           @if page.boost.packs > 0 {
+               p class="pass-notice is-info" {
+                   strong {
+                       "Search Boost · " (page.boost.packs) (if page.boost.packs == 1 { " pack" } else { " packs" })
+                   }
+                   " · " (page.boost.expiring) (if page.boost.expiring == 1 { " expires in " } else { " expire in " })
+                   (remaining(page.boost.next_seconds)) " of active pass time."
+                   @if page.search_override.is_some() {
+                       " Your custom allowance takes priority. Boost time continues while the pass is active."
+                   } @else if page.active {
+                       " No automatic renewal."
+                   } @else {
+                       " Paused until you renew your pass."
+                   }
+               }
+           }
+           @if page.admin.is_some() {
+               a class="pass-link" href=(super::admin_stats::LIMITS_PATH) { "Manage search limits →" }
+           } @else if page.active && page.search_override.is_none() && limits.sell_boost && page.methods.any() {
+               (boost_form(page))
+           }
+           @if tier != Tier::Unlimited && page.admin.is_none() {
+               p class="pass-hint" { (super::contact::higher_search_limits()) }
+           }
+       }
+   }
 }
 
 fn status(page: &AccountPage<'_>) -> Markup {
@@ -488,7 +711,11 @@ fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
            p class="pass-notice is-bad" { "Could not read saved search-gate setting: " (err) }
        }
        p class="pass-hint" {
-           a class="pass-btn is-ghost is-small" href=(super::admin_stats::MAINTENANCE_PATH) { "Configure public search and HTTP / WebSocket search access" }
+           a href={ (super::admin_stats::MAINTENANCE_PATH) "#degraded-search" } {
+               "Degraded search: " (if gate.maintenance_cache_only { "On" } else { "Off" })
+           }
+           " · "
+           a href=(super::admin_stats::MAINTENANCE_PATH) { "Configure search maintenance" }
        }
        form class="pass-inline" method="post" action="/search-pass/gate" {
            button
@@ -623,19 +850,22 @@ fn issued_box(issued: &Issued<'_>) -> Markup {
 
 fn add_time(page: &AccountPage<'_>) -> Markup {
    let hint = if page.renews {
-      "Your Stripe card renews this pass every month. PayGate (PayPal, Apple/Google Pay, card, crypto) and LZT Market add one month at a time."
+      "Your Stripe card renews this pass every month. PayGate (PayPal, Apple/Google Pay, card, \
+       crypto) and LZT Market add one month at a time."
    } else {
-      "Each payment adds a month. Stripe card renews monthly (no PayPal); use PayGate for PayPal, Apple/Google Pay, one-time card, or crypto."
+      "Each payment adds a month. Stripe card renews monthly (no PayPal); use PayGate for PayPal, \
+       Apple/Google Pay, one-time card, or crypto."
    };
    Card {
       title: "Add time",
       hint: Some(html! { (hint) }),
+      aside: Some(html! { span class="pass-count" { (page.price) " / month" } }),
       ..Card::default()
    }
    .wrap(html! {
        @if page.methods.any() {
            form method="post" action="/search-pass/buy" {
-               (methods_form(page.methods, page.price, !page.renews))
+               (methods_form(page.methods, page.price, Purchase::Pass { renews: page.renews }))
            }
        } @else {
            p class="pass-empty" { "Payments are not set up on this instance." }
@@ -832,7 +1062,7 @@ pub fn render_return(view: &Return<'_>) -> Markup {
              p class="pass-hint" { "This page checks again every 10 seconds. Crypto can take a while to confirm." }
              p class="pass-hint" {
                  "You can close it. Opening " a href="/search-pass" { "the search pass page" }
-                 " in this browser later picks up the login."
+                 " in this browser later shows your purchase."
              }
          }
       },
@@ -875,6 +1105,18 @@ pub fn render_return(view: &Return<'_>) -> Markup {
              h1 { "Thank you" }
              p class="pass-hint" { "The pass now runs until " strong { (paid_until) } "." }
              a class="pass-link" href="/search-pass" { "Back to the pass →" }
+         }
+      },
+      Return::Boosted { packs } => {
+         html! {
+             span class="pass-badge is-good" { "Paid" }
+             h1 { "Search Boost added" }
+             p class="pass-hint" {
+                 "You bought " (packs) (if *packs == 1 { " pack" } else { " packs" })
+                 " for " (BOOST_DAYS) " active pass days each. "
+                 "Your pass expiration and renewal settings have not changed."
+             }
+             a class="pass-link" href="/search-pass#search-limits" { "View search limits →" }
          }
       },
       Return::Emailed { to } => {
@@ -1026,9 +1268,146 @@ pub fn render_forgot(mail: bool, sent: bool) -> Markup {
 #[cfg(test)]
 mod tests {
    use super::{
+      AccountPage,
+      BoostStatus,
+      DAY,
+      Market,
+      Methods,
+      SearchGateMode,
+      SearchOverride,
       render_checkout_handoff,
       render_new_key,
+      search_limits,
    };
+   use crate::passes::limits::{
+      AccountLimit,
+      Allowances,
+      Rates,
+      SearchLimits,
+   };
+
+   #[test]
+   fn customers_see_usage_and_only_a_one_time_offer_while_eligible() {
+      let mut page = AccountPage {
+         account_id:              41,
+         username:                "example",
+         email:                   "",
+         paid_until:              "January 1, 2027",
+         active:                  true,
+         renews:                  true,
+         card:                    true,
+         addresses:               &[],
+         current:                 None,
+         max_addresses:           5,
+         keys:                    &[],
+         max_keys:                5,
+         price:                   "$6.70",
+         market:                  Market {
+            settings: SearchLimits::default(),
+            buyers:   0,
+         },
+         search_override:         None,
+         usage:                   Allowances {
+            browser: Rates {
+               minute: 4,
+               hour:   87,
+            },
+            api:     Rates {
+               minute: 8,
+               hour:   41,
+            },
+         },
+         boost:                   BoostStatus::default(),
+         methods:                 &Methods {
+            card:         true,
+            paygate_card: true,
+            crypto:       true,
+            lzt:          true,
+         },
+         search_gate:             SearchGateMode::BrowserMaintenance,
+         api_maintenance:         false,
+         maintenance_api_allowed: false,
+         mail:                    false,
+         notice:                  None,
+         admin:                   None,
+      };
+      let standard = search_limits(&page).into_string();
+      assert!(standard.contains("8 / 15 used"));
+      assert!(standard.contains("41 / 60 used"));
+      assert!(standard.contains("4 / 30 used"));
+      assert!(standard.contains("87 / 120 used"));
+      assert_eq!(standard.matches("<meter").count(), 4);
+      assert!(standard.contains("action=\"/search-pass/boost\""));
+      assert!(!standard.contains("action=\"/search-pass/buy\""));
+      assert_eq!(standard.matches("name=\"boost\" required").count(), 16);
+      assert_eq!(
+         standard.matches("name=\"boost\" required checked").count(),
+         1
+      );
+      assert!(standard.contains(
+         "1 pack · $5.36</strong><span>Browser 60/min, 240/hr</span><span>API 30/min, 120/hr"
+      ));
+      assert!(standard.contains(
+         "2 packs · $10.72</strong><span>Browser 90/min, 360/hr</span><span>API 45/min, 180/hr"
+      ));
+      assert!(standard.contains("same IP"));
+      assert!(standard.contains("value=\"stripe\""));
+      assert_eq!(standard.matches("One-time payment").count(), 4);
+      assert!(!standard.contains("a month, renews"));
+      assert!(standard.contains("https://nitter.cf/contact"));
+      page.search_override = Some(SearchOverride {
+         limit:   AccountLimit::Custom(Allowances {
+            api:     Rates {
+               minute: 100,
+               hour:   1000,
+            },
+            browser: Rates {
+               minute: 20,
+               hour:   87,
+            },
+         }),
+         through: Some(time::macros::date!(2027 - 03 - 01)),
+      });
+      let custom = search_limits(&page).into_string();
+      assert!(custom.contains("41 / 1000 used"));
+      assert!(custom.contains("87 / 87 used · Limit reached"));
+      assert!(custom.contains("through 2027-03-01 UTC"));
+      assert!(!custom.contains("<form"));
+      page.search_override = Some(SearchOverride {
+         limit:   AccountLimit::Unlimited,
+         through: None,
+      });
+      let unlimited = search_limits(&page).into_string();
+      assert!(unlimited.contains("Unlimited"));
+      assert!(!unlimited.contains("<meter"));
+      assert!(!unlimited.contains("<form"));
+      page.search_override = None;
+      page.market.settings.sell_boost = false;
+      assert!(!search_limits(&page).into_string().contains("<form"));
+      page.boost = BoostStatus {
+         packs:        1,
+         expiring:     1,
+         next_seconds: 2 * DAY,
+      };
+      let boosted = search_limits(&page).into_string();
+      assert!(boosted.contains("8 / 30 used"));
+      assert!(boosted.contains("41 / 120 used"));
+      assert!(boosted.contains("4 / 60 used"));
+      assert!(boosted.contains("87 / 240 used"));
+      assert!(!boosted.contains("<form"));
+      page.market.settings.sell_boost = true;
+      page.market.buyers = 20;
+      let more = search_limits(&page).into_string();
+      assert!(more.contains(
+         "1 pack · $6.70</strong><span>Browser 90/min, 360/hr</span><span>API 45/min, 180/hr"
+      ));
+      page.market.settings.max_packs = 1;
+      assert!(!search_limits(&page).into_string().contains("<form"));
+      page.active = false;
+      let paused = search_limits(&page).into_string();
+      assert!(paused.contains("Paused until you renew"));
+      assert!(!paused.contains("<form"));
+   }
 
    #[test]
    fn checkout_handoff_links_to_the_provider_instead_of_posting_to_it() {

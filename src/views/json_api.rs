@@ -193,6 +193,23 @@ pub fn render_with_api_maintenance(
 
            h2 { "Search" }
            p {
+               "Each search page, including raw results and cursor pages, uses one search from the pass’s rolling API minute and hour limits. "
+               "HTTP API, WebSocket, RSS and agent searches share this allowance across all keys and whitelisted addresses. Browser searches have separate limits. "
+               "When IP sharing is enabled, passes on the same IP (IPv6 /64) also share a network limit for each allowance. Other reads do not use search quota. "
+               a href="/search-pass#search-limits" { "View usage or buy Search Boost packs" }
+               ". "
+               (super::contact::higher_search_limits())
+           }
+           p {
+               "On a search quota 429, " code { "errors[0].quota.window" }
+               " is " code { "minute" } ", " code { "hour" } " or " code { "both" } ". "
+               code { "quota.minute" } " and " code { "quota.hour" } " each give the limit and "
+               code { "retry_after" } " in seconds (0 if that window has room). "
+               code { "quota.shared_ip" } " indicates a full shared IP window. Wait for "
+               code { "Retry-After" } " on HTTP or " code { "retry_after" } " on WebSocket before retrying. "
+               "The WebSocket error is in " code { "body.errors[0]" } ". Other 429s omit " code { "quota" } "."
+           }
+           p {
                code { "GET /api/search?q=QUERY" }
                " — "
                code { "q" }
@@ -573,7 +590,7 @@ pub fn render_with_api_maintenance(
                    tr { td { code { "protected" } } td { "403" } td { "The account's posts are private." } }
                    tr { td { code { "upstream_forbidden" } } td { "403" } td { "X denied access without specifying a reason." } }
                    tr { td { code { "timeout" } } td { "408" } td { "The request exceeded 45 seconds, including queue time." } }
-                   tr { td { code { "rate_limited" } } td { "429" } td { "The accounts are out of calls, or this address is calling faster than its budget refills. " code { "Retry-After" } " says how many seconds to wait." } }
+                   tr { td { code { "rate_limited" } } td { "429" } td { "Search quota, fetch budget, socket concurrency or upstream capacity reached. " code { "Retry-After" } " says how many seconds to wait." } }
                    tr { td { code { "maintenance" } } td { "503" } td { "Search requires an approved key or is paused. Global API maintenance also blocks other reads. Wait before retrying." } }
                    tr { td { code { "unavailable" } } td { "503" } td { "X returned nothing for this call. Try it again." } }
                    tr { td { code { "error" } } td { "500" } td { "The call failed on this side." } }

@@ -71,6 +71,7 @@ fn test_config() -> Config {
       donations:           crate::config::DonationsConfig::default(),
       turnstile:           crate::config::TurnstileConfig::default(),
       search_gate:         crate::config::SearchGateConfig::default(),
+      search_limits:       Default::default(),
       search_pacing:       crate::config::SearchPacingConfig::disabled(),
       residential_proxies: crate::config::ResidentialProxiesConfig::default(),
       grok_link:           crate::config::GrokLinkConfig::default(),

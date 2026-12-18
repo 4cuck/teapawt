@@ -38,6 +38,10 @@ use super::import::no_store;
 use crate::{
    AppState,
    error::Error,
+   passes::limits::{
+      Endpoint,
+      Limited,
+   },
    types::Tweet,
 };
 
@@ -930,6 +934,17 @@ async fn a2a(State(state): State<AppState>, Json(body): Json<Value>) -> Response
    rpc(&state, body, false).await
 }
 
+enum RpcError {
+   Message(String),
+   Limited(Limited),
+}
+
+impl From<&str> for RpcError {
+   fn from(message: &str) -> Self {
+      Self::Message(message.to_owned())
+   }
+}
+
 async fn rpc(state: &AppState, body: Value, mcp: bool) -> Response {
    if body.get("id").is_none_or(Value::is_null) {
       return StatusCode::ACCEPTED.into_response();
@@ -949,7 +964,7 @@ async fn rpc(state: &AppState, body: Value, mcp: bool) -> Response {
          "tools/list" => Ok(json!({"tools": tool_specs()})),
          "tools/call" => mcp_call(state, &params).await,
          "ping" => Ok(json!({})),
-         _ => Err(format!("unknown method {method}")),
+         _ => Err(RpcError::Message(format!("unknown method {method}"))),
       }
    } else if method == "message/send" {
       a2a_message(state, &params).await.map(|text| {
@@ -960,11 +975,27 @@ async fn rpc(state: &AppState, body: Value, mcp: bool) -> Response {
          })
       })
    } else {
-      Err(format!("unknown method {method}"))
+      Err(RpcError::Message(format!("unknown method {method}")))
    };
    let payload = match result {
       Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-      Err(message) => {
+      Err(RpcError::Limited(limit)) => {
+         return super::search_gate::limited(
+            limit,
+            (
+               [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+               Json(json!({
+                  "jsonrpc": "2.0",
+                  "id": id,
+                  "error": {
+                     "code": -32029, "message": limit.to_string(),
+                     "data": super::search_gate::quota_details(limit)
+                  }
+               })),
+            ),
+         );
+      },
+      Err(RpcError::Message(message)) => {
          json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -982,7 +1013,7 @@ async fn rpc(state: &AppState, body: Value, mcp: bool) -> Response {
       .into_response()
 }
 
-async fn mcp_call(state: &AppState, params: &Value) -> Result<Value, String> {
+async fn mcp_call(state: &AppState, params: &Value) -> Result<Value, RpcError> {
    if state.search_gate.api_maintenance() {
       return Err(
          "All API and agent endpoints are temporarily in maintenance mode while fresh X accounts \
@@ -1005,31 +1036,36 @@ async fn mcp_call(state: &AppState, params: &Value) -> Result<Value, String> {
          if query.is_empty() || query.len() > 400 {
             return Err("query is required".into());
          }
-         search_text(state, query).await
+         search_text(state, query, Endpoint::Mcp).await
       },
       "get_profile" => {
          let username = clean_username(args.get("username").and_then(Value::as_str).unwrap_or(""));
          if username.is_empty() {
             return Err("username is required".into());
          }
-         profile_text(state, &username).await
+         profile_text(state, &username)
+            .await
+            .map_err(RpcError::Message)
       },
       "get_post" => {
          let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
          if id.is_empty() || id.len() > 19 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err("id must be the numeric post id".into());
          }
-         post_text(state, id).await
+         post_text(state, id).await.map_err(RpcError::Message)
       },
-      _ => return Err(format!("unknown tool {name}")),
+      _ => return Err(RpcError::Message(format!("unknown tool {name}"))),
    };
    match text {
       Ok(text) => Ok(json!({"content": [{"type": "text", "text": text}], "isError": false})),
-      Err(err) => Ok(json!({"content": [{"type": "text", "text": err}], "isError": true})),
+      Err(RpcError::Message(err)) => {
+         Ok(json!({"content": [{"type": "text", "text": err}], "isError": true}))
+      },
+      Err(limited) => Err(limited),
    }
 }
 
-async fn a2a_message(state: &AppState, params: &Value) -> Result<String, String> {
+async fn a2a_message(state: &AppState, params: &Value) -> Result<String, RpcError> {
    if state.search_gate.api_maintenance() {
       return Err(
          "All API and agent endpoints are temporarily in maintenance mode while fresh X accounts \
@@ -1038,7 +1074,7 @@ async fn a2a_message(state: &AppState, params: &Value) -> Result<String, String>
       );
    }
    let text = message_text(params);
-   if text.is_empty() {
+   if text.trim().is_empty() {
       return Err("message text is required".into());
    }
    if let Some(id) = text.split("/status/").nth(1).map(|rest| {
@@ -1048,14 +1084,16 @@ async fn a2a_message(state: &AppState, params: &Value) -> Result<String, String>
          .unwrap_or("")
    }) && !id.is_empty()
    {
-      return post_text(state, id).await;
+      return post_text(state, id).await.map_err(RpcError::Message);
    }
    if let Some(username) = text.trim().strip_prefix('@')
       && !username.contains(char::is_whitespace)
    {
-      return profile_text(state, &clean_username(username)).await;
+      return profile_text(state, &clean_username(username))
+         .await
+         .map_err(RpcError::Message);
    }
-   search_text(state, text.trim()).await
+   search_text(state, text.trim(), Endpoint::A2a).await
 }
 
 fn message_text(params: &Value) -> String {
@@ -1082,8 +1120,13 @@ fn clean_username(username: &str) -> String {
       .collect()
 }
 
-async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
-   let mode = state.search_gate.effective_mode();
+async fn search_text(
+   state: &AppState,
+   query: &str,
+   endpoint: Endpoint,
+) -> Result<String, RpcError> {
+   let access = state.search_gate.access(None);
+   let mode = access.mode;
    if !super::search_gate::admits_non_browser(state, mode) {
       if mode == crate::config::SearchGateMode::BrowserMaintenance {
          return Err(super::search_gate::BROWSER_ONLY_MESSAGE.into());
@@ -1103,9 +1146,13 @@ async fn search_text(state: &AppState, query: &str) -> Result<String, String> {
             .into(),
       );
    }
-   let result = super::helpers::get_cached_search(state, query, None, "Latest")
+   let source = state
+      .passes
+      .take_search(None, endpoint, access.public_source())
+      .map_err(RpcError::Limited)?;
+   let result = super::helpers::get_cached_search(state, source, query, None, "Latest")
       .await
-      .map_err(brief)?;
+      .map_err(|err| RpcError::Message(brief(err)))?;
    let origin = origin(state);
    let mut out = format!("# Search: {query}\n\n");
    if let Some(notice) = result.notice {

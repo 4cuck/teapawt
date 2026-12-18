@@ -203,19 +203,47 @@ secretKey = ""
 mode = "pass_only"
 # Set to false to block public browser search during configurable maintenance.
 maintenancePublicSearch = true
-# In browser_maintenance only, stop free searches from spending live
-# SearchTimeline calls: serve the page store first (e.g. a page a Search Pass
-# holder just populated), then fall back to the global community post search
-# through the suspended view pool so visitors still get limited results.
-# Search Pass holders keep searching live, which warms the cache. Requires
-# pageStore.enabled, serve, and answerHours > 0 for cache hits; the fallback
-# also needs at least one suspended view account. Raw (format=raw) API search
-# and a total miss with no suspended account return 503. This is the starting
-# value; toggle it live on /admin/stats/search-gate/maintenance (saved in
-# Postgres over this file until reset).
+# Degraded search applies whenever the gate allows free search, including
+# turnstile, off (open), and browser_maintenance with public access enabled.
+# It does not open search or skip Turnstile. Search Pass holders keep live
+# search. Free searches use cached pages and, for posts, limited community
+# results on a miss. Cache hits require pageStore.enabled, serve and
+# answerHours > 0. This option keeps its historical name for compatibility.
+# Toggle on /admin/stats/search-gate/maintenance (saved until reset).
 maintenanceCacheOnly = false
 # Disable all WebSockets and limit HTTP API access to administrators.
 apiMaintenance = false
+
+# Visitor quotas apply after the gate, even when the gate is off. Edit live
+# on /admin/stats/search-limits. Browser and API have separate rolling windows.
+[searchLimits]
+# Free visitors: per IPv4 or IPv6 /64. Live and degraded usage are separate.
+# The public API allowance covers RSS and agent searches only when allowed.
+# JSON API and WebSocket access still require a Search Pass.
+public = { minute = 60, hour = 600 }
+publicDegraded = { minute = 300, hour = 3600 }
+publicApi = { minute = 15, hour = 60 }
+publicDegradedApi = { minute = 60, hour = 600 }
+# Per pass, across devices and keys. The original standard/boost settings
+# apply to API usage (HTTP API, WebSocket, RSS and agent searches combined).
+standard = { minute = 15, hour = 60 }
+browserStandard = { minute = 30, hour = 120 }
+# Totals with ONE pack. Each pack adds the difference from the corresponding
+# standard limits for 31 active pass days. Both windows must increase.
+boost = { minute = 30, hour = 120 }
+browserBoost = { minute = 60, hour = 240 }
+# Start at 80% of this ceiling ($5.36) and rise to $6.70 at 20 active
+# Boost customers. Set fullPriceAt = 0 to always charge the ceiling.
+boostPriceCents = 670
+fullPriceAt = 20
+# 1–16. Lowering the cap or pausing sales does not cancel paid packs.
+maxPacks = 16
+sellBoost = true
+# Also check ordinary paid passes against per-IP histories (IPv6 /64),
+# one for the browser and one for the API.
+# Separate passes won't stack on one network. Shared offices may be affected.
+# Custom and unlimited account overrides do not share this network limit.
+sharePassIp = true
 
 # Per-account pacing, UTC daily caps, and warm-up ramp for SearchTimeline.
 # Disabled by default (`enabled = false`) so smaller pools are never throttled

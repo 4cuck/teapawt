@@ -153,7 +153,7 @@ fn maintenance_card(gate: &SearchGateStatus) -> Markup {
             {
                (SearchGateMode::BrowserMaintenance.label())
             }
-            a class="admin-btn" href=(super::MAINTENANCE_PATH) { "Configure maintenance →" }
+            a class="admin-btn" href=(super::MAINTENANCE_PATH) { "Degraded search & maintenance →" }
             button
                class=(btn_class(SearchGateMode::PassOnly))
                type="button"

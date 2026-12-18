@@ -568,7 +568,7 @@
       buildInspectorItem('Incoming/min', rate('incoming')),
       buildInspectorItem('Answered/min', `${rate('answered')} (${rate('empty')} empty)`),
       buildInspectorItem('Fault share', faults),
-      buildInspectorItem('429 / failed per min', `${rate('rate_limited')} / ${rate('failed')}`),
+      buildInspectorItem('Other 429s / failed per min', `${rate('rate_limited')} / ${rate('failed')}`),
       buildInspectorItem('Answered latency', formatLatency(point.answered_latency, point.answered_latency_samples)),
       buildInspectorItem('All latency', formatLatency(point.latency, point.latency_samples)),
       buildInspectorItem('Denied / challenged per min', `${rate('rejected')} / ${rate('challenged')}`),

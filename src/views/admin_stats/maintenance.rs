@@ -9,6 +9,7 @@ use maud::{
 };
 
 use super::{
+   LIMITS_PATH,
    frame,
    minute_label,
 };
@@ -21,7 +22,7 @@ use crate::{
    config::SearchGateMode,
    passes::{
       self,
-      MaintenanceCustomer,
+      PassCustomer,
    },
    search_gate::SearchGateStatus,
    stats::{
@@ -50,7 +51,7 @@ pub(crate) struct DegradedSearchPanel {
 pub(crate) struct MaintenancePage<'a> {
    pub gate:       &'a SearchGateStatus,
    pub degraded:   &'a DegradedSearchPanel,
-   pub customers:  Option<&'a [MaintenanceCustomer]>,
+   pub customers:  Option<&'a [PassCustomer]>,
    pub filter:     &'a str,
    pub action_url: &'a str,
    pub prev:       Option<&'a str>,
@@ -68,7 +69,7 @@ pub(crate) fn maintenance(theme: &str, page: &MaintenancePage<'_>) -> Markup {
       header class="admin-page-header" {
          p class="admin-eyebrow" { "Operations / search access" }
          h1 { "Search maintenance" }
-         p { "Control browser search separately from HTTP and WebSocket search. Non-search reads stay available unless global API maintenance is on." }
+         p { "Choose how free searches are answered independently of maintenance and API access." }
       }
       @if let Some(notice) = page.notice {
          p class="admin-notice admin-notice--ok" role="status" { (notice) }
@@ -76,16 +77,42 @@ pub(crate) fn maintenance(theme: &str, page: &MaintenancePage<'_>) -> Markup {
       @if gate.store_error.is_some() {
          p class="admin-notice admin-notice--warn" { "Saved search settings could not be loaded. Reload this page before making changes." }
       }
+      section id="degraded-search" class="admin-gate-card" aria-labelledby="degraded-heading" {
+         div class="admin-gate-header" {
+            strong id="degraded-heading" { "Degraded search" }
+            span class=(if cache_only { "admin-badge admin-badge--warn" } else { "admin-badge admin-badge--neutral" }) {
+               (if cache_only { "On" } else { "Off" })
+            }
+         }
+         p class="admin-gate-detail" {
+            "This setting stays in effect in Turnstile, open mode and configurable maintenance. "
+            "It does not change who can search or skip verification."
+         }
+         p class="admin-gate-detail" {
+            "When enabled, free searches use cached results. Post searches can also show limited community results. "
+            "Search Pass holders keep live search."
+         }
+         @if !gate.public_search_enabled() {
+            p class="admin-gate-detail" { "Free search is currently blocked. This choice will apply when free search reopens." }
+         }
+         form class="admin-action-buttons" action=(page.action_url) method="post" {
+            button class="admin-btn" type="submit" name="action" value=(if cache_only { "cache_off" } else { "cache_on" }) {
+               (if cache_only { "Disable degraded search" } else { "Enable degraded search" })
+            }
+            a class="admin-btn" href={ (LIMITS_PATH) "#public-limits" } { "Edit public search limits →" }
+         }
+      }
       section class="admin-gate-card admin-gate-card--warn" aria-labelledby="maintenance-access-heading" {
          div class="admin-gate-header" {
-            strong id="maintenance-access-heading" { "Browser search access" }
+            strong id="maintenance-access-heading" { "Browser access during maintenance" }
             span class=(if active { "admin-badge admin-badge--warn" } else { "admin-badge admin-badge--neutral" }) {
                (if active { "Maintenance active" } else { gate.mode.label() })
             }
          }
-         p class="admin-gate-detail" { (gate.browser_maintenance_detail()) }
-         @if !active {
-            p class="admin-gate-detail" { "These choices take effect when configurable maintenance is active." }
+         @if active {
+            p class="admin-gate-detail" { (gate.browser_maintenance_detail()) }
+         } @else {
+            p class="admin-gate-detail" { "The access rules below apply only in configurable maintenance." }
          }
          dl class="admin-gate-facts" {
             div {
@@ -97,25 +124,13 @@ pub(crate) fn maintenance(theme: &str, page: &MaintenancePage<'_>) -> Markup {
                dd { "10-minute Turnstile" }
             }
             div {
-               dt { "Degraded search" }
-               dd { (if cache_only { "On · cache, then community fallback" } else { "Off · live search" }) }
-            }
-            div {
                dt { "Approved API search accounts" }
                dd { (gate.maintenance_api_accounts.len()) }
             }
          }
-         p class="admin-gate-detail" {
-            "Degraded search keeps free visitors (and their API/WebSocket searches without a pass) off live "
-            code { "SearchTimeline" }
-            " calls: results come from the page store first — including pages a Search Pass holder just populated — then from the global community post search, which only suspended view accounts answer. Search Pass holders still search live and warm the cache."
-         }
          form class="admin-action-buttons" action=(page.action_url) method="post" {
             button class="admin-btn" type="submit" name="action" value=(if allow_public { "public_off" } else { "public_on" }) {
                (if allow_public { "Block public search" } else { "Allow public search" })
-            }
-            button class="admin-btn" type="submit" name="action" value=(if cache_only { "cache_off" } else { "cache_on" }) {
-               (if cache_only { "Disable degraded search" } else { "Enable degraded search" })
             }
             @if !active {
                button class="admin-btn admin-btn--primary" type="submit" name="action" value="activate" disabled[!gate.keys] {
@@ -134,7 +149,7 @@ pub(crate) fn maintenance(theme: &str, page: &MaintenancePage<'_>) -> Markup {
          form class="admin-filters" action=(MAINTENANCE_PATH) method="get" {
             label class="admin-filter-field admin-filter-field--search" {
                "Find a Search Pass account"
-               input type="search" name="q" value=(page.filter) maxlength="254" placeholder="Username or email";
+               input type="search" name="q" value=(page.filter) maxlength="254" placeholder="Username, email or account ID";
             }
             div class="admin-filters-actions" {
                button class="admin-btn" type="submit" { "Find" }
@@ -440,7 +455,7 @@ fn degraded_account_row(account: &DegradedAccount, mark: Option<&AccountMark>) -
    }
 }
 
-fn customer_table(page: &MaintenancePage<'_>, customers: &[MaintenanceCustomer]) -> Markup {
+fn customer_table(page: &MaintenancePage<'_>, customers: &[PassCustomer]) -> Markup {
    html! {
       div class="admin-table-wrap" {
          table class="admin-table" {
@@ -509,6 +524,37 @@ mod tests {
       DegradedCounts,
       DegradedWindow,
    };
+
+   #[tokio::test]
+   async fn degraded_search_has_its_own_control_outside_maintenance() {
+      let gate = crate::search_gate::SearchGate::for_tests(SearchGateMode::Turnstile);
+      let render = || {
+         maintenance("dark", &MaintenancePage {
+            gate:       &gate.status(),
+            degraded:   &DegradedSearchPanel::default(),
+            customers:  Some(&[]),
+            filter:     "",
+            action_url: MAINTENANCE_PATH,
+            prev:       None,
+            next:       None,
+            notice:     None,
+            now:        0,
+         })
+         .into_string()
+      };
+      assert!(render().contains("value=\"cache_on\""));
+      gate.set_maintenance_cache_only(true).await.unwrap();
+      let html = render();
+      assert!(html.contains("value=\"cache_off\""));
+      assert!(html.contains("/admin/stats/search-limits#public-limits"));
+      assert!(html.contains("Turnstile, open mode and configurable maintenance"));
+      assert!(!html.contains("Maintenance active"));
+      assert!(!html.contains("Free search is currently blocked"));
+      gate.save(SearchGateMode::PassOnly).await.unwrap();
+      let closed = render();
+      assert!(closed.contains("Free search is currently blocked"));
+      assert!(closed.contains("value=\"cache_off\""));
+   }
 
    fn window(minutes: i32, scale: i64) -> DegradedWindow {
       DegradedWindow {

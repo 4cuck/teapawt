@@ -24,6 +24,7 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::admin_paygate::router())
       .merge(super::admin_autobuy::router())
       .merge(super::admin_antiddos::router())
+      .merge(super::admin_limits::router())
       .merge(super::admin_maintenance::router())
       .merge(super::admin_pacing::router())
       .merge(super::admin_proxies::router())

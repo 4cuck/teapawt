@@ -4,6 +4,7 @@ mod admin_ads;
 mod admin_antiddos;
 mod admin_autobuy;
 mod admin_grok;
+mod admin_limits;
 mod admin_maintenance;
 mod admin_pacing;
 mod admin_paygate;

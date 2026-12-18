@@ -35,6 +35,7 @@ use crate::{
       Error,
       Result,
    },
+   passes::limits::Endpoint,
    store::{
       FIRST_PAGE_FOR,
       FirstPage,
@@ -356,9 +357,9 @@ async fn search_rss(
    Query(query): Query<super::search::SearchQuery>,
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
-   let mode = state.search_gate.effective_mode();
-   if !super::search_gate::cleared(&state, &jar, mode) {
-      return Ok(search_feed_blocked(&state, mode));
+   let access = state.search_gate.access(None);
+   if !super::search_gate::cleared(&state, &jar, access.mode) {
+      return Ok(search_feed_blocked(&state, access.mode));
    }
 
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
@@ -366,10 +367,22 @@ async fn search_rss(
    if search_query.is_empty() {
       return Err(Error::InvalidUrl("Search query is required".into()));
    }
+   let source = match state
+      .passes
+      .take_search(Some(&jar), Endpoint::Rss, access.public_source())
+   {
+      Ok(source) => source,
+      Err(limit) => return Ok(super::search_gate::limited(limit, limit.to_string())),
+   };
 
    let built = SearchQuery::parse(search_query, QueryKind::Posts).build();
-   let result = helpers::get_cached_search(&state, &built, None, "Latest").await?;
-   let tweets = result.page.content.into_iter().flatten().collect::<Vec<_>>();
+   let result = helpers::get_cached_search(&state, source, &built, None, "Latest").await?;
+   let tweets = result
+      .page
+      .content
+      .into_iter()
+      .flatten()
+      .collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_search_rss(
       search_query,
@@ -399,9 +412,9 @@ async fn user_search_rss(
    Query(query): Query<UserSearchRssQuery>,
 ) -> Result<Response> {
    check_rss_enabled(&state)?;
-   let mode = state.search_gate.effective_mode();
-   if !super::search_gate::cleared(&state, &jar, mode) {
-      return Ok(search_feed_blocked(&state, mode));
+   let access = state.search_gate.access(None);
+   if !super::search_gate::cleared(&state, &jar, access.mode) {
+      return Ok(search_feed_blocked(&state, access.mode));
    }
 
    let proxy = Prefs::from_cookies(&jar, &state.config).proxy_media;
@@ -409,10 +422,23 @@ async fn user_search_rss(
    if search_query.is_empty() {
       return Err(Error::InvalidUrl("Search query is required".into()));
    }
+   let source =
+      match state
+         .passes
+         .take_search(Some(&jar), Endpoint::ProfileRss, access.public_source())
+      {
+         Ok(source) => source,
+         Err(limit) => return Ok(super::search_gate::limited(limit, limit.to_string())),
+      };
 
    let api_query = format!("from:{username} {search_query}");
-   let result = helpers::get_cached_search(&state, &api_query, None, "Latest").await?;
-   let tweets = result.page.content.into_iter().flatten().collect::<Vec<_>>();
+   let result = helpers::get_cached_search(&state, source, &api_query, None, "Latest").await?;
+   let tweets = result
+      .page
+      .content
+      .into_iter()
+      .flatten()
+      .collect::<Vec<_>>();
    remember_tweets(&state, &tweets);
    let rss = rss_view::render_search_rss(
       &format!("from:{username} {search_query}"),

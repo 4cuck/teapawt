@@ -76,10 +76,12 @@ use crate::{
    AppState,
    api::budget,
    config::SearchGateMode,
+   error::Throttle,
    passes::{
       self,
       ApiKeyHash,
       PassStore,
+      limits::Endpoint as SearchEndpoint,
    },
    routes::{
       admin_stats,
@@ -174,7 +176,7 @@ impl Endpoint {
             timing::admit,
          ))
          .layer(middleware::from_fn_with_state(
-            self.stats,
+            (self.stats, Arc::clone(&access.passes)),
             admin_stats::record_search,
          ));
       let mut response = ws
@@ -308,6 +310,7 @@ impl Call {
       }
       Request::builder()
          .uri(path)
+         .extension(SearchEndpoint::WebSocket)
          .body(Body::empty())
          .map_err(|_| Refusal::invalid("Invalid request parameters."))
    }
@@ -360,7 +363,7 @@ fn busy(message: &'static str) -> Refusal {
       status:      StatusCode::TOO_MANY_REQUESTS,
       code:        "rate_limited",
       message:     message.into(),
-      retry_after: Some(1),
+      retry_after: Some((1, Throttle::Socket)),
    }
 }
 
@@ -408,6 +411,11 @@ async fn serve(mut socket: WebSocket, service: Router, access: Access) {
                   },
                   Ok(call) => {
                      let error = busy("Wait for an outstanding request to finish.");
+                     // No internal GET is dispatched, so the middleware
+                     // cannot observe this refusal. Count only search frames.
+                     if call.params.get("op").and_then(Value::as_str) == Some("search") {
+                        access.passes.record_other_429(SearchEndpoint::WebSocket, Throttle::Socket, Some(1));
+                     }
                      answer(call.request_id.as_deref(), error.into_response()).await
                   },
                   Err(_) => {

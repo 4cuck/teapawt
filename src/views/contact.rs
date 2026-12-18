@@ -8,6 +8,14 @@ use maud::{
 
 use crate::config::ContactConfig;
 
+pub fn higher_search_limits() -> Markup {
+   html! {
+       "Need a lot more? "
+       a href="https://nitter.cf/contact" rel="noreferrer" { "Contact me personally" }
+       " for a custom plan."
+   }
+}
+
 pub fn render_contact(contact: &ContactConfig, price: &str) -> Markup {
    let telegram = telegram_href(&contact.telegram);
    let matrix = normalize_matrix(&contact.matrix);
@@ -18,7 +26,7 @@ pub fn render_contact(contact: &ContactConfig, price: &str) -> Markup {
    html! {
        div class="overlay-panel contact-page" {
            h1 { "Contact and support" }
-           p { "Questions, broken pages, or a search pass for a past donation: reach the operator here." }
+           p { "For help, custom search limits or a pass for a past donation, contact me directly." }
            @if has_any {
                ul class="contact-list" {
                    @if let Some(tg_href) = telegram {
@@ -50,6 +58,17 @@ pub fn render_contact(contact: &ContactConfig, price: &str) -> Markup {
                p { "No contact details are set up on this instance." }
            }
 
+           h2 { "Need more searches?" }
+           p {
+               a href="/search-pass#search-limits" { "Add Search Boost packs to your pass" }
+               " to raise your limits immediately after payment. You can choose the rate and see the price without contacting me."
+           }
+           p {
+               "For a custom plan beyond those options, tell me how many searches you need per minute and per hour, and for how long. "
+               "If you already have a Search Pass, include your pass username so I can set the limits on the right account. "
+               "Never send your password or API key."
+           }
+
            h2 { "Already donated? Get a search pass" }
            p {
                "If you donated by card, crypto, or LZT Market, you do not have to pay again for a "
@@ -61,11 +80,6 @@ pub fn render_contact(contact: &ContactConfig, price: &str) -> Markup {
                "Once the donation is found, you get a username and password for a pass."
            }
 
-           h2 { "Scraping at volume" }
-           p {
-               "Scrapers that load thousands of pages a minute use up the X accounts everyone shares. "
-               "If you need that volume, get in touch and pay for it instead of rotating addresses."
-           }
        }
    }
 }
@@ -166,6 +180,9 @@ mod tests {
       assert!(!page.contains("contact-session"));
       assert!(page.contains("$15 a month"));
       assert!(page.contains("donated by card, crypto, or LZT Market"));
+      assert!(page.contains("href=\"/search-pass#search-limits\""));
+      assert!(page.contains("per minute and per hour"));
+      assert!(page.contains("Never send your password or API key."));
    }
 
    #[test]

@@ -82,6 +82,40 @@ pub const UNAVAILABLE_MESSAGE: &str = "The service has no available upstream ses
 /// and it is the wait the Anti-DDoS check asks for.
 pub const RETRY_AFTER_SECS: u64 = 60;
 
+/// Internal classification of 429s outside the rolling search quotas. This
+/// travels with the final response, not with upstream attempts or cache hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Throttle {
+   Upstream,
+   UpstreamIp,
+   UncachedBudget,
+   Challenge,
+   Socket,
+   Other,
+}
+
+impl Throttle {
+   pub const ALL: [Self; 6] = [
+      Self::Upstream,
+      Self::UpstreamIp,
+      Self::UncachedBudget,
+      Self::Challenge,
+      Self::Socket,
+      Self::Other,
+   ];
+
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Upstream => "Upstream search capacity",
+         Self::UpstreamIp => "Upstream IP throttle",
+         Self::UncachedBudget => "Uncached fetch budget",
+         Self::Challenge => "Verification challenge",
+         Self::Socket => "WebSocket concurrency",
+         Self::Other => "Unclassified 429",
+      }
+   }
+}
+
 #[must_use]
 pub fn client_budget_message() -> &'static str {
    pick(&configured().client_budget, CLIENT_BUDGET_MESSAGE)
@@ -156,7 +190,7 @@ pub enum Error {
    #[error("X search backend failed this query")]
    SearchTimelineFailed,
 
-   #[error("No cached search page available during maintenance")]
+   #[error("No results available for this free search page")]
    SearchCacheMiss,
 
    /// X refused the account that asked, not the thing asked for: a suspended
@@ -215,14 +249,11 @@ impl Error {
       matches!(self, Self::RateLimited | Self::IpThrottled)
    }
 
-   /// How long to ask the caller to wait, for the refusals that are about
-   /// pace and not about the page: the three that answer 429.
-   #[must_use]
-   pub const fn retry_after(&self) -> Option<u64> {
+   pub(crate) const fn throttle(&self) -> Option<Throttle> {
       match *self {
-         Self::RateLimited | Self::IpThrottled | Self::ClientBudgetExhausted => {
-            Some(RETRY_AFTER_SECS)
-         },
+         Self::RateLimited => Some(Throttle::Upstream),
+         Self::IpThrottled => Some(Throttle::UpstreamIp),
+         Self::ClientBudgetExhausted => Some(Throttle::UncachedBudget),
          _ => None,
       }
    }
@@ -240,10 +271,11 @@ impl Error {
             HeaderValue::from_static("private, no-store"),
          );
       }
-      if let Some(seconds) = self.retry_after() {
+      if let Some(cause) = self.throttle() {
+         response.extensions_mut().insert(cause);
          response
             .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
       }
       if matches!(self, Self::SearchCacheMiss) {
          response
@@ -347,10 +379,9 @@ impl Error {
          // Only a search made without a Search Pass is answered this way.
          Self::SearchCacheMiss => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Search maintenance",
-            "Search is in maintenance, and there are no cached or community-search results for \
-             this page right now. This is temporary and applies only to free searches: Search \
-             Pass holders get full, live results.",
+            "Free search results unavailable",
+            "No cached or community results are available for this page right now. Try another \
+             search or sign in with a Search Pass for live results.",
          ),
          // Out of sessions is an operator problem, not an upstream quota one.
          // So is every account that was tried being one X refuses the call.
@@ -460,14 +491,29 @@ mod tests {
    use super::*;
 
    #[test]
+   fn a_free_search_miss_is_not_a_maintenance_announcement() {
+      let err = Error::SearchCacheMiss;
+      let (status, title, message) = err.presentation();
+      assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+      assert!(!title.to_lowercase().contains("maintenance"));
+      assert!(!message.to_lowercase().contains("maintenance"));
+      let response = err.into_response();
+      assert_eq!(response.headers()["x-teapot-search"], "cache-miss");
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
+   }
+
+   #[test]
    fn a_rate_limit_answers_429_and_says_when_to_come_back() {
-      for err in [
-         Error::RateLimited,
-         Error::IpThrottled,
-         Error::ClientBudgetExhausted,
+      for (err, cause) in [
+         (Error::RateLimited, Throttle::Upstream),
+         (Error::IpThrottled, Throttle::UpstreamIp),
+         (Error::ClientBudgetExhausted, Throttle::UncachedBudget),
       ] {
-         assert_eq!(err.retry_after(), Some(RETRY_AFTER_SECS));
          let response = err.into_response();
+         assert_eq!(response.extensions().get::<Throttle>(), Some(&cause));
          assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
          assert_eq!(response.headers()[header::RETRY_AFTER], "60");
          assert_eq!(
@@ -486,7 +532,7 @@ mod tests {
          (StatusCode::FORBIDDEN, "Access denied", message)
       );
       assert!(!err.is_upstream_limit());
-      assert_eq!(err.retry_after(), None);
+      assert_eq!(err.throttle(), None);
 
       let response = err.into_response();
       assert_eq!(response.status(), StatusCode::FORBIDDEN);

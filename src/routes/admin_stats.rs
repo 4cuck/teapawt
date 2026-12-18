@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+   sync::Arc,
+   time::Duration,
+};
 
 use axum::{
    Json,
@@ -41,6 +44,7 @@ use super::{
       cross_origin,
       no_store,
    },
+   search_gate::search_endpoint,
 };
 use crate::{
    AppState,
@@ -59,7 +63,14 @@ use crate::{
          ProbeVerdict,
       },
    },
-   error::Error,
+   error::{
+      Error,
+      Throttle,
+   },
+   passes::{
+      PassStore,
+      limits::Endpoint,
+   },
    stats::{
       AccountEvent,
       MinuteBucket,
@@ -2008,10 +2019,6 @@ fn now_unix() -> i64 {
    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-fn search_route(path: &str) -> bool {
-   super::search_gate::SearchRoute::from_path(path).is_some()
-}
-
 pub(super) fn search_result(mut response: Response, empty: bool) -> Response {
    response.extensions_mut().insert(if empty {
       Outcome::Empty
@@ -2044,14 +2051,50 @@ fn outcome(response: &Response) -> Outcome {
    }
 }
 
+/// Local denials are recorded atomically with the quota check, including
+/// the counts at that instant. Only add other *final* 429s here.
+fn record_other_429(passes: &PassStore, endpoint: Endpoint, response: &Response) {
+   if response.status() != StatusCode::TOO_MANY_REQUESTS
+      || response
+         .headers()
+         .get("x-teapot-search")
+         .is_some_and(|v| v == "limit")
+   {
+      return;
+   }
+   let cause = if matches!(outcome(response), Outcome::Challenged) {
+      Throttle::Challenge
+   } else {
+      response
+         .extensions()
+         .get::<Throttle>()
+         .copied()
+         .unwrap_or(Throttle::Other)
+   };
+   let retry = response
+      .headers()
+      .get(header::RETRY_AFTER)
+      .and_then(|s| s.to_str().ok()?.parse().ok());
+   passes.record_other_429(endpoint, cause, retry);
+}
+
 pub(crate) async fn record_search(
-   State(stats): State<Option<StatsStore>>,
+   State((stats, passes)): State<(Option<StatsStore>, Arc<PassStore>)>,
    request: Request,
    next: Next,
 ) -> Response {
-   let measured = stats.as_ref().filter(|_| {
-      matches!(*request.method(), Method::GET | Method::POST) && search_route(request.uri().path())
-   });
+   let Some(route) = search_endpoint(request.uri().path()) else {
+      return next.run(request).await;
+   };
+   if !matches!(*request.method(), Method::GET | Method::POST | Method::HEAD) {
+      return next.run(request).await;
+   }
+   let endpoint = request
+      .extensions()
+      .get::<Endpoint>()
+      .copied()
+      .unwrap_or(route);
+   let measured = stats.as_ref().filter(|_| request.method() != Method::HEAD);
    let start = measured.map(|stats| {
       stats.request_started();
       Instant::now()
@@ -2060,6 +2103,7 @@ pub(crate) async fn record_search(
    if let Some((stats, started_at)) = measured.zip(start) {
       stats.request_finished(outcome(&response), started_at.elapsed());
    }
+   record_other_429(&passes, endpoint, &response);
    response
 }
 
@@ -2118,18 +2162,62 @@ mod tests {
       for path in ["/administration", "/import", "/import/admins"] {
          assert!(!private_path(path));
       }
-      for path in [
-         "/search",
-         "/search/rss",
-         "/alice/search",
-         "/api/search",
-         "/hashtag/rust",
-         "/alice/status/1/quotes",
+      for (path, endpoint) in [
+         ("/search", Endpoint::Search),
+         ("/search/rss", Endpoint::Rss),
+         ("/alice/search", Endpoint::Profile),
+         ("/alice/search/rss", Endpoint::ProfileRss),
+         ("/api/search", Endpoint::Api),
+         ("/hashtag/rust", Endpoint::Hashtag),
+         ("/alice/status/1/quotes", Endpoint::Quotes),
+         ("/alice/statuses/1/quotes/index.md", Endpoint::Quotes),
       ] {
-         assert!(search_route(path));
+         assert_eq!(search_endpoint(path), Some(endpoint));
       }
-      assert!(!search_route("/admin/stats"));
-      assert!(!search_route("/opensearch"));
+      assert!(search_endpoint("/admin/stats").is_none());
+      assert!(search_endpoint("/opensearch").is_none());
+   }
+
+   #[test]
+   fn quota_denials_are_counted_once_and_never_blended_with_other_429s() {
+      use crate::{
+         passes::limits::Trigger,
+         search_gate::SearchSource,
+      };
+
+      let passes = PassStore::for_tests(None, &[], &[], &[]);
+      let take = || passes.take_search(None, Endpoint::Hashtag, SearchSource::Live);
+      for _ in 0..60 {
+         take().unwrap();
+      }
+      let local = super::super::search_gate::limited(take().unwrap_err(), ());
+      record_other_429(&passes, Endpoint::Hashtag, &local);
+      record_other_429(&passes, Endpoint::Search, &StatusCode::OK.into_response());
+      let mut challenge = StatusCode::TOO_MANY_REQUESTS.into_response();
+      challenge.extensions_mut().insert(Outcome::Challenged);
+      record_other_429(&passes, Endpoint::Profile, &challenge);
+      record_other_429(
+         &passes,
+         Endpoint::Quotes,
+         &Error::IpThrottled.into_response(),
+      );
+      record_other_429(
+         &passes,
+         Endpoint::Api,
+         &Error::ClientBudgetExhausted.into_response(),
+      );
+      let panel = passes.limits_panel(60);
+      assert_eq!(panel.traffic.total().blocked(), 1);
+      assert_eq!(panel.events.len(), 4);
+      assert_eq!(panel.traffic.other[Throttle::Challenge as usize], 1);
+      assert_eq!(panel.traffic.other[Throttle::UpstreamIp as usize], 1);
+      assert_eq!(panel.traffic.other[Throttle::UncachedBudget as usize], 1);
+      assert_eq!(panel.events[0].trigger, Trigger::Other {
+         cause:       Throttle::UncachedBudget,
+         retry_after: Some(60),
+      });
+      assert_eq!(panel.events[1].endpoint, Endpoint::Quotes);
+      assert_eq!(panel.events[3].endpoint, Endpoint::Hashtag);
    }
 
    #[test]

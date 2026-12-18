@@ -171,7 +171,9 @@ impl ClientKey {
 
    #[must_use]
    pub fn from_ip(ip: IpAddr) -> Self {
-      match ip {
+      // Match the pass whitelist. IPv4-mapped addresses are individual IPv4
+      // clients, not one shared IPv6 /64 for every such connection.
+      match ip.to_canonical() {
          IpAddr::V4(v4) => Self(v4.to_string()),
          IpAddr::V6(v6) => {
             let [one, two, three, four, ..] = v6.segments();
@@ -302,6 +304,13 @@ impl ClientBudget {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn mapped_ipv4_clients_keep_their_own_network_budgets() {
+      let key = |ip: &str| ClientKey::from_ip(ip.parse().unwrap());
+      assert_eq!(key("192.0.2.1"), key("::ffff:192.0.2.1"));
+      assert_ne!(key("::ffff:192.0.2.1"), key("::ffff:192.0.2.2"));
+   }
 
    #[tokio::test]
    async fn list_pages_run_dry_long_before_reader_pages() {

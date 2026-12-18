@@ -78,12 +78,41 @@ impl Stored {
 pub struct SearchAccess {
    pub mode:                      SearchGateMode,
    pub maintenance_public_search: bool,
-   /// Whether free searches must come from the cache or the community-search
-   /// fallback. Already gated on `BrowserMaintenance`, so callers need not
-   /// re-check the mode.
+   /// Saved degraded-search preference, independent of the access mode.
+   /// Keep the original name for compatibility with existing settings.
    pub maintenance_cache_only:    bool,
    pub maintenance_api_allowed:   bool,
    pub api_maintenance:           bool,
+}
+
+/// Keep the quota and result lookup on the same policy even if the gate
+/// changes while a request is in flight. Live searches can still hit cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchSource {
+   Live,
+   Degraded,
+}
+
+impl SearchAccess {
+   pub const fn public_source(self) -> SearchSource {
+      if self.degraded_for(false) {
+         SearchSource::Degraded
+      } else {
+         SearchSource::Live
+      }
+   }
+
+   /// Choose the result source only after access checks. A Turnstile
+   /// clearance lets a visitor search; it is not a paid Search Pass.
+   pub const fn degraded_for(self, has_pass: bool) -> bool {
+      self.maintenance_cache_only
+         && !has_pass
+         && match self.mode {
+            SearchGateMode::Off | SearchGateMode::Turnstile => true,
+            SearchGateMode::BrowserMaintenance => self.maintenance_public_search,
+            SearchGateMode::PassOnly | SearchGateMode::AdminOnly => false,
+         }
+   }
 }
 
 /// Where the saved search-gate setting is stored across restarts.
@@ -403,8 +432,7 @@ impl SearchGate {
       SearchAccess {
          mode,
          maintenance_public_search: self.public_search(&live.settings),
-         maintenance_cache_only: mode == SearchGateMode::BrowserMaintenance
-            && self.cache_only(&live.settings),
+         maintenance_cache_only: self.cache_only(&live.settings),
          maintenance_api_allowed: !api_maintenance
             && mode == SearchGateMode::BrowserMaintenance
             && key_owner.is_some_and(|id| live.settings.maintenance_api_accounts.contains(&id)),
@@ -497,7 +525,7 @@ impl SearchGate {
       self
          .update(|settings| settings.maintenance_cache_only = Some(enabled))
          .await?;
-      tracing::info!(enabled, "maintenance cache-only search updated");
+      tracing::info!(enabled, "degraded search for free visitors updated");
       Ok(())
    }
 
@@ -653,6 +681,52 @@ mod tests {
    }
 
    #[tokio::test]
+   async fn degraded_search_follows_free_visitors_across_modes_and_restarts() {
+      let store = Arc::new(MemStore::default());
+      let gate = SearchGate::assemble(
+         SearchGateMode::BrowserMaintenance,
+         false,
+         false,
+         false,
+         true,
+         store.clone(),
+      );
+      gate.set_maintenance_cache_only(true).await.unwrap();
+      assert!(!gate.access(None).degraded_for(false));
+      gate.set_maintenance_public_search(true).await.unwrap();
+      assert!(gate.access(None).degraded_for(false));
+      assert!(!gate.access(None).degraded_for(true));
+      gate.set_maintenance_public_search(false).await.unwrap();
+
+      for mode in [SearchGateMode::Off, SearchGateMode::Turnstile] {
+         gate.save(mode).await.unwrap();
+         let access = gate.access(None);
+         assert_eq!(access.mode, mode);
+         assert!(access.maintenance_cache_only);
+         assert!(access.degraded_for(false));
+         assert!(!access.degraded_for(true));
+         assert!(!access.maintenance_api_allowed);
+      }
+
+      let restarted = SearchGate::assemble(SearchGateMode::Off, false, false, false, true, store);
+      restarted.restore().await;
+      assert_eq!(restarted.effective_mode(), SearchGateMode::Turnstile);
+      assert!(restarted.access(None).degraded_for(false));
+      restarted.set_maintenance_cache_only(false).await.unwrap();
+      assert!(!restarted.access(None).degraded_for(false));
+      assert_eq!(restarted.effective_mode(), SearchGateMode::Turnstile);
+      restarted.set_maintenance_cache_only(true).await.unwrap();
+      for mode in [SearchGateMode::PassOnly, SearchGateMode::AdminOnly] {
+         restarted.save(mode).await.unwrap();
+         assert!(restarted.status().maintenance_cache_only);
+         assert!(!restarted.status().public_search_enabled());
+         assert!(!restarted.access(None).degraded_for(false));
+      }
+      restarted.reset().await.unwrap();
+      assert!(!restarted.access(None).degraded_for(false));
+   }
+
+   #[tokio::test]
    async fn maintenance_options_survive_switches_and_restore_legacy_rows() {
       let store = Arc::new(MemStore::default());
       let legacy = serde_json::json!({ "mode": "browser_maintenance" });
@@ -661,8 +735,7 @@ mod tests {
       gate.restore().await;
       assert!(gate.access(None).maintenance_public_search);
       assert!(!gate.access(Some(10)).maintenance_api_allowed);
-      // Cache-only defaults off and is gated on browser maintenance (the mode
-      // the legacy row restored); turning it on takes effect at once.
+      // A legacy row without a degraded-search preference uses the file default.
       assert!(!gate.access(None).maintenance_cache_only);
       gate.set_maintenance_cache_only(true).await.unwrap();
       assert!(gate.access(None).maintenance_cache_only);

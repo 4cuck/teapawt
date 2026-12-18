@@ -18,6 +18,7 @@ mod autobuy;
 mod fingerprints;
 mod grok;
 mod investigation;
+mod limits;
 mod maintenance;
 mod out;
 mod pacing;
@@ -36,6 +37,13 @@ pub(crate) use autobuy::autobuy;
 pub(crate) use fingerprints::fingerprints;
 pub(crate) use grok::grok as grok_accounts;
 pub(crate) use investigation::restrictions;
+pub(crate) use limits::{
+   ACCOUNT_LIMITS_PATH,
+   EventFilter,
+   LIMITS_PATH,
+   LimitDirectory,
+   search_limits,
+};
 pub(crate) use maintenance::{
    DegradedSearchPanel,
    MAINTENANCE_PATH,
@@ -121,8 +129,7 @@ pub(crate) struct Bucket {
    pub incoming:         i64,
    pub success:          i64,
    pub empty:            i64,
-   /// Callers turned away with 401, 402 or 403: a search feed or an API call
-   /// without a pass, or an account X keeps closed. Not a fault.
+   /// Access denials, including local search quota 429s. Not a fault.
    pub rejected:         i64,
    pub rate_limited:     i64,
    pub failed:           i64,
@@ -392,6 +399,7 @@ pub(crate) fn frame(
    let nav_ads = active == "ads";
    let nav_paygate = active == "paygate";
    let nav_antiddos = active == "antiddos";
+   let nav_limits = active == "limits";
    let nav_maintenance = active == "maintenance";
    let nav_pacing = active == "pacing";
    let nav_proxies = active == "proxies";
@@ -407,8 +415,8 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=23";
-            script src="/js/admin-stats.js?v=38" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=26";
+            script src="/js/admin-stats.js?v=39" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
@@ -431,6 +439,7 @@ pub(crate) fn frame(
                   a href="/admin/stats/pacing" aria-current=[nav_pacing.then_some("page")] { "Pacing" }
                   a href="/admin/stats/proxies" aria-current=[nav_proxies.then_some("page")] { "Residential proxies" }
                   a href="/admin/stats/grok" aria-current=[nav_grok.then_some("page")] { "Grok Plus accounts" }
+                  a href=(LIMITS_PATH) aria-current=[nav_limits.then_some("page")] { "Search limits" }
                   a href=(MAINTENANCE_PATH) aria-current=[nav_maintenance.then_some("page")] { "Search maintenance" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
                   a href="/admin/stats/restrictions" aria-current=[nav_restrictions.then_some("page")] { "Restrictions" }
@@ -783,6 +792,11 @@ fn overview_content(data: Option<&Dashboard>, minutes: i32) -> Markup {
                section id="stats-outcomes" class="admin-section" aria-labelledby="stats-breakdown-title" {
                   div class="admin-section-heading" {
                      h2 id="stats-breakdown-title" { "Faults & other responses" }
+                     a class="admin-btn" href={ (LIMITS_PATH) "#search-429s" } { "Inspect recent 429s →" }
+                  }
+                  p class="admin-hint" {
+                     "Search quota 429s count as Denied. Verification prompts count as Challenged. "
+                     "Other search 429s include upstream capacity and uncached fetch budgets."
                   }
                   @if summary.bad() == 0 && summary.rejected == 0 && summary.other == 0 {
                      p class="admin-zero-faults" {
@@ -882,7 +896,7 @@ fn minute_table(buckets: &[&Bucket]) -> Markup {
                }
                thead {
                   tr {
-                     @for label in ["Minute", "Incoming", "Answered", "Empty", "Denied", "429", "Failed", "Other", "Challenged", "Fault %", "Answered latency", "All completed latency"] {
+                     @for label in ["Minute", "Incoming", "Answered", "Empty", "Denied", "Other 429s", "Failed", "Other", "Challenged", "Fault %", "Answered latency", "All completed latency"] {
                         th scope="col" { (label) }
                      }
                   }
@@ -1214,7 +1228,7 @@ fn search_gate_card(
                strong { "WebSocket search is paused for everyone. Other reads remain available. " }
             }
             (detail)
-            @if status.public_search_enabled() && public_search_accounts == 0 {
+            @if status.public_search_enabled() && !status.maintenance_cache_only && public_search_accounts == 0 {
                " Note: the public search pool currently has 0 accounts — move accounts below to \
                 let public searches run."
             }
@@ -1226,6 +1240,14 @@ fn search_gate_card(
             div {
                dt { "Active mode" }
                dd { (status.mode.label()) }
+            }
+            div {
+               dt { "Degraded search" }
+               dd {
+                  a href={ (MAINTENANCE_PATH) "#degraded-search" } {
+                     (if status.maintenance_cache_only { "On" } else { "Off" })
+                  }
+               }
             }
             div {
                dt { "All API access" }
@@ -1299,6 +1321,7 @@ fn search_gate_card(
                (SearchGateMode::BrowserMaintenance.label())
             }
             a class="admin-btn" href=(MAINTENANCE_PATH) { "Configure maintenance →" }
+            a class="admin-btn" href=(LIMITS_PATH) { "Search limits →" }
             @if status.api_maintenance {
                button
                   class="admin-btn admin-btn--primary"
@@ -2069,17 +2092,16 @@ const BREAKDOWN: [Panel; 4] = [
       key:       "rejected",
       title:     "Access denied",
       unit:      "resp/min",
-      note:      "Intentional refusals, including maintenance 503s, missing passes, and protected \
-                  or suspended accounts. Not a fault.",
+      note:      "Local quota 429s, maintenance 503s, missing passes, and protected or suspended accounts. Not a fault.",
       tone:      "rejected",
       reading:   |t| (t.rejected, t.recorded_minutes),
       threshold: None,
    },
    Panel {
       key:       "rate_limited",
-      title:     "Rate limited",
+      title:     "Other 429s",
       unit:      "resp/min",
-      note:      "HTTP 429s returned when search budget was exhausted.",
+      note:      "Upstream capacity, IP throttling and fetch budgets. Excludes local search quotas and verification.",
       tone:      "rate-limited",
       reading:   |t| (t.rate_limited, t.recorded_minutes),
       threshold: None,
@@ -2811,8 +2833,10 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=23"));
-      assert!(markup.contains("/js/admin-stats.js?v=38"));
+      assert!(markup.contains("/css/admin-stats.css?v=26"));
+      assert!(markup.contains("/js/admin-stats.js?v=39"));
+      assert!(markup.contains("/admin/stats/search-limits#search-429s"));
+      assert!(markup.contains("<a href=\"/admin/stats/search-limits\">Search limits</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/ads\">Ads</a>"));
       assert!(markup.contains("id=\"search-gate-card\""));
@@ -3037,5 +3061,13 @@ mod tests {
       let mixed = search_gate_card(&open, 8, 12, 5, 10).into_string();
       assert!(mixed.contains("<dt>Public / search-pass</dt><dd>8 / 12</dd>"));
       assert!(mixed.contains("Move all → search-pass"));
+
+      let degraded = SearchGateStatus {
+         maintenance_cache_only: true,
+         ..open
+      };
+      let html = search_gate_card(&degraded, 0, 12, 0, 0).into_string();
+      assert!(html.contains("#degraded-search\">On</a>"));
+      assert!(!html.contains("public search pool currently has 0 accounts"));
    }
 }

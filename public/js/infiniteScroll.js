@@ -282,15 +282,39 @@ window.onload = function () {
             // answers that way for a cursor that still has older posts.
             if (response.status === 204) {
                 if (failed < 2) {
-                    loading = false;
+                    // Keep the cursor busy during backoff. Scroll and resize
+                    // must not start new retry chains for the same page.
                     setLoadMoreLabel(loadMore, "Load more");
-                    setTimeout(() => handleScroll(failed + 1), 600);
+                    setTimeout(() => {
+                        loading = false;
+                        handleScroll(failed + 1);
+                    }, 600);
                     return;
                 }
                 return finish(loadMore);
             }
             if (response.status === 503 && response.headers.get("x-teapot-search") === "cache-miss") {
-                return finish(loadMore, "No more results for now. Search is in maintenance for free searches; Search Pass holders get full, live results.");
+                return finish(loadMore, "No more free search results are available right now. Search Pass holders can search live.");
+            }
+            if (response.status === 429 && response.headers.get("x-teapot-search") === "limit") {
+                // Preserve the next cursor and let the reader resume manually.
+                loading = false;
+                paused = true;
+                const quotaWindow = response.headers.get("x-teapot-search-window");
+                const reason = quotaWindow === "minute" ? "Per-minute search limit reached"
+                    : quotaWindow === "hour" ? "Hourly search limit reached"
+                    : quotaWindow === "both" ? "Minute and hourly search limits reached"
+                    : "Search limit reached";
+                const seconds = Number(response.headers.get("Retry-After"));
+                if (!Number.isInteger(seconds) || seconds <= 0) {
+                    setLoadMoreLabel(loadMore, `${reason}. Try again later`);
+                    return;
+                }
+                const wait = seconds < 60 ? `${seconds}s` :
+                    `${Math.floor(seconds / 60)} min${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
+                setLoadMoreLabel(loadMore, `${reason}. Try again in ${wait}`);
+                setTimeout(() => setLoadMoreLabel(loadMore, "Load more"), seconds * 1000);
+                return;
             }
             if ((response.status >= 400 && response.status < 500) ||
                 (response.redirected && new URL(response.url).searchParams.get("cursor") !== cursor)) {

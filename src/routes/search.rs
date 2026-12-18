@@ -29,6 +29,7 @@ use crate::{
    AppState,
    config::Config,
    error::Result,
+   passes::limits::Endpoint,
    types::{
       Prefs,
       Query,
@@ -465,6 +466,16 @@ async fn search(
    RawQuery(raw_qs): RawQuery,
    AxumQuery(params): AxumQuery<SearchQuery>,
 ) -> Result<Response> {
+   search_page(state, jar, raw_qs, params, Endpoint::Search).await
+}
+
+async fn search_page(
+   state: AppState,
+   jar: CookieJar,
+   raw_qs: Option<String>,
+   params: SearchQuery,
+   endpoint: Endpoint,
+) -> Result<Response> {
    // Strip empty query parameters (e.g. since=&until=&min_faves=) for clean URLs
    if let Some(ref qs) = raw_qs {
       let clean: Vec<&str> = qs
@@ -572,7 +583,9 @@ async fn search(
       // A Search Pass holder searches live and is not told otherwise.
       let content = search_view::with_notice(
          content,
-         helpers::cache_only_search(&state).then_some(search_view::SearchNotice::Maintenance),
+         access
+            .degraded_for(crate::api::budget::has_search_pass())
+            .then_some(search_view::SearchNotice::FreeSearch),
       );
       let description = search_description("", &search_host(&state.config), active_tab);
       let markup = layout::PageLayout::new(&state.config, "Search", content)
@@ -584,12 +597,13 @@ async fn search(
 
    let fields = search_fields(&params);
    let resume = search_resume(&fields);
-   if let Err(response) = super::search_gate::admit(
+   let source = match super::search_gate::admit(
       &state,
       &jar,
       &prefs,
       params.turnstile.as_deref(),
       super::search_gate::Prompt {
+         endpoint,
          resume: &resume,
          action: "/search",
          fields: &fields,
@@ -597,15 +611,19 @@ async fn search(
    )
    .await
    {
-      return Ok(response);
-   }
+      Ok(source) => source,
+      Err(response) => return Ok(response),
+   };
 
    if active_tab == "lists" {
       let search_result =
-         helpers::get_cached_search_lists(&state, &raw_q, params.cursor.as_deref()).await;
+         helpers::get_cached_search_lists(&state, source, &raw_q, params.cursor.as_deref()).await;
 
       match search_result {
-         Ok(helpers::SearchPage { page: result, notice }) => {
+         Ok(helpers::SearchPage {
+            page: result,
+            notice,
+         }) => {
             let empty = result.content.is_empty();
             let cursor = result.bottom.as_deref();
             let newer_url = params.cursor.is_some().then(|| {
@@ -654,10 +672,13 @@ async fn search(
       }
    } else if active_tab == "users" {
       let search_result =
-         helpers::get_cached_search_users(&state, &raw_q, params.cursor.as_deref()).await;
+         helpers::get_cached_search_users(&state, source, &raw_q, params.cursor.as_deref()).await;
 
       match search_result {
-         Ok(helpers::SearchPage { page: result, notice }) => {
+         Ok(helpers::SearchPage {
+            page: result,
+            notice,
+         }) => {
             let empty = result.content.is_empty();
             for user in &result.content {
                helpers::remember_user_id(&state, user);
@@ -718,11 +739,20 @@ async fn search(
          _ => "Latest",
       };
 
-      let search_result =
-         helpers::get_cached_search(&state, &api_query, params.cursor.as_deref(), product).await;
+      let search_result = helpers::get_cached_search(
+         &state,
+         source,
+         &api_query,
+         params.cursor.as_deref(),
+         product,
+      )
+      .await;
 
       match search_result {
-         Ok(helpers::SearchPage { page: timeline, notice }) => {
+         Ok(helpers::SearchPage {
+            page: timeline,
+            notice,
+         }) => {
             let mut tweets = dedup_search_tweets(timeline.content.into_iter().flatten().collect());
             // X's Media product occasionally mixes in plain-text posts. They
             // are useful in timeline mode, but become blank masonry cells in
@@ -814,18 +844,19 @@ async fn hashtag(
    // Search for the hashtag
    let hashtag_query = format!("#{tag}");
 
-   search(
-      State(state),
+   search_page(
+      state,
       jar,
-      RawQuery(None),
-      AxumQuery(SearchQuery {
+      None,
+      SearchQuery {
          query: Some(hashtag_query),
          filter: query.filter,
          cursor: query.cursor,
          view: query.view,
          scroll: query.scroll,
          ..Default::default()
-      }),
+      },
+      Endpoint::Hashtag,
    )
    .await
 }

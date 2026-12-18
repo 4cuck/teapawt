@@ -14,9 +14,9 @@ use crate::{
 };
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt13";
-pub const CLEAN_CSS: &str = "/css/clean.css?teapawt56";
+pub const CLEAN_CSS: &str = "/css/clean.css?teapawt61";
 pub const FONTELLO_CSS: &str = "/css/fontello.css?teapawt1";
-pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=9";
+pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=12";
 
 pub(crate) fn theme_stylesheet(theme: &str) -> Option<String> {
    let name = theme.to_lowercase().replace(' ', "_");

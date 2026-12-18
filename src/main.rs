@@ -516,7 +516,10 @@ async fn main() -> eyre::Result<()> {
             Arc::clone(&state.admission),
             routes::timing::admit,
         ))
-        .layer(middleware::from_fn_with_state(state.stats.clone(), routes::record_search))
+        .layer(middleware::from_fn_with_state(
+            (state.stats.clone(), Arc::clone(&state.passes)),
+            routes::record_search,
+        ))
         .layer(middleware::from_fn(routes::admin_no_store))
         .with_state(state);
 
