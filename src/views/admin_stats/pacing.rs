@@ -866,7 +866,7 @@ fn estimator_card(panel: &Panel) -> Markup {
             }
          }
          p class="pacing-safety-note" {
-            "Updates live as you edit any setting or account count above (before saving). Failed searches (network errors, timeouts, 4xx/5xx, or upstream faults) never reuse the same account: single-attempt HTTP, zero same-account retries, and automatic cross-bucket rest."
+            "Updates live as you edit any setting or account count above (before saving). Search accounts take turns, with pacing on or off: a search goes to the ready account that searched longest ago, so no account is asked again until every other ready account in its pool has been. Failed searches (network errors, timeouts, 4xx/5xx, or upstream faults) never reuse the same account: single-attempt HTTP, zero same-account retries, and automatic cross-bucket rest."
          }
       }
    }
@@ -919,7 +919,7 @@ fn settings_form(panel: &Panel) -> Markup {
                "enabled",
                (settings.enabled, file.enabled),
                "Search pacing on",
-               "off by default; when unticked, SearchTimeline uses per-account concurrency=1, LRU rotation, and zero same-account failure reuse with no artificial interval or daily cap.",
+               "off by default; when unticked, SearchTimeline uses per-account concurrency=1, strict round-robin rotation, and zero same-account failure reuse with no artificial interval or daily cap.",
             ))
 
             h3 class="autobuy-group" { "Per-account pace and daily cap" }

@@ -785,6 +785,9 @@ pub struct SessionPool {
    max_concurrency:      usize,
    cursor:               Arc<AtomicUsize>,
    recovery_cursor:      Arc<AtomicUsize>,
+   /// The last turn handed out in the search rotation
+   /// ([`Self::next_search_turn`]).
+   search_turns:         Arc<AtomicU64>,
    limit_writer:         Option<limits_db::LimitsDb>,
    account_store:        Option<AccountStore>,
    #[cfg(test)]
@@ -969,9 +972,8 @@ impl Miss {
 /// [`SLOW_EXIT_FAST_FLOOR`] calls rank ahead of slow exits (which are also
 /// discounted by [`SLOW_EXIT_DISCOUNT`]). Among quick exits, warm HTTP/2
 /// connections with at least [`WARM_HEADROOM_FLOOR`] calls rank ahead of cold
-/// connections on view endpoints; `SearchTimeline` instead spreads across the
-/// fullest idle accounts so a small search pool is not hammered into
-/// suspension.
+/// connections on view endpoints. `SearchTimeline` is ranked by none of
+/// that: it goes round its pool in turn ([`Order::Rotation`]).
 #[derive(Clone, Copy)]
 struct Candidate {
    index:       usize,
@@ -982,6 +984,35 @@ struct Candidate {
    idle:        bool,
    suspended:   bool,
    last_active: u64,
+   /// Its turn in the search rotation ([`SessionLimits::search_turn`]) as
+   /// the pass read it, for a search. Zero for every other call.
+   turn:        u64,
+}
+
+/// What one pass over the pool ranks the accounts it could hand out by.
+#[derive(Clone, Copy)]
+enum Order {
+   /// The second copy of a slow call: a quick exit, then a warm connection.
+   Warm,
+   /// `SearchTimeline`: the account whose turn it is, the one handed a
+   /// search the longest ago, whichever exit it leaves through and however
+   /// many calls it has left. Every account that can search is handed one
+   /// before any is handed a second, which is the fewest searches the pool
+   /// can ask of an account. On 2,000 accounts that is 1,999 searches by
+   /// the others between two by the same one.
+   ///
+   /// It used to be the account used the longest ago, to the second, of the
+   /// first [`SCAN_PROBES`] a pass came to, and one on a quick exit before
+   /// any on a slow one. An account came up again as soon as it was the
+   /// oldest of those looked at, with most of the pool not yet asked, and
+   /// the accounts on slow exits were left out while the quick ones were
+   /// asked again.
+   Rotation,
+   /// Paced clean view accounts: quick exits first, and of those the one
+   /// used the longest ago.
+   Spread,
+   /// Every other call: quick exits first, and of those the most calls left.
+   Headroom,
 }
 
 /// Default budget assumed for a verified `SearchTimeline` account whose
@@ -1054,7 +1085,8 @@ struct PoolCount {
 /// best account without rescanning the pool.
 const SCAN_TOP_K: usize = 16;
 /// Eligible, non-blocked slots inspected before early-stopping a scan once
-/// `best` already holds [`SCAN_TOP_K`] fast-exit `Safe` candidates.
+/// `best` already holds [`SCAN_TOP_K`] fast-exit `Safe` candidates. A search
+/// is never stopped early ([`Order::Rotation`]).
 const SCAN_PROBES: usize = 96;
 /// Prime stride across large pools so concurrent callers inspect different
 /// windows instead of contending on the same accounts.
@@ -1062,6 +1094,22 @@ const SCAN_STRIDE: usize = 19;
 /// Bounded rescan attempts if every top-K candidate is claimed concurrently
 /// between the read pass and per-slot claim.
 const SCAN_CLAIM_RETRIES: usize = 3;
+/// Accounts a search keeps from one pass: the ones next in the rotation.
+///
+/// Any number of searches may be sent at once, each on an account of its
+/// own. They all keep the same accounts, the next in line, and each takes
+/// the first of them that none of the others has taken. So a pass keeps more
+/// than there are threads picking at a time: a search that kept fewer could
+/// find every one of its own taken, and would have to look again.
+const SEARCH_TOP_K: usize = 64;
+/// Passes a search makes while the accounts it keeps are taken by other
+/// searches before it can take one. It is not a limit on the searches sent
+/// at once. A pass that comes to nothing means [`SEARCH_TOP_K`] other
+/// searches were handed their account while this one looked, so it looks
+/// again at once instead of waiting for one of them to be answered. The
+/// bound is there to end the looking if accounts keep being offered that
+/// cannot be taken.
+const SEARCH_CLAIM_RETRIES: usize = 32;
 
 /// Pre-classified operation metadata reused across all slots in a scan pass.
 #[derive(Clone, Copy)]
@@ -1161,76 +1209,79 @@ const fn either_key(one: (bool, bool), two: (bool, bool)) -> (bool, bool) {
 
 const fn candidate_rank(
    candidate: Candidate,
-   prefer_warm: bool,
-   is_search: bool,
+   order: Order,
 ) -> (bool, bool, bool, u64, i32, bool, bool) {
-   if prefer_warm {
-      (
-         candidate.suspended,
-         !candidate.slow_exit,
-         candidate.warm,
-         0,
-         candidate.remaining,
-         candidate.verified,
-         false,
-      )
-   } else if is_search {
-      let fast_healthy = !candidate.slow_exit && candidate.remaining >= SLOW_EXIT_FAST_FLOOR;
-      // Spread `SearchTimeline` strictly least-recently-used across healthy
-      // accounts so freshly verified accounts join the back of the rotation
-      // instead of absorbing bursts.
-      (
-         candidate.suspended,
-         fast_healthy,
-         false,
-         u64::MAX.saturating_sub(candidate.last_active),
-         candidate.remaining,
-         candidate.idle,
-         false,
-      )
-   } else {
-      let fast_healthy = !candidate.slow_exit && candidate.remaining >= SLOW_EXIT_FAST_FLOOR;
-      let fast_warm_ample =
-         fast_healthy && candidate.warm && candidate.remaining >= WARM_HEADROOM_FLOOR;
-      (
-         candidate.suspended,
-         fast_healthy,
-         fast_warm_ample,
-         0,
-         candidate.remaining,
-         candidate.verified,
-         candidate.warm,
-      )
+   match order {
+      Order::Warm => {
+         (
+            candidate.suspended,
+            !candidate.slow_exit,
+            candidate.warm,
+            0,
+            candidate.remaining,
+            candidate.verified,
+            false,
+         )
+      },
+      // The lowest turn first, and nothing ahead of it. Only accounts that
+      // have never searched share a turn, and of those the one with the
+      // most calls left goes first.
+      Order::Rotation => {
+         (
+            false,
+            false,
+            false,
+            u64::MAX.saturating_sub(candidate.turn),
+            candidate.remaining,
+            candidate.idle,
+            false,
+         )
+      },
+      Order::Spread => {
+         let fast_healthy = !candidate.slow_exit && candidate.remaining >= SLOW_EXIT_FAST_FLOOR;
+         (
+            candidate.suspended,
+            fast_healthy,
+            false,
+            u64::MAX.saturating_sub(candidate.last_active),
+            candidate.remaining,
+            candidate.idle,
+            false,
+         )
+      },
+      Order::Headroom => {
+         let fast_healthy = !candidate.slow_exit && candidate.remaining >= SLOW_EXIT_FAST_FLOOR;
+         let fast_warm_ample =
+            fast_healthy && candidate.warm && candidate.remaining >= WARM_HEADROOM_FLOOR;
+         (
+            candidate.suspended,
+            fast_healthy,
+            fast_warm_ample,
+            0,
+            candidate.remaining,
+            candidate.verified,
+            candidate.warm,
+         )
+      },
    }
 }
 
-fn better_candidate(
-   candidate: Candidate,
-   chosen: Candidate,
-   prefer_warm: bool,
-   is_search: bool,
-) -> bool {
-   candidate_rank(candidate, prefer_warm, is_search)
-      > candidate_rank(chosen, prefer_warm, is_search)
+fn better_candidate(candidate: Candidate, chosen: Candidate, order: Order) -> bool {
+   candidate_rank(candidate, order) > candidate_rank(chosen, order)
 }
 
 fn can_stop_early(best: &[Candidate]) -> bool {
    best.len() >= SCAN_TOP_K && best.iter().all(|chosen| !chosen.slow_exit)
 }
 
-fn insert_best(
-   best: &mut Vec<Candidate>,
-   candidate: Candidate,
-   prefer_warm: bool,
-   is_search: bool,
-) {
+fn insert_best(best: &mut Vec<Candidate>, candidate: Candidate, order: Order, top_k: usize) {
    let pos = best
       .iter()
-      .position(|&existing| better_candidate(candidate, existing, prefer_warm, is_search))
+      .position(|&existing| better_candidate(candidate, existing, order))
       .unwrap_or(best.len());
-   if pos < SCAN_TOP_K {
+   if pos < top_k {
       best.insert(pos, candidate);
-      if best.len() > SCAN_TOP_K {
+      if best.len() > top_k {
          best.pop();
       }
    }
@@ -1284,6 +1335,11 @@ struct SessionSlot {
    view_pass_only:            AtomicBool,
    unavailable:               AtomicBool,
    suspended:                 AtomicBool,
+   /// Lock-free mirror of this account's turn in the search rotation
+   /// (`limits.search_turn`), so a search passes over the accounts whose
+   /// turn is far off without reading their limits. Kept in sync by
+   /// `write_limits`.
+   search_turn:               AtomicU64,
    /// Mutable rate-limit and verdict state for this account alone. Never held
    /// across `.await`.
    limits:                    std::sync::RwLock<SessionLimits>,
@@ -1315,6 +1371,7 @@ impl SessionSlot {
       let view_pass_only = limits.view_pass_only;
       let unavailable = limits.ct0_dead || limits.retired;
       let suspended = limits.suspended;
+      let search_turn = limits.search_turn;
       let unverified_since = Self::waiting_since(&limits, 0);
       Self {
          credentials: Arc::new(credentials),
@@ -1333,6 +1390,7 @@ impl SessionSlot {
          view_pass_only: AtomicBool::new(view_pass_only),
          unavailable: AtomicBool::new(unavailable),
          suspended: AtomicBool::new(suspended),
+         search_turn: AtomicU64::new(search_turn),
          limits: std::sync::RwLock::new(limits),
          search_empty_streak: AtomicU32::new(0),
          search_empty_total: AtomicU64::new(0),
@@ -1433,6 +1491,7 @@ impl SessionSlot {
          .unavailable
          .store(lim.ct0_dead || lim.retired, Ordering::Relaxed);
       self.suspended.store(lim.suspended, Ordering::Relaxed);
+      self.search_turn.store(lim.search_turn, Ordering::Relaxed);
       let known = self.unverified_since.load(Ordering::Relaxed);
       let since = Self::waiting_since(lim, known);
       if since != known {
@@ -1582,6 +1641,11 @@ impl SessionPool {
          if previous.resting.values().any(|rest| rest.until > now) {
             resting += 1;
          }
+         // The search rotation goes on from where the last run left it: no
+         // turn handed out from here on is below one it handed out.
+         self
+            .search_turns
+            .fetch_max(previous.search_turn, Ordering::Relaxed);
          roster.slots[index].write_limits(|current| {
             // The store says which pool an account is in and which one it
             // came from; the saved limits only remember what X answered.
@@ -1627,6 +1691,7 @@ impl SessionPool {
             .unwrap_or(usize::MAX),
          cursor:                    Arc::default(),
          recovery_cursor:           Arc::default(),
+         search_turns:              Arc::default(),
          limit_writer:              None,
          account_store:             None,
          #[cfg(test)]
@@ -3201,17 +3266,50 @@ impl SessionPool {
          .sum()
    }
 
+   /// The next turn in the search rotation: higher than every turn handed
+   /// out or restored before it, so the account that takes it is the last in
+   /// line.
+   ///
+   /// It is the time in Unix microseconds, or one past the last turn where
+   /// the clock is not ahead of that. Read off the clock, a turn is above
+   /// those an earlier run handed out even before they are restored. Kept
+   /// past the last one, no two turns are the same, and a clock set back
+   /// does not bring one down.
+   fn next_search_turn(&self) -> u64 {
+      let clock =
+         u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000).unwrap_or(0);
+      let mut last = self.search_turns.load(Ordering::Relaxed);
+      loop {
+         let next = last.saturating_add(1).max(clock);
+         match self.search_turns.compare_exchange_weak(
+            last,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+         ) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+         }
+      }
+   }
+
    /// The account with the most calls left, starting from the rotation point.
    /// A known window always beats an account we have never measured: that
    /// unknown account is how a 429 still gets through.
+   ///
+   /// A search is the exception. It goes to the account whose turn it is in
+   /// the search rotation ([`Order::Rotation`]), and for that every account
+   /// of the pool is looked at: the one whose turn it is may be anywhere.
    ///
    /// An account a parked call listens on counts as mid-call for anyone but
    /// a parked call. `busy` collects the accounts that could serve this call
    /// once they free up, for a caller that is about to park.
    ///
    /// Scans read-only across per-slot locks and keeps the top [`SCAN_TOP_K`]
-   /// candidates so concurrent callers can claim different accounts in
-   /// parallel without a global write lock.
+   /// candidates ([`SEARCH_TOP_K`] for a search) so concurrent callers can
+   /// claim different accounts in parallel without a global write lock. No
+   /// search waits for another to pick or to be answered: searches sent at
+   /// once each take the next account in the rotation that is still free.
    #[expect(
       clippy::too_many_arguments,
       reason = "internal pool scan passes pre-acquired slice, filter, caller mode, and search \
@@ -3242,10 +3340,14 @@ impl SessionPool {
       // about itself are a handful.
       let edge_limits = (!cookie_spec.is_search && !cookie_spec.self_service)
          .then(|| self.exits.query(cookie_spec.op_name));
-      let mut best: Vec<Candidate> = Vec::with_capacity(SCAN_TOP_K);
+      let searching = cookie_spec.is_search || oauth_spec.is_search;
+      let top_k = if searching { SEARCH_TOP_K } else { SCAN_TOP_K };
+      let mut best: Vec<Candidate> = Vec::with_capacity(top_k);
       let mut fallback: Vec<(u8, usize)> = Vec::with_capacity(SCAN_TOP_K);
       let max_attempts = if caller == Caller::Hedge {
          1
+      } else if searching {
+         SEARCH_CLAIM_RETRIES
       } else {
          SCAN_CLAIM_RETRIES
       };
@@ -3310,6 +3412,16 @@ impl SessionPool {
             let slot_busy = slot.permits_for(spec.is_search).available_permits() == 0
                || (caller != Caller::Queued && slot.wanted.load(Ordering::Relaxed) > 0);
             if slot_busy && (!best.is_empty() || !fallback.is_empty()) {
+               continue;
+            }
+            // A search goes to the lowest turn, so an account whose turn is
+            // above all those kept so far cannot be chosen, and its limits
+            // are not read. Every account of the pool is looked at for a
+            // search, and in a large pool this is nearly all of them.
+            if spec.is_search
+               && best.len() >= top_k
+               && slot.search_turn.load(Ordering::Relaxed) > best[top_k - 1].turn
+            {
                continue;
             }
 
@@ -3380,6 +3492,16 @@ impl SessionPool {
                slot.permits.available_permits() == slot.max_concurrency
             };
             let spread_lru = spec.is_search || (is_view_clean_op && view_pacing.active());
+            let order = if prefer_warm {
+               Order::Warm
+            } else if spec.is_search {
+               Order::Rotation
+            } else if spread_lru {
+               Order::Spread
+            } else {
+               Order::Headroom
+            };
+            let turn = if spec.is_search { lim.search_turn } else { 0 };
             // For open view endpoints that suspended accounts can still serve
             // (`UserResultByIdQuery`, `ProfileSpotlightsQuery`, `MediaTimelineV2`,
             // `Retweeters`, `SidebarUserRecommendations`, etc.), strictly prefer
@@ -3410,15 +3532,9 @@ impl SessionPool {
                      idle: slot_idle,
                      suspended: suspended_tier,
                      last_active,
+                     turn,
                   };
-                  if best.len() < SCAN_TOP_K
-                     || better_candidate(
-                        optimistic,
-                        best[SCAN_TOP_K - 1],
-                        prefer_warm,
-                        spread_lru,
-                     )
-                  {
+                  if best.len() < top_k || better_candidate(optimistic, best[top_k - 1], order) {
                      let verified = spec.is_search || lim.verified_op(spec.op_name);
                      let candidate = Candidate {
                         index,
@@ -3429,16 +3545,10 @@ impl SessionPool {
                         idle: slot_idle,
                         suspended: suspended_tier,
                         last_active,
+                        turn,
                      };
-                     if best.len() < SCAN_TOP_K
-                        || better_candidate(
-                           candidate,
-                           best[SCAN_TOP_K - 1],
-                           prefer_warm,
-                           spread_lru,
-                        )
-                     {
-                        insert_best(&mut best, candidate, prefer_warm, spread_lru);
+                     if best.len() < top_k || better_candidate(candidate, best[top_k - 1], order) {
+                        insert_best(&mut best, candidate, order, top_k);
                      }
                   }
                },
@@ -3471,11 +3581,10 @@ impl SessionPool {
                      idle: slot_idle,
                      suspended: suspended_tier,
                      last_active,
+                     turn,
                   };
-                  if best.len() < SCAN_TOP_K
-                     || better_candidate(candidate, best[SCAN_TOP_K - 1], prefer_warm, spread_lru)
-                  {
-                     insert_best(&mut best, candidate, prefer_warm, spread_lru);
+                  if best.len() < top_k || better_candidate(candidate, best[top_k - 1], order) {
+                     insert_best(&mut best, candidate, order, top_k);
                   }
                },
                Headroom::Unknown => {
@@ -3495,7 +3604,10 @@ impl SessionPool {
                },
             }
 
-            if allow_early_stop && probed >= SCAN_PROBES && can_stop_early(&best) {
+            // A search is never stopped short: the account whose turn it is
+            // may be the last one the pass comes to.
+            if allow_early_stop && !spec.is_search && probed >= SCAN_PROBES && can_stop_early(&best)
+            {
                break;
             }
          }
@@ -3510,10 +3622,10 @@ impl SessionPool {
             });
          }
 
-         for index in best
+         for (index, turn) in best
             .iter()
-            .map(|chosen| chosen.index)
-            .chain(fallback.iter().map(|&(_, index)| index))
+            .map(|chosen| (chosen.index, chosen.turn))
+            .chain(fallback.iter().map(|&(_, index)| (index, 0)))
          {
             let slot = &sessions[index];
             let spec = match slot.credentials.kind {
@@ -3566,7 +3678,18 @@ impl SessionPool {
                {
                   return Spend::Denied;
                }
-               lim.try_spend_with_pacing(spec.api, &pacing, &view_pacing, now)
+               // A search account is taken at the turn it was ranked by. One
+               // handed a search since then has had its turn, and the next
+               // in the rotation is asked instead.
+               if spec.is_search && lim.search_turn != turn {
+                  return Spend::Denied;
+               }
+               let next_turn = if spec.is_search {
+                  self.next_search_turn()
+               } else {
+                  0
+               };
+               lim.try_spend_with_pacing(spec.api, &pacing, &view_pacing, next_turn, now)
             };
             let spent = if caller == Caller::Hedge {
                let Some(spent) = slot.try_write_limits(claim) else {
@@ -3587,9 +3710,9 @@ impl SessionPool {
                !spec.is_search && !spec.self_service && spec.closed_to_suspended;
             if spec.is_search {
                slot.last_active.store(now_u64, Ordering::Relaxed);
-               if pacing.active() {
-                  self.mark_dirty(slot.credentials.id);
-               }
+               // Saved with or without pacing: the turn it has just taken is
+               // where a restart picks the rotation up.
+               self.mark_dirty(slot.credentials.id);
             } else if is_view_clean_op && view_pacing.active() {
                slot.last_active.store(now_u64, Ordering::Relaxed);
                self.mark_dirty(slot.credentials.id);
@@ -5456,7 +5579,7 @@ impl SessionPool {
 
    /// Immediately rest an account across all `SearchTimeline` buckets after a
    /// search failure (network error, timeout, proxy error, 5xx, parse error,
-   /// `"Internal server error"`, etc.) and keep it at the back of the LRU
+   /// `"Internal server error"`, etc.) and put it at the back of the search
    /// rotation so concurrent or follow-up searches never reuse it.
    pub(crate) fn rest_search_failure(&self, session_id: i64, endpoint: &str, secs: i64) {
       let Some(slot) = self.slot(session_id) else {
@@ -5464,11 +5587,15 @@ impl SessionPool {
       };
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
       let now_u64 = u64::try_from(now).unwrap_or(0);
-      // Search ranks accounts strictly least-recently-used (`last_active`
-      // ascending). Bumping `last_active` to `now` (never zeroing it) pushes
-      // the failed account to the back of rotation instead of the front.
       slot.last_active.fetch_max(now_u64, Ordering::Relaxed);
-      slot.write_limits(|lim| Self::rest_all_search_buckets_at(lim, endpoint, secs, now));
+      // A failed search is a turn taken. The account goes behind every
+      // account handed a search while this one was failing, so it is not
+      // the next in line when its rest is over.
+      let turn = self.next_search_turn();
+      slot.write_limits(|lim| {
+         lim.search_turn = turn;
+         Self::rest_all_search_buckets_at(lim, endpoint, secs, now);
+      });
    }
 
    /// Record a tweet-search `"Internal server error"` on `session_id` after the
@@ -6074,7 +6201,10 @@ impl SessionPool {
             {
                return false;
             }
-            lim.record_search_send_at(claim_now, &live_pacing);
+            // A search asked of one account by name is a search all the
+            // same: it takes its turn, and the account goes to the back of
+            // the rotation.
+            lim.record_search_send_at(claim_now, self.next_search_turn(), &live_pacing);
             true
          });
          if !ok {
@@ -6085,9 +6215,7 @@ impl SessionPool {
          slot
             .last_active
             .store(u64::try_from(claim_now).unwrap_or(0), Ordering::Relaxed);
-         if live_pacing.active() {
-            self.mark_dirty(session_id);
-         }
+         self.mark_dirty(session_id);
       }
       Ok(Self::lease(&slot, permit, false))
    }
@@ -8309,55 +8437,528 @@ mod tests {
       assert!(p99 < 100_000, "p99 acquire latency too high: {p99} us");
    }
 
-   #[tokio::test]
-   async fn search_spreads_across_expired_and_warm_accounts_instead_of_pinning_warm() {
+   /// A pool of `accounts` verified public search accounts, numbered from 1.
+   async fn search_pool(accounts: i64, api: &str) -> SessionPool {
       let pool = SessionPool::empty(2);
-      let api = "ph2f/SearchTimeline";
-      let now = time::OffsetDateTime::now_utc().unix_timestamp();
-      let sessions = (1..=3_i64)
+      let sessions = (1..=accounts)
          .map(|id| {
-            crate::types::Session {
+            Session {
                id,
                username: format!("s{id}"),
                kind: SessionKind::Cookie,
-               auth_token: "tok".to_owned(),
-               ct0: "ct0".to_owned(),
+               auth_token: format!("a{id}"),
+               ct0: format!("c{id}"),
                pool: "search".to_owned(),
-               ..crate::types::Session::default()
+               ..Session::default()
             }
          })
-         .collect();
-      assert_eq!(pool.append_sessions(sessions).await, 3);
-      for id in 1..=3 {
+         .collect::<Vec<_>>();
+      assert_eq!(
+         pool.append_sessions(sessions).await,
+         usize::try_from(accounts).unwrap()
+      );
+      for id in 1..=accounts {
+         pool.mark_verified(id, api).await;
+      }
+      pool
+   }
+
+   /// Say of `id` that it was handed a search just now: it takes the next
+   /// turn in the search rotation, and is the last in line.
+   fn searched(pool: &SessionPool, id: i64) {
+      let turn = pool.next_search_turn();
+      pool
+         .slot(id)
+         .unwrap()
+         .write_limits(|lim| lim.search_turn = turn);
+   }
+
+   /// One search: the account it was handed, given back at once.
+   async fn search_once(pool: &SessionPool, api: &str) -> i64 {
+      pool.acquire(api, None).await.unwrap().id
+   }
+
+   #[tokio::test]
+   async fn search_spreads_across_expired_and_warm_accounts_instead_of_pinning_warm() {
+      let api = "ph2f/SearchTimeline";
+      let pool = search_pool(3, api).await;
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+
+      // Account 2 searched long enough ago that its window is over (full 187
+      // ready). Account 1 took the search after it, and is the one in use:
+      // warm, with 160 remaining. Account 3 has never searched and has no
+      // recorded window yet.
+      pool.update_session_limit(2, api, 187, 0, now - 10).await;
+      searched(&pool, 2);
+      pool.update_session_limit(1, api, 187, 160, now + 900).await;
+      searched(&pool, 1);
+
+      // The accounts that have waited go before warm account 1 is asked
+      // again: the one that never searched, then the one whose turn is older.
+      let first = pool.acquire(api, Some(SessionKind::Cookie)).await.unwrap();
+      assert_eq!(
+         first.id, 3,
+         "an account that never searched goes before the warm one with 160 left"
+      );
+      let second = pool.acquire(api, Some(SessionKind::Cookie)).await.unwrap();
+      assert_eq!(
+         second.id, 2,
+         "concurrent searches fan out to the accounts whose turn it is"
+      );
+      // Only with both of them mid-search is account 1 asked again.
+      let third = pool.acquire(api, Some(SessionKind::Cookie)).await.unwrap();
+      assert_eq!(third.id, 1);
+      drop((first, second, third));
+   }
+
+   /// The search rotation at the size it is run at. Of 2,000 search accounts
+   /// none is handed a second search until each of the other 1,999 has been
+   /// handed one, and they come round in the same order every lap. Neither a
+   /// slow exit nor a window that is nearly spent moves an account from its
+   /// turn: both used to decide who was asked, and left most of the pool out.
+   #[tokio::test]
+   async fn a_search_goes_round_every_account_before_any_is_asked_again() {
+      const ACCOUNTS: i64 = 2_000;
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = search_pool(ACCOUNTS, api).await;
+      // A third of them leave through slow exits. A quarter have a window X
+      // never reported, and the others have from 36 calls of 50 left down
+      // to 12.
+      assert_eq!(pool.mark_slow_exits(|id| id % 3 == 0), 666);
+      let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
+      for id in 1..=ACCOUNTS {
+         let left = i32::try_from(id % 4).unwrap() * 12;
+         if left > 0 {
+            pool.update_session_limit(id, api, 50, left, reset).await;
+         }
+      }
+
+      let per_lap = usize::try_from(ACCOUNTS).unwrap();
+      let mut handed = Vec::with_capacity(3 * per_lap);
+      let mut took = Vec::with_capacity(3);
+      for _ in 0..3 {
+         let started = Instant::now();
+         for _ in 0..per_lap {
+            handed.push(search_once(&pool, api).await);
+         }
+         took.push(started.elapsed());
+      }
+      let (lap, later) = handed.split_at(per_lap);
+      let mut once = lap.to_vec();
+      once.sort_unstable();
+      assert_eq!(
+         once,
+         (1..=ACCOUNTS).collect::<Vec<_>>(),
+         "every account is handed one search before any is handed a second"
+      );
+      for (n, again) in later.chunks(per_lap).enumerate() {
+         assert!(again == lap, "lap {} went round in another order", n + 2);
+      }
+
+      // Every account is looked at for every search. On the first lap the
+      // ones that have never searched are all read; from then on nearly all
+      // are passed over on their turn alone.
+      let each = |whole: Duration| whole / u32::try_from(per_lap).unwrap();
+      eprintln!(
+         "search rotation over {ACCOUNTS} accounts: {:?} a search on the first lap, {:?} and {:?} \
+          on the next two",
+         each(took[0]),
+         each(took[1]),
+         each(took[2]),
+      );
+      assert!(
+         each(took[2]) < Duration::from_millis(5),
+         "picking a search account took {:?}",
+         each(took[2])
+      );
+   }
+
+   /// The account whose turn it is is found wherever it sits in the pool.
+   /// Here every account a pass comes to has waited longer than the one
+   /// before it, so a pass that stopped at the first hundred it read, as the
+   /// passes for every other call may, would hand the search to the wrong
+   /// one.
+   #[tokio::test]
+   async fn the_account_whose_turn_it_is_is_found_wherever_it_sits() {
+      const ACCOUNTS: i64 = 400;
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = search_pool(ACCOUNTS, api).await;
+      // The last account searched first, and the first one last.
+      for id in (1..=ACCOUNTS).rev() {
+         searched(&pool, id);
+      }
+      for lap in 1..=2 {
+         for id in (1..=ACCOUNTS).rev() {
+            assert_eq!(search_once(&pool, api).await, id, "lap {lap}");
+         }
+      }
+   }
+
+   /// An account that cannot take its turn is passed over, and the others
+   /// keep theirs. Back from its rest it has waited the longest, and goes
+   /// first. One that is mid-search took its turn when it was handed the
+   /// search: it comes up again after the rest of the pool, not when it is
+   /// done.
+   #[tokio::test]
+   async fn an_account_that_missed_its_turn_goes_first_when_it_is_back() {
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = search_pool(5, api).await;
+      let mut lap = [0_i64; 5];
+      for handed in &mut lap {
+         *handed = search_once(&pool, api).await;
+      }
+      let [first, second, third, fourth, fifth] = lap;
+
+      // The first is next, and sits search out.
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      pool
+         .slot(first)
+         .unwrap()
+         .write_limits(|lim| lim.rest_for_at(api, 120, now));
+      assert_eq!(search_once(&pool, api).await, second);
+      assert_eq!(search_once(&pool, api).await, third);
+      // Its rest over, it has waited longer than the fourth and fifth have.
+      pool
+         .slot(first)
+         .unwrap()
+         .write_limits(|lim| lim.resting.clear());
+      assert_eq!(search_once(&pool, api).await, first);
+
+      // The fourth is handed its search, and is still at it while two more
+      // come in.
+      let held = pool.acquire(api, None).await.unwrap();
+      assert_eq!(held.id, fourth);
+      assert_eq!(search_once(&pool, api).await, fifth);
+      assert_eq!(search_once(&pool, api).await, second);
+      drop(held);
+      for next in [third, first, fourth, fifth, second] {
+         assert_eq!(search_once(&pool, api).await, next);
+      }
+   }
+
+   /// One rotation for the search whichever way it is asked. The `GET` and
+   /// the `POST` are two windows at X and one account to it, and a search
+   /// the check asks of an account by name is a search like any other.
+   #[tokio::test]
+   async fn every_search_takes_a_turn_whichever_way_it_is_asked() {
+      let get = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let post = super::super::endpoints::GRAPH_SEARCH_TIMELINE_POST;
+      let pool = search_pool(4, get).await;
+      let first = search_once(&pool, get).await;
+      let second = search_once(&pool, post).await;
+      let third = search_once(&pool, get).await;
+      let fourth = search_once(&pool, post).await;
+      let mut lap = [first, second, third, fourth];
+      lap.sort_unstable();
+      assert_eq!(lap, [1, 2, 3, 4]);
+      // Round again in the same order, with the verbs the other way about.
+      assert_eq!(search_once(&pool, post).await, first);
+      assert_eq!(search_once(&pool, get).await, second);
+
+      // The third is next, and the search check asks it by name. That was
+      // its turn.
+      drop(pool.acquire_id(third, get).await.unwrap());
+      for next in [fourth, first, second, third] {
+         assert_eq!(search_once(&pool, get).await, next);
+      }
+   }
+
+   /// The public search pool and the one kept for pass holders each go round
+   /// their own accounts, in turn, however the two kinds of search fall.
+   #[tokio::test]
+   async fn each_search_pool_goes_round_its_own_accounts() {
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = SessionPool::empty(2);
+      let sessions = (1..=6_i64)
+         .map(|id| {
+            Session {
+               id,
+               username: format!("s{id}"),
+               kind: SessionKind::Cookie,
+               auth_token: format!("a{id}"),
+               ct0: format!("c{id}"),
+               pool: if id <= 3 { "search" } else { "search-pass" }.to_owned(),
+               ..Session::default()
+            }
+         })
+         .collect::<Vec<_>>();
+      assert_eq!(pool.append_sessions(sessions).await, 6);
+      for id in 1..=6 {
          pool.mark_verified(id, api).await;
       }
 
-      // Account 1 is active and warm with 160 remaining.
-      pool.update_session_limit(1, api, 187, 160, now + 900).await;
-      // Account 2 has an expired window (full 187 ready) and is cold.
-      pool.update_session_limit(2, api, 187, 0, now - 10).await;
-      pool.slots()[1]
-         .last_active
-         .store(0, super::Ordering::Relaxed);
-      // Account 3 has no recorded window yet and is cold.
-      pool.slots()[2]
-         .last_active
-         .store(0, super::Ordering::Relaxed);
+      // Six searches of each kind, mixed: two laps of each pool.
+      let mut public = Vec::new();
+      let mut paid = Vec::new();
+      for pass_holder in [
+         false, true, true, false, true, false, true, false, false, true, false, true,
+      ] {
+         if pass_holder {
+            let lease = crate::api::budget::SEARCH_PASS
+               .scope(true, pool.acquire(api, None))
+               .await
+               .unwrap();
+            paid.push(lease.id);
+         } else {
+            public.push(search_once(&pool, api).await);
+         }
+      }
+      for (handed, accounts) in [(public, [1, 2, 3]), (paid, [4, 5, 6])] {
+         let (lap, again) = handed.split_at(3);
+         let mut once = lap.to_vec();
+         once.sort_unstable();
+         assert_eq!(once, accounts);
+         assert_eq!(again, lap);
+      }
+   }
 
-      // Expired/fresh accounts (187) must be chosen before hammering warm account 1
-      // (160).
-      let first = pool.acquire(api, Some(SessionKind::Cookie)).await.unwrap();
-      assert_ne!(
-         first.id, 1,
-         "expired/unknown full search account must beat warm account with 160 left"
+   /// A restart goes on with the search rotation where the last run left it:
+   /// the turn each account took is saved with the rest of its limits.
+   /// Without it every account started a run level, and the first searches
+   /// after a restart could go to the accounts that had just had one.
+   ///
+   /// The second time round the saved turns are a year ahead of this run's
+   /// clock, as after a clock set back. The turns it hands out are above
+   /// them all the same.
+   #[tokio::test]
+   async fn a_restart_goes_on_with_the_search_rotation() {
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let before = search_pool(6, api).await;
+      let mut next = [0_i64; 6];
+      for handed in &mut next {
+         *handed = search_once(&before, api).await;
+      }
+      // Two searches into the next lap, by the two that went first. They are
+      // now the last in line.
+      for again in [next[0], next[1]] {
+         assert_eq!(search_once(&before, api).await, again);
+      }
+      next.rotate_left(2);
+
+      let year = 365 * 86_400 * 1_000_000_u64;
+      for ahead in [0, year] {
+         // What the run saved, as the limits table hands it back.
+         let saved = (1..=6_i64)
+            .map(|id| {
+               let row = serde_json::to_value(&*before.slot(id).unwrap().read_limits()).unwrap();
+               let mut limits: SessionLimits = serde_json::from_value(row).unwrap();
+               assert!(limits.search_turn > 0);
+               limits.search_turn += ahead;
+               (id, limits)
+            })
+            .collect::<HashMap<_, _>>();
+         let after = search_pool(6, api).await;
+         let now = time::OffsetDateTime::now_utc().unix_timestamp();
+         assert_eq!(after.restore_limits(saved, now), (6, 0));
+         for lap in 1..=2 {
+            for id in next {
+               assert_eq!(
+                  search_once(&after, api).await,
+                  id,
+                  "lap {lap} after the restart, turns {ahead} ahead"
+               );
+            }
+         }
+      }
+   }
+
+   /// Searches that overlap take the accounts in turn as well. Between two
+   /// searches by the same account, every account that was not mid-search
+   /// for another caller at the time was handed one.
+   #[tokio::test]
+   async fn overlapping_searches_take_the_accounts_in_turn() {
+      const ACCOUNTS: i64 = 64;
+      const CALLERS: usize = 8;
+      const EACH: usize = 200;
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = search_pool(ACCOUNTS, api).await;
+      let mut callers = Vec::new();
+      for caller in 0..CALLERS {
+         let pool = pool.clone();
+         callers.push(tokio::spawn(async move {
+            let mut taken = Vec::with_capacity(EACH);
+            for n in 0..EACH {
+               let lease = pool.acquire(api, None).await.unwrap();
+               let turn = pool.slot(lease.id).unwrap().read_limits().search_turn;
+               taken.push((turn, lease.id));
+               // Held while the other callers make from none to four of
+               // their own searches.
+               for _ in 0..(caller + n) % 5 {
+                  tokio::task::yield_now().await;
+               }
+               drop(lease);
+               tokio::task::yield_now().await;
+            }
+            taken
+         }));
+      }
+      let mut taken = Vec::with_capacity(CALLERS * EACH);
+      for caller in callers {
+         taken.extend(caller.await.unwrap());
+      }
+      taken.sort_unstable();
+      assert!(
+         taken.windows(2).all(|pair| pair[0].0 < pair[1].0),
+         "a turn was handed out twice"
       );
-      let second = pool.acquire(api, Some(SessionKind::Cookie)).await.unwrap();
-      assert_ne!(second.id, 1);
-      assert_ne!(
-         second.id, first.id,
-         "concurrent searches should fan out to idle full accounts"
+
+      let free = usize::try_from(ACCOUNTS).unwrap() - CALLERS;
+      let mut last_at = HashMap::new();
+      for (at, &(_, id)) in taken.iter().enumerate() {
+         if let Some(before) = last_at.insert(id, at) {
+            let mut between = taken[before + 1..at]
+               .iter()
+               .map(|&(_, other)| other)
+               .collect::<Vec<_>>();
+            between.sort_unstable();
+            between.dedup();
+            assert!(
+               between.len() >= free,
+               "account {id} was handed a search again after {} of the other {} accounts",
+               between.len(),
+               ACCOUNTS - 1
+            );
+         }
+      }
+   }
+
+   /// Any number of searches may be sent at once, each on an account of its
+   /// own. They take the accounts next in the rotation, as many as there are
+   /// searches, and the ones sent after them take the accounts that follow:
+   /// through the whole pool, and then from the beginning again. The last
+   /// burst here is a search for every account of the pool, all at once.
+   ///
+   /// None waits for another to be answered. No search here is answered
+   /// until every search sent with it has its account, so one that waited
+   /// would wait out [`RESCAN_AFTER`](super::RESCAN_AFTER).
+   #[tokio::test(flavor = "multi_thread", worker_threads = 32)]
+   async fn searches_sent_at_once_each_take_the_next_account_however_many_they_are() {
+      const ACCOUNTS: usize = 2_000;
+      // Once round the pool, in bursts of every size.
+      const LAP: [usize; 6] = [1, 50, 7, 442, 500, 1_000];
+      assert_eq!(LAP.iter().sum::<usize>(), ACCOUNTS);
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = search_pool(i64::try_from(ACCOUNTS).unwrap(), api).await;
+      // The rotation as it stands: account 1 is next, account 2,000 last.
+      for id in 1..=i64::try_from(ACCOUNTS).unwrap() {
+         searched(&pool, id);
+      }
+
+      let mut sent = 0;
+      let mut slowest = Duration::ZERO;
+      // Twice round in those bursts, then the whole pool at once.
+      for at_once in LAP.into_iter().chain(LAP).chain([ACCOUNTS]) {
+         let gate = std::sync::Arc::new(tokio::sync::Barrier::new(at_once));
+         let mut searches = Vec::with_capacity(at_once);
+         for _ in 0..at_once {
+            let pool = pool.clone();
+            let gate = std::sync::Arc::clone(&gate);
+            searches.push(tokio::spawn(async move {
+               gate.wait().await;
+               let asked = Instant::now();
+               let lease = pool.acquire(api, None).await.unwrap();
+               (lease, asked.elapsed())
+            }));
+         }
+         // Every one of them is mid-search before any is answered.
+         let mut leases = Vec::with_capacity(at_once);
+         for search in searches {
+            let (lease, took) = search.await.unwrap();
+            slowest = slowest.max(took);
+            leases.push(lease);
+         }
+         let mut accounts = leases.iter().map(|lease| lease.id).collect::<Vec<_>>();
+         accounts.sort_unstable();
+         let first = sent % ACCOUNTS + 1;
+         assert_eq!(
+            accounts,
+            (first..first + at_once)
+               .map(|id| i64::try_from(id).unwrap())
+               .collect::<Vec<_>>(),
+            "{at_once} searches at once, after {sent}"
+         );
+         sent += at_once;
+      }
+      eprintln!(
+         "{sent} searches over {ACCOUNTS} accounts in bursts of up to {ACCOUNTS} at once: the \
+          slowest was handed its account in {slowest:?}"
       );
-      drop((first, second));
+      assert!(
+         slowest < super::RESCAN_AFTER / 2,
+         "a search waited {slowest:?} for an account while others were free"
+      );
+   }
+
+   /// Callers on threads of their own, each giving its account back at once
+   /// and asking again, so that one picks its account while others are
+   /// taking theirs and giving them back. No account is handed to two
+   /// searches at once, no turn is handed out twice, and no account is left
+   /// out.
+   ///
+   /// The order is not looked at here. A search that is answered in less
+   /// time than another takes to pick its account is not one X ever
+   /// answers, and it is what puts two picks out of step.
+   #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+   async fn searches_on_many_threads_share_neither_an_account_nor_a_turn() {
+      const ACCOUNTS: i64 = 400;
+      const CALLERS: usize = 16;
+      const EACH: usize = 250;
+      let api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let pool = search_pool(ACCOUNTS, api).await;
+      // By account id, which starts at 1.
+      let in_use = std::sync::Arc::new(
+         std::iter::repeat_with(|| std::sync::atomic::AtomicBool::new(false))
+            .take(usize::try_from(ACCOUNTS).unwrap() + 1)
+            .collect::<Vec<_>>(),
+      );
+      let mut callers = Vec::new();
+      for _ in 0..CALLERS {
+         let pool = pool.clone();
+         let in_use = std::sync::Arc::clone(&in_use);
+         callers.push(tokio::spawn(async move {
+            let mut taken = Vec::with_capacity(EACH);
+            for _ in 0..EACH {
+               // A caller that lost every account it picked to the others
+               // asks again.
+               let lease = loop {
+                  match pool.acquire(api, None).await {
+                     Ok(lease) => break lease,
+                     Err(_) => tokio::task::yield_now().await,
+                  }
+               };
+               let mine = &in_use[usize::try_from(lease.id).unwrap()];
+               assert!(
+                  !mine.swap(true, super::Ordering::SeqCst),
+                  "account {} was handed to two searches at once",
+                  lease.id
+               );
+               let turn = pool.slot(lease.id).unwrap().read_limits().search_turn;
+               taken.push((turn, lease.id));
+               tokio::task::yield_now().await;
+               mine.store(false, super::Ordering::SeqCst);
+               drop(lease);
+            }
+            taken
+         }));
+      }
+      let mut taken = Vec::with_capacity(CALLERS * EACH);
+      for caller in callers {
+         taken.extend(caller.await.unwrap());
+      }
+      taken.sort_unstable();
+      assert!(
+         taken.windows(2).all(|pair| pair[0].0 < pair[1].0),
+         "a turn was handed out twice"
+      );
+      let mut accounts = taken.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+      accounts.sort_unstable();
+      accounts.dedup();
+      assert_eq!(
+         accounts.len(),
+         usize::try_from(ACCOUNTS).unwrap(),
+         "an account was left out of {} searches",
+         taken.len()
+      );
    }
 
    #[tokio::test]
@@ -9564,7 +10165,7 @@ mod tests {
    }
 
    #[tokio::test]
-   async fn search_pacing_enforces_lru_jitter_daily_cap_and_warmup() {
+   async fn search_pacing_enforces_rotation_jitter_daily_cap_and_warmup() {
       let pacing = crate::config::SearchPacingConfig {
          enabled:               true,
          use_post:              false,
@@ -9593,23 +10194,15 @@ mod tests {
       for id in [1, 2] {
          pool.mark_verified(id, api).await;
       }
-      // Account 1 was used recently; account 2 is cold => LRU must pick #2 first.
+      // Account 1 took the last search; account 2 has never searched => it is
+      // account 2's turn.
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
-      pool
-         .slot(1)
-         .unwrap()
-         .last_active
-         .store(u64::try_from(now).unwrap_or(0), super::Ordering::Relaxed);
-      pool
-         .slot(2)
-         .unwrap()
-         .last_active
-         .store(0, super::Ordering::Relaxed);
+      searched(&pool, 1);
 
       let first = pool.acquire(api, None).await.unwrap();
       assert_eq!(
          first.id, 2,
-         "LRU picks least-recently-used search account first"
+         "the search goes to the account whose turn it is"
       );
       drop(first);
 
@@ -9772,7 +10365,7 @@ mod tests {
    }
 
    #[tokio::test]
-   async fn rest_search_failure_rests_both_buckets_and_keeps_account_at_back_of_lru() {
+   async fn rest_search_failure_rests_both_buckets_and_keeps_account_at_back_of_rotation() {
       let pool = SessionPool::empty(2);
       let get_api = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
       let post_api = super::super::endpoints::GRAPH_SEARCH_TIMELINE_POST;
@@ -9793,6 +10386,11 @@ mod tests {
       for id in [1, 2] {
          pool.mark_verified(id, get_api).await;
       }
+      // Account 1 searched before account 2 did, so it is the next in line.
+      searched(&pool, 1);
+      searched(&pool, 2);
+      let turn = |id: i64| pool.slot(id).unwrap().read_limits().search_turn;
+      assert!(turn(1) < turn(2));
 
       // Account 1 fails on POST SearchTimeline -> BOTH POST and GET buckets must
       // rest so Both-mode spillover never reuses account 1.
@@ -9805,13 +10403,8 @@ mod tests {
          assert!(lim1.resting_at(get_api, now));
       }
       assert!(
-         pool
-            .slot(1)
-            .unwrap()
-            .last_active
-            .load(super::Ordering::Relaxed)
-            >= now as u64 - 1,
-         "failed search account must stay at the back of LRU, never zeroed to the front"
+         turn(1) > turn(2),
+         "failed search account must go to the back of the rotation, never stay at the front"
       );
 
       // Next acquire on EITHER GET or POST must route strictly to account 2.

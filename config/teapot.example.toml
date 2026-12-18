@@ -253,6 +253,9 @@ sharePassIp = true
 # For large pools (e.g. 20k search accounts) to minimize suspension risk, set
 # minIntervalSecs = 180 (1 search / 3 min) or 300 (1 search / 5 min) — jittered
 # uniformly in [1.0x, 1.4x] — and warmupDays = 0 if you want full pace at once.
+# With this section on or off, search accounts take turns: none is handed a
+# second search until every other ready account in its pool has been handed
+# one. Pacing only adds a minimum wait per account on top of that.
 [searchPacing]
 enabled = false
 # "get" (50/15m) is what X's web client sends. "post" (50/15m) is answered

@@ -685,6 +685,14 @@ const fn is_zero_u32(value: &u32) -> bool {
    *value == 0
 }
 
+#[expect(
+   clippy::trivially_copy_pass_by_ref,
+   reason = "serde skip_serializing_if passes a shared reference"
+)]
+const fn is_zero_u64(value: &u64) -> bool {
+   *value == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RateLimit {
@@ -921,6 +929,17 @@ pub struct SessionLimits {
    /// `SearchTimeline` calls.
    #[serde(default, skip_serializing_if = "is_zero_i64")]
    pub search_next_at:           i64,
+   /// This account's turn in the search rotation: the stamp it was given
+   /// with its last `SearchTimeline` call, which is higher than every stamp
+   /// the pool gave out before it. A search goes to the account whose stamp
+   /// is the lowest, so an account is handed its next search only after
+   /// every other account that can take one has been handed one since. Zero
+   /// for an account that has never searched, which goes first.
+   ///
+   /// Persisted, because a restart that forgot it would start the rotation
+   /// over, and hand a search to the accounts that had just had one.
+   #[serde(default, skip_serializing_if = "is_zero_u64")]
+   pub search_turn:              u64,
    /// Unix timestamp (seconds) of this account's first paced view-clean send,
    /// used to compute whole-UTC-day warm-up age.
    #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -1815,18 +1834,21 @@ impl SessionLimits {
          api,
          &SearchPacingConfig::disabled(),
          &ViewPacingConfig::disabled(),
+         0,
          now,
       )
    }
 
    /// Same as [`Self::try_spend`], enforcing per-account `SearchTimeline` and
    /// view-clean inter-request pacing, UTC daily caps, and warm-up atomically
-   /// on claim.
+   /// on claim. A search that is spent takes `search_turn` in the rotation
+   /// ([`Self::search_turn`]); no other call reads it.
    pub(crate) fn try_spend_with_pacing(
       &mut self,
       api: &str,
       search_pacing: &SearchPacingConfig,
       view_pacing: &ViewPacingConfig,
+      search_turn: u64,
       now: i64,
    ) -> Spend {
       let op_name = operation_name(api);
@@ -1858,7 +1880,7 @@ impl SessionLimits {
       };
       if outcome != Spend::Denied {
          if is_search {
-            self.record_search_send_at(now, search_pacing);
+            self.record_search_send_at(now, search_turn, search_pacing);
          } else if is_view_clean {
             self.record_view_send_at(now, view_pacing);
          }
@@ -1968,10 +1990,16 @@ impl SessionLimits {
             || self.search_daily_capped_at(now, pacing))
    }
 
-   /// Record one `SearchTimeline` claim at `now`: initialize warm-up start,
-   /// advance the UTC daily counter, and schedule the next jittered eligible
-   /// timestamp.
-   pub(crate) fn record_search_send_at(&mut self, now: i64, pacing: &SearchPacingConfig) {
+   /// Record one `SearchTimeline` claim at `now`: take `turn` in the search
+   /// rotation, initialize warm-up start, advance the UTC daily counter, and
+   /// schedule the next jittered eligible timestamp.
+   pub(crate) fn record_search_send_at(
+      &mut self,
+      now: i64,
+      turn: u64,
+      pacing: &SearchPacingConfig,
+   ) {
+      self.search_turn = turn;
       if self.search_first_used == 0 {
          self.search_first_used = now;
       }
@@ -2129,6 +2157,7 @@ impl Session {
             search_day:               0,
             search_day_count:         0,
             search_next_at:           0,
+            search_turn:              0,
             view_first_used:          0,
             view_day:                 0,
             view_day_count:           0,
@@ -2209,6 +2238,44 @@ mod tests {
       assert!(legacy.resting.is_empty());
       let unrested = serde_json::to_string(&SessionLimits::default()).unwrap();
       assert!(!unrested.contains("resting"));
+   }
+
+   #[test]
+   fn a_search_that_is_spent_takes_its_turn_and_the_turn_is_saved() {
+      let search = "x/SearchTimeline";
+      let now = 1_000_000;
+      let (searches, views) = (SearchPacingConfig::disabled(), ViewPacingConfig::disabled());
+      let mut limits = SessionLimits::default();
+
+      // No other call takes a turn, and neither does a search that is not
+      // handed out.
+      assert_eq!(
+         limits.try_spend_with_pacing("x/UserTweets", &searches, &views, 7, now),
+         Spend::Unmetered
+      );
+      limits.rest_for_at(search, 60, now);
+      assert_eq!(
+         limits.try_spend_with_pacing(search, &searches, &views, 8, now),
+         Spend::Denied
+      );
+      assert_eq!(limits.search_turn, 0);
+      assert_eq!(
+         limits.try_spend_with_pacing(search, &searches, &views, 9, now + 61),
+         Spend::Unmetered
+      );
+      assert_eq!(limits.search_turn, 9);
+
+      // The turn is in the row a restart reads back. A row saved before turns
+      // were kept has none, which is the turn of an account that has never
+      // searched, and an account that never has writes no key.
+      let saved = serde_json::to_string(&limits).unwrap();
+      assert!(saved.contains(r#""search_turn":9"#));
+      let restored: SessionLimits = serde_json::from_str(&saved).unwrap();
+      assert_eq!(restored.search_turn, 9);
+      let legacy: SessionLimits = serde_json::from_str(r#"{"limited":false}"#).unwrap();
+      assert_eq!(legacy.search_turn, 0);
+      let unsearched = serde_json::to_string(&SessionLimits::default()).unwrap();
+      assert!(!unsearched.contains("search_turn"));
    }
 
    #[test]

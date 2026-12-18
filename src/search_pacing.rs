@@ -501,7 +501,7 @@ fn describe(settings: &Settings, stats: SearchPacingLiveStats) -> (Tone, String,
          "Disabled".to_owned(),
          format!(
             "Search requests use {method}. Pacing and daily caps are off (accounts still keep \
-             concurrency=1 and LRU rotation)."
+             concurrency=1 and strict round-robin rotation)."
          ),
       );
    }
