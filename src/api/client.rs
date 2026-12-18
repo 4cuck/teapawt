@@ -9,7 +9,6 @@ use std::{
       Mutex as StdMutex,
       atomic::{
          AtomicU64,
-         AtomicUsize,
          Ordering,
       },
    },
@@ -405,11 +404,27 @@ struct WireOp<'a> {
    post:             bool,
 }
 
+/// Whether a query has no features to send: its features are the empty
+/// object, as they are for an operation the web client declares with no
+/// feature switches.
+fn has_no_features(features: &str) -> bool {
+   features.trim() == "{}"
+}
+
+/// A `GET`'s URL as X's web client writes it: the variables, then the
+/// features where the query has any, then its field toggles.
+///
+/// `encoded_features` is `None` for a query with no features, and the
+/// parameter is then left out, not sent empty. In the Chrome recording of
+/// 2026-12-16 every query whose operation declares no feature switches goes
+/// out as `?variables=…` and nothing more, `NFLSchedule` among them, and
+/// `HomeTimeline` sends the 42 its operation declares. Until 2026-12-18 such
+/// a query went out from here with `&features=%7B%7D`.
 fn graphql_get_url(
    base_url: &str,
    path: &str,
    variables: &str,
-   encoded_features: &str,
+   encoded_features: Option<&str>,
    field_toggles: Option<&str>,
 ) -> String {
    let encoded_toggles = field_toggles.map(endpoints::encoded_field_toggles);
@@ -422,8 +437,7 @@ fn graphql_get_url(
          + path.len()
          + "?variables=".len()
          + variables.len().saturating_mul(2)
-         + "&features=".len()
-         + encoded_features.len()
+         + encoded_features.map_or(0, |features| "&features=".len() + features.len())
          + toggles_len,
    );
    url.push_str(base_url);
@@ -433,8 +447,10 @@ fn graphql_get_url(
    for chunk in form_urlencoded::byte_serialize(variables.as_bytes()) {
       url.push_str(as_the_web_client_writes(chunk));
    }
-   url.push_str("&features=");
-   url.push_str(encoded_features);
+   if let Some(features) = encoded_features {
+      url.push_str("&features=");
+      url.push_str(features);
+   }
    if let Some(ref toggles) = encoded_toggles {
       url.push_str("&fieldToggles=");
       url.push_str(toggles);
@@ -477,33 +493,67 @@ fn validate_json_object<'a>(field: &str, input: &'a str) -> Result<&'a str> {
    Ok(trimmed)
 }
 
+/// The query id a wire path (`id/Name`) opens with.
+fn query_id_of(path: &str) -> Option<&str> {
+   path
+      .split_once('/')
+      .map(|(id, _)| id)
+      .filter(|id| !id.is_empty())
+}
+
+/// A `POST`'s body as X's web client writes it: the variables, the query's
+/// features and field toggles, and last the id of the query.
+///
+/// The web client names the query twice on a `POST`, in the path and as
+/// `queryId` at the end of the body. Both GraphQL `POST`s Chrome 159 made in
+/// the recording of 2026-12-16 end with it, the same id as their path:
+/// `HomeLatestTimeline` is `variables`, `features`, `fieldToggles`,
+/// `queryId`, and a mutation with neither features nor toggles is
+/// `variables`, `queryId`. Until 2026-12-18 it was left out here, on every
+/// query sent as a `POST`: a body the web client does not write.
+///
+/// The web client sends `SearchTimeline` as a `GET` in every recording, so
+/// there is no `POST` of it to copy. This is how it writes the ones it does
+/// send.
+///
+/// `features` is `None` for a query that has none, and the key is then left
+/// out, as the mutation's body leaves it out and as a `GET` leaves out the
+/// parameter ([`graphql_get_url`]).
 fn graphql_post_body(
+   query_id: Option<&str>,
    variables: &str,
-   features: &str,
+   features: Option<&str>,
    field_toggles: Option<&str>,
 ) -> Result<Bytes> {
    let variables = validate_json_object("variables", variables)?;
-   let features = validate_json_object("features", features)?;
+   let features = features
+      .map(|features| validate_json_object("features", features))
+      .transpose()?;
    let field_toggles = field_toggles
       .map(|toggles| validate_json_object("fieldToggles", toggles))
       .transpose()?;
 
+   let features_len = features.map_or(0, |features| r#","features":"#.len() + features.len());
    let toggles_len = field_toggles.map_or(0, |toggles| r#","fieldToggles":"#.len() + toggles.len());
+   let id_len = query_id.map_or(0, |id| r#","queryId":"""#.len() + id.len());
    let mut out = Vec::with_capacity(
-      r#"{"variables":"#.len()
-         + variables.len()
-         + r#","features":"#.len()
-         + features.len()
-         + toggles_len
-         + 1,
+      r#"{"variables":"#.len() + variables.len() + features_len + toggles_len + id_len + 1,
    );
    out.extend_from_slice(br#"{"variables":"#);
    out.extend_from_slice(variables.as_bytes());
-   out.extend_from_slice(br#","features":"#);
-   out.extend_from_slice(features.as_bytes());
+   if let Some(features) = features {
+      out.extend_from_slice(br#","features":"#);
+      out.extend_from_slice(features.as_bytes());
+   }
    if let Some(toggles) = field_toggles {
       out.extend_from_slice(br#","fieldToggles":"#);
       out.extend_from_slice(toggles.as_bytes());
+   }
+   if let Some(id) = query_id {
+      out.extend_from_slice(br#","queryId":"#);
+      // Quoted as JSON quotes it, whatever the id holds.
+      serde_json::to_writer(&mut out, id)
+         .map_err(|err| Error::Internal(format!("graphql queryId: {err}")))?;
    }
    out.push(b'}');
    Ok(Bytes::from(out))
@@ -540,6 +590,24 @@ fn logged_variables(variables: &str) -> String {
       }
    }
    shown
+}
+
+/// The key a search is made under in `mode` and the key it goes on to, as
+/// [`ApiClient::search_endpoint_order`] describes.
+const fn search_order(
+   mode: crate::types::SearchRequestMode,
+) -> (&'static str, Option<&'static str>) {
+   use crate::types::SearchRequestMode;
+   match mode {
+      SearchRequestMode::Get => (endpoints::GRAPH_SEARCH_TIMELINE, None),
+      SearchRequestMode::Post => (endpoints::GRAPH_SEARCH_TIMELINE_POST, None),
+      SearchRequestMode::Both => {
+         (
+            endpoints::GRAPH_SEARCH_TIMELINE,
+            Some(endpoints::GRAPH_SEARCH_TIMELINE_POST),
+         )
+      },
+   }
 }
 
 /// The key a `POST` of `endpoint` is asked for and counted under.
@@ -1782,9 +1850,6 @@ pub struct ApiClient {
    pub(crate) search_check_wakeup: Arc<tokio::sync::Notify>,
    /// Wakes the account reconciliation task immediately after `/import`.
    reconcile_wakeup:               Arc<tokio::sync::Notify>,
-   /// Weighted round-robin counter splitting `SearchRequestMode::Both`
-   /// traffic across X's separate POST (187/15m) and GET (50/15m) buckets.
-   search_method_rr:               Arc<AtomicUsize>,
    /// The verb a cookie session sends each query as: `[graphqlMethods]` to
    /// begin with, then whatever an operator saved on `/admin/stats/pacing`.
    /// The pool holds the same handle.
@@ -1914,7 +1979,6 @@ impl ApiClient {
          filter_wakeup,
          search_check_wakeup,
          reconcile_wakeup,
-         search_method_rr: Arc::new(AtomicUsize::new(0)),
          methods,
          residential,
          timezones: Timezones::new(
@@ -2596,30 +2660,20 @@ impl ApiClient {
          .map(|(data, _)| data)
    }
 
-   /// Primary and optional spillover `SearchTimeline` rate-limit bucket key
-   /// for the live [`crate::types::SearchRequestMode`].
+   /// The key a search is made under and, where the mode has one, the key
+   /// it goes on to: the live [`crate::types::SearchRequestMode`].
    ///
-   /// In `Both` mode, X maintains two separate 15-minute windows per account
-   /// (50 on POST, 50 on GET). Requests alternate 1:1 with immediate spillover
-   /// to the other bucket whenever the primary bucket is spent or busy.
+   /// In `Both` mode a search is a `GET`, which is what X's web client
+   /// sends: all 52 searches in the Chrome recordings of 2026-12-16 and
+   /// 2026-12-18 are. The `POST` is what it goes on to, on another account,
+   /// when the `GET` was refused or answered nothing, or no account has a
+   /// `GET` left in its window. X keeps a window of 50 for each verb, so the
+   /// mode has the room of both.
+   ///
+   /// Until 2026-12-18 it took the verbs in turn, and every second search
+   /// was a `POST`, which no browser sends for this query.
    fn search_endpoint_order(&self) -> (&'static str, Option<&'static str>) {
-      match self.sessions.search_pacing().effective_request_mode() {
-         crate::types::SearchRequestMode::Get => (endpoints::GRAPH_SEARCH_TIMELINE, None),
-         crate::types::SearchRequestMode::Post => (endpoints::GRAPH_SEARCH_TIMELINE_POST, None),
-         crate::types::SearchRequestMode::Both => {
-            if self.search_method_rr.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
-               (
-                  endpoints::GRAPH_SEARCH_TIMELINE_POST,
-                  Some(endpoints::GRAPH_SEARCH_TIMELINE),
-               )
-            } else {
-               (
-                  endpoints::GRAPH_SEARCH_TIMELINE,
-                  Some(endpoints::GRAPH_SEARCH_TIMELINE_POST),
-               )
-            }
-         },
-      }
+      search_order(self.sessions.search_pacing().effective_request_mode())
    }
 
    /// Bucket key used by operator probes and `search_check`.
@@ -3453,6 +3507,12 @@ impl ApiClient {
          self.ensure_search_clearance(session).await;
       }
       let sent_tid = self.tid_enabled && session.kind == SessionKind::Cookie;
+      // A cookie session sends the web client's own id for a query. One
+      // that has never been read from the web client has only the compiled
+      // id, as old as this build, so the web client is read first.
+      if session.kind == SessionKind::Cookie && self.operations.unread(endpoint) {
+         self.tid.read_operations_first().await;
+      }
       let wire = self.wire_operation(session, endpoint, features);
       let path = format!("/i/api/graphql/{}", wire.path.as_str());
       // POST endpoints carry the method in the TID signature; key the refusal
@@ -3568,10 +3628,18 @@ impl ApiClient {
       let use_post = wire.post;
       let method = if use_post { "POST" } else { "GET" };
 
+      // The web client names no features for a query that has none. An
+      // OAuth session is not the web client, and goes on as it did.
+      let featureless = session.kind == SessionKind::Cookie && has_no_features(features);
       let (url, body) = if use_post {
          (
             format!("{base_url}/{path}"),
-            graphql_post_body(variables, features, field_toggles)?,
+            graphql_post_body(
+               query_id_of(path),
+               variables,
+               (!featureless).then_some(features),
+               field_toggles,
+            )?,
          )
       } else {
          (
@@ -3579,7 +3647,7 @@ impl ApiClient {
                base_url,
                path,
                variables,
-               wire.encoded_features.as_str(),
+               (!featureless).then_some(wire.encoded_features.as_str()),
                field_toggles,
             ),
             Bytes::new(),
@@ -4613,23 +4681,86 @@ mod tests {
    fn graphql_post_body_encodes_objects_and_omits_unused_toggles() {
       let variables = r##"{"rawQuery":"#かんぱに","count":20}"##;
       let features = r#"{"enabled":true}"#;
-      let body = graphql_post_body(variables, features, None).unwrap();
+      let id = Some("abc-DEF_123");
+      let body = graphql_post_body(id, variables, Some(features), None).unwrap();
       let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
       assert_eq!(
          payload,
          serde_json::json!({
             "variables": {"rawQuery": "#かんぱに", "count": 20},
             "features": {"enabled": true},
+            "queryId": "abc-DEF_123",
          })
       );
 
-      let body = graphql_post_body(variables, features, Some(r#"{"extra":false}"#)).unwrap();
+      let body =
+         graphql_post_body(id, variables, Some(features), Some(r#"{"extra":false}"#)).unwrap();
       let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
       assert_eq!(payload["fieldToggles"], serde_json::json!({"extra": false}));
-      assert!(graphql_post_body(variables, "[]", None).is_err());
-      assert!(graphql_post_body(variables, features, Some("null")).is_err());
-      assert!(graphql_post_body("{}{}", features, None).is_err());
-      assert!(graphql_post_body("{bad}", features, None).is_err());
+      assert!(graphql_post_body(id, variables, Some("[]"), None).is_err());
+      assert!(graphql_post_body(id, variables, Some(features), Some("null")).is_err());
+      assert!(graphql_post_body(id, "{}{}", Some(features), None).is_err());
+      assert!(graphql_post_body(id, "{bad}", Some(features), None).is_err());
+   }
+
+   #[test]
+   fn a_post_names_its_query_id_last_as_the_web_client_does() {
+      // Chrome's `HomeLatestTimeline` of 2026-12-16, its variables and
+      // features cut short: these four keys, in this order, and the id the
+      // path has.
+      let path = "OU8f68yfaJlbpTNIeZc33Q/HomeLatestTimeline";
+      let body = graphql_post_body(
+         query_id_of(path),
+         r#"{"count":20,"enableRanking":false}"#,
+         Some(r#"{"rweb_video_screen_enabled":false}"#),
+         Some(r#"{"withPayments":false}"#),
+      )
+      .unwrap();
+      assert_eq!(
+         str::from_utf8(&body).unwrap(),
+         r#"{"variables":{"count":20,"enableRanking":false},"features":{"rweb_video_screen_enabled":false},"fieldToggles":{"withPayments":false},"queryId":"OU8f68yfaJlbpTNIeZc33Q"}"#
+      );
+
+      // A search has no field toggles: the id follows its features.
+      let search = graphql_post_body(
+         query_id_of(endpoints::GRAPH_SEARCH_TIMELINE),
+         &endpoints::search_vars("lol", None, "Latest"),
+         Some(endpoints::SEARCH_FEATURES),
+         None,
+      )
+      .unwrap();
+      let search = str::from_utf8(&search).unwrap();
+      assert!(
+         search.starts_with(r#"{"variables":{"rawQuery":"lol","count":20,"#),
+         "{search}"
+      );
+      let id = endpoints::GRAPH_SEARCH_TIMELINE
+         .strip_suffix("/SearchTimeline")
+         .unwrap();
+      assert!(
+         search.ends_with(&format!(r#"false}},"queryId":"{id}"}}"#)),
+         "{search}"
+      );
+      assert_eq!(search.matches("queryId").count(), 1);
+
+      // The id is the path's first part, and a path without one names none.
+      assert_eq!(query_id_of(path), Some("OU8f68yfaJlbpTNIeZc33Q"));
+      assert_eq!(query_id_of("SearchTimeline"), None);
+      assert_eq!(query_id_of("/SearchTimeline"), None);
+      let bare = graphql_post_body(None, "{}", Some("{}"), None).unwrap();
+      assert_eq!(
+         str::from_utf8(&bare).unwrap(),
+         r#"{"variables":{},"features":{}}"#
+      );
+
+      // A query with no features names none: Chrome's
+      // `usePremiumPaywallOnLoadMutation` of 2026-12-16, the whole body.
+      let featureless =
+         graphql_post_body(Some("F6gikc1Bwzry7oHMrdrYzg"), "{}", None, None).unwrap();
+      assert_eq!(
+         str::from_utf8(&featureless).unwrap(),
+         r#"{"variables":{},"queryId":"F6gikc1Bwzry7oHMrdrYzg"}"#
+      );
    }
 
    #[test]
@@ -4662,7 +4793,7 @@ mod tests {
          endpoints::GRAPHQL_URL,
          "vLHjqbDv7TPFMBkIIO1nOA/SearchTimeline",
          &endpoints::search_vars("lol memes", None, "Top"),
-         "FEATURES",
+         Some("FEATURES"),
          None,
       );
       // A Chrome search for `lol memes`, as recorded, up to its features: the
@@ -4674,6 +4805,107 @@ mod tests {
    }
 
    #[test]
+   fn a_search_is_a_get_unless_the_mode_is_post() {
+      use crate::types::SearchRequestMode;
+      let get = endpoints::GRAPH_SEARCH_TIMELINE;
+      let post = endpoints::GRAPH_SEARCH_TIMELINE_POST;
+      assert_eq!(search_order(SearchRequestMode::Get), (get, None));
+      assert_eq!(search_order(SearchRequestMode::Post), (post, None));
+      // With both to hand it is the browser's verb, every time, and the
+      // other is what a search goes on to.
+      for _ in 0..4 {
+         assert_eq!(search_order(SearchRequestMode::Both), (get, Some(post)));
+      }
+      assert!(!sends_post(SessionKind::Cookie, get));
+      assert!(sends_post(SessionKind::Cookie, post));
+   }
+
+   #[test]
+   fn a_query_with_no_features_names_none() {
+      // Chrome's `NFLSchedule` of 2026-12-16, the whole request URL: its
+      // operation declares no feature switches, and no `features` is sent.
+      assert_eq!(
+         graphql_get_url(
+            endpoints::GRAPHQL_URL,
+            endpoints::GRAPH_NFL_SCHEDULE,
+            r#"{"end_time":"1797854400000","start_time":"1797249600000"}"#,
+            None,
+            None,
+         ),
+         "https://x.com/i/api/graphql/I0s-QbdS2Bq_PRCSTCoz8g/NFLSchedule?variables=%7B%22end_time%22%3A%221797854400000%22%2C%22start_time%22%3A%221797249600000%22%7D"
+      );
+      // Its field toggles, where it has any, follow the variables.
+      assert_eq!(
+         graphql_get_url(
+            endpoints::GRAPHQL_URL,
+            "x/Query",
+            "{}",
+            None,
+            Some(r#"{"a":true}"#)
+         ),
+         "https://x.com/i/api/graphql/x/Query?variables=%7B%7D&fieldToggles=%7B%22a%22%3Atrue%7D"
+      );
+      assert!(has_no_features("{}"));
+      assert!(has_no_features(" {} "));
+      assert!(!has_no_features(endpoints::SEARCH_FEATURES));
+      assert!(!has_no_features(r#"{"a":false}"#));
+   }
+
+   /// The first page of the Top tab for `lolol`, as Chrome 159 sent it on
+   /// 2026-12-18 (HTTP/3, decrypted): the whole request URL.
+   const CHROME_SEARCH_URL: &str = "https://x.com/i/api/graphql/sWZ1gDRWJeyq091NSuyu8A/SearchTimeline?variables=%7B%22rawQuery%22%3A%22lolol%22%2C%22count%22%3A20%2C%22querySource%22%3A%22typed_query%22%2C%22product%22%3A%22Top%22%2C%22withGrokTranslatedBio%22%3Atrue%2C%22withQuickPromoteEligibilityTweetFields%22%3Afalse%7D&features=%7B%22rweb_video_screen_enabled%22%3Afalse%2C%22rweb_cashtags_enabled%22%3Atrue%2C%22responsive_web_jetfuel_supplementary_frame_enabled%22%3Afalse%2C%22profile_label_improvements_pcf_label_in_post_enabled%22%3Atrue%2C%22responsive_web_profile_redirect_enabled%22%3Atrue%2C%22rweb_tipjar_consumption_enabled%22%3Afalse%2C%22verified_phone_label_enabled%22%3Afalse%2C%22creator_subscriptions_tweet_preview_api_enabled%22%3Atrue%2C%22responsive_web_graphql_timeline_navigation_enabled%22%3Atrue%2C%22premium_content_api_read_enabled%22%3Afalse%2C%22communities_web_enable_tweet_community_results_fetch%22%3Atrue%2C%22c9s_tweet_anatomy_moderator_badge_enabled%22%3Atrue%2C%22responsive_web_grok_analyze_button_fetch_trends_enabled%22%3Afalse%2C%22responsive_web_grok_analyze_post_followups_enabled%22%3Atrue%2C%22rweb_cashtags_composer_attachment_enabled%22%3Atrue%2C%22responsive_web_jetfuel_frame%22%3Atrue%2C%22rweb_sports_post_context_enabled%22%3Atrue%2C%22x_elections_post_context_enabled%22%3Atrue%2C%22responsive_web_grok_share_attachment_enabled%22%3Atrue%2C%22responsive_web_grok_annotations_enabled%22%3Atrue%2C%22articles_preview_enabled%22%3Atrue%2C%22responsive_web_edit_tweet_api_enabled%22%3Atrue%2C%22rweb_conversational_replies_downvote_enabled%22%3Afalse%2C%22graphql_is_translatable_rweb_tweet_is_translatable_enabled%22%3Atrue%2C%22view_counts_everywhere_api_enabled%22%3Atrue%2C%22longform_notetweets_consumption_enabled%22%3Atrue%2C%22responsive_web_twitter_article_tweet_consumption_enabled%22%3Atrue%2C%22content_disclosure_indicator_enabled%22%3Atrue%2C%22content_disclosure_ai_generated_indicator_enabled%22%3Atrue%2C%22responsive_web_grok_show_grok_translated_post%22%3Atrue%2C%22responsive_web_grok_analysis_button_from_backend%22%3Atrue%2C%22post_ctas_fetch_enabled%22%3Atrue%2C%22freedom_of_speech_not_reach_fetch_enabled%22%3Atrue%2C%22standardized_nudges_misinfo%22%3Atrue%2C%22tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled%22%3Atrue%2C%22longform_notetweets_rich_text_read_enabled%22%3Atrue%2C%22longform_notetweets_inline_media_enabled%22%3Afalse%2C%22responsive_web_nested_quote_preview_enabled%22%3Atrue%2C%22responsive_web_grok_image_annotation_enabled%22%3Atrue%2C%22responsive_web_grok_imagine_annotation_enabled%22%3Atrue%2C%22responsive_web_made_on_x_label_enabled%22%3Afalse%2C%22responsive_web_grok_community_note_auto_translation_is_enabled%22%3Atrue%2C%22responsive_web_enhance_cards_enabled%22%3Afalse%7D";
+
+   /// The cursor of a later page of that session's Latest tab.
+   const CHROME_SEARCH_CURSOR: &str = "DAADDAABCgABHZz_5KXbwS4KAAIdnPr56xsh0AAIAAIAAAACCAADAAAAAAgABAAAAAAKAAUdnQAGtkAnEAoABh2dAAa2P9jwCwAHAAAA8EVtUEM2d0FBQWZRL2dHSk4wdkdwL0FBQUFCUWRuUDc1RHh1dzhoMmMrdm5yR3lIUUhaeit2aythME5RZG5Qd3MyRlpoU0IyYyt5QXRHb0VYSFp6K08zRVdzSU1kblArYWRwZEFYaDJjLzAzUzIyQlFIWno5T010V1VRMGRuUCtKVXhxQWRoMmMrMTZ0MjVGRUhaejdZeE9hc0hzZG5QeTRRSnZSQkIyYy9SMUwyc0MvSFp6L1AvamFnWk1kblArYVBGb3dOQjJjLzBaU0czQXlIWno5TEhwWG9NVWRuUDFyelpvaFN4MmMvK1NsMjhFdQAA";
+
+   /// The compiled query id and features are that session's, so with them a
+   /// search goes out as Chrome's did, to the byte. All 44 searches of the
+   /// two recordings of that build were rebuilt this way when it was
+   /// written; these are two of them. Whoever refreshes
+   /// [`endpoints::GRAPH_SEARCH_TIMELINE`] or [`endpoints::SEARCH_FEATURES`]
+   /// takes both, and the URL here, from one recording: an id is paired
+   /// with its build's features.
+   #[test]
+   fn the_compiled_search_request_is_the_one_chrome_sent() {
+      let features = endpoints::encoded_features(endpoints::SEARCH_FEATURES);
+      let first_vars = endpoints::search_vars("lolol", None, "Top");
+      let first = graphql_get_url(
+         endpoints::GRAPHQL_URL,
+         endpoints::GRAPH_SEARCH_TIMELINE,
+         &first_vars,
+         Some(&features),
+         None,
+      );
+      assert_eq!(first, CHROME_SEARCH_URL);
+      assert_eq!(
+         endpoints::search_referer(endpoints::GRAPH_SEARCH_TIMELINE, &first_vars).as_deref(),
+         Some("https://x.com/search?q=lolol&src=typed_query")
+      );
+
+      // A later page of the Latest tab: the cursor after the count, no
+      // translated bios, and the same features.
+      let page_vars = endpoints::search_vars("lolol", Some(CHROME_SEARCH_CURSOR), "Latest");
+      let page = graphql_get_url(
+         endpoints::GRAPHQL_URL,
+         endpoints::GRAPH_SEARCH_TIMELINE,
+         &page_vars,
+         Some(&features),
+         None,
+      );
+      let (_, chrome_features) = CHROME_SEARCH_URL.split_once("&features=").unwrap();
+      assert_eq!(
+         page,
+         format!(
+            "https://x.com/i/api/graphql/sWZ1gDRWJeyq091NSuyu8A/SearchTimeline?variables=%7B%22rawQuery%22%3A%22lolol%22%2C%22count%22%3A20%2C%22cursor%22%3A%22{CHROME_SEARCH_CURSOR}%22%2C%22querySource%22%3A%22typed_query%22%2C%22product%22%3A%22Latest%22%2C%22withGrokTranslatedBio%22%3Afalse%2C%22withQuickPromoteEligibilityTweetFields%22%3Afalse%7D&features={chrome_features}"
+         )
+      );
+      assert_eq!(
+         endpoints::search_referer(endpoints::GRAPH_SEARCH_TIMELINE, &page_vars).as_deref(),
+         Some("https://x.com/search?q=lolol&src=typed_query&f=live")
+      );
+   }
+
+   #[test]
    fn graphql_get_url_is_form_encoded_but_for_what_the_web_client_leaves_alone() {
       // What `encodeURIComponent` leaves as it is, a browser's URL sends as
       // it is, but for the apostrophe.
@@ -4681,7 +4913,7 @@ mod tests {
          endpoints::GRAPHQL_URL,
          endpoints::GRAPH_SEARCH_TIMELINE,
          r#"{"rawQuery":"(from:nasa) it's a launch! ~now *-_. 100% a+b"}"#,
-         "%7B%7D",
+         Some("%7B%7D"),
          None,
       );
       assert_eq!(
@@ -4707,7 +4939,7 @@ mod tests {
             endpoints::GRAPHQL_URL,
             endpoints::GRAPH_TWEET_DETAIL,
             variables,
-            &encoded_features,
+            Some(&encoded_features),
             toggles,
          );
          let mut qs = form_urlencoded::Serializer::new(String::new());

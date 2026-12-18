@@ -74,7 +74,7 @@ pub(crate) fn pacing(
       header class="admin-page-header" {
          p class="admin-eyebrow" { "Operations / Pacing" }
          h1 { "Search & view-clean pacing, request mode & maintenance" }
-         p { "Switch SearchTimeline live between GET (50/15m), POST (50/15m — better responses), or Both (100/15m), choose a search/API maintenance mode, configure per-account pacing, UTC daily caps, and warm-up for both search and view-clean accounts, set how long an account X keeps refusing rests and whether it is moved to the other pool, and choose GET, POST or both for every other GraphQL query." }
+         p { "Switch SearchTimeline live between GET (50/15m, what X's web client sends), POST (50/15m), or GET with POST as the fallback (100/15m), choose a search/API maintenance mode, configure per-account pacing, UTC daily caps, and warm-up for both search and view-clean accounts, set how long an account X keeps refusing rests and whether it is moved to the other pool, and choose GET, POST or both for every other GraphQL query." }
       }
       (content(panel, view_panel, methods, refused, search_gate, now))
    })
@@ -905,11 +905,11 @@ fn settings_form(panel: &Panel) -> Markup {
                         "POST — 50 calls / 15 min per account (better responses)"
                      }
                      option value="both" selected[mode == crate::types::SearchRequestMode::Both] {
-                        "POST + GET — 100 calls / 15 min per account (two separate rate-limit buckets: 50 POST + 50 GET)"
+                        "GET first, POST as the fallback — 100 calls / 15 min per account (two separate rate-limit buckets: 50 GET + 50 POST)"
                      }
                   }
                   span class="autobuy-hint" {
-                     "Switches SearchTimeline live between GET (50/15m), POST (50/15m, preferred for response quality), or Both (tracks GET and POST in independent per-account buckets and spills over automatically when one bucket fills up)."
+                     "Switches SearchTimeline live between GET (50/15m, the verb X's web client sends), POST (50/15m), or GET with POST as the fallback (a search goes out as a GET, and as a POST on another account when the GET is refused, comes back empty, or no account has a GET left; the two are counted in independent per-account buckets)."
                   }
                   (file_note(mode != file_mode, file_mode.label()))
                }
@@ -1585,10 +1585,9 @@ mod tests {
       )
       .into_string();
       assert!(markup.contains("Search maintenance mode is ON"));
-      assert!(
-         markup
-            .contains("<span class=\"admin-badge admin-badge--warn\">POST + GET · 100/15m</span>")
-      );
+      assert!(markup.contains(
+         "<span class=\"admin-badge admin-badge--warn\">GET, then POST · 100/15m</span>"
+      ));
       assert!(markup.contains("<span class=\"admin-badge admin-badge--ok\">Pacing on</span>"));
       assert!(markup.contains("<span class=\"gate-file\">Configuration file: GET (50/15m)</span>"));
       assert!(markup.contains("<span class=\"gate-file\">Configuration file: off</span>"));

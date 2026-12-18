@@ -430,7 +430,7 @@ fn search_tiers(price: &str, market: Market, public: Option<SearchSource>) -> ma
                        "Free results are cached or limited community posts. Search Pass holders get live search. "
                    }
                }
-               "Each page counts once. WebSocket, RSS and agents share API limits. "
+               "Each search page counts once, including infinite scroll. Cached Quotes pages don’t count. WebSocket, RSS and agents share API limits. "
                @if limits.share_pass_ip { "Separate passes on one IP don’t stack." }
            }
            p class="home-tiers-contact" { (higher_search_limits()) }
@@ -619,11 +619,11 @@ mod tests {
       assert!(html.contains("$6.70/month"));
       assert!(html.contains("Browser"));
       assert!(html.contains("API / WS"));
+      assert!(html.contains("60/min · 240/hour"));
+      assert!(html.contains("+60/min · +240/hour"));
       assert!(html.contains("30/min · 120/hour"));
       assert!(html.contains("+30/min · +120/hour"));
-      assert!(html.contains("15/min · 60/hour"));
-      assert!(html.contains("+15/min · +60/hour"));
-      assert!(html.contains("$5.36/pack"));
+      assert!(html.contains("$5.99/pack"));
       assert!(html.contains("Add packs to your pass"));
       assert!(html.contains("Prices rise with demand"));
       assert!(html.contains("Need a lot more?"));
@@ -631,6 +631,8 @@ mod tests {
       assert!(html.contains("Contact me personally"));
       assert!(!html.contains("Free browser search"));
       assert!(!html.to_lowercase().contains("maintenance"));
+      let live = search_tiers("$6.70", market, Some(SearchSource::Live)).into_string();
+      assert!(live.contains("Free browser search: 15/min · 30/hour per IP"));
    }
 
    #[tokio::test]
@@ -676,26 +678,27 @@ mod tests {
          buyers:   25,
          settings: Default::default(),
       };
-      market.settings.standard.hour = 75;
-      market.settings.boost.minute = 45;
-      market.settings.browser_standard.minute = 28;
-      market.settings.browser_boost.hour = 280;
+      market.settings.standard.hour = 150;
+      market.settings.boost.minute = 90;
+      market.settings.browser_standard.minute = 56;
+      market.settings.browser_boost.hour = 560;
       market.settings.boost_price_cents = 1295;
       market.settings.public.minute = 83;
+      market.settings.public.hour = 480;
       market.settings.public_degraded.hour = 5000;
       let html = search_tiers("$15", market, Some(SearchSource::Live)).into_string();
-      assert!(html.contains("15/min · 75/hour"));
-      assert!(html.contains("+30/min · +45/hour"));
-      assert!(html.contains("28/min · 120/hour"));
-      assert!(html.contains("+32/min · +160/hour"));
-      assert!(html.contains("Free browser search: 83/min · 600/hour per IP"));
+      assert!(html.contains("30/min · 150/hour"));
+      assert!(html.contains("+60/min · +90/hour"));
+      assert!(html.contains("56/min · 240/hour"));
+      assert!(html.contains("+64/min · +320/hour"));
+      assert!(html.contains("Free browser search: 83/min · 480/hour per IP"));
       assert!(!html.contains("limited community posts"));
       assert!(html.contains("$12.95/pack"));
       assert!(html.contains("$15/month"));
       let degraded = search_tiers("$15", market, Some(SearchSource::Degraded)).into_string();
       assert!(degraded.contains("Free browser search: 300/min · 5,000/hour per IP"));
       assert!(!degraded.contains("83/min"));
-      assert!(degraded.contains("15/min · 75/hour"));
+      assert!(degraded.contains("30/min · 150/hour"));
       market.settings.sell_boost = false;
       market.settings.share_pass_ip = false;
       let paused = search_tiers("$15", market, None).into_string();

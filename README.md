@@ -143,12 +143,14 @@ The search gate decides who may search. **Search limits** (`/admin/stats/search-
 
 | Default plan | Browser (minute / hour) | API group (minute / hour) |
 | --- | ---: | ---: |
-| Public · live, per IP | 60 / 600 | 15 / 60 |
+| Public · live, per IP | 15 / 30 | 15 / 60 |
 | Public · degraded, per IP | 300 / 3,600 | 60 / 600 |
-| Standard Search Pass | 30 / 120 | 15 / 60 |
-| Search Pass with one Boost pack | 60 / 240 | 30 / 120 |
+| Standard Search Pass | 60 / 240 | 30 / 120 |
+| Search Pass with one Boost pack | 120 / 480 | 60 / 240 |
 
 Browser includes search, hashtags, profile search and quotes. The API group combines HTTP JSON (compact and raw), WebSocket, search RSS and agent search. Public API-group limits apply only to RSS and agents where permitted; JSON and WebSocket still require a pass. Public live and degraded histories are separate. Enabling [degraded search](#page-store) does not change access or pass limits.
+
+When a free live browser search hits either cap, the 429 page shows when to retry for free, the current Search Pass price and browser allowance, and links to buy or sign in. Infinite scroll keeps the results and the next-page link in place.
 
 Change `[searchLimits]` on the admin page, pause new purchases or restore file settings without resetting usage. Changes are saved in PostgreSQL separately from the gate. Older saved settings keep their `standard` and `boost` API limits. Missing browser and public limits use the configuration file or the defaults above.
 
@@ -156,15 +158,17 @@ Change `[searchLimits]` on the admin page, pause new purchases or restore file s
 
 **Recent search 429s** (`/admin/stats/search-limits#search-429s`) shows when and where a request was blocked. Filter by interface, trigger or pass ID. For quota blocks, the log preserves the plan, minute and hour usage, limits and wait times at the decision, including the shared IP window if enabled. Other causes such as upstream throttling, verification and WebSocket concurrency are labeled separately. The log holds at most 512 events from the last hour in memory and records route templates, not search text, keys or IP addresses. It starts empty on restart.
 
-Each admitted search counts once, including cached results, empty results, failed fetches and each cursor page. Challenges, gate and quota refusals, internal retries and non-search reads do not consume slots. On a local quota 429, `X-Teapot-Search-Window` and the API's `errors[0].quota.window` identify `minute`, `hour` or `both`. The quota object gives the limit and wait in seconds for each window; `retry_after` is the longer wait. On WebSocket, read `body.errors[0].quota`.
+Searches count by page, including infinite scroll, empty results and failed fetches. **Cached Quotes pages are exempt**: after the access checks, the Quotes tab can serve a fresh cached page even when the browser allowance is exhausted. This includes cached degraded results. A miss or stale page requires quota before fetching a replacement. Other search routes still count cache hits. Challenges, gate and quota refusals, internal retries and non-search reads do not consume slots.
+
+On a local quota 429, `X-Teapot-Search-Window` and the API's `errors[0].quota.window` identify `minute`, `hour` or `both`. The quota object gives the limit and wait in seconds for each window; `retry_after` is the longer wait. On WebSocket, read `body.errors[0].quota`.
 
 For private arrangements, open **Account overrides** on the same page and find an active Search Pass by username, email or `#ID`. Set browser and API caps separately (up to 10,000/minute and 60,000/hour each) or **Set unlimited** for both. Older custom limits apply to each group until edited. The optional last day is inclusive in UTC; blank means until removed. Changes are stored on `pass_accounts` and take effect immediately, including on existing sockets. They do not reset usage, extend a pass, change billing, grant maintenance access or remove upstream and infrastructure limits. The override applies only while the pass is active. Removing it or reaching the end date restores the current plan. An existing Boost keeps its normal clock; new Boost sales are unavailable on overridden accounts.
 
 ### Search Boost packs
 
-Active customers can buy additional capacity on `/search-pass#search-limits`. `browserBoost` and `boost` specify the **totals with one pack**. Each pack adds the difference from `browserStandard` and `standard` respectively: by default +30/minute and +120/hour for the browser, +15/minute and +60/hour for the API. The default maximum is 16 packs. A pack lasts 31 active pass days, pauses if the pass lapses, and resumes on renewal. Packs expire independently and never renew automatically or extend the base subscription.
+Active customers can buy additional capacity on `/search-pass#search-limits`. `browserBoost` and `boost` specify the **totals with one pack**. Each pack adds the difference from `browserStandard` and `standard` respectively: by default +60/minute and +240/hour for the browser, +30/minute and +120/hour for the API. The default maximum is 16 packs. A pack lasts 31 active pass days, pauses if the pass lapses, and resumes on renewal. Packs expire independently and never renew automatically or extend the base subscription.
 
-The price per pack starts at 80% of `boostPriceCents` and rises linearly to that ceiling at `fullPriceAt` active Boost customers ($5.36 to $6.70 at 20 by default, rounded to cents, $1 minimum). Each active buyer counts once, regardless of quantity. Pending orders and lapsed passes do not count. Set `fullPriceAt = 0` for fixed pricing. The server rechecks the offer before checkout; a changed offer must be reviewed again. Each order locks the quantity and total price. Only verified payments grant packs. Pausing sales or reducing `maxPacks` does not revoke paid packs. If concurrent paid orders exceed the cap, surplus packs extend the earliest expiring slots.
+The price per pack starts at 95% of `boostPriceCents` and rises linearly to that ceiling at `fullPriceAt` active Boost customers ($5.99 to $6.30 at 20 by default, rounded to cents, $1 minimum). At these defaults a pack adds one pass worth of capacity for less than a second $6.70 subscription. Each active buyer counts once, regardless of quantity. Pending orders and lapsed passes do not count. Set `fullPriceAt = 0` for fixed pricing. The server rechecks the offer before checkout; a changed offer must be reviewed again. Each order locks the quantity and total price. Only verified payments grant packs. Pausing sales or reducing `maxPacks` does not revoke paid packs. If concurrent paid orders exceed the cap, surplus packs extend the earliest expiring slots.
 
 ### Shared limits
 
@@ -172,7 +176,7 @@ An active pass shares each allowance across its keys, sessions and whitelisted a
 
 The bounded rolling histories are per server process and start empty on restart; they store timestamps, not search terms. Requests served entirely at the CDN do not reach this limiter.
 
-[X API pricing](https://docs.x.com/x-api/getting-started/pricing) lists $0.005 per billable post, not per request. Twenty billable posts would cost $0.10, or about 67 full pages for $6.70. The 60/hour default is a local capacity policy, not an X quota or a monthly cost guarantee.
+[X API pricing](https://docs.x.com/x-api/getting-started/pricing) lists $0.005 per billable post, not per request. Twenty billable posts would cost $0.10, or about 67 full pages for $6.70. The search limits above are local capacity policies, not X quotas or monthly cost guarantees.
 
 ## Search Pass: WebSocket and replies
 
@@ -254,7 +258,8 @@ For Nginx, include `ops/teapot-cache-policy.conf` once in `http {}`. In the Teap
   - X refuses a suspended account every community call and still shows it profiles. A suspended account is never handed a community call or a list call. A community or list call X refuses (`403` code `64`) marks the account suspended without retiring it, and the request goes to another account. A refused settings write is not that mark: X refuses the write to accounts it still answers lists and communities for.
   - Queries rejected by X's Search Content Control denylist (`QueryDenylistedFailure`) are recorded in `search-denylist.json` (`TEAPOT_SEARCH_DENYLIST`) and automatically retried with `include:nativeretweets`.
 - **Live GraphQL query IDs**: `teapot` fetches current GraphQL query IDs and feature flags from X's web client bundles and persists them to `graphql-ops.json` (`TEAPOT_GRAPHQL_OPS_FILE`).
-- **Queries sent as POST**: cookie sessions send `SearchTimeline` and `ListLatestTweetsTimeline` (a list's posts) as a POST. X does not answer a GET for either. For a list's posts the GET comes back as an empty `404`, whichever account asks.
+- **Live GraphQL query IDs, kept without upkeep**: a new X build is read as soon as any account's homepage shows it (not at the next hourly look), a call whose operation has never been read waits briefly for the first read instead of sending the compiled id, and the Relay artifacts teapot sends (`CommunityQuery` and the community member and moderator lists) are read like the rest. The ids compiled in `src/api/endpoints.rs` are only what a first start has before that read.
+- **The verb a query goes out as**: X's web client sends `SearchTimeline` as a `GET` (52 of 52 searches in the Chrome recordings of 2026-12-16 and 2026-12-18, each answered `200`), and X answers it as a `POST` too, against a window of its own. `[searchPacing].requestMode` picks: `get`, `post`, or `both`, which sends the `GET` and falls back to the `POST` on another account when the `GET` is refused, comes back empty, or is spent. This file used to say that X does not answer a cookie session's `GET` search; that has not been tried again since the request was matched to the browser's, so `both` is the mode to try it in. `ListLatestTweetsTimeline` (a list's posts) goes out as a POST: its GET comes back as an empty `404`, whichever account asks. A `POST` names its query id at the end of its body, as the web client's do.
 
 ## Account auto-buy
 

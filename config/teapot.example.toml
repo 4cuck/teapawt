@@ -220,21 +220,21 @@ apiMaintenance = false
 # Free visitors: per IPv4 or IPv6 /64. Live and degraded usage are separate.
 # The public API allowance covers RSS and agent searches only when allowed.
 # JSON API and WebSocket access still require a Search Pass.
-public = { minute = 60, hour = 600 }
+public = { minute = 15, hour = 30 }
 publicDegraded = { minute = 300, hour = 3600 }
 publicApi = { minute = 15, hour = 60 }
 publicDegradedApi = { minute = 60, hour = 600 }
 # Per pass, across devices and keys. The original standard/boost settings
 # apply to API usage (HTTP API, WebSocket, RSS and agent searches combined).
-standard = { minute = 15, hour = 60 }
-browserStandard = { minute = 30, hour = 120 }
+standard = { minute = 30, hour = 120 }
+browserStandard = { minute = 60, hour = 240 }
 # Totals with ONE pack. Each pack adds the difference from the corresponding
 # standard limits for 31 active pass days. Both windows must increase.
-boost = { minute = 30, hour = 120 }
-browserBoost = { minute = 60, hour = 240 }
-# Start at 80% of this ceiling ($5.36) and rise to $6.70 at 20 active
+boost = { minute = 60, hour = 240 }
+browserBoost = { minute = 120, hour = 480 }
+# Start at 95% of this ceiling ($5.99) and rise to $6.30 at 20 active
 # Boost customers. Set fullPriceAt = 0 to always charge the ceiling.
-boostPriceCents = 670
+boostPriceCents = 630
 fullPriceAt = 20
 # 1–16. Lowering the cap or pausing sales does not cancel paid packs.
 maxPacks = 16
@@ -255,7 +255,10 @@ sharePassIp = true
 # uniformly in [1.0x, 1.4x] — and warmupDays = 0 if you want full pace at once.
 [searchPacing]
 enabled = false
-# "get" (50/15m), "post" (187/15m), or "both" (187 POST + 50 GET = 237/15m)
+# "get" (50/15m) is what X's web client sends. "post" (50/15m) is answered
+# too, against a window of its own. "both" sends the GET and falls back to the
+# POST on another account when the GET is refused, comes back empty, or no
+# account has a GET left (50 GET + 50 POST = 100/15m).
 requestMode = "get"
 minIntervalSecs = 15
 dailyCap = 0

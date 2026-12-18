@@ -25,18 +25,25 @@ const fn default_search_warmup_start_fraction() -> f64 {
 /// HTTP method strategy for cookie `SearchTimeline` calls.
 ///
 /// X enforces independent 15-minute rate-limit windows for `GET` (50/15m) and
-/// `POST` (50/15m) `SearchTimeline`. `POST` is preferred because it returns
-/// cleaner responses; running [`Both`](Self::Both) tracks both buckets
-/// separately per account for up to 100 calls / 15 min per account.
+/// `POST` (50/15m) `SearchTimeline`, and answers the query either way. Its
+/// own web client sends a `GET`: every one of the 52 searches in the Chrome
+/// recordings of 2026-12-16 and 2026-12-18 is one, each answered `200`
+/// against a window of 50. [`Both`](Self::Both) sends that `GET` and keeps
+/// the `POST` for when it is refused or spent, with the room of both
+/// windows, up to 100 calls / 15 min per account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchRequestMode {
-   /// `GET SearchTimeline` (50 calls / 15 min, matches desktop browsers).
+   /// `GET SearchTimeline` (50 calls / 15 min), as the web client sends it.
    #[default]
    Get,
-   /// `POST SearchTimeline` (50 calls / 15 min; preferred for response quality).
+   /// `POST SearchTimeline` (50 calls / 15 min). No browser sends this query
+   /// as a `POST`; X answers it.
    Post,
-   /// Both `POST` (50/15m) and `GET` (50/15m) tracked under separate buckets.
+   /// `GET` first, as the web client sends it, and `POST` on another account
+   /// when the `GET` is refused, answers nothing, or has no account with a
+   /// call left in its window. The two windows (50/15m each) are tracked
+   /// under separate buckets.
    Both,
 }
 
@@ -65,7 +72,7 @@ impl SearchRequestMode {
       match self {
          Self::Get => "GET · 50/15m",
          Self::Post => "POST · 50/15m",
-         Self::Both => "POST + GET · 100/15m",
+         Self::Both => "GET, then POST · 100/15m",
       }
    }
 
@@ -74,7 +81,7 @@ impl SearchRequestMode {
       match self {
          Self::Get => "GET (50/15m)",
          Self::Post => "POST (50/15m)",
-         Self::Both => "POST + GET (100/15m)",
+         Self::Both => "GET, then POST (100/15m)",
       }
    }
 }
@@ -96,7 +103,8 @@ pub struct SearchPacingConfig {
    #[serde(default, rename = "usePost")]
    pub use_post:              bool,
    /// HTTP method mode for cookie `SearchTimeline`: `get` (50/15m), `post`
-   /// (187/15m), or `both` (187 + 50 = 237/15m across two separate buckets).
+   /// (50/15m), or `both` (`GET` first and `POST` as the fallback, 50 + 50 =
+   /// 100/15m across two separate buckets).
    #[serde(default, rename = "requestMode")]
    pub request_mode:          Option<SearchRequestMode>,
    /// Minimum seconds between two `SearchTimeline` calls on the same account,
@@ -1025,7 +1033,7 @@ const SEARCH_REFUSED_SECS: i64 = 3 * 60;
 /// minutes.
 const SEARCH_404_COOLDOWN_SECS: i64 = 30 * 60;
 
-/// `SearchTimeline` from `ph2fARFabkwfxqmSKQ1OPw/SearchTimeline`, so a mark
+/// `SearchTimeline` from `sWZ1gDRWJeyq091NSuyu8A/SearchTimeline`, so a mark
 /// outlives a change of query id.
 pub(crate) fn operation_name(api: &str) -> &str {
    let path = api.trim_end_matches('/');
@@ -1568,6 +1576,64 @@ impl SessionLimits {
             kept.until = kept.until.max(rest.until);
             kept.relapses = kept.relapses.max(rest.relapses);
             kept.no_refusal &= rest.no_refusal;
+         }
+      }
+   }
+
+   /// Bring what is kept under a query's former id to the key it has now:
+   /// `current`, with [`POST_PREFIX`] in front or without. A start does this
+   /// to what it reads back, for a query whose window is its own.
+   ///
+   /// A window and a rest are kept under the query's endpoint, id and all
+   /// ([`window_key`], [`rest_key`]), and the compiled id changes when it is
+   /// taken from a newer recording. Left under the old key, neither is found
+   /// again: an account whose window is spent, or which is sitting the query
+   /// out, looks fresh at the next start and is sent the call. On 2026-12-18
+   /// the limits table still held windows for 688 accounts under a search id
+   /// two ids old.
+   ///
+   /// Of two windows for the one key the one that resets later stands, and
+   /// two rests are folded as [`Self::fold_rests`] folds them.
+   pub(crate) fn follow_query_id(&mut self, current: &str) {
+      let post = current.starts_with(POST_PREFIX);
+      let name = operation_name(current);
+      let former = |key: &String| {
+         key != current && key.starts_with(POST_PREFIX) == post && operation_name(key) == name
+      };
+      if window_key(current) == current {
+         let moved: Vec<String> = self
+            .apis
+            .keys()
+            .filter(|key| former(key))
+            .cloned()
+            .collect();
+         for key in moved {
+            let Some(window) = self.apis.remove(&key) else {
+               continue;
+            };
+            match self.apis.get_mut(current) {
+               Some(kept) if kept.reset >= window.reset => {},
+               Some(kept) => *kept = window,
+               None => {
+                  self.apis.insert(current.to_owned(), window);
+               },
+            }
+         }
+      }
+      if rest_key(current) == current {
+         let moved: Vec<String> = self
+            .resting
+            .keys()
+            .filter(|key| former(key))
+            .cloned()
+            .collect();
+         for key in moved {
+            if let Some(rest) = self.resting.remove(&key) {
+               let kept = self.resting.entry(current.to_owned()).or_insert(rest);
+               kept.until = kept.until.max(rest.until);
+               kept.relapses = kept.relapses.max(rest.relapses);
+               kept.no_refusal &= rest.no_refusal;
+            }
          }
       }
    }
@@ -2858,6 +2924,94 @@ mod tests {
          limits.headroom_at(api, "SearchTimeline", now + 120),
          Headroom::Safe(150)
       );
+   }
+
+   #[test]
+   fn a_window_and_a_rest_follow_a_query_to_its_new_id() {
+      let now = 1_000_000;
+      let (get, post) = ("new/SearchTimeline", "post:new/SearchTimeline");
+      let mut limits = SessionLimits::default();
+      limits.reserve_for_search();
+      limits.verify(get);
+      // What two builds before this one kept, each under its own id for the
+      // search query: a `GET` window that is spent and one long reset, a
+      // `POST` window with calls left, and a rest for each verb. Beside them,
+      // another query and the window the other `POST`s share.
+      limits.update_limit("old/SearchTimeline", 50, 0, now + 600);
+      limits.update_limit("older/SearchTimeline", 50, 31, now - 9_000);
+      limits.update_limit("post:old/SearchTimeline", 50, 12, now + 300);
+      limits.update_limit("x/TweetDetail", 300, 7, now + 100);
+      limits.update_limit("post:y/Retweeters", 187, 90, now + 200);
+      limits
+         .resting
+         .insert("old/SearchTimeline".to_owned(), Rest {
+            until:      now - 60,
+            relapses:   3,
+            no_refusal: false,
+         });
+      limits
+         .resting
+         .insert("post:old/SearchTimeline".to_owned(), Rest {
+            until:      now + 120,
+            relapses:   1,
+            no_refusal: false,
+         });
+      limits.rest_for_at("x/TweetDetail", 90, now);
+
+      // Before, the new keys find nothing: the account looks fresh.
+      assert_eq!(
+         limits.headroom_at(get, "SearchTimeline", now),
+         Headroom::Unknown
+      );
+      assert!(!limits.resting_at(post, now));
+
+      limits.follow_query_id(get);
+      limits.follow_query_id(post);
+
+      // The spent `GET` window is still spent, and the older one is gone.
+      let window = limits.window(get).unwrap();
+      assert_eq!(
+         (window.limit, window.remaining, window.reset),
+         (50, 0, now + 600)
+      );
+      assert_eq!(
+         limits.headroom_at(get, "SearchTimeline", now),
+         Headroom::Blocked
+      );
+      // The `POST` has its own window and its own rest, and both came along.
+      assert_eq!(limits.window(post).unwrap().remaining, 12);
+      assert!(limits.resting_at(post, now));
+      assert_eq!(limits.resting[post].relapses, 1);
+      // A rest that is over is still remembered, with its refusals in a row.
+      assert!(!limits.resting_at(get, now));
+      assert_eq!(limits.resting[get].relapses, 3);
+      // Nothing is left under a former id, and nothing else moved.
+      let mut windows: Vec<&str> = limits.apis.keys().map(String::as_str).collect();
+      windows.sort_unstable();
+      assert_eq!(windows, [get, post, SHARED_WINDOW_KEY, "x/TweetDetail"]);
+      let mut rests: Vec<&str> = limits.resting.keys().map(String::as_str).collect();
+      rests.sort_unstable();
+      assert_eq!(rests, [get, post, "x/TweetDetail"]);
+      assert_eq!(limits.window("x/TweetDetail").unwrap().remaining, 7);
+      assert_eq!(limits.window("post:y/Retweeters").unwrap().remaining, 90);
+      assert!(limits.verified(get));
+
+      // A window already kept under the new key stands when it resets later,
+      // and gives way when it resets sooner. Doing it again changes nothing.
+      limits.update_limit("old/SearchTimeline", 50, 44, now + 60);
+      limits.follow_query_id(get);
+      assert_eq!(limits.window(get).unwrap().remaining, 0);
+      limits.update_limit("old/SearchTimeline", 50, 49, now + 899);
+      limits.follow_query_id(get);
+      limits.follow_query_id(get);
+      assert_eq!(limits.window(get).unwrap().remaining, 49);
+      assert_eq!(limits.apis.len(), 4);
+
+      // A `POST` that draws on the shared window has no window of its own to
+      // bring along, and its rest is kept under the query's `GET` key.
+      limits.follow_query_id("post:z/Retweeters");
+      assert_eq!(limits.window("post:y/Retweeters").unwrap().remaining, 90);
+      assert_eq!(limits.apis.len(), 4);
    }
 
    #[test]

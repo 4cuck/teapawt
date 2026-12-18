@@ -1571,6 +1571,12 @@ impl SessionPool {
          // verb was refused. Rests that ended long ago are not carried
          // forward.
          previous.fold_rests();
+         // Search is kept under its compiled id, which is refreshed from
+         // newer recordings. What the last run kept under the id before
+         // follows the query: a spent window stays spent, and an account
+         // sitting search out goes on sitting it out.
+         previous.follow_query_id(super::endpoints::GRAPH_SEARCH_TIMELINE);
+         previous.follow_query_id(super::endpoints::GRAPH_SEARCH_TIMELINE_POST);
          previous.forget_lapsed_rests(now);
          previous.seed_search_first_used();
          if previous.resting.values().any(|rest| rest.until > now) {
@@ -6370,6 +6376,7 @@ fn normalized_parameter_string(params: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
    use std::{
+      collections::HashMap,
       env,
       process,
       time::{
@@ -6384,12 +6391,14 @@ mod tests {
    };
 
    use super::{
+      Headroom,
       MAX_PARK,
       POST_PREFIX,
       QUEUE_PER_SLOT,
       RefusedAccountsConfig,
       SearchFailureAction,
       SearchPoolCapacity,
+      Session,
       SessionKind,
       SessionLimits,
       SessionPool,
@@ -9209,6 +9218,69 @@ mod tests {
          lim.rest(api)
       });
       assert_eq!(relapse, 240);
+   }
+
+   /// What a run keeps for search is under the id it was compiled with. A
+   /// build with a newer id used to find none of it: an account that had
+   /// spent its window, or was sitting search out, looked fresh to it.
+   #[tokio::test]
+   async fn a_restart_with_a_newer_search_id_finds_what_the_last_one_kept() {
+      let get = super::super::endpoints::GRAPH_SEARCH_TIMELINE;
+      let post = super::super::endpoints::GRAPH_SEARCH_TIMELINE_POST;
+      // The keys the limits table held for search on 2026-12-18.
+      let old_get = "ph2fARFabkwfxqmSKQ1OPw/SearchTimeline";
+      let old_post = "post:ph2fARFabkwfxqmSKQ1OPw/SearchTimeline";
+      let older_get = "hyPfJYJ_XAtDYoslQc-Rgg/SearchTimeline";
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let accounts = [1_i64, 2, 3]
+         .into_iter()
+         .map(|id| {
+            Session {
+               id,
+               username: format!("account_{id}"),
+               kind: SessionKind::Cookie,
+               auth_token: format!("a{id}"),
+               ct0: format!("c{id}"),
+               ..Session::default()
+            }
+         })
+         .collect::<Vec<_>>();
+
+      // Account 1 has spent its `POST` window. Account 2 is sitting the
+      // `POST` out. Account 3 has a `GET` window with calls left, beside one
+      // long reset that a build two ids ago left behind.
+      let mut spent = SessionLimits::default();
+      spent.update_limit(old_post, 50, 0, now + 600);
+      let mut resting = SessionLimits::default();
+      resting.rest_for_at(old_post, 120, now);
+      let mut open = SessionLimits::default();
+      open.update_limit(older_get, 50, 3, now - 86_400);
+      open.update_limit(old_get, 50, 41, now + 300);
+      let saved = HashMap::from([(1_i64, spent), (2, resting), (3, open)]);
+
+      let after = SessionPool::empty(2);
+      assert_eq!(after.append_sessions(accounts).await, 3);
+      assert_eq!(after.restore_limits(saved, now), (3, 1));
+
+      let kept = |id: i64| after.slot(id).unwrap().read_limits().clone();
+      assert_eq!(
+         kept(1).headroom_at(post, "SearchTimeline", now),
+         Headroom::Blocked
+      );
+      assert!(kept(2).resting_at(post, now));
+      assert_eq!(
+         kept(3).headroom_at(get, "SearchTimeline", now),
+         Headroom::Safe(41)
+      );
+      // Nothing is left where this build does not look.
+      for id in 1..=3 {
+         let limits = kept(id);
+         let keys: Vec<&String> = limits.apis.keys().chain(limits.resting.keys()).collect();
+         assert!(
+            keys.iter().all(|key| *key == get || *key == post),
+            "account {id}: {keys:?}"
+         );
+      }
    }
 
    /// The same through the limits table: the rest is written when it starts,

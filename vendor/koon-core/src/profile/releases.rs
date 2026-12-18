@@ -27,6 +27,11 @@ pub(crate) const CHROME_FULL_VERSIONS: &[(u32, [&str; 4])] = &[
     (156, ["156.0.8078.82", "156.0.8078.82", "156.0.8078.79", "156.0.8078.81"]),
     (157, ["157.0.8103.39", "157.0.8103.39", "157.0.8103.38", "157.0.8103.47"]),
     (158, ["158.0.8127.18", "158.0.8127.18", "158.0.8127.18", "158.0.8127.22"]),
+    // Windows from a recorded session: 159.0.8154.107 on 2026-12-16, 159.0.8154.112 two days
+    // later (`sec-ch-ua-full-version-list` and the updater's `prodversion`). The other three
+    // platforms were not recorded and repeat it. The full version only leaves in the
+    // high-entropy client hints, to a server that asks for them.
+    (159, ["159.0.8154.112", "159.0.8154.112", "159.0.8154.112", "159.0.8154.112"]),
 ];
 
 pub(crate) const EDGE_FULL_VERSIONS: &[(u32, &str, &str)] = &[

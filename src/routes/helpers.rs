@@ -999,6 +999,16 @@ fn note_degraded_search(state: &AppState, event: DegradedEvent) {
    }
 }
 
+fn search_freshness(source: SearchSource, cursor: Option<&str>) -> GoodFor {
+   GoodFor::Seconds(if source == SearchSource::Degraded {
+      LATER_PAGE_FOR
+   } else if cursor.is_some() {
+      SEARCH_CURSOR_TTL
+   } else {
+      SEARCH_FIRST_FOR
+   })
+}
+
 /// Called after admission. A degraded lookup still uses the exact tab,
 /// query and cursor and is bounded by the store's rolling `answerHours`.
 async fn search_page<T, Fut>(
@@ -1013,13 +1023,7 @@ where
    Fut: Future<Output = Result<PaginatedResult<T>>>,
 {
    let cache_only = source == SearchSource::Degraded;
-   let good = GoodFor::Seconds(if cache_only {
-      LATER_PAGE_FOR
-   } else if cursor.is_some() {
-      SEARCH_CURSOR_TTL
-   } else {
-      SEARCH_FIRST_FOR
-   });
+   let good = search_freshness(source, cursor);
    let answer = state.store.answer(key, None, good).await;
    let page = search_after_lookup(&state.store, key, cache_only, answer, fetch).await;
    // People and Lists have no community search to fall back on: a free
@@ -1069,10 +1073,12 @@ where
       .await;
    match fresh {
       Ok(page) => Ok(SearchPage { page, notice: None }),
-      Err(err) => Ok(SearchPage {
-         page:   store.answer_instead(old, &err).ok_or(err)?,
-         notice: Some(SearchNotice::Stale),
-      }),
+      Err(err) => {
+         Ok(SearchPage {
+            page:   store.answer_instead(old, &err).ok_or(err)?,
+            notice: Some(SearchNotice::Stale),
+         })
+      },
    }
 }
 
@@ -1083,71 +1089,90 @@ pub(super) async fn get_cached_search(
    cursor: Option<&str>,
    product: &str,
 ) -> Result<SearchPage<Tweets>> {
-   let key = store_keys::search(query, product, cursor);
+   match lookup_post_search(state, source, query, cursor, product).await {
+      PostSearch::Cached(page) => Ok(page),
+      PostSearch::Miss(fetch) => fetch.await,
+   }
+}
+
+/// A miss carries the unstarted fetch, including any stale copy for fallback.
+/// Quotes can charge before starting it without repeating the store lookup or
+/// sharing one visitor's quota refusal with other readers of the same page.
+pub(super) enum PostSearch<F> {
+   Cached(SearchPage<Tweets>),
+   Miss(F),
+}
+
+pub(super) async fn lookup_post_search(
+   state: &AppState,
+   source: SearchSource,
+   query: &str,
+   cursor: Option<&str>,
+   product: &str,
+) -> PostSearch<impl Future<Output = Result<SearchPage<Tweets>>>> {
+   let mut key = store_keys::search(query, product, cursor);
+   let mut answer = state
+      .store
+      .answer::<Timeline>(&key, None, search_freshness(source, cursor))
+      .await;
    if source == SearchSource::Degraded {
-      // Serve a real page first — e.g. one a Search Pass holder just populated
-      // for this exact query, tab, and cursor.
-      if let Some(KeptAnswer::Good(page)) = state
-         .store
-         .answer::<Timeline>(&key, None, GoodFor::Seconds(LATER_PAGE_FOR))
-         .await
-      {
+      if let Some(KeptAnswer::Good(page)) = answer {
          note_degraded_search(state, DegradedEvent::LiveCache);
-         return Ok(SearchPage {
+         return PostSearch::Cached(SearchPage {
             page,
             notice: Some(SearchNotice::Cached),
          });
       }
-      // No cached page: fall back to the global community search, served by
-      // the suspended view pool, so the visitor still gets limited results.
-      let page = global_communities_fallback(state, query, cursor, product).await;
-      note_degraded_search(state, match page {
-         Ok(_) => DegradedEvent::Fallback,
-         Err(_) => DegradedEvent::Unavailable,
+      // The community fallback has its own key and freshness window. It can
+      // also be a cache hit, but must never be served as a live result.
+      let fallback_product = if product == "Top" {
+         "GlobalCommunities"
+      } else {
+         "GlobalCommunitiesLatest"
+      };
+      key = store_keys::search(query, fallback_product, cursor);
+      answer = state
+         .store
+         .answer(&key, None, GoodFor::Seconds(SEARCH_CURSOR_TTL))
+         .await;
+   }
+   if let Some(KeptAnswer::Good(page)) = answer {
+      let notice = (source == SearchSource::Degraded).then(|| {
+         note_degraded_search(state, DegradedEvent::Fallback);
+         SearchNotice::Degraded
       });
-      return page;
+      return PostSearch::Cached(SearchPage { page, notice });
    }
-   search_page(state, source, &key, cursor, || {
-      state.api.search(query, cursor, product)
-   })
-   .await
-}
 
-/// The degraded fallback for a free search miss: the global community post
-/// search through suspended accounts, cached under its own key so repeated
-/// free searches share it without ever masquerading as the real search cache.
-async fn global_communities_fallback(
-   state: &AppState,
-   query: &str,
-   cursor: Option<&str>,
-   product: &str,
-) -> Result<SearchPage<Tweets>> {
-   let latest = product != "Top";
-   let fallback_product = if latest {
-      "GlobalCommunitiesLatest"
-   } else {
-      "GlobalCommunities"
-   };
-   let key = store_keys::search(query, fallback_product, cursor);
-   let page = state
-      .store
-      .fetch_answer_if(
-         &key,
-         None,
-         GoodFor::Seconds(SEARCH_CURSOR_TTL),
-         |tl: &Timeline| tl.content.iter().any(|group| !group.is_empty()),
-         || state.api.global_communities_search(query, cursor, latest),
-      )
-      .await;
-   match page {
-      Ok(page) if page.content.iter().any(|group| !group.is_empty()) => Ok(SearchPage {
-         page,
-         notice: Some(SearchNotice::Degraded),
-      }),
-      // No cache, no suspended account, or an empty/failed fallback: the
-      // visitor gets the free-search notice rather than a blank page.
-      _ => Err(Error::SearchCacheMiss),
-   }
+   PostSearch::Miss(async move {
+      if source == SearchSource::Live {
+         return search_after_lookup(&state.store, &key, false, answer, || {
+            state.api.search(query, cursor, product)
+         })
+         .await;
+      }
+      let page = state
+         .store
+         .fetch_after_lookup(&key, None, answer, Timeline::is_answer, || {
+            state
+               .api
+               .global_communities_search(query, cursor, product != "Top")
+         })
+         .await;
+      match page {
+         Ok(page) if page.is_answer() => {
+            note_degraded_search(state, DegradedEvent::Fallback);
+            Ok(SearchPage {
+               page,
+               notice: Some(SearchNotice::Degraded),
+            })
+         },
+         _ => {
+            note_degraded_search(state, DegradedEvent::Unavailable);
+            Err(Error::SearchCacheMiss)
+         },
+      }
+   })
 }
 
 /// Search users (page 1 and cursor pages) through Postgres `answers`.

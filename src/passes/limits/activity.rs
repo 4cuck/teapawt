@@ -1,4 +1,5 @@
-//! Decisions at the local quota check, before the cache or upstream fetch.
+//! Local quota decisions before an upstream fetch. Cached Quotes skip this
+//! check.
 
 use std::{
    collections::VecDeque,

@@ -91,6 +91,7 @@ impl Engine {
       match self {
          Self::Chrome => {
             &[
+               ProfileVersion::Chrome(159),
                ProfileVersion::Chrome(158),
                ProfileVersion::Chrome(157),
                ProfileVersion::Chrome(156),
@@ -440,7 +441,7 @@ mod tests {
    fn fallback_is_second_newest() {
       assert_eq!(
          fallback_profile(Engine::Chrome),
-         ProfileVersion::Chrome(157)
+         ProfileVersion::Chrome(158)
       );
       assert_eq!(
          fallback_profile(Engine::Safari),

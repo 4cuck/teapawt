@@ -208,8 +208,8 @@ impl Default for SearchLimits {
    fn default() -> Self {
       Self {
          public:              Rates {
-            minute: 60,
-            hour:   600,
+            minute: 15,
+            hour:   30,
          },
          public_degraded:     Rates {
             minute: 300,
@@ -224,22 +224,22 @@ impl Default for SearchLimits {
             hour:   600,
          },
          standard:            Rates {
-            minute: 15,
-            hour:   60,
+            minute: 30,
+            hour:   120,
          },
          boost:               Rates {
-            minute: 30,
-            hour:   120,
-         },
-         browser_standard:    Rates {
-            minute: 30,
-            hour:   120,
-         },
-         browser_boost:       Rates {
             minute: 60,
             hour:   240,
          },
-         boost_price_cents:   670,
+         browser_standard:    Rates {
+            minute: 60,
+            hour:   240,
+         },
+         browser_boost:       Rates {
+            minute: 120,
+            hour:   480,
+         },
+         boost_price_cents:   630,
          full_price_at:       20,
          max_packs:           MAX_PACKS,
          share_pass_ip:       true,
@@ -777,6 +777,37 @@ impl PassStore {
       endpoint: Endpoint,
       public: SearchSource,
    ) -> Result<SearchSource, Limited> {
+      self
+         .take_search_with_offer(jar, endpoint, public)
+         .map_err(|(limit, _)| limit)
+   }
+
+   /// Only a free live browser refusal should offer a pass. Decide from the
+   /// same owner and settings snapshot as the charge, not the numeric cap:
+   /// an operator can give two different plans the same limit.
+   pub(crate) fn take_search_with_offer(
+      &self,
+      jar: Option<&CookieJar>,
+      endpoint: Endpoint,
+      public: SearchSource,
+   ) -> Result<SearchSource, (Limited, Option<Rates>)> {
+      let (source, charge) = self.prepare_search(jar, endpoint, public);
+      charge()?;
+      Ok(source)
+   }
+
+   /// Resolve the source and the matching allowance together. A Quotes page
+   /// can then check its cache without spending quota or holding an index lock.
+   /// The one-shot charge still checks both rolling windows under one lock.
+   pub(crate) fn prepare_search(
+      &self,
+      jar: Option<&CookieJar>,
+      endpoint: Endpoint,
+      public: SearchSource,
+   ) -> (
+      SearchSource,
+      impl FnOnce() -> Result<(), (Limited, Option<Rates>)>,
+   ) {
       let at = now();
       let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
       let owner = index.request_account(jar, at);
@@ -796,12 +827,17 @@ impl PassStore {
          },
       };
       drop(index);
-      self
-         .searches
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .take(owner, endpoint, tier, rates, limits.share_pass_ip)?;
-      Ok(source)
+      let offer = (tier == Tier::Public && endpoint.channel() == Channel::Browser)
+         .then_some(limits.browser_standard);
+      let charge = move || {
+         self
+            .searches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(owner, endpoint, tier, rates, limits.share_pass_ip)
+            .map_err(|limit| (limit, offer))
+      };
+      (source, charge)
    }
 
    pub(crate) fn search_usage(&self, account_id: i64) -> Allowances {
@@ -847,33 +883,37 @@ mod tests {
    fn defaults_and_validation_keep_all_tiers_bounded() {
       let cfg = SearchLimits::default();
       assert_eq!(cfg.public, Rates {
-         minute: 60,
-         hour:   600,
+         minute: 15,
+         hour:   30,
       });
       assert_eq!(cfg.public_degraded, Rates {
          minute: 300,
          hour:   3600,
       });
-      assert_eq!(cfg.standard, Rates {
+      assert_eq!(cfg.public_api, Rates {
          minute: 15,
          hour:   60,
       });
-      assert_eq!(cfg.boost, Rates {
+      assert_eq!(cfg.standard, Rates {
          minute: 30,
          hour:   120,
       });
+      assert_eq!(cfg.boost, Rates {
+         minute: 60,
+         hour:   240,
+      });
       let legacy = SearchLimits::from_saved(
          serde_json::json!({
-            "standard": {"minute": 15, "hour": 60},
-            "boost": {"minute": 30, "hour": 120},
-            "boostPriceCents": 670, "sellBoost": true
+            "standard": {"minute": 30, "hour": 120},
+            "boost": {"minute": 60, "hour": 240},
+            "boostPriceCents": 630, "sellBoost": true
          }),
          cfg,
       )
       .unwrap();
       assert_eq!(legacy, cfg);
       let mut asymmetric = serde_json::json!({
-         "boost": {"minute": 60, "hour": 70}, "sellBoost": false
+         "boost": {"minute": 90, "hour": 130}, "sellBoost": false
       });
       let saved = SearchLimits::from_saved(asymmetric.clone(), cfg).unwrap();
       assert_eq!(saved.max_packs, 1);
@@ -881,16 +921,16 @@ mod tests {
       asymmetric["maxPacks"] = serde_json::json!(16);
       assert!(SearchLimits::from_saved(asymmetric, cfg).is_err());
       assert_eq!(cfg.rates(0).browser, Rates {
-         minute: 30,
-         hour:   120,
+         minute: 60,
+         hour:   240,
       });
       assert_eq!(cfg.rates(MAX_PACKS).browser, Rates {
-         minute: 510,
-         hour:   2040,
+         minute: 1020,
+         hour:   4080,
       });
       assert_eq!(cfg.rates(MAX_PACKS).api, Rates {
-         minute: 255,
-         hour:   1020,
+         minute: 510,
+         hour:   2040,
       });
       cfg.validate().unwrap();
       for bad in [
@@ -901,7 +941,7 @@ mod tests {
          SearchLimits {
             browser_boost: Rates {
                minute: 120,
-               hour:   122,
+               hour:   242,
             },
             ..cfg
          },
@@ -981,7 +1021,7 @@ mod tests {
          SearchLimits {
             boost: Rates {
                minute: 60,
-               hour:   61,
+               hour:   121,
             },
             ..cfg
          },
@@ -1167,6 +1207,63 @@ mod tests {
    }
 
    #[test]
+   fn free_live_browser_defaults_allow_two_bursts_per_rolling_hour() {
+      let rates = Some(SearchLimits::default().public);
+      let mut history = Window::default();
+      let start = Instant::now();
+      for at in [start, start + MINUTE] {
+         for _ in 0..15 {
+            history.take(at, rates, None).unwrap();
+         }
+         let limit = history.take(at, rates, None).unwrap_err();
+         if at == start {
+            assert_eq!((limit.cause, limit.retry_after), (Cause::Minute, 60));
+         } else {
+            assert_eq!((limit.cause, limit.retry_after), (Cause::Both, 3540));
+         }
+      }
+      let limit = history.take(start + 2 * MINUTE, rates, None).unwrap_err();
+      assert_eq!((limit.cause, limit.retry_after), (Cause::Hour, 3480));
+      history.take(start + HOUR, rates, None).unwrap();
+   }
+
+   #[tokio::test]
+   async fn pass_offer_follows_the_refused_tier_even_when_rates_match() {
+      let store = PassStore::for_tests(None, &[42], &[], &[]);
+      let public = Rates {
+         minute: 1,
+         hour:   5,
+      };
+      let paid = Rates {
+         minute: 2,
+         hour:   12,
+      };
+      store.index.write().unwrap().saved_limits = Some(SearchLimits {
+         public,
+         public_degraded: public,
+         public_api: public,
+         browser_standard: paid,
+         ..SearchLimits::default()
+      });
+      let take = |endpoint, source| store.take_search_with_offer(None, endpoint, source);
+      take(Endpoint::Search, Live).unwrap();
+      let (limit, offer) = take(Endpoint::Profile, Live).unwrap_err();
+      assert_eq!(limit.rates, public);
+      assert_eq!(offer, Some(paid));
+      take(Endpoint::Search, Degraded).unwrap();
+      assert_eq!(take(Endpoint::Quotes, Degraded).unwrap_err().1, None);
+      take(Endpoint::Rss, Live).unwrap();
+      assert_eq!(take(Endpoint::Mcp, Live).unwrap_err().1, None);
+      scope_presented(42, async {
+         take(Endpoint::Hashtag, Live).unwrap();
+         take(Endpoint::Quotes, Live).unwrap();
+         assert_eq!(take(Endpoint::Search, Live).unwrap_err().1, None);
+      })
+      .await;
+      assert_eq!(store.limits_panel(60).events.len(), 4);
+   }
+
+   #[test]
    fn sharing_waits_for_the_slowest_window_and_never_spends_on_a_block() {
       let rates = Some(Rates {
          minute: 1,
@@ -1223,7 +1320,7 @@ mod tests {
          ));
       }
       let outcomes = tasks.join_all().await;
-      assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 15);
+      assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 30);
       assert!(
          outcomes
             .into_iter()
@@ -1233,7 +1330,7 @@ mod tests {
       let total = store.limits_panel(1).traffic.total();
       assert_eq!(
          (total.allowed, total.blocked(), total.network),
-         (15, 17, 17)
+         (30, 2, 2)
       );
 
       let client = ClientKey::from_ip("2001:db8:4::1".parse().unwrap());
@@ -1249,7 +1346,7 @@ mod tests {
                .boosts
                .insert(1, Boosts::from_db(now() + 200, vec![]));
             scope_presented(1, async {
-               for _ in 0..15 {
+               for _ in 0..30 {
                   store.take_search(None, Endpoint::WebSocket, Live).unwrap();
                }
                assert!(
@@ -1268,7 +1365,7 @@ mod tests {
                      .network
                );
                // A full shared API window must not affect browser searches.
-               for _ in 0..30 {
+               for _ in 0..60 {
                   store.take_search(None, Endpoint::Profile, Live).unwrap();
                }
                assert_eq!(
@@ -1277,13 +1374,13 @@ mod tests {
                      .unwrap_err()
                      .rates
                      .minute,
-                  30
+                  60
                );
                scope_presented(3, async {
                   let shared = store.take_search(None, Endpoint::Quotes, Live).unwrap_err();
                   assert!(shared.network);
                   assert_eq!(shared.own.used.minute, 0);
-                  assert_eq!(shared.shared.unwrap().used.minute, 30);
+                  assert_eq!(shared.shared.unwrap().used.minute, 60);
                })
                .await;
                store.index.write().unwrap().saved_limits = Some(SearchLimits {
@@ -1304,7 +1401,7 @@ mod tests {
       let start = Instant::now();
       for minute in 0..4 {
          let at = start + minute * MINUTE;
-         for _ in 0..15 {
+         for _ in 0..30 {
             history.take(at, rates, None).unwrap();
          }
          let blocked = history
@@ -1329,12 +1426,12 @@ mod tests {
       assert_eq!(blocked.waits(), (0, 1));
       assert_eq!(history.used(almost), Rates {
          minute: 0,
-         hour:   60,
+         hour:   120,
       });
       history.take(start + HOUR, rates, None).unwrap();
       assert_eq!(history.used(start + HOUR), Rates {
          minute: 1,
-         hour:   46,
+         hour:   91,
       });
       assert_eq!(history.used(start + 2 * HOUR), Rates::default());
    }
@@ -1380,7 +1477,7 @@ mod tests {
       budget::CLIENT
          .scope(shared, async {
             // Cookie wins over the address; a verified key wins over both.
-            for _ in 0..13 {
+            for _ in 0..28 {
                assert_eq!(
                   passes.take_search(Some(&jar), Endpoint::Api, Degraded),
                   Ok(Live)
@@ -1403,12 +1500,12 @@ mod tests {
          passes.take_search(None, Endpoint::WebSocket, Live).unwrap()
       })
       .await;
-      assert_eq!(passes.search_usage(2).api.minute, 15);
+      assert_eq!(passes.search_usage(2).api.minute, 30);
       assert_eq!(passes.search_usage(2).browser.minute, 0);
       let limited = passes
          .take_search(Some(&jar), Endpoint::Api, Live)
          .unwrap_err();
-      for _ in 0..30 {
+      for _ in 0..60 {
          assert_eq!(
             passes.take_search(Some(&jar), Endpoint::Search, Degraded),
             Ok(Live)
@@ -1420,7 +1517,7 @@ mod tests {
             .unwrap_err()
             .rates
             .minute,
-         30
+         60
       );
       passes
          .index
@@ -1428,7 +1525,7 @@ mod tests {
          .unwrap()
          .boosts
          .insert(2, Boosts::from_db(now() + 100, Vec::new()));
-      for _ in 0..15 {
+      for _ in 0..30 {
          passes.take_search(Some(&jar), Endpoint::Api, Live).unwrap();
       }
       passes
@@ -1440,7 +1537,7 @@ mod tests {
             .unwrap_err()
             .rates
             .minute,
-         30
+         60
       );
       passes.index.write().unwrap().boosts.remove(&2);
       assert_eq!(
@@ -1449,10 +1546,10 @@ mod tests {
             .unwrap_err()
             .rates
             .minute,
-         15
+         30
       );
       let panel = passes.limits_panel(60);
-      assert_eq!(panel.traffic.tiers[Tier::Boost as usize].allowed, 16);
+      assert_eq!(panel.traffic.tiers[Tier::Boost as usize].allowed, 31);
       assert_eq!(panel.events.len(), 4);
       assert_eq!(panel.events[3].trigger, Trigger::Quota {
          account: Some(2),
@@ -1468,8 +1565,8 @@ mod tests {
       else {
          panic!()
       };
-      assert_eq!(limit.own.used.minute, 30);
-      assert_eq!(limit.rates.minute, 30);
+      assert_eq!(limit.own.used.minute, 60);
+      assert_eq!(limit.rates.minute, 60);
    }
 
    #[tokio::test]
@@ -1517,7 +1614,7 @@ mod tests {
                1
             );
             scope_presented(2, async {
-               for _ in 0..15 {
+               for _ in 0..30 {
                   passes
                      .take_search(Some(&jar), Endpoint::WebSocket, Live)
                      .unwrap();
@@ -1528,7 +1625,7 @@ mod tests {
                      .unwrap_err()
                      .rates
                      .minute,
-                  15
+                  30
                );
             })
             .await;
@@ -1551,7 +1648,7 @@ mod tests {
          })
          .await;
       let traffic = passes.limits_panel(0).traffic;
-      assert_eq!(traffic.tiers[Tier::Standard as usize].allowed, 15);
+      assert_eq!(traffic.tiers[Tier::Standard as usize].allowed, 30);
       assert_eq!(traffic.tiers[Tier::Custom as usize].allowed, 1001);
       assert_eq!(traffic.tiers[Tier::Unlimited as usize].allowed, 2);
       assert_eq!(traffic.tiers[Tier::Public as usize].allowed, 1);
@@ -1588,13 +1685,14 @@ mod tests {
             store.take_search(None, Endpoint::Search, Live).is_ok()
          }));
       }
+      let allowed = store.boost_market().settings.public.minute;
       assert_eq!(
          tasks.join_all().await.into_iter().filter(|&ok| ok).count(),
-         60
+         allowed
       );
       assert_eq!(
          store.limits_panel(60).traffic.tiers[Tier::Public as usize].blocked(),
-         30
+         90 - allowed as u64
       );
       let other = ClientKey::from_ip("2001:db8:0:1::1".parse().unwrap());
       budget::CLIENT

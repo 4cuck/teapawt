@@ -2187,7 +2187,7 @@ mod tests {
 
       let passes = PassStore::for_tests(None, &[], &[], &[]);
       let take = || passes.take_search(None, Endpoint::Hashtag, SearchSource::Live);
-      for _ in 0..60 {
+      for _ in 0..passes.boost_market().settings.public.minute {
          take().unwrap();
       }
       let local = super::super::search_gate::limited(take().unwrap_err(), ());
@@ -2363,7 +2363,7 @@ mod tests {
       let empty_event = AccountEvent::new(
          7,
          Restriction::SearchEmptyStreak,
-         "ph2fARFabkwfxqmSKQ1OPw/SearchTimeline",
+         "sWZ1gDRWJeyq091NSuyu8A/SearchTimeline",
          "20 consecutive empty responses",
       );
       assert!(!active_restriction(&empty_event, &account, 1_000));

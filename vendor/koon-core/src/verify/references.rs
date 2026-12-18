@@ -26,7 +26,7 @@ pub(crate) const CHROMIUM_NEW_ALPS: Reference = Reference {
 
 pub(crate) const CHROMIUM_MLDSA_TRUST_ANCHORS: Reference = Reference {
     id: "chromium-mldsa-trust-anchors",
-    source: "Chromium 152+ with trust_anchors (ML-DSA signature algorithms): real Chrome 153 and Opera 136 captures, Chrome 152 and 154 on Android; Chrome 155 from tls.browserleaks.com and a ClientHello capture; Chrome 156.0.8078.80 on Windows and 156.0.8078.79 on Android, Opera 137-139 (Chromium 153-155), Chrome for Testing 157.0.8103.15 without the field trial testing config, Chrome 157.0.8103.38 and 158.0.8127.18 on Windows (tls.browserleaks.com)",
+    source: "Chromium 152+ with trust_anchors (ML-DSA signature algorithms): real Chrome 153 and Opera 136 captures, Chrome 152 and 154 on Android; Chrome 155 from tls.browserleaks.com and a ClientHello capture; Chrome 156.0.8078.80 on Windows and 156.0.8078.79 on Android, Opera 137-139 (Chromium 153-155), Chrome for Testing 157.0.8103.15 without the field trial testing config, Chrome 157.0.8103.38 and 158.0.8127.18 on Windows (tls.browserleaks.com); Chrome 159.0.8154.107 and 159.0.8154.112 on Windows (28 first ClientHellos over TCP in two recorded sessions)",
     ja4: Some("t13d1517h2_8daaf6152771_cb7bf5808d99"),
     ja3n_hash: Some("bd4930bd9b000ee684830e44bab76fdf"),
     ja3_hash: None,
@@ -48,7 +48,7 @@ pub(crate) const CHROMIUM_MLDSA: Reference = Reference {
 
 pub(crate) const CHROME_QUIC: Reference = Reference {
     id: "chrome-quic",
-    source: "QUIC JA4 computed from the QUIC ClientHello of a real Chrome 153 (tests/quic_initial.rs); Chrome 154 only sorts its trust anchor IDs; Chrome 155 from quic.browserleaks.com and a QUIC capture; Chrome 154/155 and Opera 136.0.6008.52 on Linux and macOS from quic.browserleaks.com; Chrome 156 on Windows and Android, Opera 137-139, Chrome for Testing 157.0.8103.15, Chrome 157.0.8103.38 and 158.0.8127.18 on Windows from quic.browserleaks.com",
+    source: "QUIC JA4 computed from the QUIC ClientHello of a real Chrome 153 (tests/quic_initial.rs); Chrome 154 only sorts its trust anchor IDs; Chrome 155 from quic.browserleaks.com and a QUIC capture; Chrome 154/155 and Opera 136.0.6008.52 on Linux and macOS from quic.browserleaks.com; Chrome 156 on Windows and Android, Opera 137-139, Chrome for Testing 157.0.8103.15, Chrome 157.0.8103.38 and 158.0.8127.18 on Windows from quic.browserleaks.com; Chrome 159.0.8154.107 and 159.0.8154.112 on Windows (first QUIC ClientHellos in two recorded sessions)",
     ja4: None,
     ja3n_hash: None,
     ja3_hash: None,
@@ -377,7 +377,7 @@ pub(super) const COVERAGE: &[Coverage] = &[
     Coverage { browser: Browser::Edge, from: (135, 0), to: (149, 0), os: &[Os::Windows, Os::MacOS, Os::Android], reference: &CHROMIUM_NEW_ALPS },
     Coverage { browser: Browser::Opera, from: (124, 0), to: (133, 0), os: &[Os::Windows, Os::MacOS, Os::Linux], reference: &CHROMIUM_NEW_ALPS },
     Coverage { browser: Browser::Samsung, from: (29, 0), to: (30, 0), os: &[Os::Android], reference: &CHROMIUM_NEW_ALPS },
-    Coverage { browser: Browser::Chrome, from: (152, 0), to: (158, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROMIUM_MLDSA_TRUST_ANCHORS },
+    Coverage { browser: Browser::Chrome, from: (152, 0), to: (159, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROMIUM_MLDSA_TRUST_ANCHORS },
     Coverage { browser: Browser::Opera, from: (136, 0), to: (139, 0), os: &[Os::Windows, Os::MacOS, Os::Linux], reference: &CHROMIUM_MLDSA_TRUST_ANCHORS },
     Coverage { browser: Browser::Chrome, from: (150, 0), to: (151, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROMIUM_MLDSA },
     Coverage { browser: Browser::Edge, from: (150, 0), to: (157, 0), os: &[Os::Windows, Os::MacOS, Os::Android], reference: &CHROMIUM_MLDSA },
@@ -395,7 +395,7 @@ pub(super) const COVERAGE: &[Coverage] = &[
     Coverage { browser: Browser::Firefox, from: (156, 0), to: (159, 0), os: &[Os::Android], reference: &FIREFOX_ANDROID_156 },
     Coverage { browser: Browser::OkHttp, from: (4, 0), to: (4, 0), os: &[Os::Android], reference: &OKHTTP4 },
     Coverage { browser: Browser::OkHttp, from: (5, 0), to: (5, 0), os: &[Os::Android], reference: &OKHTTP5 },
-    Coverage { browser: Browser::Chrome, from: (152, 0), to: (158, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROME_QUIC },
+    Coverage { browser: Browser::Chrome, from: (152, 0), to: (159, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROME_QUIC },
     Coverage { browser: Browser::Opera, from: (136, 0), to: (139, 0), os: &[Os::Windows, Os::MacOS, Os::Linux], reference: &CHROME_QUIC },
     Coverage { browser: Browser::Chrome, from: (134, 0), to: (134, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROME_QUIC_OLD_ALPS },
     Coverage { browser: Browser::Chrome, from: (135, 0), to: (151, 0), os: &[Os::Windows, Os::MacOS, Os::Linux, Os::Android], reference: &CHROMIUM_QUIC_NO_TRUST_ANCHORS },

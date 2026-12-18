@@ -41,13 +41,17 @@ pub const GRAPH_USER_MEDIA: &str = "36oKqyQ7E_9CmtONGjJRsA/UserMedia";
 pub const GRAPH_USER_MEDIA_V2: &str = "bp0e_WdXqgNBIwlLukzyYA/MediaTimelineV2";
 pub const GRAPH_TWEET_DETAIL: &str = "flqCy6kvOMolEquuRpOaHQ/TweetDetail";
 /// Web `SearchTimeline` query (`GET`, 50/15m bucket), from a logged-in Chrome
-/// 152 capture of Latest, Top, People, and Media.
-pub const GRAPH_SEARCH_TIMELINE: &str = "ph2fARFabkwfxqmSKQ1OPw/SearchTimeline";
+/// 159 capture of Top and Latest on 2026-12-18. This is the compiled id: the
+/// key the pool counts searches under, and the id sent until the web
+/// client's own has been read ([`super::operations`]). It dates quickly: on
+/// 2026-12-16 Chrome sent `WcMk5GS1l9BTv_pVWxqS8A` in the morning and this
+/// id by the evening.
+pub const GRAPH_SEARCH_TIMELINE: &str = "sWZ1gDRWJeyq091NSuyu8A/SearchTimeline";
 /// Separate rate-limit bucket key for `POST SearchTimeline` (187/15m). The
 /// `post:` prefix is stripped before building the wire path while preserving
 /// `operation_name(...) == "SearchTimeline"` and
 /// `.ends_with("/SearchTimeline")`.
-pub const GRAPH_SEARCH_TIMELINE_POST: &str = "post:ph2fARFabkwfxqmSKQ1OPw/SearchTimeline";
+pub const GRAPH_SEARCH_TIMELINE_POST: &str = "post:sWZ1gDRWJeyq091NSuyu8A/SearchTimeline";
 /// Web `ExplorePage` query, from a logged-in Chrome capture of `/explore`.
 pub const GRAPH_EXPLORE_PAGE: &str = "BMib5Px-wibex8mYlOUhmQ/ExplorePage";
 /// Web `GenericTimelineById` query. Each Explore tab is one of these timelines.
@@ -162,9 +166,24 @@ pub const USER_ARTICLES_FIELD_TOGGLES: &str =
 /// Features sent with `UserRepostsTimeline` in the same capture. The query
 /// id is paired with this set; the older shared blob is a different generation.
 pub const USER_REPOSTS_FEATURES: &str = r#"{"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":false,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":false,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false}"#;
-/// Same feature set the web client sent with `SearchTimeline` (tweets, people,
-/// media, and lists) in the Chrome 152 capture.
-pub const SEARCH_FEATURES: &str = USER_REPOSTS_FEATURES;
+/// Features Chrome 159 sent with `SearchTimeline` on 2026-12-18: to the byte
+/// the set it sent with `UserOriginalsTimeline`, in the same order. The
+/// query id above is paired with it. All 44 searches in two recordings of
+/// that build sent it, on Top and Latest; the build before sent one set on
+/// Top, Latest, Media and Lists alike, so the set is the query's and not the
+/// tab's.
+///
+/// Until then search borrowed [`USER_REPOSTS_FEATURES`], an older
+/// generation: it has no `responsive_web_jetfuel_supplementary_frame_enabled`,
+/// `x_elections_post_context_enabled` or
+/// `responsive_web_made_on_x_label_enabled`, and has
+/// `post_ctas_fetch_enabled` off.
+///
+/// This is the compiled set, sent until the web client has been read. After
+/// that [`super::operations`] supplies the live one. A test in `client`
+/// holds it and the id to the URL Chrome sent, so a refresh of one that
+/// leaves the other behind does not pass.
+pub const SEARCH_FEATURES: &str = USER_ORIGINALS_FEATURES;
 /// Features sent with `ExplorePage` and `GenericTimelineById` in the Chrome
 /// capture of Explore. Sports context is off; otherwise this matches search.
 pub const EXPLORE_FEATURES: &str = r#"{"articles_preview_enabled":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"communities_web_enable_tweet_community_results_fetch":true,"content_disclosure_ai_generated_indicator_enabled":true,"content_disclosure_indicator_enabled":true,"creator_subscriptions_tweet_preview_api_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"longform_notetweets_consumption_enabled":true,"longform_notetweets_inline_media_enabled":false,"longform_notetweets_rich_text_read_enabled":true,"post_ctas_fetch_enabled":false,"premium_content_api_read_enabled":false,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"responsive_web_enhance_cards_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_grok_analysis_button_from_backend":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"responsive_web_grok_annotations_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_jetfuel_frame":true,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_profile_redirect_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"rweb_cashtags_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"rweb_sports_post_context_enabled":false,"rweb_tipjar_consumption_enabled":false,"rweb_video_screen_enabled":false,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"verified_phone_label_enabled":false,"view_counts_everywhere_api_enabled":true}"#;
@@ -191,7 +210,8 @@ pub static USER_PROFILE_FEATURES: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Highlights and Livestreams send the same switches in Chrome 158. Keep
-/// their changes local: the older profile switches are shared with Search.
+/// their changes local: the older profile switches are still what
+/// `UserRepostsTimeline` goes out with.
 pub static PROFILE_FEED_FEATURES: LazyLock<String> = LazyLock::new(|| {
    let mut features: serde_json::Value = serde_json::from_str(USER_REPOSTS_FEATURES).unwrap();
    features["x_elections_post_context_enabled"] = json!(true);
@@ -963,12 +983,12 @@ mod tests {
    fn search_referer_is_the_search_page() {
       let latest = search_vars("test", None, "Latest");
       assert_eq!(
-         search_referer("ph2fARFabkwfxqmSKQ1OPw/SearchTimeline", &latest).as_deref(),
+         search_referer("sWZ1gDRWJeyq091NSuyu8A/SearchTimeline", &latest).as_deref(),
          Some("https://x.com/search?q=test&src=typed_query&f=live")
       );
       let top = search_vars("cats and dogs", None, "Top");
       assert_eq!(
-         search_referer("ph2fARFabkwfxqmSKQ1OPw/SearchTimeline", &top).as_deref(),
+         search_referer("sWZ1gDRWJeyq091NSuyu8A/SearchTimeline", &top).as_deref(),
          Some("https://x.com/search?q=cats%20and%20dogs&src=typed_query")
       );
       assert!(search_referer("x/UserTweets", "{}").is_none());
@@ -1091,6 +1111,7 @@ mod tests {
          &PROFILE_FEED_FEATURES,
          &BROADCAST_FEATURES,
          USER_REPOSTS_FEATURES,
+         SEARCH_FEATURES,
          USER_ORIGINALS_FEATURES,
          EXPLORE_FEATURES,
          TWEET_RESULTS_FEATURES,

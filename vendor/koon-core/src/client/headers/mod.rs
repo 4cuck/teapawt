@@ -163,6 +163,16 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             }
         }
     }
+    // Chrome sends no `priority` for the default one, urgency 3 and not incremental. That is the
+    // priority of a script a page adds by itself, an async or lazily loaded one: the lazy chunks
+    // of x.com in a Chrome 159 recording go out with no `priority` and stream weight 147, where a
+    // parser-blocking script has `u=1` and 220. A caller that names the default gets none sent,
+    // and the stream weight that follows from having none.
+    if family == Family::Chromium
+        && header_value(&headers, "priority").is_some_and(|priority| priority.trim() == "u=3")
+    {
+        headers.retain(|(name, _)| name != "priority");
+    }
     if family == Family::Safari && mode == Mode::Cors {
         safari_map::add_fetch_headers(&mut headers, &caller);
     }

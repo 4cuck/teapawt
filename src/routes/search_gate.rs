@@ -162,22 +162,52 @@ pub async fn admit(
    token: Option<&str>,
    prompt: Prompt<'_>,
 ) -> Result<SearchSource, Response> {
-   // Challenges, redirects and gate refusals are not searches. Charge once
-   // before any profile work, cache lookup or upstream retry can start.
+   let (source, charge) = authorize(state, jar, prefs, token, prompt).await?;
+   charge()?;
+   Ok(source)
+}
+
+/// Run every access check before a cache read. Ordinary searches charge
+/// immediately in `admit`; Quotes defer the same charge until a cache miss.
+pub(super) async fn authorize(
+   state: &AppState,
+   jar: &CookieJar,
+   prefs: &Prefs,
+   token: Option<&str>,
+   prompt: Prompt<'_>,
+) -> Result<(SearchSource, impl FnOnce() -> Result<(), Response>), Response> {
    let access = state.search_gate.access(None);
    check_browser(state, jar, prefs, token, &prompt, access).await?;
-   state
-      .passes
-      .take_search(Some(jar), prompt.endpoint, access.public_source())
-      .map_err(|limit| {
-         let content = search_view::render_search_limit(limit);
-         let markup = layout::PageLayout::new(&state.config, "Search limit reached", content)
+   let (source, charge) =
+      state
+         .passes
+         .prepare_search(Some(jar), prompt.endpoint, access.public_source());
+   let charge_browser = move || {
+      charge().map_err(|(limit, offer)| {
+         let (title, content) = match offer {
+            Some(rates) if access.mode != SearchGateMode::AdminOnly => {
+               let price = crate::donations::format_usd(state.passes.price_cents());
+               (
+                  "Free live search limit · Search Pass",
+                  search_view::render_free_live_limit(limit, rates, &price),
+               )
+            },
+            _ => {
+               (
+                  "Search limit reached",
+                  search_view::render_search_limit(limit),
+               )
+            },
+         };
+         let markup = layout::PageLayout::new(&state.config, title, content)
             .prefs(prefs)
             .referer(prompt.resume)
             .no_ads()
             .render();
          limited(limit, Html(markup.into_string()))
       })
+   };
+   Ok((source, charge_browser))
 }
 
 async fn check_browser(
@@ -571,7 +601,7 @@ mod tests {
          own:         WindowState {
             used:        Rates {
                minute: 2,
-               hour:   120,
+               hour:   240,
             },
             minute_wait: 0,
             hour_wait:   1802,
@@ -583,14 +613,15 @@ mod tests {
       assert!(body.contains("Hourly search limit reached"));
       assert!(body.contains("/search-pass#search-limits"));
       assert!(body.contains("https://nitter.cf/contact"));
+      assert!(!body.contains("search-pass-offer"));
       let both = Limited {
          cause: Cause::Both,
          network: true,
          retry_after: 1803,
          shared: Some(WindowState {
             used:        Rates {
-               minute: 33,
-               hour:   141,
+               minute: 63,
+               hour:   241,
             },
             minute_wait: 16,
             hour_wait:   1803,
@@ -600,13 +631,13 @@ mod tests {
       let shared = search_view::render_search_limit(both).into_string();
       assert!(shared.contains("Other passes on this network"));
       assert!(shared.contains("Minute window: 16 sec left. Hour window: 30 min 3 sec left."));
-      assert!(!shared.contains("141"));
+      assert!(!shared.contains("241"));
       assert_eq!(
          quota_details(both),
          serde_json::json!({
             "window": "both", "shared_ip": true, "retry_after": 1803,
-            "minute": { "limit": 30, "retry_after": 16 },
-            "hour": { "limit": 120, "retry_after": 1803 },
+            "minute": { "limit": 60, "retry_after": 16 },
+            "hour": { "limit": 240, "retry_after": 1803 },
          })
       );
       assert_eq!(
@@ -627,6 +658,54 @@ mod tests {
          response.extensions().get::<crate::stats::Outcome>(),
          Some(crate::stats::Outcome::Rejected)
       ));
+   }
+
+   #[test]
+   fn free_live_quota_page_shows_the_current_pass_and_free_retry_time() {
+      use crate::passes::limits::{
+         Cause,
+         Rates,
+         SearchLimits,
+         WindowState,
+      };
+      let limit = Limited {
+         rates:       SearchLimits::default().public,
+         cause:       Cause::Hour,
+         network:     false,
+         retry_after: 1710,
+         own:         WindowState {
+            used:        Rates {
+               minute: 0,
+               hour:   30,
+            },
+            minute_wait: 0,
+            hour_wait:   1710,
+         },
+         shared:      None,
+      };
+      let pass = Rates {
+         minute: 40,
+         hour:   230,
+      };
+      let body = search_view::render_free_live_limit(limit, pass, "$7.99").into_string();
+      assert!(body.contains("Hourly search limit reached"));
+      assert!(body.contains("15 searches per minute"));
+      assert!(body.contains("30 per hour"));
+      assert!(body.contains("Try again for free in <strong>28 min 30 sec"));
+      assert!(body.contains("search-pass-offer"));
+      assert!(body.contains("$7.99/month"));
+      assert!(body.contains("40 live searches per minute"));
+      assert!(body.contains("230 per hour"));
+      assert!(body.contains("href=\"/search-pass\""));
+      assert!(body.contains("href=\"/search-pass/login\""));
+      let response = limited(limit, Html(body));
+      assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+      assert_eq!(response.headers()[header::RETRY_AFTER], "1710");
+      assert_eq!(response.headers()["x-teapot-search-window"], "hour");
+      assert_eq!(
+         response.headers()[header::CACHE_CONTROL],
+         "private, no-store"
+      );
    }
 
    #[test]

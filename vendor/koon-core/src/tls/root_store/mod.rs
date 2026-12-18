@@ -86,10 +86,23 @@ pub fn with_extra(extra: &[X509]) -> Result<X509Store, Error> {
     build(extra)
 }
 
+/// Chrome releases whose own Chrome Root Store is not embedded, and whose `ClientHello` is known
+/// to list the trust anchor IDs of a release that is: `(release, embedded release)`.
+///
+/// 159: every one of the 71 `ClientHello`s that Chrome 159.0.8154.107 and 159.0.8154.112 sent
+/// with `trust_anchors` in two sessions recorded on Windows (2026-12-16 and 2026-12-18), over TCP
+/// and over QUIC, lists the 28 IDs of 158's store, sorted. Which store 159 ships is not known
+/// from that, only that it sends these IDs.
+const SENDS_THE_IDS_OF: &[(u32, u32)] = &[(159, 158)];
+
 pub fn chrome_trust_anchor_ids(major: u32) -> Option<Vec<TrustAnchorId>> {
+    let embedded = SENDS_THE_IDS_OF
+        .iter()
+        .find(|&&(release, _)| release == major)
+        .map_or(major, |&(_, embedded)| embedded);
     let index = chrome_root_store::RELEASES
         .iter()
-        .position(|&(chrome, _)| chrome == major)?;
+        .position(|&(chrome, _)| chrome == embedded)?;
     let mut ids: Vec<TrustAnchorId> = chrome_root_store::ANCHORS
         .iter()
         .filter(|anchor| anchor.stores & (1 << index) != 0 && !anchor.trust_anchor_id.is_empty())

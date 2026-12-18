@@ -119,17 +119,20 @@ impl Quote {
 }
 
 impl Market {
-   /// Linear 20% introductory discount, reduced as demand grows. Round to
-   /// the nearest cent; never fall below the providers' minimum. Zero turns
-   /// off demand pricing, not checkout.
+   pub const INTRO_PERCENT: i64 = 95;
+
+   /// Reduce the introductory discount linearly as demand grows. Round once
+   /// to the nearest cent, respecting the providers' minimum. A zero threshold
+   /// turns off demand pricing, not checkout.
    pub fn unit_cents(self) -> i64 {
       let full = self.settings.boost_price_cents;
       let threshold = self.settings.full_price_at;
       if self.buyers >= threshold {
          return full;
       }
-      let denominator = 5 * threshold as i64;
-      let numerator = 4 * threshold as i64 + self.buyers as i64;
+      let denominator = 100 * threshold as i64;
+      let numerator =
+         Self::INTRO_PERCENT * threshold as i64 + (100 - Self::INTRO_PERCENT) * self.buyers as i64;
       ((full * numerator + denominator / 2) / denominator).max(donations::MIN_CENTS)
    }
 
@@ -221,7 +224,7 @@ mod tests {
          settings: SearchLimits::default(),
          buyers:   0,
       };
-      assert_eq!(market.unit_cents(), 536);
+      assert_eq!(market.unit_cents(), 599);
       let first = market.quotes(1, 0).next().unwrap();
       assert_eq!(first.total.api, market.settings.boost);
       assert_eq!(first.total.browser, market.settings.browser_boost);
@@ -236,24 +239,24 @@ mod tests {
          market.buyers = buyers;
          assert!(market.unit_cents() > before);
       }
-      assert_eq!(market.unit_cents(), 670);
+      assert_eq!(market.unit_cents(), 630);
       assert_ne!(first.offer(), market.quotes(1, 0).next().unwrap().offer());
       market.buyers = usize::MAX;
-      assert_eq!(market.unit_cents(), 670);
+      assert_eq!(market.unit_cents(), 630);
       let two = market.quotes(1, 1).nth(1).unwrap();
-      assert_eq!(two.cents, 1340);
+      assert_eq!(two.cents, 1260);
       assert_eq!(two.total.browser, Rates {
-         minute: 120,
-         hour:   480,
+         minute: 240,
+         hour:   960,
       });
       assert_eq!(two.total.api, Rates {
-         minute: 60,
-         hour:   240,
+         minute: 120,
+         hour:   480,
       });
       assert_eq!(market.quotes(1, MAX_PACKS).count(), 0);
       market.buyers = 0;
       market.settings.full_price_at = 0;
-      assert_eq!(market.unit_cents(), 670);
+      assert_eq!(market.unit_cents(), 630);
       market.settings.boost_price_cents = donations::MAX_CENTS;
       assert_eq!(market.quotes(1, 0).count(), 1);
       market.settings.sell_boost = false;

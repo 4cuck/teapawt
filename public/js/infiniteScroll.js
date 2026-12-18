@@ -313,7 +313,18 @@ window.onload = function () {
                 const wait = seconds < 60 ? `${seconds}s` :
                     `${Math.floor(seconds / 60)} min${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
                 setLoadMoreLabel(loadMore, `${reason}. Try again in ${wait}`);
-                setTimeout(() => setLoadMoreLabel(loadMore, "Load more"), seconds * 1000);
+                // Only the free live search page includes this offer. Keep the
+                // original cursor link and reuse the server's price and limits.
+                let offer;
+                if (response.headers.get("content-type")?.includes("text/html")) {
+                    const body = await response.text().catch(() => "");
+                    offer = new DOMParser().parseFromString(body, "text/html").querySelector("aside.search-pass-offer");
+                    if (offer) loadMore.before(offer);
+                }
+                setTimeout(() => {
+                    offer?.remove();
+                    setLoadMoreLabel(loadMore, "Load more");
+                }, seconds * 1000);
                 return;
             }
             if ((response.status >= 400 && response.status < 500) ||

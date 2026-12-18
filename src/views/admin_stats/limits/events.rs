@@ -316,7 +316,7 @@ mod tests {
    async fn a_paid_socket_refusal_is_filterable_by_account_window_and_transport() {
       let store = PassStore::for_tests(None, &[42], &[], &[]);
       scope_presented(42, async {
-         for _ in 0..15 {
+         for _ in 0..30 {
             store
                .take_search(None, Endpoint::Api, SearchSource::Live)
                .unwrap();
@@ -341,8 +341,8 @@ mod tests {
          "/api/ws · search",
          "Pass #42",
          "Minute only",
-         "Pass 15 / 15",
-         "Pass 15 / 60",
+         "Pass 30 / 30",
+         "Pass 30 / 120",
          "q=%2342",
          "UTC",
       ] {

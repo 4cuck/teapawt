@@ -101,6 +101,29 @@ async function check(name, first, pages, expected, ids, next = null, afterScroll
         next: new Response("", {status: 429, headers: {"x-teapot-search": "limit", "retry-after": "45"}}),
     }, ["next"], ["3"], "next");
     equal(limited.querySelector(".show-more a").textContent, "Search limit reached. Try again in 45s", "quota notice");
+    equal(limited.querySelector(".search-pass-offer"), null, "no offer on a generic limit");
+    const offer = `<aside class="search-pass-offer"><h2>Search Pass $7.99/month</h2>
+        <a href="/search-pass">Get a Search Pass</a><a href="/search-pass/login">Log in</a></aside>`;
+    const freeLimit = seconds => new Response(`<section><h1>Hourly search limit reached</h1>${offer}</section>`, {
+        status: 429, headers: {
+            "content-type": "text/html; charset=utf-8", "x-teapot-search": "limit",
+            "x-teapot-search-window": "hour", "retry-after": seconds,
+        },
+    });
+    const live = await check("free live limit", timeline(card(3), "next"), {
+        next: freeLimit("1800"),
+    }, ["next"], ["3"], "next");
+    equal(live.querySelectorAll("h1").length, 0, "only the offer is inserted");
+    equal(live.querySelector(".search-pass-offer h2").textContent, "Search Pass $7.99/month", "server price");
+    equal([...live.querySelectorAll(".search-pass-offer a")].map(a => a.getAttribute("href")),
+        ["/search-pass", "/search-pass/login"], "pass actions");
+    equal(live.querySelector(".search-pass-offer + .show-more a").textContent,
+        "Hourly search limit reached. Try again in 30 min", "free live retry");
+    const resumed = await check("free cooldown expired", timeline(card(3), "next"), {
+        next: freeLimit("1"),
+    }, ["next"], ["3"], "next", ["next"], ["next"]);
+    equal(resumed.querySelector(".search-pass-offer"), null, "offer removed after cooldown");
+    equal(resumed.querySelector(".show-more a").textContent, "Load more", "manual retry after cooldown");
     for (const [period, seconds, message] of [
         ["minute", "45", "Per-minute search limit reached. Try again in 45s"],
         ["hour", "1802", "Hourly search limit reached. Try again in 30 min 2s"],

@@ -2191,14 +2191,14 @@ mod tests {
       policy.boost_price_cents = 995;
       store.set_search_limits(Some(policy)).await.unwrap();
       let quote = store.boost_market().quotes(id, 0).nth(1).unwrap();
-      assert_eq!(quote.cents, 1592);
+      assert_eq!(quote.cents, 1890);
       let offer = quote.offer();
       order.boost = Some(&offer);
       assert!(store.create_order(&order).await.unwrap().is_none());
       order.account_id = Some(id);
       for invalid in [
          String::new(),
-         quote.offer().replace(":1592:", ":100:"),
+         quote.offer().replace(":1890:", ":100:"),
          store
             .boost_market()
             .quotes(id + 1, 0)
@@ -2303,9 +2303,9 @@ mod tests {
       restarted.set_search_limits(None).await.unwrap();
       assert_eq!(restarted.boost_market().settings, config.search_limits);
       assert_eq!(restarted.limits_panel(60).market.buyers, 1);
-      assert_eq!(restarted.boost_market().unit_cents(), 543);
+      assert_eq!(restarted.boost_market().unit_cents(), 600);
       scope_presented(id, async {
-         for _ in 0..45 {
+         for _ in 0..90 {
             restarted
                .take_search(None, limits::Endpoint::Api, SearchSource::Live)
                .unwrap();
@@ -2329,7 +2329,7 @@ mod tests {
       .unwrap();
       restarted.reload().await;
       assert_eq!(restarted.limits_panel(60).market.buyers, 0);
-      assert_eq!(restarted.boost_market().unit_cents(), 536);
+      assert_eq!(restarted.boost_market().unit_cents(), 599);
       let unlimited = limits::SearchOverride {
          limit:   limits::AccountLimit::Unlimited,
          through: None,

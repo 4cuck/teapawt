@@ -12,6 +12,7 @@ use crate::{
    passes::limits::{
       Limited,
       Market,
+      Rates,
    },
    types::{
       List,
@@ -607,8 +608,51 @@ fn wait_label(seconds: u64) -> String {
    }
 }
 
-pub fn render_search_limit(limit: Limited) -> Markup {
+fn window_waits(limit: Limited) -> Markup {
    let (minute_wait, hour_wait) = limit.waits();
+   html! {
+       @if minute_wait > 0 && hour_wait > 0 {
+           p {
+               "Minute window: " (wait_label(minute_wait)) " left. Hour window: " (wait_label(hour_wait)) " left. Both need room."
+           }
+       }
+   }
+}
+
+/// An optional upgrade, not a paywall: keep the search URL and the free retry
+/// time.
+pub fn render_free_live_limit(limit: Limited, pass: Rates, price: &str) -> Markup {
+   html! {
+       section class="turnstile-panel search-paywall" aria-labelledby="search-limit-title" {
+           span class="search-paywall-eyebrow" { "Free live search" }
+           h1 id="search-limit-title" { (limit.cause.message()) }
+           p {
+               "This IP address gets " strong { (limit.rates.minute) " searches per minute" }
+               " and " strong { (limit.rates.hour) " per hour" } ". Each page counts once, except cached Quotes pages."
+           }
+           (window_waits(limit))
+           p role="status" {
+               "Try again for free in " strong { (wait_label(limit.retry_after)) }
+               " by refreshing this page. This attempt didn’t use a search."
+           }
+           // Infinite scroll can show just this card without losing the reader’s place.
+           aside class="search-pass-offer" aria-labelledby="search-offer-title" {
+               h2 id="search-offer-title" { "Search Pass" span { (price) "/month" } }
+               p {
+                   "Get " strong { (pass.minute) " live searches per minute" }
+                   " and " strong { (pass.hour) " per hour" }
+                   " in your browser, plus ad-free browsing."
+               }
+               div class="search-paywall-actions" {
+                   a class="search-paywall-btn is-primary" href="/search-pass" { "Get a Search Pass" }
+                   a class="search-paywall-btn" href="/search-pass/login" { "Log in" }
+               }
+           }
+       }
+   }
+}
+
+pub fn render_search_limit(limit: Limited) -> Markup {
    html! {
        section class="turnstile-panel search-paywall" aria-labelledby="search-limit-title" {
            span class="search-paywall-eyebrow" { (limit.cause.message()) }
@@ -620,11 +664,7 @@ pub fn render_search_limit(limit: Limited) -> Markup {
                "Your browser allowance is " strong { (limit.rates.minute) " searches per minute" }
                " and " strong { (limit.rates.hour) " per hour" } ". API usage is separate."
            }
-           @if minute_wait > 0 && hour_wait > 0 {
-               p {
-                   "Minute window: " (wait_label(minute_wait)) " left. Hour window: " (wait_label(hour_wait)) " left. Both need room."
-               }
-           }
+           (window_waits(limit))
            p { "This attempt didn’t use a search. Refresh after the wait to try again." }
            div class="search-paywall-actions" {
                a class="search-paywall-btn is-primary" href="/search-pass#search-limits" { "View usage or add searches" }

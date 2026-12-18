@@ -22,6 +22,7 @@ use std::{
       Mutex as StdMutex,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicU32,
          AtomicU64,
          Ordering,
@@ -48,9 +49,13 @@ use tokio::{
    sync::{
       Mutex,
       Semaphore,
+      watch,
    },
    task::JoinSet,
-   time::sleep,
+   time::{
+      sleep,
+      timeout,
+   },
 };
 use xitter_txid::transaction::ClientTransaction;
 
@@ -99,6 +104,22 @@ const REFUSAL_INTERVAL: Duration = Duration::from_mins(10);
 /// Shortest gap between two reads of the operations prompted by empty
 /// answers. A deploy is caught on the first one; the rest are X blips.
 const RECHECK_INTERVAL: Duration = Duration::from_mins(1);
+
+/// Shortest gap between two reads of the operations prompted by a homepage
+/// of a web client that has not been read. X's deploy is one such homepage
+/// after another, from every account that loads one, and is read once.
+const NEW_BUILD_GAP: Duration = Duration::from_mins(1);
+
+/// How long into a read of the web client a call still waits for it, when
+/// its operation has never been read ([`TidClient::read_operations_first`]).
+///
+/// The read is a homepage and a script or two where the chunks are known
+/// from an earlier run, a few seconds, and a search through every chunk
+/// where they are not, which is minutes. Only the first is worth a
+/// visitor's wait: a call that arrives later than this into a read, or has
+/// waited until then, goes out with the compiled id, as every such call did
+/// before, and the read goes on behind it.
+const FIRST_READ_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Background mint concurrency and minimum gap for view-pool accounts so a
 /// multi-thousand-account view fleet warms per-account TIDs gently instead of
@@ -208,10 +229,33 @@ pub struct TidClient {
    rechecked:      Arc<Mutex<Option<Instant>>>,
    /// Throttles `operations.learn` triggered from per-account homepage fetches.
    last_ops_learn: Arc<AtomicU64>,
+   /// A read of the operations is running in the background.
+   ops_reading:    Arc<AtomicBool>,
+   /// Unix millis at which that read began.
+   ops_read_began: Arc<AtomicU64>,
+   /// Counts the background reads that have ended, for whoever waits on one.
+   ops_read:       Arc<watch::Sender<u64>>,
+   /// Unix millis of the last read begun for a call whose operation had
+   /// never been read.
+   first_read_at:  Arc<AtomicU64>,
    /// Bounds background homepage fetches for view-pool accounts.
    view_bg_sem:    Arc<Semaphore>,
    view_bg_pace:   Arc<Mutex<Instant>>,
    view_bg_queued: Arc<StdMutex<HashSet<i64>>>,
+}
+
+/// A background read of the operations, held by the task that runs it. Its
+/// end, however it ends, lets the next read begin and wakes whoever waited.
+struct Reading(TidClient);
+
+impl Drop for Reading {
+   fn drop(&mut self) {
+      self.0.ops_reading.store(false, Ordering::Release);
+      self
+         .0
+         .ops_read
+         .send_modify(|reads| *reads = reads.wrapping_add(1));
+   }
 }
 
 impl TidClient {
@@ -247,6 +291,10 @@ impl TidClient {
          refused: Arc::new(RwLock::new(HashMap::new())),
          rechecked: Arc::new(Mutex::new(None)),
          last_ops_learn: Arc::new(AtomicU64::new(0)),
+         ops_reading: Arc::new(AtomicBool::new(false)),
+         ops_read_began: Arc::new(AtomicU64::new(0)),
+         ops_read: Arc::new(watch::channel(0).0),
+         first_read_at: Arc::new(AtomicU64::new(0)),
          view_bg_sem: Arc::new(Semaphore::new(VIEW_BG_CONCURRENCY)),
          view_bg_pace: Arc::new(Mutex::new(Instant::now().checked_sub(VIEW_BG_GAP).unwrap())),
          view_bg_queued: Arc::new(StdMutex::new(HashSet::new())),
@@ -742,10 +790,22 @@ impl TidClient {
       if !home_html.contains("responsive-web/client-web/main.") {
          return;
       }
+      // The hourly look keeps the feature values fresh. A homepage of a web
+      // client that has not been read is X's deploy, with a new id for most
+      // queries, and is not left for the hour to come round: accounts load
+      // their homepages all day, so the first of them to be served the new
+      // build has it read within the minute. X answers the old ids for a
+      // while after a deploy and then with an empty 404; read hourly, a
+      // deploy was up to an hour of calls on ids already replaced.
+      let gap = if self.operations.names_new_build(home_html) {
+         NEW_BUILD_GAP
+      } else {
+         REFRESH_INTERVAL
+      };
       let now = now_millis();
-      let interval_ms = u64::try_from(REFRESH_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+      let gap_ms = u64::try_from(gap.as_millis()).unwrap_or(u64::MAX);
       let prev = self.last_ops_learn.load(Ordering::Relaxed);
-      if now.saturating_sub(prev) < interval_ms {
+      if now.saturating_sub(prev) < gap_ms {
          return;
       }
       if self
@@ -755,16 +815,76 @@ impl TidClient {
       {
          return;
       }
+      self.read_operations(Some((home_html.to_owned(), egress.clone())));
+   }
 
-      let operations = self.operations.clone();
-      let scripts = self.scripts.clone();
-      let home = home_html.to_owned();
-      let learn_egress = egress.clone();
+   /// Read the operations in the background: from `home` where the caller
+   /// has a homepage in hand, and from one fetched for the purpose where it
+   /// has not. One read runs at a time, and whoever waits on one is told
+   /// when it ends. Whether this call began it.
+   fn read_operations(&self, home: Option<(String, Egress)>) -> bool {
+      if self.ops_reading.swap(true, Ordering::AcqRel) {
+         return false;
+      }
+      self.ops_read_began.store(now_millis(), Ordering::Release);
+      let reading = Reading(self.clone());
       tokio::spawn(async move {
-         if let Err(err) = operations.learn(&scripts, &learn_egress, &home).await {
+         let this = &reading.0;
+         let fetched = match home {
+            Some(found) => Ok(found),
+            None => this.fetch_home_any().await,
+         };
+         let outcome = match fetched {
+            Ok((page, egress)) => this.operations.learn(&this.scripts, &egress, &page).await,
+            Err(TidFetchError::CredentialsRejected(reason)) => Err(reason.to_owned()),
+            Err(TidFetchError::Transient(err)) => Err(err),
+         };
+         if let Err(err) = outcome {
             tracing::warn!("could not read GraphQL operations from X's client: {err}");
          }
       });
+      true
+   }
+
+   /// Read the web client before a call whose operation has never been read
+   /// from it ([`Operations::unread`]), and wait for the read, though no
+   /// later than [`FIRST_READ_PATIENCE`] into it.
+   ///
+   /// Such a call has only its compiled id to go out with, an id as old as
+   /// the build. X answers one it has replaced with an empty 404, and what
+   /// followed was a failed search, an account rested for it, the same again
+   /// on a second account, and only then a read. That is every first call
+   /// of a first start, and of a start whose saved operations are gone.
+   ///
+   /// A read that fails is not begun again within [`RECHECK_INTERVAL`]: the
+   /// calls of that minute go out with their compiled ids, as they did.
+   pub async fn read_operations_first(&self) {
+      let mut done = self.ops_read.subscribe();
+      if !self.ops_reading.load(Ordering::Acquire) {
+         let now = now_millis();
+         let gap_ms = u64::try_from(RECHECK_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+         let prev = self.first_read_at.load(Ordering::Relaxed);
+         if now.saturating_sub(prev) < gap_ms {
+            return;
+         }
+         // Whoever loses this is a call that arrived with the one beginning
+         // the read, and waits for it below.
+         if self
+            .first_read_at
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+         {
+            self.read_operations(None);
+         }
+      }
+      // A read that has run this long is searching every chunk. Nobody
+      // waits that out.
+      let patience = u64::try_from(FIRST_READ_PATIENCE.as_millis()).unwrap_or(u64::MAX);
+      let began = self.ops_read_began.load(Ordering::Acquire);
+      let left = patience.saturating_sub(now_millis().saturating_sub(began));
+      if left > 0 {
+         let _ = timeout(Duration::from_millis(left), done.changed()).await;
+      }
    }
 
    async fn find_signing_indices(
@@ -1211,10 +1331,46 @@ mod tests {
          refused: Arc::new(RwLock::new(HashMap::new())),
          rechecked: Arc::new(Mutex::new(None)),
          last_ops_learn: Arc::new(AtomicU64::new(0)),
+         ops_reading: Arc::new(AtomicBool::new(false)),
+         ops_read_began: Arc::new(AtomicU64::new(0)),
+         ops_read: Arc::new(watch::channel(0).0),
+         first_read_at: Arc::new(AtomicU64::new(0)),
          view_bg_sem: Arc::new(Semaphore::new(VIEW_BG_CONCURRENCY)),
          view_bg_pace: Arc::new(Mutex::new(Instant::now().checked_sub(VIEW_BG_GAP).unwrap())),
          view_bg_queued: Arc::new(StdMutex::new(HashSet::new())),
       }
+   }
+
+   /// A read that cannot be made (here, no account to load a homepage with)
+   /// ends at once, wakes the call that waited on it, and is not begun again
+   /// for the calls that follow within the minute.
+   #[tokio::test]
+   async fn a_first_read_that_fails_holds_no_call_up() {
+      let tid = test_client();
+      let started = Instant::now();
+      timeout(Duration::from_secs(3), tid.read_operations_first())
+         .await
+         .expect("the call is woken when the read ends");
+      assert!(started.elapsed() < FIRST_READ_PATIENCE);
+      assert!(!tid.ops_reading.load(Ordering::Acquire));
+      let reads = *tid.ops_read.borrow();
+      assert_eq!(reads, 1);
+
+      // Within the minute no read is begun, and nothing is waited for.
+      let again = Instant::now();
+      tid.read_operations_first().await;
+      assert!(again.elapsed() < Duration::from_millis(500));
+      assert_eq!(*tid.ops_read.borrow(), 1);
+
+      // One read runs at a time: while one is marked running, another is
+      // not begun, and a call that arrives late into it does not wait.
+      tid.ops_reading.store(true, Ordering::Release);
+      tid.ops_read_began
+         .store(now_millis().saturating_sub(60_000), Ordering::Release);
+      assert!(!tid.read_operations(None));
+      let late = Instant::now();
+      tid.read_operations_first().await;
+      assert!(late.elapsed() < Duration::from_millis(500));
    }
 
    #[tokio::test]

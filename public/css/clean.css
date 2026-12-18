@@ -1568,8 +1568,9 @@ nav.explore-tabbar {
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
-.search-paywall h1 { font-size: 22px; margin: 0 0 14px; line-height: 1.25; }
+.search-paywall h1 { display: block; font-size: 22px; margin: 0 0 14px; line-height: 1.25; }
 .search-paywall p { margin: 0 0 12px; font-size: 14px; }
+.search-paywall strong, .search-pass-offer strong { font-weight: 600; }
 .search-paywall a { color: var(--accent); }
 .search-paywall-actions {
   display: flex;
@@ -1599,6 +1600,34 @@ nav.explore-tabbar {
   color: #fff !important;
 }
 .search-paywall-btn.is-primary:hover { opacity: 0.92; }
+
+/* The same offer appears on a free live 429 and above a paused search pager. */
+.search-pass-offer {
+  margin: 18px auto 0;
+  padding: 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  color: var(--text);
+  text-align: left;
+  line-height: 1.5;
+}
+.search-pass-offer h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 600;
+}
+.search-pass-offer h2 span { color: var(--accent); font-size: 15px; }
+.search-pass-offer p { margin: 0; font-size: 14px; }
+.search-pass-offer .search-paywall-btn.is-primary { color: var(--tp-on-primary) !important; }
+@media (max-width: 480px) {
+  .search-pass-offer .search-paywall-btn { width: 100%; }
+}
 
 /* Temporary, non-intrusive ad rails (desktop margins only) & footer slot.
    Hidden below 1340px and on full-width media galleries so tweets are never

@@ -1030,7 +1030,7 @@ async fn quotes(
          percent_encoding::utf8_percent_encode(fields[0].1, percent_encoding::NON_ALPHANUMERIC)
       )
    };
-   let source = match super::search_gate::admit(
+   let (source, charge) = match super::search_gate::authorize(
       &state,
       &jar,
       &prefs,
@@ -1044,11 +1044,11 @@ async fn quotes(
    )
    .await
    {
-      Ok(source) => source,
+      Ok(authorization) => authorization,
       Err(response) => return Ok(response),
    };
 
-   let results = helpers::get_cached_search(
+   let lookup = helpers::lookup_post_search(
       &state,
       source,
       &search_query,
@@ -1056,6 +1056,15 @@ async fn quotes(
       "Latest",
    )
    .await;
+   let results = match lookup {
+      helpers::PostSearch::Cached(page) => Ok(page),
+      helpers::PostSearch::Miss(fetch) => {
+         if let Err(response) = charge() {
+            return Ok(response);
+         }
+         fetch.await
+      },
+   };
    let helpers::SearchPage {
       page: timeline,
       notice,

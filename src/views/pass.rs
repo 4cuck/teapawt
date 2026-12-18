@@ -570,7 +570,10 @@ fn search_limits(page: &AccountPage<'_>) -> Markup {
                        }
                    }
                }
-               p class="pass-hint" { "Each page counts once, even for a cached or failed search. Quota blocks don’t count. Older searches drop out after 60 seconds and 60 minutes. Refresh to update usage." }
+               p class="pass-hint" {
+                   "Searches count by page, including infinite scroll. Cached Quotes pages and quota blocks don’t count. "
+                   "Other searches count even when cached or unsuccessful. Older searches drop out after 60 seconds and 60 minutes. Refresh to update usage."
+               }
            } @else {
                p class="pass-notice is-good" {
                    "No local minute or hour cap. Maintenance, service capacity and X’s own limits still apply."
@@ -1332,10 +1335,10 @@ mod tests {
          admin:                   None,
       };
       let standard = search_limits(&page).into_string();
-      assert!(standard.contains("8 / 15 used"));
-      assert!(standard.contains("41 / 60 used"));
-      assert!(standard.contains("4 / 30 used"));
-      assert!(standard.contains("87 / 120 used"));
+      assert!(standard.contains("8 / 30 used"));
+      assert!(standard.contains("41 / 120 used"));
+      assert!(standard.contains("4 / 60 used"));
+      assert!(standard.contains("87 / 240 used"));
       assert_eq!(standard.matches("<meter").count(), 4);
       assert!(standard.contains("action=\"/search-pass/boost\""));
       assert!(!standard.contains("action=\"/search-pass/buy\""));
@@ -1345,10 +1348,10 @@ mod tests {
          1
       );
       assert!(standard.contains(
-         "1 pack · $5.36</strong><span>Browser 60/min, 240/hr</span><span>API 30/min, 120/hr"
+         "1 pack · $5.99</strong><span>Browser 120/min, 480/hr</span><span>API 60/min, 240/hr"
       ));
       assert!(standard.contains(
-         "2 packs · $10.72</strong><span>Browser 90/min, 360/hr</span><span>API 45/min, 180/hr"
+         "2 packs · $11.98</strong><span>Browser 180/min, 720/hr</span><span>API 90/min, 360/hr"
       ));
       assert!(standard.contains("same IP"));
       assert!(standard.contains("value=\"stripe\""));
@@ -1390,16 +1393,16 @@ mod tests {
          next_seconds: 2 * DAY,
       };
       let boosted = search_limits(&page).into_string();
-      assert!(boosted.contains("8 / 30 used"));
-      assert!(boosted.contains("41 / 120 used"));
-      assert!(boosted.contains("4 / 60 used"));
-      assert!(boosted.contains("87 / 240 used"));
+      assert!(boosted.contains("8 / 60 used"));
+      assert!(boosted.contains("41 / 240 used"));
+      assert!(boosted.contains("4 / 120 used"));
+      assert!(boosted.contains("87 / 480 used"));
       assert!(!boosted.contains("<form"));
       page.market.settings.sell_boost = true;
       page.market.buyers = 20;
       let more = search_limits(&page).into_string();
       assert!(more.contains(
-         "1 pack · $6.70</strong><span>Browser 90/min, 360/hr</span><span>API 45/min, 180/hr"
+         "1 pack · $6.30</strong><span>Browser 180/min, 720/hr</span><span>API 90/min, 360/hr"
       ));
       page.market.settings.max_packs = 1;
       assert!(!search_limits(&page).into_string().contains("<form"));

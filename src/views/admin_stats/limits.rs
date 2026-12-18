@@ -179,7 +179,7 @@ pub fn search_limits(
          div class="limit-plans" {
             fieldset {
                legend { "Public · live" }
-               p class="admin-hint" { "Free searches when degraded search is off. Cache misses can use live search capacity." }
+               p class="admin-hint" { "Free searches when degraded search is off. At either browser limit, visitors see the free retry time and a Search Pass offer." }
                (rate_fields("Browser", "public_", settings.public, PUBLIC_MAX))
                (rate_fields("RSS / agents", "public_api_", settings.public_api, PUBLIC_MAX))
             }
@@ -264,7 +264,7 @@ pub fn search_limits(
                      "Fixed price. Set a buyer count above zero to enable demand pricing."
                   } @else {
                      "Starts at " (format_usd(Market { buyers: 0, ..market }.unit_cents()))
-                     " (80%, $1 minimum) and rises evenly to " (format_usd(settings.boost_price_cents))
+                     " (" (Market::INTRO_PERCENT) "%, $1 minimum) and rises evenly to " (format_usd(settings.boost_price_cents))
                      " at " (settings.full_price_at) " active Boost customers. Each buyer counts once, regardless of packs. Set 0 for a fixed price."
                   }
                }
@@ -409,17 +409,17 @@ fn activity(panel: &Panel, directory: &LimitDirectory) -> Markup {
             div class="admin-kpi" {
                dt { "Search requests checked" }
                dd { (count(total.attempts())) }
-               dd class="admin-kpi-note" { "After access checks. Each additional results page counts separately." }
+               dd class="admin-kpi-note" { "After access checks. Cached Quotes pages skip the quota check." }
             }
             div class="admin-kpi" {
                dt { "Allowed through" }
                dd { (count(total.allowed)) }
-               dd class="admin-kpi-note" { "Passed the local quota. Includes cached pages, empty results and later errors." }
+               dd class="admin-kpi-note" { "Each admitted page counts once, including empty results and later errors." }
             }
             div class=(if total.blocked() > 0 { "admin-kpi admin-kpi--warn" } else { "admin-kpi" }) {
                dt { "Blocked by quota" }
                dd { (count(total.blocked())) }
-               dd class="admin-kpi-note" { "Returned HTTP 429 before a cache lookup or search. No quota spent." }
+               dd class="admin-kpi-note" { "Returned HTTP 429 before an upstream search. No quota spent." }
             }
             div class="admin-kpi" {
                dt { "Block rate" }
@@ -637,8 +637,8 @@ mod tests {
       assert!(html.contains("name=\"account_id\" value=\"42\""));
       assert!(html.contains("value=\"unlimited\""));
       assert!(!html.contains("Remove override"));
-      assert!(html.contains("1 / 15 last minute"));
-      assert!(html.contains("3 / 30 last minute"));
+      assert!(html.contains("1 / 30 last minute"));
+      assert!(html.contains("3 / 60 last minute"));
       assert!(html.contains("pass=42&amp;minutes=15#search-429s"));
       assert!(html.contains("q=a%26b&amp;page=3"));
       assert!(html.contains("&lt;a&gt;@example.org"));
@@ -669,7 +669,7 @@ mod tests {
    #[tokio::test]
    async fn shows_live_limits_activity_and_pricing_without_exposing_callers() {
       let store = PassStore::for_tests(None, &[], &[], &[]);
-      for _ in 0..61 {
+      for _ in 0..16 {
          let _ = store.take_search(None, Endpoint::Search, SearchSource::Live);
       }
       store
@@ -716,10 +716,10 @@ mod tests {
       ] {
          assert!(html.contains(&format!("name=\"{field}\"")), "{field}");
       }
-      assert!(html.contains("Public · live<small>Browser 60/min · 600/hour</small>"));
+      assert!(html.contains("Public · live<small>Browser 15/min · 30/hour</small>"));
       assert!(html.contains("Public · degraded<small>Browser 300/min · 3600/hour</small>"));
       assert!(html.contains(
-         "Search Pass<small>Browser 30/min · 120/hour</small><small>API 15/min · 60/hour</small>"
+         "Search Pass<small>Browser 60/min · 240/hour</small><small>API 30/min · 120/hour</small>"
       ));
       assert!(html.contains("Allowed through"));
       assert!(html.contains("Blocked by quota"));
@@ -728,16 +728,16 @@ mod tests {
       assert!(html.contains("name=\"share_pass_ip\""));
       assert!(html.contains("name=\"max_packs\" value=\"16\""));
       assert!(html.contains("name=\"full_price_at\" value=\"20\""));
-      assert!(html.contains("$5.36"));
+      assert!(html.contains("$5.99"));
       assert!(html.contains("Same requests by plan"));
       assert!(html.contains("Recent search 429s"));
-      assert!(html.contains("IP 60 / 60"));
-      assert!(html.contains("IP 60 / 600"));
+      assert!(html.contains("IP 15 / 15"));
+      assert!(html.contains("IP 15 / 30"));
       assert!(html.contains("Public IP"));
       assert!(
-         html.contains("<td>61</td><td>60</td><td class=\"limit-blocks\">1</td><td>1.6%</td>")
+         html.contains("<td>16</td><td>15</td><td class=\"limit-blocks\">1</td><td>6.3%</td>")
       );
-      assert!(html.contains("name=\"boost_price\" value=\"6.70\""));
+      assert!(html.contains("name=\"boost_price\" value=\"6.30\""));
       assert!(html.contains("$6.70 covers about 67"));
       assert!(html.contains("https://docs.x.com/x-api/getting-started/pricing"));
       assert!(!html.contains("Restore file settings"));
