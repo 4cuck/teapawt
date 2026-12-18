@@ -322,6 +322,16 @@ fn is_gateway_blip(message: &str) -> bool {
       || message.starts_with("Status 504")
 }
 
+/// X's `400 invalid JSON body`: the 400 it returns in bursts for a GraphQL
+/// read sent as a `POST`, though teapot's body is valid JSON and X never
+/// refuses the `GET` its web client sends for the same query. Seen across
+/// every read an operator set to `POST` (`TweetDetail`, the profile
+/// timelines, `Retweeters`, …), never for a `GET`. [`ApiClient::graphql_request_inner`]
+/// retries the call once as that `GET` when it sees this.
+fn is_invalid_json_body(message: &str) -> bool {
+   message.starts_with("Status 400") && message.contains("invalid JSON body")
+}
+
 /// True when a `SearchTimeline` error is a transport, network, proxy, timeout,
 /// or response-stream failure that should rotate to a fresh untried search
 /// account instead of failing immediately or reusing the same account.
@@ -3567,6 +3577,34 @@ impl ApiClient {
          }
       }
 
+      // X returns `400 invalid JSON body` in bursts for a GraphQL read sent as
+      // a POST, though teapot's body is valid JSON and X never refuses the GET
+      // its web client sends for the same query. Retry the call once as that
+      // GET, on the same account, so the refusal does not reach the reader. The
+      // retry keeps the POST endpoint key it was charged under, as the TID
+      // retry above does: the local spend was already refunded by the refusal.
+      if wire.post
+         && matches!(&result, Err(Error::TwitterApi(message)) if is_invalid_json_body(message))
+      {
+         let get_wire = WireOp {
+            path:             WireStr::Borrowed(wire.path.as_str()),
+            features:         WireStr::Borrowed(wire.features.as_str()),
+            encoded_features: WireStr::Borrowed(wire.encoded_features.as_str()),
+            post:             false,
+         };
+         let get_refused = sent_tid && self.tid.is_refused("GET", &path).await;
+         result = self
+            .graphql_attempt(session, endpoint, &get_wire, variables, field_toggles, !get_refused)
+            .await;
+         if result.is_ok() {
+            tracing::debug!(
+               session_id = session.id,
+               endpoint,
+               "POST refused with invalid JSON body; recovered as a GET"
+            );
+         }
+      }
+
       result
    }
 
@@ -4701,6 +4739,18 @@ mod tests {
       assert!(graphql_post_body(id, variables, Some(features), Some("null")).is_err());
       assert!(graphql_post_body(id, "{}{}", Some(features), None).is_err());
       assert!(graphql_post_body(id, "{bad}", Some(features), None).is_err());
+   }
+
+   #[test]
+   fn only_a_400_invalid_json_body_is_retried_as_a_get() {
+      // The refusal X returns in bursts for a read sent as a POST, worded
+      // exactly as it logs it, triggers the GET retry.
+      assert!(is_invalid_json_body("Status 400 Bad Request: invalid JSON body\n"));
+      // A different 400, a gateway blip, or an empty 404 does not.
+      assert!(!is_invalid_json_body("Status 400 Bad Request: something else"));
+      assert!(!is_invalid_json_body("Status 503 Service Unavailable"));
+      assert!(!is_invalid_json_body("Status 404 Not Found: invalid JSON body"));
+      assert!(!is_gateway_blip("Status 400 Bad Request: invalid JSON body\n"));
    }
 
    #[test]
