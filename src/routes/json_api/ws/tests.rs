@@ -293,6 +293,7 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
       ("user_by_id", "/api/users/id/20"),
       ("user_tweets", "/api/users/jack/tweets"),
       ("user_with_replies", "/api/users/jack/with_replies"),
+      ("user_reposts", "/api/users/jack/reposts"),
       ("about", "/api/users/jack/about"),
       ("recommendations", "/api/users/jack/recommendations"),
       ("following", "/api/users/jack/following"),

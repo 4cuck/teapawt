@@ -190,6 +190,7 @@ Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the fu
 | --- | --- | --- |
 | `/api/communities/{id}/tweets` | `{"op":"community_tweets","id":"1500000000000000001","ranking":"latest"}` | One community’s posts, latest or top |
 | `/api/users/{username}/with_replies` | `{"op":"user_with_replies","username":"nasa"}` | The account’s posts and replies |
+| `/api/users/{username}/reposts` | `{"op":"user_reposts","username":"nasa"}` | The account’s reposts |
 | `/api/communities/search?q=rust` | `{"op":"community_search","q":"rust","f":"latest"}` | Limited post search across communities |
 | `/api/explore/{tab}` | `{"op":"explore","tab":"news"}` | Ordered `header`, `trend` and `tweet` rows in `data` |
 | `/api/trending/{id}` | `{"op":"trending","id":"1900000000000000011"}` | Story details and related topics in `story`, posts in `data` |
