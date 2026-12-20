@@ -381,6 +381,20 @@ async fn path_parameters_are_separate_from_fields_counts_and_opaque_cursors() {
       replies["body"]["query"],
       json!({"cursor":cursor,"tweet.fields":"reply"})
    );
+   let reposts = ask(
+      &mut client,
+      json!({
+         "op":"user_reposts","username":"id","cursor":cursor,
+         "tweet.fields":"repost,author","user.fields":"verified","request_id":"rp1"
+      }),
+   )
+   .await;
+   assert_eq!(reposts["request_id"], "rp1");
+   assert_eq!(reposts["body"]["path"], "/api/users/@id/reposts");
+   assert_eq!(
+      reposts["body"]["query"],
+      json!({"cursor":cursor,"tweet.fields":"repost,author","user.fields":"verified"})
+   );
    let batch = ask(&mut client, json!({"op":"tweets","ids":"20,21"})).await;
    assert_eq!(batch["body"]["query"], json!({"ids":"20,21"}));
 }
@@ -422,6 +436,11 @@ async fn reads_share_parameters_and_revocation_takes_effect_on_an_open_socket() 
       json!({"op":"search","q":["rust"]}),
       json!({"op":"user","username":"jack/following"}),
       json!({"op":"user_tweets","username":"%2Fsearch"}),
+      json!({"op":"user_reposts"}),
+      json!({"op":"user_reposts","username":"jack/tweets"}),
+      json!({"op":"user_reposts","username":"%2Fsearch"}),
+      json!({"op":"user_reposts","username":123}),
+      json!({"op":"user_reposts","username":"nasa","cursor":123}),
       json!({"op":"recommendations"}),
       json!({"op":"user_by_id","id":"20?cursor=other"}),
       json!({"op":"list_tweets","id":"a"}),
@@ -637,10 +656,12 @@ async fn approval_cannot_override_admin_only_or_global_api_maintenance() {
    let search = json!({"op":"search","q":"rust"});
    let community = json!({"op":"community_search","q":"rust"});
    let read = json!({"op":"recommendations","username":"nasa"});
+   let reposts = json!({"op":"user_reposts","username":"nasa"});
    api.gate.save(SearchGateMode::AdminOnly).await.unwrap();
    assert_eq!(ask(&mut client, search.clone()).await["status"], 503);
    assert_eq!(ask(&mut client, community.clone()).await["status"], 200);
    assert_eq!(ask(&mut client, read.clone()).await["status"], 200);
+   assert_eq!(ask(&mut client, reposts.clone()).await["status"], 200);
    api.passes.set_test_key(&api.key, Some(1));
    assert_eq!(ask(&mut client, search.clone()).await["status"], 503);
    api.passes.set_test_key(&api.key, Some(2));
@@ -649,10 +670,12 @@ async fn approval_cannot_override_admin_only_or_global_api_maintenance() {
       .await
       .unwrap();
    assert_eq!(ask(&mut client, search.clone()).await["status"], 200);
+   assert_eq!(ask(&mut client, reposts.clone()).await["status"], 200);
    api.gate.set_api_maintenance(true).await.unwrap();
    assert_eq!(ask(&mut client, search).await["status"], 503);
    assert_eq!(ask(&mut client, community).await["status"], 503);
    assert_eq!(ask(&mut client, read).await["status"], 503);
+   assert_eq!(ask(&mut client, reposts).await["status"], 503);
    api.refused(&[("x-api-key", &api.key)], 503).await;
    advance(HEARTBEAT).await;
    let Wire::Close(Some(frame)) = receive(&mut client).await else {

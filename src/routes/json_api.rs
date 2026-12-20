@@ -2056,6 +2056,8 @@ struct Post {
    #[serde(skip_serializing_if = "Option::is_none")]
    repost_id:             Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
+   reposted_at:           Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
    quote:                 Option<Box<Post>>,
    #[serde(skip_serializing_if = "Vec::is_empty")]
    media:                 Vec<Media>,
@@ -2122,6 +2124,7 @@ fn post(tweet: &Tweet, fields: &TweetFields, users: &UserFields, nested: bool) -
       repost_id:             repost
          .filter(|wrapper| wrapper.id != 0 && wrapper.id != shown.id)
          .and_then(|wrapper| snowflake(wrapper.id)),
+      reposted_at:           repost.and_then(|wrapper| stamp(wrapper.time)),
       quote:                 fields
          .quote
          .then(|| {
@@ -2594,29 +2597,78 @@ mod tests {
 
    #[test]
    fn a_repost_is_the_original_plus_who_reposted_it() {
+      let mut bob = user("bob");
+      bob.verified_type = VerifiedType::Blue;
+      let mut ann = user("ann");
+      ann.verified_type = VerifiedType::Business;
       let original = Tweet {
          id: 9,
          text: "hello".into(),
-         user: user("bob"),
+         time: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()),
+         user: bob,
          ..Tweet::default()
       };
       let wrapper = Tweet {
          id: 8,
-         user: user("ann"),
-         retweet: Some(Box::new(original)),
+         time: Some(time::OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap()),
+         user: ann,
+         retweet: Some(Box::new(original.clone())),
          ..Tweet::default()
       };
+      let verified = UserFields::parse(Some("verified"), UserFields::stub()).unwrap();
       let value = serde_json::to_value(post(
          &wrapper,
          &TweetFields::compact(),
-         &UserFields::stub(),
+         &verified,
          false,
       ))
       .unwrap();
       assert_eq!(value["id"], "9");
       assert_eq!(value["text"], "hello");
+      assert_eq!(value["created_at"], "2023-11-14T22:13:20Z");
+      assert_eq!(value["author"]["username"], "bob");
+      assert_eq!(value["author"]["verified"], "blue");
       assert_eq!(value["reposted_by"]["username"], "ann");
+      assert_eq!(value["reposted_by"]["verified"], "business");
       assert_eq!(value["repost_id"], "8");
+      assert_eq!(value["reposted_at"], "2025-06-15T15:06:40Z");
+
+      // Selecting repost alone includes all three repost fields without created_at.
+      let repost_only = serde_json::to_value(post(
+         &wrapper,
+         &TweetFields::parse(Some("repost")).unwrap(),
+         &UserFields::stub(),
+         false,
+      ))
+      .unwrap();
+      assert!(repost_only.get("created_at").is_none());
+      assert_eq!(repost_only["reposted_by"]["username"], "ann");
+      assert_eq!(repost_only["repost_id"], "8");
+      assert_eq!(repost_only["reposted_at"], "2025-06-15T15:06:40Z");
+
+      // Omitting repost drops all three repost fields.
+      let without_repost = serde_json::to_value(post(
+         &wrapper,
+         &TweetFields::parse(Some("created_at,author")).unwrap(),
+         &UserFields::stub(),
+         false,
+      ))
+      .unwrap();
+      assert!(without_repost.get("reposted_by").is_none());
+      assert!(without_repost.get("repost_id").is_none());
+      assert!(without_repost.get("reposted_at").is_none());
+
+      // A non-repost never emits repost fields.
+      let plain = serde_json::to_value(post(
+         &original,
+         &TweetFields::compact(),
+         &UserFields::stub(),
+         false,
+      ))
+      .unwrap();
+      assert!(plain.get("reposted_by").is_none());
+      assert!(plain.get("repost_id").is_none());
+      assert!(plain.get("reposted_at").is_none());
    }
 
    #[test]
@@ -2939,6 +2991,7 @@ mod tests {
          "/api/trending/1/rss",
          "/api/users",
          "/api/users/jack/media",
+         "/api/users/jack/reposts/rss",
          "/api/tweets/20/replies/extra",
          "/api/tweets/20/quotes",
          // The embed endpoint, and pages of an account named `api`.

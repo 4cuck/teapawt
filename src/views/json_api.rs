@@ -479,9 +479,9 @@ pub fn render_with_api_maintenance(
                li { code { "GET /api/communities/{id}/tweets?ranking=latest" } " — CommunityTweetsTimeline. " code { "ranking=top" } " is the relevance order." }
                li { code { "GET /api/users/{username}" } " — UserByScreenName." }
                li { code { "GET /api/users/id/{id}" } " — UserByRestId." }
-               li { code { "GET /api/users/{username}/tweets" } " — that account's posts." }
+               li { code { "GET /api/users/{username}/tweets" } " — original posts from that account (no reposts)." }
                li { code { "GET /api/users/{username}/with_replies" } " — posts and replies from one account, including conversation context." }
-               li { code { "GET /api/users/{username}/reposts" } " — UserRepostsTimeline. Each post has " code { "reposted_by" } " and " code { "repost_id" } "." }
+               li { code { "GET /api/users/{username}/reposts" } " — UserRepostsTimeline. Each post includes " code { "reposted_by" } ", " code { "repost_id" } " and " code { "reposted_at" } " when " code { "repost" } " is selected (included by default)." }
                li { code { "GET /api/users/{username}/about" } " — AboutAccountQuery." }
                li { code { "GET /api/users/{username}/recommendations" } " — suggested accounts, with optional " code { "user.fields" } " and no cursor." }
                li { code { "GET /api/users/{username}/following" } " — Following." }
@@ -507,8 +507,10 @@ pub fn render_with_api_maintenance(
            p {
                "A repost is the original post plus "
                code { "reposted_by" }
-               " and "
+               ", "
                code { "repost_id" }
+               " and "
+               code { "reposted_at" }
                ". A quote is nested once, without its own quote or video variant list. "
                "Missing metric counts are zero. "
                code { "protected" }
@@ -570,6 +572,7 @@ pub fn render_with_api_maintenance(
                    tr { td { code { "variants" } } td { "Every video format. Implies " code { "media" } "." } }
                    tr { td { code { "labels" } } td { "Paid promotion and AI-generated flags." } }
                    tr { td { code { "reply" } } td { code { "reply_to" } ", " code { "in_reply_to_status_id" } ", " code { "conversation_id" } "." } }
+                   tr { td { code { "repost" } } td { code { "reposted_by" } ", " code { "repost_id" } ", " code { "reposted_at" } "." } }
                }
            }
            p {

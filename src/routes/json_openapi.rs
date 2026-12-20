@@ -166,7 +166,7 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "userTweets",
                "User tweets",
-               "Posts from one account.",
+               "Original posts from one account. Use /api/users/{username}/reposts for reposts.",
                with_page(vec![username()]),
                &["PostPage"],
                "The account's posts.",
@@ -186,7 +186,7 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "userReposts",
                "User reposts",
-               "Reposts from one account. Pass meta.cursor back unchanged.",
+               "Reposts from one account, ordered from newest repost to oldest. Each post is the original post plus reposted_by, repost_id and reposted_at when tweet.fields includes repost (the default). Pass meta.cursor back unchanged.",
                with_page(vec![username()]),
                &["PostPage"],
                "The account's reposts.",
@@ -845,6 +845,7 @@ fn post_schema() -> Value {
          "pinned": { "type": "boolean" },
          "reposted_by": { "$ref": "#/components/schemas/Account" },
          "repost_id": { "type": "string" },
+         "reposted_at": { "type": "string", "format": "date-time" },
          "quote": { "$ref": "#/components/schemas/Post" },
          "media": { "type": "array", "items": { "$ref": "#/components/schemas/Media" } },
          "entities": { "type": "array", "items": { "$ref": "#/components/schemas/Entity" } },
@@ -995,7 +996,7 @@ mod tests {
          json!([{ "bearerAuth": [] }, { "apiKey": [] }])
       );
       let operations = ws["x-websocket-operations"].as_object().unwrap();
-      assert_eq!(operations.len(), 20);
+      assert_eq!(operations.len(), 21);
       assert_eq!(paths.len(), operations.len() + 1);
       assert!(ws.get("x-websocket-op").is_none());
       for (op, path) in operations {
@@ -1003,6 +1004,22 @@ mod tests {
          assert_eq!(read["x-websocket-op"], op.as_str());
          assert!(read["responses"]["200"].is_object());
       }
+      assert_eq!(operations["user_reposts"], "/api/users/{username}/reposts");
+      let reposts = &paths["/api/users/{username}/reposts"]["get"];
+      assert_eq!(parameter_names(reposts), [
+         "username",
+         "TweetFields",
+         "UserFields",
+         "Cursor"
+      ]);
+      assert_eq!(
+         reposts["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+         "#/components/schemas/PostPage"
+      );
+      assert_eq!(
+         doc["components"]["schemas"]["Post"]["properties"]["reposted_at"],
+         json!({ "type": "string", "format": "date-time" })
+      );
       assert_eq!(operations["community_search"], "/api/communities/search");
       let community = &paths["/api/communities/search"]["get"];
       assert_eq!(

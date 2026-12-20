@@ -433,17 +433,38 @@ pub async fn photo_rail(state: &AppState, username: &str, user_id: &str) -> Phot
       .unwrap_or_default()
 }
 
-/// Share first-page emptiness across HTML and RSS only when the response
-/// explicitly ended the public user's timeline. Never persist empty pages
-/// in the general answers table or treat a cursor as the entire tab.
+/// Share first-page emptiness across HTML, RSS, and the JSON API only when the
+/// response explicitly ended the public user's timeline. Never persist empty
+/// pages in the general answers table, keep a repeating cursor for a day, or
+/// treat a cursor as the entire tab.
 pub async fn cached_reposts(
    state: &AppState,
    handle: &str,
    id: &str,
    cursor: Option<&str>,
 ) -> Result<Timeline> {
+   cached_reposts_with(&state.store, handle, id, cursor, || {
+      Box::pin(state.api.get_user_reposts(id, cursor))
+   })
+   .await
+}
+
+async fn cached_reposts_with<F, Fut>(
+   store: &PageStore,
+   handle: &str,
+   id: &str,
+   cursor: Option<&str>,
+   fetch: F,
+) -> Result<Timeline>
+where
+   F: FnOnce() -> Fut,
+   Fut: Future<Output = Result<(Timeline, bool)>>,
+{
+   if cursor.is_some_and(|value| value.trim() == "0") {
+      return Ok(Timeline::default());
+   }
    let owner = numeric_owner(id).filter(|&numeric| numeric > 0);
-   if cursor.is_none() && owner.is_some_and(|numeric| state.store.empty_reposts(numeric, handle)) {
+   if cursor.is_none() && owner.is_some_and(|numeric| store.empty_reposts(numeric, handle)) {
       return Ok(Timeline::default());
    }
    let key = store_keys::tab(id, "reposts", cursor);
@@ -452,23 +473,41 @@ pub async fn cached_reposts(
    } else {
       FIRST_PAGE_FOR
    });
-   state
-      .store
-      .fetch_answer(&key, owner, good, || {
-         async {
-            let started = Instant::now();
-            let (page, confirmed) = Box::pin(state.api.get_user_reposts(id, cursor)).await?;
-            if let Some(numeric) = owner
-               && (cursor.is_none() || !page.content.is_empty())
-            {
-               state
-                  .store
-                  .note_reposts(numeric, handle, confirmed, started);
-            }
-            Ok(page)
-         }
-      })
+   let continuation = cursor.filter(|value| !value.trim().is_empty());
+   let repeats = |page: &Timeline| {
+      continuation.is_some() && page.bottom.as_deref() == continuation
+   };
+   let cached = store
+      .answer::<Timeline>(&key, owner, good)
       .await
+      .filter(|answer| !matches!(answer, KeptAnswer::Good(page) if repeats(page)));
+   let mut page = store
+      .fetch_after_lookup(
+         &key,
+         owner,
+         cached,
+         |page| !repeats(page),
+         || {
+            async {
+               let started = Instant::now();
+               let (page, confirmed) = fetch().await?;
+               if let Some(numeric) = owner
+                  && (cursor.is_none() || !page.content.is_empty())
+               {
+                  store.note_reposts(numeric, handle, confirmed, started);
+               }
+               Ok(page)
+            }
+         },
+      )
+      .await?;
+   if repeats(&page) {
+      page.bottom = None;
+   }
+   if let Some(cur) = continuation {
+      page.confine_to_cursor(cur);
+   }
+   Ok(page)
 }
 
 /// A page's main fetch, and the photo rail if it has landed by then. The
@@ -1655,6 +1694,84 @@ mod tests {
          );
          assert!(!response.headers().contains_key(header::CACHE_CONTROL));
       }
+   }
+
+   #[tokio::test]
+   async fn cached_reposts_stops_zero_and_looping_cursors_and_drops_continuation_pins() {
+      use crate::types::Tweet;
+
+      let store = PageStore::open(&PageStoreConfig::default());
+
+      // A zero end-marker cursor must never start an upstream fetch.
+      let zero = super::cached_reposts_with(&store, "nasa", "11348282", Some("0"), || {
+         async {
+            panic!("cursor=0 must not call upstream");
+         }
+      })
+      .await
+      .unwrap();
+      assert!(zero.content.is_empty());
+      assert!(zero.bottom.is_none());
+
+      let p1 = "DAABCgABHaAdcyL__-oKAAIdhN7nuBYgGwgAAwAAAAIAAA";
+      let p2 = "DAABCgABHaAdcyL__9QKAAIdcJmQeVqRAggAAwAAAAIAAA";
+
+      // A repeating bottom cursor is cleared and pinned posts are removed on
+      // continuation pages while repost items are preserved.
+      let looping = super::cached_reposts_with(&store, "nasa", "11348282", Some(p1), || {
+         async {
+            Ok((
+               Timeline {
+                  content: vec![
+                     vec![Tweet {
+                        id: 100,
+                        pinned: true,
+                        ..Tweet::default()
+                     }],
+                     vec![Tweet {
+                        id: 99,
+                        ..Tweet::default()
+                     }],
+                  ],
+                  bottom: Some(p1.to_owned()),
+                  ..Timeline::default()
+               },
+               false,
+            ))
+         }
+      })
+      .await
+      .unwrap();
+      let ids: Vec<_> = looping
+         .content
+         .iter()
+         .flatten()
+         .map(|tweet| tweet.id)
+         .collect();
+      assert_eq!(ids, [99]);
+      assert!(looping.bottom.is_none());
+
+      // A forward binary cursor keeps both the reposts and the next cursor.
+      let forward = super::cached_reposts_with(&store, "nasa", "11348282", Some(p1), || {
+         async {
+            Ok((
+               Timeline {
+                  content: vec![vec![Tweet {
+                     id: 98,
+                     ..Tweet::default()
+                  }]],
+                  bottom: Some(p2.to_owned()),
+                  ..Timeline::default()
+               },
+               false,
+            ))
+         }
+      })
+      .await
+      .unwrap();
+      assert_eq!(forward.content.len(), 1);
+      assert_eq!(forward.content[0][0].id, 98);
+      assert_eq!(forward.bottom.as_deref(), Some(p2));
    }
 
    #[test]

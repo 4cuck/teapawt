@@ -197,7 +197,7 @@ Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the fu
 
 Use `community_search` for the community-only source behind degraded search, even when the live search allowance is exhausted or search maintenance is active. It never runs or returns a full `SearchTimeline` search. It has no local pass, shared-IP or `clientBudget` charge. Authentication, global API maintenance, concurrency and upstream limits still apply. Use `f=latest` (default), `top` or `media` and the usual post filters, fields and cursor. Responses include `meta.notice`. People, lists and `format=raw` are not supported here. This opt-in does not depend on the public degraded-search switch or change `/api/search`.
 
-Try `for-you`, `trending`, `news`, `sports`, `entertainment` or `highlights` for Explore. On a `type: "trend"` row, use `story_id` as the `trending` ID if present; otherwise use `query` as a search seed. Keep the same ID or tab when passing `meta.cursor` back. These reads and the two timeline reads above do not spend search quota.
+Try `for-you`, `trending`, `news`, `sports`, `entertainment` or `highlights` for Explore. On a `type: "trend"` row, use `story_id` as the `trending` ID if present; otherwise use `query` as a search seed. Keep the same ID or tab when passing `meta.cursor` back. These reads and the timeline reads above do not spend search quota.
 
 ```json
 {"op":"search","request_id":"s1","q":"rust","f":"latest"}
