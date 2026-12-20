@@ -447,11 +447,15 @@ GROUP BY key ORDER BY key;
 SELECT * FROM store_totals WHERE counter LIKE 'audit.%';
 ```
 
-Counters are named in `src/store/name.rs`. `store.lookup_failed` is broken down by `.offline`, `.timeout`, `.query` and `.row`. A checksum, decode or key failure counts as `store.invalid_body`. `answers.pending_duplicate` counts writes skipped while an equal or newer version was already queued. Some counters also have age buckets (`.copy_1h`, `.copy_6h`, `.copy_1d`, `.copy_3d`, `.copy_7d`, `.copy_older`).
+Counters are named in `src/store/name.rs`. `store.lookup_failed` is broken down by `.offline`, `.busy` (all connected readers occupied), `.stalled` (reads temporarily bypassed), `.timeout`, `.query` and `.row`. A checksum, decode or key failure counts as `store.invalid_body`. `answers.pending_duplicate` counts writes skipped while an equal or newer version was already queued. Some counters also have age buckets (`.copy_1h`, `.copy_6h`, `.copy_1d`, `.copy_3d`, `.copy_7d`, `.copy_older`).
 
 The store needs a database of its own, by default `host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache`. Give it a Postgres cluster of its own on a volume it may fill: it grows by about a hundred gigabytes a day on a busy instance, and its write-ahead log goes where its cluster is. Healthy rows are append-only. A day's pages share a table, and past `maxGb` the oldest day's table is dropped whole. When the database cannot be reached the store is off and is tried again; pages come from X meanwhile.
 
 ### Automatic cache recovery
+
+Each page-store reader runs one lookup at a time. PostgreSQL gets a 200 ms statement timeout inside the caller's 250 ms budget. The writer has a 500 ms lock timeout. Stricter server limits are preserved. If a caller gives up, the reader stays out of rotation until PostgreSQL responds or disconnects.
+
+If the reader still hasn't responded after another 250 ms, Teapot logs its PostgreSQL PID and bypasses database reads for that cache (`first_pages` or `answers`, including batches). The other cache and memory hits remain available. Reads resume when the stalled backends respond or disconnect. A damaged index walk can ignore cancellation; if `.stalled` persists, inspect the logged PID in `pg_stat_activity` and check the PostgreSQL log for checksum failures. Restarting Teapot alone cannot repair an index.
 
 Malformed ID mappings and damaged profile or answer bodies are misses. A background worker deletes only the matching key and bad value (including the fetch time and a digest for compressed bodies). A replacement that wins the race survives. Unfamiliar formats, older revisions, visibility checks, timeouts, permission failures and ordinary database errors do not trigger deletion. Database errors include the PostgreSQL SQLSTATE and primary message.
 

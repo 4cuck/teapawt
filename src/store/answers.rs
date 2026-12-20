@@ -1481,18 +1481,16 @@ impl Inner {
       hashes: &[i64],
       rows: &mut HashMap<i64, AnswerRow>,
    ) -> Result<(), ()> {
-      let session = self.reader()?;
       let at = now_unix();
       let oldest = at - self.answers_for;
-      let statement = &session.answer_batch;
       let started = Instant::now();
       let stored = self
-         .read(
-            Probe::Batch,
+         .read(Probe::Batch, async |session| {
             session
                .client
-               .query(statement, &[&kind, &hashes, &oldest, &at]),
-         )
+               .query(&session.answer_batch, &[&kind, &hashes, &oldest, &at])
+               .await
+         })
          .await
          .map_err(drop)?;
       for row in stored {

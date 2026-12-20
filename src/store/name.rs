@@ -136,8 +136,9 @@ pub const BYTES: &str = "store.bytes";
 pub const BYTES_JSON: &str = "store.bytes_json";
 /// A page read from X was not looked at: too many already were.
 pub const SHED: &str = "store.shed";
-/// Also split into `.offline`, `.timeout`, `.query`, and `.row` to distinguish
-/// disconnected readers from slow queries, database errors and invalid rows.
+/// `.offline` when disconnected, `.busy` when all readers are occupied,
+/// `.stalled` while bypassing unresponsive reads, `.timeout` for deadlines,
+/// `.query` for other database errors and `.row` for invalid columns.
 pub const LOOKUP_FAILED: &str = "store.lookup_failed";
 /// A packed body could not be read, or did not match its lookup key.
 pub const INVALID_BODY: &str = "store.invalid_body";

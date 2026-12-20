@@ -25,7 +25,6 @@ mod answers;
 
 use std::{
    env,
-   future::Future,
    iter,
    sync::{
       Arc,
@@ -81,6 +80,7 @@ use tokio_postgres::{
    NoTls,
    Row,
    Statement,
+   error::SqlState,
    types::{
       Json,
       ToSql,
@@ -155,6 +155,8 @@ const FLUSH_EVERY: Duration = Duration::from_millis(500);
 /// A lookup is by primary key and a request is waiting on it. One that has
 /// not answered by now is given up, and X is asked as if there were no store.
 const LOOKUP_PATIENCE: Duration = Duration::from_millis(250);
+/// Leave time for the server's cancellation to get back to the caller.
+const LOOKUP_TIMEOUT_MS: i32 = 200;
 const OPEN_PATIENCE: Duration = Duration::from_secs(5);
 /// The wait before opening a connection again. It doubles after a failure,
 /// up to [`REOPEN_WAIT_MAX`].
@@ -267,6 +269,7 @@ struct Inner {
    repairs:     Repairs,
    /// Which reader the next lookup goes to.
    turn:        AtomicUsize,
+   stalled:     Stalled,
    rows:        mpsc::Sender<NewRow>,
    tally:       Tally,
    room:        Arc<Semaphore>,
@@ -302,9 +305,64 @@ struct Inner {
 /// connection that prepared it, so a reopened connection replaces them all.
 struct Session {
    client:       Client,
+   backend:      i32,
+   busy:         AtomicBool,
    lookup:       Statement,
    answer:       Statement,
    answer_batch: Statement,
+}
+
+/// Readers still stuck after both the server and caller deadlines. A single
+/// answer and a batch walk the same indexes, but a profile does not.
+#[derive(Default)]
+struct Stalled {
+   pages:   Arc<AtomicUsize>,
+   answers: Arc<AtomicUsize>,
+}
+
+/// One outstanding lookup per connection. Dropping a tokio-postgres query
+/// future does *not* remove it from the driver's unbounded request queue.
+struct Reader<'a> {
+   session:  Arc<Session>,
+   cache:    Cache,
+   stalled:  &'a Arc<AtomicUsize>,
+   finished: bool,
+}
+
+impl Drop for Reader<'_> {
+   fn drop(&mut self) {
+      if self.finished {
+         self.session.busy.store(false, Ordering::Release);
+         return;
+      }
+
+      // Also covers an enclosing request being cancelled before our timeout.
+      // One protocol Sync, ordered after the abandoned query, tells us when
+      // this backend really is free. Never retry the lookup on another one.
+      let session = Arc::clone(&self.session);
+      let stalled = Arc::clone(self.stalled);
+      let cache = self.cache;
+      tokio::spawn(async move {
+         let ready = session.client.check_connection();
+         tokio::pin!(ready);
+         if timeout(LOOKUP_PATIENCE, &mut ready).await.is_err() {
+            // A damaged B-tree walk can ignore even statement_timeout. Stop
+            // sending this class of read to the rest of the pool until the
+            // backend responds or disconnects. A timeout is not proof of damage.
+            stalled.fetch_add(1, Ordering::AcqRel);
+            tracing::error!(
+               ?cache,
+               pid = session.backend,
+               "cache reader unresponsive; bypassing these lookups, check pg_stat_activity"
+            );
+            let _ = ready.await;
+            if stalled.fetch_sub(1, Ordering::AcqRel) == 1 {
+               tracing::info!(?cache, "resuming cache lookups");
+            }
+         }
+         session.busy.store(false, Ordering::Release);
+      });
+   }
 }
 
 /// A connection that is opened again whenever Postgres closes it. Empty
@@ -584,6 +642,7 @@ impl PageStore {
          writer,
          repairs,
          turn: AtomicUsize::new(0),
+         stalled: Stalled::default(),
          rows,
          tally: Tally::default(),
          room: Arc::new(Semaphore::new(AT_ONCE)),
@@ -1528,39 +1587,68 @@ impl Inner {
       self.keep_async(user_id, counts, live, now).await;
    }
 
-   /// Skip disconnected readers during a reconnect, but never retry a slow
-   /// query across the pool.
-   fn reader(&self) -> Result<Arc<Session>, ()> {
+   /// Skip disconnected and occupied readers. Never pipeline more requests
+   /// behind one whose server-side progress is unknown.
+   fn reader(&self, cache: Cache) -> Result<Reader<'_>, ReadFailure> {
+      let failed = |reason| {
+         self.tally.sorted(name::LOOKUP_FAILED, reason);
+         ReadFailure::Unavailable
+      };
+      let stalled = match cache {
+         Cache::Pages => &self.stalled.pages,
+         Cache::Answers => &self.stalled.answers,
+         Cache::Ids => unreachable!("the ID directory uses its own connection"),
+      };
+      if stalled.load(Ordering::Acquire) != 0 {
+         return Err(failed("stalled"));
+      }
       let turn = self.turn.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-      self.readers[turn..]
+      let mut reason = "offline";
+      for session in self.readers[turn..]
          .iter()
          .chain(&self.readers[..turn])
          .filter_map(|link| link.session())
-         .find(|session| !session.client.is_closed())
-         .ok_or_else(|| self.tally.sorted(name::LOOKUP_FAILED, "offline"))
+         .filter(|session| !session.client.is_closed())
+      {
+         if !session.busy.swap(true, Ordering::Acquire) {
+            return Ok(Reader {
+               session,
+               cache,
+               stalled,
+               finished: false,
+            });
+         }
+         reason = "busy";
+      }
+      Err(failed(reason))
    }
 
    /// One timeout budget per lookup, even for a whole batch of keys.
    async fn read<T>(
       &self,
       probe: Probe,
-      query: impl Future<Output = Result<T, tokio_postgres::Error>>,
+      query: impl AsyncFnOnce(&Session) -> Result<T, tokio_postgres::Error>,
    ) -> Result<T, ReadFailure> {
-      timeout(LOOKUP_PATIENCE, query)
-         .await
-         .map_err(|_| {
-            self.tally.sorted(name::LOOKUP_FAILED, "timeout");
-            ReadFailure::Unavailable
-         })?
-         .map_err(|err| {
+      let mut reader = self.reader(probe.cache())?;
+      let result = timeout(LOOKUP_PATIENCE, query(&reader.session)).await;
+      reader.finished = result.is_ok();
+      drop(reader);
+      match result {
+         Ok(Ok(value)) => Ok(value),
+         Ok(Err(err)) if err.code() != Some(&SqlState::QUERY_CANCELED) => {
             tracing::debug!(cache = ?probe.cache(), "cache lookup failed: {}", describe(&err));
             self.tally.sorted(name::LOOKUP_FAILED, "query");
             if self.repairs.read_error(probe, &err) {
-               ReadFailure::Damaged
+               Err(ReadFailure::Damaged)
             } else {
-               ReadFailure::Unavailable
+               Err(ReadFailure::Unavailable)
             }
-         })
+         },
+         Ok(Err(_)) | Err(_) => {
+            self.tally.sorted(name::LOOKUP_FAILED, "timeout");
+            Err(ReadFailure::Unavailable)
+         },
+      }
    }
 
    async fn read_one(
@@ -1569,9 +1657,10 @@ impl Inner {
       statement: fn(&Session) -> &Statement,
       params: &[&(dyn ToSql + Sync)],
    ) -> Result<Option<Row>, ReadFailure> {
-      let session = self.reader().map_err(|()| ReadFailure::Unavailable)?;
       self
-         .read(probe, session.client.query_opt(statement(&session), params))
+         .read(probe, async |session| {
+            session.client.query_opt(statement(session), params).await
+         })
          .await
    }
 
@@ -1955,6 +2044,22 @@ async fn open(url: &str, writer: bool) -> Result<(Session, JoinHandle<()>), Stri
       let _ = connection.await;
    });
    let prepared = async {
+      // Bound the work in PostgreSQL itself on every reconnect. Keep any
+      // stricter operator limit. The writer needs time for DDL, but should
+      // not wait indefinitely for a stuck reader's table lock.
+      let (setting, millis) = if writer {
+         ("lock_timeout", 500)
+      } else {
+         ("statement_timeout", LOOKUP_TIMEOUT_MS)
+      };
+      let backend = client
+         .query_one(
+            "SELECT pg_backend_pid(), set_config(name, least(nullif(setting::int, 0), \
+             $2::int)::text, false) FROM pg_catalog.pg_settings WHERE name = $1",
+            &[&setting, &millis],
+         )
+         .await?
+         .try_get(0)?;
       if writer {
          client.batch_execute(SCHEMA).await?;
          make_day_tables(&client, now_unix()).await?;
@@ -1963,21 +2068,18 @@ async fn open(url: &str, writer: bool) -> Result<(Session, JoinHandle<()>), Stri
       let lookup = client.prepare(LOOKUP).await?;
       let answer = client.prepare(answers::LOOKUP).await?;
       let answer_batch = client.prepare(answers::LOOKUP_BATCH).await?;
-      Ok::<_, tokio_postgres::Error>((lookup, answer, answer_batch))
+      Ok::<_, tokio_postgres::Error>(Session {
+         client,
+         backend,
+         busy: AtomicBool::new(false),
+         lookup,
+         answer,
+         answer_batch,
+      })
    }
    .await;
    match prepared {
-      Ok((lookup, answer, answer_batch)) => {
-         Ok((
-            Session {
-               client,
-               lookup,
-               answer,
-               answer_batch,
-            },
-            driver,
-         ))
-      },
+      Ok(session) => Ok((session, driver)),
       Err(error) => {
          driver.abort();
          Err(describe(&error))
@@ -3574,6 +3676,22 @@ mod tests {
          sleep(Duration::from_millis(25)).await;
       }
       assert!(reopened, "the reader was not reopened");
+      let session = inner
+         .readers
+         .iter()
+         .filter_map(|link| link.session())
+         .find(|session| !session.client.is_closed())
+         .unwrap();
+      let timeout_ms: i32 = session
+         .client
+         .query_one(
+            "SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'",
+            &[],
+         )
+         .await
+         .unwrap()
+         .get(0);
+      assert!((1..=LOOKUP_TIMEOUT_MS).contains(&timeout_ms));
    }
 
    #[tokio::test]
@@ -3869,7 +3987,11 @@ mod tests {
          .unwrap();
       let turn = inner.turn.load(Ordering::Relaxed);
       let read = timeout(LOOKUP_PATIENCE * 4, store.answers_batch::<Tweet>(&requests)).await;
+      // The backend itself must be free *before* we release the lock.
+      let session = inner.readers[turn % READERS].session().unwrap();
+      let ready = timeout(LOOKUP_PATIENCE, session.client.check_connection()).await;
       checker.batch_execute("ROLLBACK").await.unwrap();
+      assert!(matches!(ready, Ok(Ok(()))));
       let misses = read
          .expect("the batch exceeded a single slow lookup")
          .filter(Option::is_none);
@@ -3878,6 +4000,76 @@ mod tests {
       let counts = inner.tally.take();
       assert_eq!(counts["store.lookup_failed.timeout"], 1);
       assert_eq!(counts[name::OTHER_ASKED], 100);
+   }
+
+   #[tokio::test]
+   #[ignore = "requires TEAPOT_STORE_TEST_DATABASE_URL, a Postgres database that may be emptied"]
+   async fn abandoned_answer_reads_stay_isolated_until_postgres_drains() {
+      let Some(url) = scratch() else {
+         return;
+      };
+      let _turn = TURN.lock().await;
+      let checker = emptied(&url).await;
+      let store = opened_answers(&url, HOUR).await;
+      let inner = store.0.as_deref().unwrap();
+      let blocked = [0, 1].map(|i| inner.readers[i].session().unwrap());
+      // Simulate two backends that outlive statement_timeout, without
+      // corrupting an index or actually making PostgreSQL spin.
+      for session in &blocked {
+         session
+            .client
+            .batch_execute("SET statement_timeout = '10s'")
+            .await
+            .unwrap();
+      }
+      checker
+         .batch_execute("BEGIN; LOCK TABLE answers IN ACCESS EXCLUSIVE MODE")
+         .await
+         .unwrap();
+      let good = GoodFor::Seconds(HOUR);
+      let requests = [("tweet|1", None, good), ("tweet|2", None, good)];
+      let (miss, cancelled) = tokio::join!(
+         store.answer::<Tweet>("tweet|3", None, good),
+         timeout(LOOKUP_PATIENCE / 4, store.answers_batch::<Tweet>(&requests))
+      );
+      assert!(miss.is_none());
+      assert!(cancelled.is_err());
+      timeout(Duration::from_secs(2), async {
+         while inner.stalled.answers.load(Ordering::Acquire) != 2 {
+            sleep(Duration::from_millis(10)).await;
+         }
+      })
+      .await
+      .unwrap();
+
+      // Neither kind of answer retries on a fresh reader. A profile can
+      // still use the pool, even when the next reader in turn is stuck.
+      inner.turn.store(0, Ordering::Relaxed);
+      assert!(store.answer::<Tweet>("tweet|4", None, good).await.is_none());
+      assert!(
+         store
+            .answers_batch::<Tweet>(&requests)
+            .await
+            .all(|row| row.is_none())
+      );
+      assert_eq!(inner.turn.load(Ordering::Relaxed), 0);
+      assert!(inner.lookup(5, now_unix()).await.is_ok());
+      let counts = inner.tally.take();
+      assert_eq!(counts["store.lookup_failed.timeout"], 1);
+      assert_eq!(counts["store.lookup_failed.stalled"], 2);
+
+      checker.batch_execute("ROLLBACK").await.unwrap();
+      timeout(Duration::from_secs(2), async {
+         while blocked.iter().any(|s| s.busy.load(Ordering::Acquire)) {
+            sleep(Duration::from_millis(10)).await;
+         }
+      })
+      .await
+      .unwrap();
+      assert_eq!(inner.stalled.answers.load(Ordering::Acquire), 0);
+      inner.turn.store(0, Ordering::Relaxed);
+      assert!(store.answer::<Tweet>("tweet|5", None, good).await.is_none());
+      assert!(!inner.tally.take().contains_key(name::LOOKUP_FAILED));
    }
 
    #[tokio::test]
