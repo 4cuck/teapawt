@@ -144,7 +144,7 @@ pub(crate) fn maintenance(theme: &str, page: &MaintenancePage<'_>) -> Markup {
       section class="admin-stats-panel" aria-labelledby="maintenance-customers-heading" {
          h2 id="maintenance-customers-heading" { "Customer API search access" }
          p class="admin-gate-detail" {
-            "During configurable maintenance, approve an active Search Pass account to allow /api/search and WebSocket search with its API keys. Changes apply to open sockets. A whitelisted IP or a cookie alone is not enough. Approvals do not override admin-only or global API maintenance, or enable RSS or agent search."
+            "During configurable maintenance, approve an active Search Pass account to allow /api/search, /api/communities/search and both WebSocket searches with its API keys. Changes apply to open sockets. A whitelisted IP or a cookie alone is not enough. Approvals do not override admin-only or global API maintenance, or enable RSS or agent search."
          }
          form class="admin-filters" action=(MAINTENANCE_PATH) method="get" {
             label class="admin-filter-field admin-filter-field--search" {
@@ -241,7 +241,10 @@ fn degraded_search(panel: &DegradedSearchPanel) -> Markup {
             code { "GlobalCommunitiesPostSearchTimeline" }
             " (Top) and "
             code { "GlobalCommunitiesLatestPostSearchTimeline" }
-            " (Latest). The pool leases these two calls to suspended view accounts only, and the mark is read again on the account in hand before anything is sent. Search Pass holders are never given these results."
+            " (Latest). The pool leases these two calls to suspended view accounts only, and the mark is read again on the account in hand before anything is sent. "
+            "Search Pass holders get these results only when they request "
+            a href="/api#community-search" { "community-only search" }
+            ". Those calls are included in endpoint statistics, not in free search totals."
          }
          div class="admin-badge-row" role="status" {
             @if unmarked == 0 {
@@ -618,7 +621,8 @@ mod tests {
       assert!(!html.contains("not marked suspended now"));
       assert!(html.contains("GlobalCommunitiesPostSearchTimeline"));
       assert!(html.contains("GlobalCommunitiesLatestPostSearchTimeline"));
-      assert!(html.contains("Search Pass holders are never given these results."));
+      assert!(html.contains("Search Pass holders get these results only when they request"));
+      assert!(html.contains("/api#community-search"));
 
       // The pool's own record.
       assert!(html.contains("<dt>Suspended accounts able to serve</dt><dd>8,196</dd>"));

@@ -36,7 +36,7 @@ pub fn document(origin: &str) -> Value {
       "info": {
          "title": "teapawt API",
          "version": env!("CARGO_PKG_VERSION"),
-         "description": "Compact JSON for search, profiles, posts, replies, lists, communities, and follow graphs. A Search Pass is required: send the API key or call from a whitelisted address. HTTP reads also accept the paid_search_pass cookie. Empty fields are omitted. Post and user ids are strings. A search can answer with X's own response instead when called with format=raw."
+         "description": "Compact JSON for search, profiles, posts, replies, lists, communities, Explore, trending stories and follow graphs. A Search Pass is required: send the API key or call from a whitelisted address. HTTP reads also accept the paid_search_pass cookie. Empty fields are omitted. IDs are strings. Only /api/search can answer with X's own response using format=raw."
       },
       "servers": [{ "url": origin }],
       "security": [
@@ -49,7 +49,7 @@ pub fn document(origin: &str) -> Value {
             "get": {
                "operationId": "openWebSocket",
                "summary": "Upgrade to a Search Pass WebSocket",
-               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search requires a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. Global API maintenance disables the socket.",
+               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search and community_search require a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. Global API maintenance disables the socket.",
                "externalDocs": { "url": format!("{origin}/api#websocket") },
                "x-websocket-operations": {},
                "security": [{ "bearerAuth": [] }, { "apiKey": [] }],
@@ -103,6 +103,45 @@ pub fn document(origin: &str) -> Value {
                "Posts in the community.",
             )
          },
+         "/api/communities/search": {
+            "get": operation(
+               "communitySearch",
+               "Search community posts only",
+               "Opt in to the limited community results used for degraded post search. No local search quota or client budget is charged, even for cursor pages. The same access and maintenance rules as /api/search apply. Upstream and concurrency limits still apply. Never returns live SearchTimeline results. Use f=latest (default), top or media. Raw, people and list searches are not available here.",
+               common_search_parameters(&["latest", "tweets", "top", "media"]),
+               &["PostPage"],
+               "Community posts in compact form with meta.notice and the applied meta.query.",
+            )
+         },
+         "/api/explore/{tab}": {
+            "get": operation(
+               "explore",
+               "Explore topics and posts",
+               "Ordered header, trend and tweet rows. Follow a trend's story_id with /api/trending/{id} when present, or search its query. Only continue when meta.cursor is present.",
+               with_page(vec![json!({
+                  "name": "tab", "in": "path", "required": true,
+                  "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
+                  "description": "Explore tab slug, e.g. for-you, trending, news, sports, entertainment or highlights.",
+                  "example": "trending"
+               })]),
+               &["ExplorePage"],
+               "Explore rows in display order.",
+            )
+         },
+         "/api/trending/{id}": {
+            "get": operation(
+               "trending",
+               "Trending story and posts",
+               "The story and related topics are in story, with compact posts in data. Send meta.cursor as cursor with the same story id for the next page.",
+               with_page(vec![json!({
+                  "name": "id", "in": "path", "required": true,
+                  "schema": { "type": "string", "pattern": "^[0-9]{15,19}$" },
+                  "description": "A story_id from Explore or another story's related topics."
+               })]),
+               &["StoryPage"],
+               "A trending story with a page of posts.",
+            )
+         },
          "/api/users/{username}": {
             "get": operation(
                "userByScreenName",
@@ -136,8 +175,8 @@ pub fn document(origin: &str) -> Value {
          "/api/users/{username}/with_replies": {
             "get": operation(
                "userWithReplies",
-               "UserWithProfileTweetsAndRepliesQueryV2",
-               "Posts and replies from one account.",
+               "User posts and replies",
+               "Posts and replies from one account. Pass meta.cursor back unchanged.",
                with_page(vec![username()]),
                &["PostPage"],
                "The account's posts and replies.",
@@ -347,7 +386,7 @@ fn with_count(mut parameters: Vec<Value>, maximum: u32) -> Vec<Value> {
    parameters
 }
 
-fn search_parameters() -> Vec<Value> {
+fn common_search_parameters(tabs: &[&str]) -> Vec<Value> {
    let mut parameters = vec![
       json!({
          "name": "q",
@@ -358,7 +397,7 @@ fn search_parameters() -> Vec<Value> {
       json!({
          "name": "f",
          "in": "query",
-         "schema": { "type": "string", "enum": ["latest", "tweets", "top", "media", "users", "lists"] },
+         "schema": { "type": "string", "enum": tabs },
          "description": "Result tab. latest and tweets are the same. Default latest."
       }),
       json!({ "$ref": "#/components/parameters/Cursor" }),
@@ -416,6 +455,12 @@ fn search_parameters() -> Vec<Value> {
          "description": format!("{which} posts matching {}.", name.split_once('-').map(|(_, rest)| rest).unwrap_or(name))
       }));
    }
+   parameters
+}
+
+fn search_parameters() -> Vec<Value> {
+   let mut parameters =
+      common_search_parameters(&["latest", "tweets", "top", "media", "users", "lists"]);
    // Last, so a client generated from this document keeps every parameter
    // it already had in the place it had it.
    parameters.push(json!({
@@ -478,10 +523,63 @@ fn components() -> Value {
          "result_count": { "type": "integer", "minimum": 0 },
          "cursor": { "type": "string" },
          "query": { "type": "string", "description": "The search text after filters were applied." },
-         "notice": { "type": "string", "description": "Present when search returned a fallback page during an upstream outage." }
+         "notice": { "type": "string", "description": "Explains limited community results or a cached fallback during an upstream outage." }
       }
    }));
    schemas.insert("PostPage".into(), page_schema("Post"));
+   schemas.insert(
+      "Topic".into(),
+      json!({
+         "type": "object",
+         "required": ["name"],
+         "properties": {
+            "name": { "type": "string" },
+            "query": { "type": "string" },
+            "story_id": { "type": "string", "pattern": "^[0-9]{15,19}$" },
+            "category": { "type": "string" },
+            "detail": { "type": "string" },
+            "image": { "type": "string" }
+         }
+      }),
+   );
+   schemas.insert("ExploreRow".into(), json!({
+      "oneOf": [
+         {
+            "type": "object", "required": ["type", "title"],
+            "properties": { "type": { "const": "header" }, "title": { "type": "string" } }
+         },
+         {
+            "allOf": [{ "$ref": "#/components/schemas/Topic" }],
+            "type": "object", "required": ["type"], "properties": { "type": { "const": "trend" } }
+         },
+         {
+            "allOf": [{ "$ref": "#/components/schemas/Post" }],
+            "type": "object", "required": ["type"], "properties": { "type": { "const": "tweet" } }
+         }
+      ]
+   }));
+   schemas.insert("ExplorePage".into(), page_schema("ExploreRow"));
+   schemas.insert(
+      "StoryPage".into(),
+      json!({
+         "allOf": [{ "$ref": "#/components/schemas/PostPage" }],
+         "type": "object",
+         "required": ["story"],
+         "properties": {
+            "story": {
+               "type": "object",
+               "required": ["id"],
+               "properties": {
+                  "id": { "type": "string" },
+                  "title": { "type": "string" },
+                  "summary": { "type": "string" },
+                  "updated": { "type": "string" },
+                  "related": { "type": "array", "items": { "$ref": "#/components/schemas/Topic" } }
+               }
+            }
+         }
+      }),
+   );
    schemas.insert("AccountPage".into(), page_schema("Account"));
    schemas.insert("ListPage".into(), page_schema("List"));
    schemas.insert(
@@ -858,6 +956,9 @@ mod tests {
          "/api/search",
          "/api/lists/{id}/tweets",
          "/api/communities/{id}/tweets",
+         "/api/communities/search",
+         "/api/explore/{tab}",
+         "/api/trending/{id}",
          "/api/users/{username}",
          "/api/users/id/{id}",
          "/api/users/{username}/tweets",
@@ -883,13 +984,38 @@ mod tests {
          json!([{ "bearerAuth": [] }, { "apiKey": [] }])
       );
       let operations = ws["x-websocket-operations"].as_object().unwrap();
-      assert_eq!(operations.len(), 17);
+      assert_eq!(operations.len(), 20);
       assert_eq!(paths.len(), operations.len() + 1);
       assert!(ws.get("x-websocket-op").is_none());
       for (op, path) in operations {
          let read = &paths[path.as_str().unwrap()]["get"];
          assert_eq!(read["x-websocket-op"], op.as_str());
          assert!(read["responses"]["200"].is_object());
+      }
+      assert_eq!(operations["community_search"], "/api/communities/search");
+      let community = &paths["/api/communities/search"]["get"];
+      assert_eq!(
+         community["parameters"][1]["schema"]["enum"],
+         json!(["latest", "tweets", "top", "media"])
+      );
+      assert!(!parameter_names(community).contains(&"format"));
+      for (op, path, key, schema) in [
+         ("explore", "/api/explore/{tab}", "tab", "ExplorePage"),
+         ("trending", "/api/trending/{id}", "id", "StoryPage"),
+      ] {
+         assert_eq!(operations[op], path);
+         let read = &paths[path]["get"];
+         assert_eq!(parameter_names(read), [
+            key,
+            "TweetFields",
+            "UserFields",
+            "Cursor"
+         ]);
+         assert_eq!(
+            read["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{schema}")
+         );
+         assert!(doc["components"]["schemas"][schema].is_object());
       }
       let suggested = &paths["/api/users/{username}/recommendations"]["get"];
       assert_eq!(parameter_names(suggested), ["username", "UserFields"]);

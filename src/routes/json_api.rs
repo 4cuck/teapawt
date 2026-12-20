@@ -20,6 +20,7 @@
 //! that way, and the id guard and the Anti-DDoS check ask [`owns`] before
 //! they answer one of these paths with HTML.
 
+mod topics;
 mod ws;
 
 use std::{
@@ -156,6 +157,11 @@ const READS: &[ReadRoute] = &[
    ("community_tweets", "/api/communities/{id}/tweets", || {
       get(community_tweets)
    }),
+   ("community_search", "/api/communities/search", || {
+      get(community_search)
+   }),
+   ("explore", "/api/explore/{tab}", || get(topics::explore)),
+   ("trending", "/api/trending/{id}", || get(topics::trending)),
 ];
 
 pub(crate) fn api_read_paths() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -198,7 +204,8 @@ pub(super) fn owns(path: &str) -> bool {
       segments.as_slice(),
       ["openapi.json" | "search" | "tweets" | "ws"]
          | ["lists" | "communities", _, "tweets"]
-         | ["users", _]
+         | ["communities", "search"]
+         | ["explore" | "trending" | "users", _]
          | ["users", "id", _]
          | [
             "users",
@@ -294,11 +301,12 @@ impl Refusal {
          status:      StatusCode::SERVICE_UNAVAILABLE,
          code:        "maintenance",
          message:     Cow::Borrowed(if mode == SearchGateMode::BrowserMaintenance {
-            "During maintenance, /api/search and WebSocket search require an API key from an \
-             approved, active Search Pass account. Other /api endpoints are unaffected."
+            "During maintenance, /api/search, /api/communities/search and WebSocket searches \
+             require a key from an approved, active Search Pass account. Other /api endpoints are \
+             unaffected."
          } else {
-            "/api/search is temporarily in maintenance mode (administrators only). WebSocket \
-             search is paused for everyone. Other /api endpoints are unaffected."
+            "/api/search and /api/communities/search are temporarily restricted to administrators. \
+             WebSocket search is paused for everyone. Other /api endpoints are unaffected."
          }),
          retry_after: None,
       }
@@ -424,7 +432,7 @@ impl FromRequestParts<AppState> for Pass {
 }
 
 /// Check the search gate before parsing a query or consulting the cache.
-/// Used exclusively by `/api/search`.
+/// Both live and community-only searches require the same access.
 struct SearchPass {
    jar:      CookieJar,
    endpoint: Endpoint,
@@ -504,7 +512,7 @@ where
    }
 }
 
-/// The one `{id}` or `{username}` segment of a path.
+/// The one `{id}`, `{username}` or `{tab}` segment of a path.
 struct Segment(String);
 
 impl<S> FromRequestParts<S> for Segment
@@ -531,6 +539,39 @@ struct SearchParams {
    user_fields:  Option<String>,
    #[serde(default)]
    format:       Option<String>,
+}
+
+impl SearchParams {
+   fn tab(&self) -> Checked<Tab> {
+      if let Some(name) = unknown_named_filter(&self.search) {
+         return Err(Refusal::invalid(format!("Unknown filter \"{name}\".")));
+      }
+      Tab::parse(self.search.filter.as_deref())
+   }
+
+   fn community_tab(&self) -> Checked<Tab> {
+      let tab = self.tab()?;
+      if matches!(tab, Tab::Users | Tab::Lists)
+         || Format::parse(self.format.as_deref())? == Format::Raw
+      {
+         return Err(Refusal::invalid(
+            "Community search supports compact posts only (f=latest, top or media).",
+         ));
+      }
+      Ok(tab)
+   }
+
+   fn fields(&self, tab: Tab) -> Checked<(TweetFields, UserFields)> {
+      let default = if tab == Tab::Users {
+         UserFields::directory()
+      } else {
+         UserFields::stub()
+      };
+      Ok((
+         TweetFields::parse(self.tweet_fields.as_deref())?,
+         UserFields::parse(self.user_fields.as_deref(), default)?,
+      ))
+   }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -671,37 +712,25 @@ async fn search(
    State(state): State<AppState>,
    ApiQuery(params): ApiQuery<SearchParams>,
 ) -> Reply {
-   let query = &params.search;
-   if let Some(name) = unknown_named_filter(query) {
-      return Err(Refusal::invalid(format!("Unknown filter \"{name}\".")));
-   }
-   let tab = Tab::parse(query.filter.as_deref())?;
+   let tab = params.tab()?;
    if Format::parse(params.format.as_deref())? == Format::Raw {
       // Boxed, so the raw call does not widen the future every compact
       // search is served from.
       return Box::pin(raw_search(&state, &pass, &params, tab)).await;
    }
-   let tweets = TweetFields::parse(params.tweet_fields.as_deref())?;
-   let users = UserFields::parse(
-      params.user_fields.as_deref(),
-      if tab == Tab::Users {
-         UserFields::directory()
-      } else {
-         UserFields::stub()
-      },
-   )?;
-   let (text, after) = search_target(query, tab)?;
+   let fields = params.fields(tab)?;
+   let (text, after) = search_target(&params.search, tab)?;
    if let Some(response) = search_limit(&state.passes, &pass) {
       return Ok(response);
    }
 
-   match tab {
+   let response = match tab {
       Tab::Users => {
          let result =
             helpers::get_cached_search_users(&state, SearchSource::Live, &text, after).await?;
-         let empty = result.page.content.is_empty();
-         let body = accounts_page(&state, result.page, &users, after).with_notice(result.notice);
-         Ok(admin_stats::search_result(json_ok(&body), empty))
+         accounts_page(&state, result.page, &fields.1, after)
+            .with_notice(result.notice)
+            .search_response()
       },
       Tab::Lists => {
          let result =
@@ -709,40 +738,64 @@ async fn search(
          let empty = result.page.content.is_empty();
          // As with accounts, a page of no lists is the end of them.
          let next = result.page.bottom.filter(|_| !empty);
-         let body = Page::new(
+         Page::new(
             result.page.content.iter().map(list_row).collect(),
             next,
             after,
          )
-         .with_notice(result.notice);
-         Ok(admin_stats::search_result(json_ok(&body), empty))
+         .with_notice(result.notice)
+         .search_response()
       },
       Tab::Latest | Tab::Top | Tab::Media => {
-         let built = text.into_owned();
-         let product = tab.product();
          let result =
-            helpers::get_cached_search(&state, SearchSource::Live, &built, after, product).await?;
-         let next = result.page.bottom;
-         let mut posts =
-            super::search::dedup_search_tweets(result.page.content.into_iter().flatten().collect());
-         if tab == Tab::Media {
-            posts.retain(Tweet::has_gallery_media);
-         }
-         let empty = posts.is_empty();
-         helpers::remember_tweets(&state, &posts);
-         let body = Page::new(
-            posts
-               .iter()
-               .map(|tweet| post(tweet, &tweets, &users, false))
-               .collect(),
-            next,
-            after,
-         )
-         .with_query(built)
-         .with_notice(result.notice);
-         Ok(admin_stats::search_result(json_ok(&body), empty))
+            helpers::get_cached_search(&state, SearchSource::Live, &text, after, tab.product())
+               .await?;
+         post_search_page(&state, result.page, tab, text.into_owned(), after, fields)
+            .with_notice(result.notice)
+            .search_response()
       },
+   };
+   Ok(response)
+}
+
+/// Deliberately separate from `search`: this read never spends a search
+/// allowance, and can only fetch the community subset, even on cache misses.
+async fn community_search(
+   _: SearchPass,
+   State(state): State<AppState>,
+   ApiQuery(params): ApiQuery<SearchParams>,
+) -> Reply {
+   let tab = params.community_tab()?;
+   let fields = params.fields(tab)?;
+   let (text, after) = search_target(&params.search, tab)?;
+   let page = helpers::get_cached_community_search(&state, &text, after, tab.product()).await?;
+   let mut body = post_search_page(&state, page, tab, text.into_owned(), after, fields);
+   body.meta.notice = Some("Community posts only. Results may be incomplete or cached.");
+   Ok(body.search_response())
+}
+
+fn post_search_page(
+   state: &AppState,
+   page: Timeline,
+   tab: Tab,
+   query: String,
+   after: Option<&str>,
+   (tweets, users): (TweetFields, UserFields),
+) -> Page<Post> {
+   let mut posts = super::search::dedup_search_tweets(page.content.into_iter().flatten().collect());
+   if tab == Tab::Media {
+      posts.retain(Tweet::has_gallery_media);
    }
+   helpers::remember_tweets(state, &posts);
+   Page::new(
+      posts
+         .iter()
+         .map(|tweet| post(tweet, &tweets, &users, false))
+         .collect(),
+      page.bottom,
+      after,
+   )
+   .with_query(query)
 }
 
 /// A `format=raw` search: the page as X sent it, on any tab.
@@ -1538,6 +1591,13 @@ struct Meta {
 }
 
 impl<T> Page<T> {
+   fn search_response(&self) -> Response
+   where
+      T: Serialize,
+   {
+      admin_stats::search_result(json_ok(self), self.data.is_empty())
+   }
+
    /// `next` is the cursor X returned and `sent` the one this request came
    /// with. A cursor that is empty, or that is the one just used, leads
    /// nowhere new, so the page is reported as the last.
@@ -2824,6 +2884,9 @@ mod tests {
          "/api/ws",
          "/api/lists/1/tweets",
          "/api/communities/1/tweets",
+         "/api/communities/search",
+         "/api/explore/for-you",
+         "/api/trending/1900000000000000011",
          "/api/users/id/12",
          "/api/users/jack",
          "/api/users/jack/tweets",
@@ -2848,6 +2911,10 @@ mod tests {
          "/jack/api",
          "/api/",
          "/api/ws/other",
+         "/api/communities/1/search",
+         "/api/explore",
+         "/api/explore/news/posts",
+         "/api/trending/1/rss",
          "/api/users",
          "/api/users/jack/media",
          "/api/tweets/20/replies/extra",
@@ -2932,6 +2999,37 @@ mod tests {
       let uri: axum::http::Uri = format!("/api/search?{query}").parse().unwrap();
       let Query(params) = Query::<SearchParams>::try_from_uri(&uri).unwrap();
       params
+   }
+
+   #[test]
+   fn community_search_only_accepts_compact_post_tabs() {
+      for query in [
+         "q=x&format=raw",
+         "q=x&format=other",
+         "q=x&f=users",
+         "q=x&f=lists",
+         "q=x&f=unknown",
+         "q=x&filters=unknown",
+      ] {
+         assert!(search_params(query).community_tab().is_err(), "{query}");
+      }
+      for (name, expected) in [
+         ("latest", Tab::Latest),
+         ("top", Tab::Top),
+         ("media", Tab::Media),
+      ] {
+         let params = search_params(&format!(
+            "q=rust&f={name}&filters=images&cursor=a%2Bb%2F&\
+             tweet.fields=author&user.fields=verified"
+         ));
+         let tab = params.community_tab().unwrap();
+         assert!(tab == expected);
+         let (tweets, users) = params.fields(tab).unwrap();
+         assert!(tweets.author && users.verified);
+         let (text, after) = search_target(&params.search, tab).unwrap();
+         assert!(text.contains("filter:images"));
+         assert_eq!(after, Some("a+b/"));
+      }
    }
 
    #[test]

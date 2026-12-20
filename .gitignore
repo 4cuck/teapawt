@@ -23,10 +23,15 @@
 !config/
 !config/teapot.example.toml
 
-# Offline page-store recovery and Teapot proxy configuration
+# Page-store recovery, maintenance and Teapot proxy configuration
 !ops/
 !ops/rebuild_page_store.py
 !ops/test_rebuild_page_store.py
+!ops/maintain_page_store.py
+!ops/test_maintain_page_store.py
+!ops/Makefile
+!ops/teapot-cache-maintenance@.service
+!ops/teapot-cache-*.timer
 !ops/teapot-cache-policy.conf
 !ops/teapot-websocket.conf
 !ops/teapot-websocket-ingress.yml

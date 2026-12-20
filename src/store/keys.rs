@@ -116,6 +116,18 @@ pub fn search(query: &str, product: &str, cursor: Option<&str>) -> String {
    format!("search|{}|{product}|{}", query.to_lowercase(), cursor.unwrap_or(""))
 }
 
+/// Shared by the free fallback and explicit Search Pass community searches.
+/// Keep these apart from live search, even with delimiters in a query or
+/// cursor.
+pub fn community_search(query: &str, latest: bool, cursor: Option<&str>) -> String {
+   let query = query.to_lowercase();
+   format!(
+      "community_search|{latest}|{}|{query}|{}",
+      query.len(),
+      cursor.unwrap_or("")
+   )
+}
+
 pub fn search_cursor(query: &str, product: &str, cursor: &str) -> String {
    search(query, product, Some(cursor))
 }
@@ -172,7 +184,21 @@ pub fn flight_profile(username: &str, skip_rail: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-   use super::tab;
+   use super::{
+      community_search,
+      search,
+      tab,
+   };
+
+   #[test]
+   fn community_results_are_separate_by_source_order_query_and_cursor() {
+      let latest = community_search("Tea", true, Some("a|b"));
+      assert_eq!(latest, community_search("tea", true, Some("a|b")));
+      assert_ne!(latest, search("tea", "Latest", Some("a|b")));
+      assert_ne!(latest, community_search("tea", false, Some("a|b")));
+      assert_ne!(latest, community_search("tea|a", true, Some("b")));
+      assert_ne!(latest, community_search("tea", true, None));
+   }
 
    #[test]
    fn only_an_absent_cursor_uses_the_first_reposts_key() {

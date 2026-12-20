@@ -48,14 +48,15 @@ pub fn render_with_api_maintenance(
                    "During search maintenance, WebSocket search and "
                    code { "/api/search" }
                    " require an API key from an approved, active Search Pass account. "
-                   a href="/search" { "browser search" }
+                   "This includes " code { "/api/communities/search" } ". "
+                   a href="/search" { "Browser search" }
                    " requires Turnstile. All other API endpoints work normally."
                }
            } @else if search_gate == SearchGateMode::AdminOnly {
                p class="pass-notice is-info" {
                    "Search maintenance is active: "
-                   code { "/api/search" }
-                   " is restricted to administrators. WebSocket search is paused for everyone. All other API endpoints, including tweet and reply reads, work normally."
+                   code { "/api/search" } " and " code { "/api/communities/search" }
+                   " are restricted to administrators. WebSocket search is paused for everyone. All other API endpoints, including tweet and reply reads, work normally."
                }
            }
            p {
@@ -98,8 +99,7 @@ pub fn render_with_api_maintenance(
                    "Cookies and whitelisted addresses still authenticate non-search HTTP reads. Keys do not bypass Turnstile on the browser search page."
                } @else if search_gate == SearchGateMode::AdminOnly {
                    "Cookies and whitelisted addresses still authenticate non-search HTTP reads. "
-                   code { "/api/search" }
-                   " is restricted to administrators during search maintenance."
+                   "Both HTTP search endpoints are restricted to administrators during search maintenance."
                } @else {
                    "A signed-in browser can use the "
                    code { "paid_search_pass" }
@@ -137,7 +137,7 @@ pub fn render_with_api_maintenance(
            p {
                "Every Search Pass data endpoint works on this connection. Send one JSON object per text message (up to 16 KiB). Set "
                code { "op" } " from the table below. Put path parameters like " code { "username" }
-               " or " code { "id" } " and query parameters like " code { "user.fields" }
+               ", " code { "id" } " or " code { "tab" } " and query parameters like " code { "user.fields" }
                " at the top level. Use strings, including for IDs. " code { "count" }
                " also accepts an integer. For a batch of up to 100 posts, send "
                code { "ids" } " as a comma-separated string or an array of ID strings."
@@ -150,6 +150,10 @@ pub fn render_with_api_maintenance(
                r#"{"op":"tweets","request_id":"b1","ids":["20","21"]}"# "\n"
                r#"{"op":"user","request_id":"u1","username":"nasa"}"# "\n"
                r#"{"op":"user_with_replies","request_id":"u2","username":"nasa"}"# "\n"
+               r#"{"op":"community_tweets","request_id":"c1","id":"1500000000000000001","ranking":"latest"}"# "\n"
+               r#"{"op":"community_search","request_id":"c2","q":"rust","f":"latest"}"# "\n"
+               r#"{"op":"explore","request_id":"e1","tab":"news"}"# "\n"
+               r#"{"op":"trending","request_id":"e2","id":"1900000000000000011"}"# "\n"
                r#"{"op":"followers","request_id":"f1","username":"nasa","count":50,"user.fields":"verified"}"#
            } }
            table {
@@ -186,16 +190,17 @@ pub fn render_with_api_maintenance(
            }
            p {
                "During configurable search maintenance, use a key from an active account approved for "
-               code { "/api/search" } " to run " code { "search" } ". A whitelisted IP alone is not enough. "
+               code { "/api/search" } " to run " code { "search" } " or " code { "community_search" } ". A whitelisted IP alone is not enough. "
                "Approvals and revocations take effect on open connections. Admin-only mode pauses WebSocket search for everyone. "
                "All other reads still work in either search mode. Global API maintenance blocks upgrades and closes existing connections."
            }
 
            h2 { "Search" }
            p {
-               "Each search page, including raw results and cursor pages, uses one search from the pass’s rolling API minute and hour limits. "
+               "Each " code { "/api/search" } " page, including raw results and cursor pages, uses one search from the pass’s rolling API minute and hour limits. "
                "HTTP API, WebSocket, RSS and agent searches share this allowance across all keys and whitelisted addresses. Browser searches have separate limits. "
                "When IP sharing is enabled, passes on the same IP (IPv6 /64) also share a network limit for each allowance. Other reads do not use search quota. "
+               a href="#community-search" { "Community-only search" } " remains available when you reach either cap. "
                a href="/search-pass#search-limits" { "View usage or buy Search Boost packs" }
                ". "
                (super::contact::higher_search_limits())
@@ -305,7 +310,7 @@ pub fn render_with_api_maintenance(
                " for the next page. It is left out when there is no further page. "
                "A page of posts can be empty and still have a cursor: every post on it was filtered out, and there are more behind it. "
                "Stop when the cursor is gone, or after two empty pages in a row. "
-               "Searches run on the search-pass accounts."
+               "Live searches prefer the search-pass accounts."
            }
            pre { code {
 "{
@@ -320,6 +325,20 @@ pub fn render_with_api_maintenance(
   \"meta\": {\"result_count\": 1, \"cursor\": \"…\"}
 }"
            } }
+
+           h2 id="community-search" { "Community-only search" }
+           p {
+               code { "GET /api/communities/search?q=rust&f=latest" } " or WebSocket "
+               code { "community_search" } " searches across communities. No community ID is needed. "
+               "This is the limited post source used for degraded search. It never switches to full search. "
+               "Pages use no local search quota or client budget, even with a cursor. Pass authentication, search maintenance, concurrency and upstream limits still apply."
+           }
+           p {
+               "Use the same filters, fields and pagination as post search. Set " code { "f" }
+               " to " code { "latest" } " (default), " code { "top" } " or " code { "media" }
+               ". Results may be cached or incomplete; " code { "meta.notice" } " identifies them. "
+               "Raw responses, people and lists are unavailable. For one community’s timeline use " code { "community_tweets" } " with its ID."
+           }
 
            h2 { "Raw search" }
            p {
@@ -421,9 +440,23 @@ pub fn render_with_api_maintenance(
                " array arrives beside "
                code { "data" }
                ", under a 200. "
-               "Only search has a raw format. The other calls answer in the compact format, with or without "
-               code { "format" }
-               "."
+               "Only " code { "/api/search" } " supports " code { "format=raw" } "."
+           }
+
+           h2 { "Explore and trending stories" }
+           p {
+               code { "GET /api/explore/{tab}" } " returns an ordered " code { "data" } " array. Try "
+               code { "for-you" } ", " code { "trending" } ", " code { "news" } ", " code { "sports" }
+               ", " code { "entertainment" } " or " code { "highlights" } ". Each row has a "
+               code { "type" } ": " code { "header" } " (section title), " code { "trend" }
+               " (topic name, query and optional " code { "story_id" } ") or " code { "tweet" } " (compact post)."
+           }
+           p {
+               "Send a " code { "story_id" } " as " code { "id" } " to "
+               code { "GET /api/trending/{id}" } " or WebSocket " code { "trending" } ". "
+               "Read the title, summary and related topics in " code { "story" } " and posts in "
+               code { "data" } ". Both reads accept " code { "tweet.fields" } " and " code { "user.fields" }
+               ". Continue with " code { "meta.cursor" } " only if present."
            }
 
            h2 { "Profiles and posts" }
@@ -435,7 +468,7 @@ pub fn render_with_api_maintenance(
                li { code { "GET /api/users/{username}" } " — UserByScreenName." }
                li { code { "GET /api/users/id/{id}" } " — UserByRestId." }
                li { code { "GET /api/users/{username}/tweets" } " — that account's posts." }
-               li { code { "GET /api/users/{username}/with_replies" } " — UserWithProfileTweetsAndRepliesQueryV2." }
+               li { code { "GET /api/users/{username}/with_replies" } " — posts and replies from one account, including conversation context." }
                li { code { "GET /api/users/{username}/about" } " — AboutAccountQuery." }
                li { code { "GET /api/users/{username}/recommendations" } " — suggested accounts, with optional " code { "user.fields" } " and no cursor." }
                li { code { "GET /api/users/{username}/following" } " — Following." }

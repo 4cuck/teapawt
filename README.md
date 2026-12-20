@@ -158,7 +158,7 @@ Change `[searchLimits]` on the admin page, pause new purchases or restore file s
 
 **Recent search 429s** (`/admin/stats/search-limits#search-429s`) shows when and where a request was blocked. Filter by interface, trigger or pass ID. For quota blocks, the log preserves the plan, minute and hour usage, limits and wait times at the decision, including the shared IP window if enabled. Other causes such as upstream throttling, verification and WebSocket concurrency are labeled separately. The log holds at most 512 events from the last hour in memory and records route templates, not search text, keys or IP addresses. It starts empty on restart.
 
-Searches count by page, including infinite scroll, empty results and failed fetches. **Cached Quotes pages are exempt**: after the access checks, the Quotes tab can serve a fresh cached page even when the browser allowance is exhausted. This includes cached degraded results. A miss or stale page requires quota before fetching a replacement. Other search routes still count cache hits. Challenges, gate and quota refusals, internal retries and non-search reads do not consume slots.
+Searches count by page, including infinite scroll, empty results and failed fetches. **Cached Quotes pages are exempt**: after the access checks, the Quotes tab can serve a fresh cached page even when the browser allowance is exhausted. This includes cached degraded results. A miss or stale page requires quota before fetching a replacement. **Explicit community-only Search Pass API searches are also exempt**, including cursor pages. Other search routes still count cache hits. Challenges, gate and quota refusals, internal retries and non-search reads do not consume slots.
 
 On a local quota 429, `X-Teapot-Search-Window` and the API's `errors[0].quota.window` identify `minute`, `hour` or `both`. The quota object gives the limit and wait in seconds for each window; `retry_after` is the longer wait. On WebSocket, read `body.errors[0].quota`.
 
@@ -185,6 +185,18 @@ The bounded rolling histories are per server process and start empty on restart;
 Connect to `wss://<instance>/api/ws` with `Authorization: Bearer <Search Pass key>` or `X-Api-Key: <Search Pass key>` in the upgrade request, or connect from a whitelisted IP. Do not put keys in URLs. Cookies alone are not accepted. A browser must use the same origin and a whitelisted IP.
 
 Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the full table or `/api/openapi.json` for `x-websocket-op` on each GET and `x-websocket-operations` on `/api/ws`. Send one JSON object per text message. Use the same path and query parameter names as HTTP, all at the top level. IDs must be strings; `count` can also be an integer and `ids` can be a comma-separated string or an array of ID strings.
+
+| HTTP GET | WebSocket example | Result |
+| --- | --- | --- |
+| `/api/communities/{id}/tweets` | `{"op":"community_tweets","id":"1500000000000000001","ranking":"latest"}` | One community’s posts, latest or top |
+| `/api/users/{username}/with_replies` | `{"op":"user_with_replies","username":"nasa"}` | The account’s posts and replies |
+| `/api/communities/search?q=rust` | `{"op":"community_search","q":"rust","f":"latest"}` | Limited post search across communities |
+| `/api/explore/{tab}` | `{"op":"explore","tab":"news"}` | Ordered `header`, `trend` and `tweet` rows in `data` |
+| `/api/trending/{id}` | `{"op":"trending","id":"1900000000000000011"}` | Story details and related topics in `story`, posts in `data` |
+
+Use `community_search` for the community-only source behind degraded search, even when the live search allowance is exhausted. It never runs or returns a full `SearchTimeline` search. It has no local pass, shared-IP or `clientBudget` charge. Authentication, search maintenance, concurrency and upstream limits still apply. Use `f=latest` (default), `top` or `media` and the usual post filters, fields and cursor. Responses include `meta.notice`. People, lists and `format=raw` are not supported here. This opt-in does not depend on the public degraded-search switch or change `/api/search`.
+
+Try `for-you`, `trending`, `news`, `sports`, `entertainment` or `highlights` for Explore. On a `type: "trend"` row, use `story_id` as the `trending` ID if present; otherwise use `query` as a search seed. Keep the same ID or tab when passing `meta.cursor` back. These reads and the two timeline reads above do not spend search quota.
 
 ```json
 {"op":"search","request_id":"s1","q":"rust","f":"latest"}
@@ -214,7 +226,7 @@ Answers look like `{"request_id":"r1","status":200,"body":{"data":[],"meta":{"re
 
 Keep reading frames and let your client respond to control Pings (every 20 seconds; the server closes after 60 seconds without a Pong). Pings do not extend the operation deadline. Allow at least 60 seconds per response; [Cloudflare can disconnect a healthy socket](https://developers.cloudflare.com/network/websockets/). Reconnect with jittered exponential backoff and retry only unanswered reads. There is no replay or deduplication across connections. Respect `retry_after` in seconds on 429. Check credentials after 401. Wait out `503 maintenance`.
 
-In `browser_maintenance`, the same active account keys approved for `/api/search` can run WebSocket `search`. IP-only connections cannot use this exception. Changes to approvals take effect on open connections. `admin_only` still pauses WebSocket search for everyone. All non-search reads work in either mode. Global `apiMaintenance` refuses upgrades, blocks reads and closes connected sockets.
+In `browser_maintenance`, the same active account keys approved for `/api/search` can use `/api/communities/search` and run WebSocket `search` and `community_search`. IP-only connections cannot use this exception. Changes to approvals take effect on open connections. `admin_only` still pauses both WebSocket searches for everyone. All non-search reads work in either mode. Global `apiMaintenance` refuses upgrades, blocks reads and closes connected sockets.
 
 ### Reverse proxy and Cloudflare Tunnel
 
@@ -245,7 +257,8 @@ For Nginx, include `ops/teapot-cache-policy.conf` once in `http {}`. In the Teap
 ## Account Pools, Rate Limits, and Cache
 
 - **Separate `search` and `view` pools**:
-  - `view` accounts serve profiles, timelines, tweets, threads, lists, and communities. They are never used for search.
+  - `view` accounts serve profiles, timelines, tweets, threads, lists, and communities. They are never used for `SearchTimeline`.
+  - Paid `community_tweets` and `user_with_replies` reads prefer the dedicated `view-pass` pool and can fall back to public view capacity. The `search-pass` pool is for live `SearchTimeline` requests. The separate community-only search uses the same view accounts as the public degraded fallback.
   - `search` accounts (`"pool": "search"` or imported into `search`) serve `SearchTimeline` only and are kept out of profile/view reads, except for self-service settings writes that turn off X's sensitive-media and search-safety filters.
   - Newly added search accounts are verified by a background audit before visitor traffic uses them, so you need at least one account in the `view` pool for profiles/tweets and at least one in the `search` pool if you want search to work.
 - **Search accounts take turns (round robin)**: every `SearchTimeline` call goes to the search account whose last search is the longest ago, so no account is handed a second search until every other account that can take one has been handed one. With 2,000 search accounts that is 1,999 searches on other accounts between two on the same one. This holds with search pacing on or off.
@@ -254,7 +267,7 @@ For Nginx, include `ops/teapot-cache-policy.conf` once in `http {}`. In the Teap
   - The `search` and `search-pass` pools each go round their own accounts, and `GET` and `POST` searches share one rotation. Which proxy exit an account leaves through, and how much of its 15-minute window is left, do not move an account from its turn.
   - Each account's turn is saved with its limits in Postgres, so a restart goes on with the rotation where it stopped. View calls are not rotated this way: they are picked by calls left, exit speed, and warm connections.
 - **`maxConcurrentReqs`** is **per account**, not global (default: `2`). An account already at its cap is skipped and another account is used immediately.
-- **`clientBudget`** caps how fast one visitor IP can spend upstream X calls. Media and static assets are free.
+- **`clientBudget`** caps how fast one visitor IP can spend upstream X calls. Media, static assets and explicit Search Pass community-only searches are free.
 - **No in-process HTML cache**: The app renders HTML per request. The CDN can cache eligible responses.
 - **Page store** (optional, `[pageStore]`): a separate Postgres database caches parsed profile pages and other answers across routes. See [Page store](#page-store).
 - **Search refusals, suspensions, and denylist**:
@@ -399,7 +412,7 @@ All tables are created automatically in the target database (default: `host=/var
 
 ### Page store
 
-The store uses two sets of daily partitions. `first_pages` holds compressed snapshots of profiles, including their posts and photo rails. `answers` holds other parsed results. Reads use the newest applicable row, skipping future partitions.
+The store uses two sets of daily partitions. `first_pages` holds compressed snapshots of profiles, including their posts and photo rails. `answers` holds other parsed results. Reads use the newest applicable row, skipping future partitions. [Scheduled maintenance](#scheduled-cache-maintenance) can subdivide answer days and compact older profile days without changing the lookup keys or extending freshness.
 
 - **Degraded search for free visitors.** Enable it on `/admin/stats/search-gate/maintenance#degraded-search` or set `maintenanceCacheOnly = true` under `[searchGate]`. Despite the historical name, this setting is independent of maintenance and survives mode switches. In `turnstile`, visitors still complete verification; in `off`, search is open. In `browser_maintenance` it applies when public search is allowed. It never opens a restricted mode or changes Search Pass access to live search. Free searches use a stored page for the same query, tab and cursor within `pageStore.answerHours` (at most 24 hours). Post searches can fall back to limited community results. People and lists require a cached page. If no results are available, the server returns HTTP 503 with `X-Teapot-Search: cache-miss`.
 - **Memory tier.** `memoryMb` is a per-process budget in MiB, off by default. When enabled and serving, a sharded LRU holds compressed copies for at most three minutes. It charges for bytes and entry overhead, grows on demand, and does not cache HTML. Database writes invalidate the affected copy. Original timestamps, opaque keys, checksums and account visibility still apply on hits. A writer can reuse a recent comparison or a confirmed database miss; a reader never treats that hint as a negative cache entry.
@@ -459,15 +472,42 @@ If the reader still hasn't responded after another 250 ms, Teapot logs its Postg
 
 Malformed ID mappings and damaged profile or answer bodies are misses. A background worker deletes only the matching key and bad value (including the fetch time and a digest for compressed bodies). A replacement that wins the race survives. Unfamiliar formats, older revisions, visibility checks, timeouts, permission failures and ordinary database errors do not trigger deletion. Database errors include the PostgreSQL SQLSTATE and primary message.
 
-PostgreSQL cannot delete a row from a page it cannot read. For specific `XX001` or `XX002` errors on PostgreSQL 14+, Teapot checks the file or index against the catalog. Only its own `public.user_ids` and attached daily `public.first_pages_YYYYMMDD` and `public.answers_YYYYMMDD` partitions qualify.
+PostgreSQL cannot delete a row from a page it cannot read. For specific `XX001` or `XX002` errors on PostgreSQL 14+, Teapot checks the file or index against the catalog. Only its own `public.user_ids`, attached daily `public.first_pages_YYYYMMDD` and `public.answers_YYYYMMDD` leaves, and correctly bounded four-hour `answers_YYYYMMDD_hHH` leaves qualify. Subdivided days are never whole-day reset targets.
 
-- **Broken primary key.** This includes `heap tid from index tuple … points past end of heap page line pointer array`. The worker runs `REINDEX INDEX CONCURRENTLY` on that index and verifies its replacement. Its separate 32 GiB limit counts the main table and primary index, not out-of-line bodies (TOAST). The ID writer continues during the build. After success, queued ID retries fill missing names without overwriting newer mappings. A rebuild cannot restore missing rows. If a failed build leaves an invalid index, Teapot refuses further builds on that table until an operator investigates.
+- **Broken primary key.** This includes `heap tid from index tuple … points past end of heap page line pointer array`. The worker runs `REINDEX INDEX CONCURRENTLY` on that index and verifies its replacement. Its separate 32 GiB limit counts the main table and primary index, not out-of-line bodies (TOAST). The ID writer continues during the build. After success, queued ID retries fill missing names without overwriting newer mappings. A rebuild cannot restore missing rows. The application refuses further builds on a table with invalid indexes. The scheduled checker can safely remove recognized leftovers.
 - **Unreadable heap or TOAST page.** For a checksummed table or partition up to 512 MiB including indexes and TOAST, Teapot stages readable rows and restores them in a transaction. It omits at most one confirmed heap block or eight rows affected by one TOAST block. A second bad block or failed verification aborts the rewrite. This can pause writes and briefly block reads.
 - **Larger tables.** By default Teapot keeps readable data. The ID loader can skip unreadable heap blocks. A fresh profile can supersede a damaged snapshot; answer partitions expire normally. Large ID heap damage needs [operator recovery](#recovering-a-damaged-page-store).
 
 `TEAPOT_CACHE_RESET_DAMAGED_DAYS=1` is an optional last resort. It can discard **all rows, including healthy ones, in one oversized, closed UTC day**. Two single-key lookups must report the same bad block at least five minutes apart. The worker checks the partition bounds, replays the lookup under lock and requires the same error before `TRUNCATE ONLY`. A replacement or expired answer that makes the lookup succeed cancels the reset. This never resets `user_ids`, today or a future partition.
 
 Physical repairs use a separate connection and a database-wide advisory lock. Repeated reports have a five-minute cooldown per cache per process, with separate cooldowns for named indexes and file errors. Repairs need temporary disk and WAL space. Keep checksums enabled and investigate recurring faults even if the cache is serving again.
+
+### Scheduled cache maintenance
+
+`ops/maintain_page_store.py` is a separate operator job, not a web permission. The supplied systemd units target **only** the local PostgreSQL 18 `teapot_cache` database on port 5433, owned by the non-superuser `teapot` role. They require Python 3, psycopg2 2.9+, `amcheck` installed in `pg_catalog`, checksums, fsync, full-page writes and the default tablespace. The maintenance connection uses local peer authentication as `postgres` for preflight and `bt_index_check`; changes run as `teapot`. Do not grant the web process superuser access. The jobs share the application's repair lock. Timeout, permission, disk and identity failures stop work, not trigger a reset.
+
+| Job | UTC schedule | Behavior |
+| --- | --- | --- |
+| `check` | Every six hours at :10, plus jitter | Check primary B-trees, uniqueness and heap coverage for the attached leaves, local IDs and minute counters. After two matching index faults, rebuild **one** key concurrently, then verify the replacement. No reindex on heap errors, stalls or timeouts. |
+| `expire` | :06 and :36 each hour | Prepare three days ahead, converting only empty future leaves. Each UTC day contains six four-hour ranges. Drop a slice only after its upper bound is at least 24 hours plus five minutes old. Legacy days and the outer parents still expire via Teapot. |
+| `compact` | 03:12 plus jitter | Consider one unmarked profile day closed for at least 48 hours (up to 96 GiB). When at least 10% of rows have been superseded, stage the newest per account across days, verify the index and compare the retained bodies, copy late inserts and swap atomically. Don't remove a lone fallback because of age. |
+
+`check` and the manual `clean` job only remove invalid `_ccnew`/`_ccold` copies matching the primary key after checking dependencies, index definition and build locks. A confirmed ID rebuild blocked by duplicates gets one retry after reconciling **at most eight** pairs with identical, valid IDs, rechecked under lock. Conflicting IDs or larger sets require operator review. Rewrites do not include detached recovery copies. An interrupted compaction can leave an unattached `_compact` table: inspect it and the live leaf before removing anything. Never drop a quarantine copy on a timer.
+
+The web and systemd processes have separate environments. Set `TEAPOT_CACHE_MAX_GIB` in `/etc/default/teapot-cache-maintenance` to match `pageStore.maxGb` (unit default 1000). The scheduled reindex ceiling is 65536 MiB of heap + primary key, subject to free-space and database-size checks; override with `TEAPOT_CACHE_REINDEX_MAX_MB`. In the job environment, `TEAPOT_CACHE_REPAIR_MAX_MB=0` rejects `--apply`; `TEAPOT_CACHE_REINDEX_MAX_MB=0` rejects mutating index jobs. Without `--apply` the CLI is read-only. Even read-only verification generates I/O; schedule it away from peak load.
+
+```sh
+make -C ops test  # private disposable PostgreSQL 18, requires pg_virtualenv
+sudo make -C ops install
+sudo -u postgres /usr/bin/python3 -I /usr/local/libexec/teapot-cache-maintenance check
+sudo make -C ops enable
+systemctl list-timers 'teapot-cache-*'
+journalctl -u 'teapot-cache-maintenance@*' --since today
+# To stop future jobs without interrupting an in-flight operation:
+sudo make -C ops disable
+```
+
+Alert on failed units, increasing `pg_stat_database.checksum_failures` or persistent `.stalled` counters. `amcheck` is not a full scan of out-of-line bodies or a memory diagnostic. If the host lacks ECC, keep verified backups on another device, check NVMe health and current **and previous** kernel logs (`journalctl _TRANSPORT=kernel`), and schedule multiple offline memory-test passes. A short live memory test or clean SMART counters cannot rule out intermittent RAM, controller or kernel problems. Never run filesystem repair on a mounted database volume or disable page verification.
 
 ### Recovering a damaged page store
 

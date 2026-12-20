@@ -430,7 +430,9 @@ fn search_tiers(price: &str, market: Market, public: Option<SearchSource>) -> ma
                        "Free results are cached or limited community posts. Search Pass holders get live search. "
                    }
                }
-               "Each search page counts once, including infinite scroll. Cached Quotes pages don’t count. WebSocket, RSS and agents share API limits. "
+               "Each search page counts once, including infinite scroll. Cached Quotes pages and "
+               a href="/api#community-search" { "community-only Search Pass API reads" }
+               " don’t count. WebSocket, RSS and agents share API limits. "
                @if limits.share_pass_ip { "Separate passes on one IP don’t stack." }
            }
            p class="home-tiers-contact" { (higher_search_limits()) }

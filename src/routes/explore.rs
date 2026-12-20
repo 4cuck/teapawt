@@ -205,7 +205,11 @@ async fn render(
    Ok(response)
 }
 
-async fn load_explore(state: &AppState, slug: &str, cursor: Option<&str>) -> Result<ExploreFeed> {
+pub(super) async fn load_explore(
+   state: &AppState,
+   slug: &str,
+   cursor: Option<&str>,
+) -> Result<ExploreFeed> {
    let key = store_keys::explore(slug, cursor);
    let good = GoodFor::Seconds(if cursor.is_some() {
       EXPLORE_CURSOR_FOR
@@ -363,21 +367,12 @@ async fn tabs_for(state: &AppState, feed: &ExploreFeed) -> Vec<ExploreTab> {
    merge_tabs(&discovered)
 }
 
-fn remember_posts(state: &AppState, feed: &ExploreFeed) {
-   let tweets: Vec<_> = feed
-      .items
-      .iter()
-      .filter_map(|item| {
-         match item {
-            ExploreItem::Tweet(tweet) => Some((**tweet).clone()),
-            ExploreItem::Header(_) | ExploreItem::Trend(_) => None,
-         }
-      })
-      .collect();
-   if tweets.is_empty() {
-      return;
+pub(super) fn remember_posts(state: &AppState, feed: &ExploreFeed) {
+   for item in &feed.items {
+      if let ExploreItem::Tweet(tweet) = item {
+         helpers::remember_tweets(state, std::slice::from_ref(tweet.as_ref()));
+      }
    }
-   helpers::remember_tweets(state, &tweets);
 }
 
 fn cleaned_cursor(cursor: Option<String>) -> Option<String> {

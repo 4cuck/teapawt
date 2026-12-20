@@ -235,7 +235,7 @@ impl Access {
 /// Check after waiting for admission, before even a cache hit, and again
 /// before releasing a result if settings changed during a slow request.
 async fn authorize(State(access): State<Access>, request: Request, next: Next) -> Reply {
-   let search = request.uri().path() == "/api/search";
+   let search = request.extensions().get::<SearchEndpoint>().is_some();
    let owner = access.check(search)?;
    let read = budget::SEARCH_PASS.scope(true, next.run(request));
    let response = match owner {
@@ -256,6 +256,16 @@ struct Call {
 }
 
 impl Call {
+   /// Only these operations carry the server-set search marker. Both need
+   /// maintenance checks, even though only live search consumes quota.
+   fn search_endpoint(&self) -> Option<SearchEndpoint> {
+      match self.params.get("op")?.as_str()? {
+         "search" => Some(SearchEndpoint::WebSocket),
+         "community_search" => Some(SearchEndpoint::CommunityWebSocket),
+         _ => None,
+      }
+   }
+
    fn string(&self, name: &str) -> Checked<&str> {
       self
          .params
@@ -277,13 +287,15 @@ impl Call {
          let name = handle(self.string("username")?)?;
          // Keep this handle distinct from the static /api/users/id/{id} prefix.
          template.replace("{username}", if name == "id" { "@id" } else { name })
+      } else if template.contains("{tab}") {
+         template.replace("{tab}", &super::topics::tab(self.string("tab")?)?)
       } else {
          template.to_owned()
       };
       let mut query = form_urlencoded::Serializer::new(String::new());
       for (name, value) in &self.params {
          match (name.as_str(), value) {
-            ("op" | "id" | "username", Value::String(_)) => continue,
+            ("op" | "id" | "username" | "tab", Value::String(_)) => continue,
             (_, Value::String(text)) => query.append_pair(name, text),
             ("count", Value::Number(count)) if count.is_u64() => {
                query.append_pair(name, &count.to_string())
@@ -308,9 +320,11 @@ impl Call {
          path.push('?');
          path.push_str(&query);
       }
-      Request::builder()
-         .uri(path)
-         .extension(SearchEndpoint::WebSocket)
+      let mut request = Request::builder().uri(path);
+      if let Some(endpoint) = self.search_endpoint() {
+         request = request.extension(endpoint);
+      }
+      request
          .body(Body::empty())
          .map_err(|_| Refusal::invalid("Invalid request parameters."))
    }
@@ -413,8 +427,8 @@ async fn serve(mut socket: WebSocket, service: Router, access: Access) {
                      let error = busy("Wait for an outstanding request to finish.");
                      // No internal GET is dispatched, so the middleware
                      // cannot observe this refusal. Count only search frames.
-                     if call.params.get("op").and_then(Value::as_str) == Some("search") {
-                        access.passes.record_other_429(SearchEndpoint::WebSocket, Throttle::Socket, Some(1));
+                     if let Some(endpoint) = call.search_endpoint() {
+                        access.passes.record_other_429(endpoint, Throttle::Socket, Some(1));
                      }
                      answer(call.request_id.as_deref(), error.into_response()).await
                   },

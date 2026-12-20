@@ -3453,10 +3453,18 @@ impl ApiClient {
          .await
    }
 
-   /// SearchTimeline is billed higher because first-page cache still misses on
-   /// a new query and each page spends the tight 50/15m search budget.
+   /// Explicit community searches by pass holders cost no client tokens.
+   /// The public fallback and live SearchTimeline keep their existing cost.
+   /// This also determines the refund if no session was available.
    fn cost_of(endpoint: &str) -> f64 {
-      if endpoint.contains("SearchTimeline") {
+      if matches!(
+         endpoint,
+         endpoints::GRAPH_GLOBAL_COMMUNITIES_SEARCH
+            | endpoints::GRAPH_GLOBAL_COMMUNITIES_SEARCH_LATEST
+      ) && budget::has_search_pass()
+      {
+         0.0
+      } else if endpoint.contains("SearchTimeline") {
          SEARCH_COST
       } else {
          1.0
@@ -3473,6 +3481,9 @@ impl ApiClient {
          return Ok(());
       };
       let cost = Self::cost_of(endpoint);
+      if cost == 0.0 {
+         return Ok(());
+      }
       let mut charged = Vec::new();
       for budget in self.budgets_for(endpoint) {
          if !budget.try_spend(&client, cost).await {
@@ -4714,6 +4725,23 @@ pub use endpoint_methods::{
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[tokio::test]
+   async fn only_paid_global_community_search_is_free_of_the_client_budget() {
+      for endpoint in [
+         endpoints::GRAPH_GLOBAL_COMMUNITIES_SEARCH,
+         endpoints::GRAPH_GLOBAL_COMMUNITIES_SEARCH_LATEST,
+      ] {
+         assert!(ApiClient::cost_of(endpoint) > 0.0);
+         budget::SEARCH_PASS
+            .scope(true, async {
+               assert_eq!(ApiClient::cost_of(endpoint), 0.0);
+               assert!(ApiClient::cost_of(endpoints::GRAPH_SEARCH_TIMELINE) > 0.0);
+               assert!(ApiClient::cost_of(endpoints::GRAPH_COMMUNITY_TWEETS) > 0.0);
+            })
+            .await;
+      }
+   }
 
    #[test]
    fn graphql_post_body_encodes_objects_and_omits_unused_toggles() {

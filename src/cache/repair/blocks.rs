@@ -172,9 +172,10 @@ pub async fn id_block(client: &Client, err: &Error) -> Option<u64> {
 }
 
 // Names in errors are never SQL identifiers. Match the physical file against
-// the owner's actual cache table or an attached daily leaf, its primary key
-// and its TOAST relation. In particular, user_ids may share a database with
-// accounts, limits and payments. Nothing else in that database qualifies.
+// the owner's actual cache table or an attached leaf, its primary key and
+// its TOAST relation. The optional four-hour answer slices must match both
+// levels of UTC bounds, not just a name in public. In particular, user_ids
+// may share a database with accounts, limits and payments.
 const CANDIDATES: &str = "
 SELECT c.oid, c.relname, pg_relation_filepath(c.oid),
        pk.relname, pg_relation_filepath(pk.oid), pg_relation_filepath(t.oid), pk.oid
@@ -206,8 +207,30 @@ WHERE c.relnamespace = 'public'::regnamespace AND c.relowner = current_user::reg
          AND c.relname ~ ('^' || $1 || '_[0-9]{8}$')
          AND EXISTS (SELECT FROM pg_inherits JOIN pg_class p ON p.oid = inhparent
                      WHERE inhrelid = c.oid AND inhparent = to_regclass('public.' || $1)
+                       AND NOT inhdetachpending
                        AND p.relkind = 'p' AND NOT p.relispartition AND p.relowner = c.relowner
                        AND pg_get_partkeydef(p.oid) = 'RANGE (fetched)'))
+     OR ($1 = 'answers' AND c.relispartition AND EXISTS (
+         SELECT FROM pg_inherits leaf
+         JOIN pg_class d ON d.oid = leaf.inhparent
+         JOIN pg_inherits day_link ON day_link.inhrelid = d.oid
+         JOIN pg_class root ON root.oid = day_link.inhparent
+         CROSS JOIN LATERAL regexp_matches(c.relname,
+             '^answers_([0-9]{8})_h(00|04|08|12|16|20)$') AS m(parts)
+         CROSS JOIN LATERAL (SELECT (to_date(parts[1], 'YYYYMMDD') - date '1970-01-01')::bigint
+             * 86400 AS start_day, parts[2]::int * 3600 AS seconds) AS span
+         WHERE leaf.inhrelid = c.oid
+           AND NOT leaf.inhdetachpending AND NOT day_link.inhdetachpending
+           AND root.oid = to_regclass('public.answers') AND root.relowner = c.relowner
+           AND root.relkind = 'p' AND NOT root.relispartition
+           AND d.relowner = c.relowner AND d.relnamespace = c.relnamespace
+           AND d.relispartition AND d.relkind = 'p' AND d.relname = 'answers_' || parts[1]
+           AND pg_get_partkeydef(d.oid) = 'RANGE (fetched)'
+           AND pg_get_partkeydef(root.oid) = 'RANGE (fetched)'
+           AND pg_get_expr(d.relpartbound,d.oid) = format('FOR VALUES FROM (%L) TO (%L)',
+               start_day, start_day + 86400)
+           AND pg_get_expr(c.relpartbound,c.oid) = format('FOR VALUES FROM (%L) TO (%L)',
+               start_day + seconds, start_day + seconds + 14400)))
   )";
 
 #[derive(Debug, Eq, PartialEq)]
@@ -411,8 +434,10 @@ async fn repair_data(
       .await?
       .try_get::<_, i64>(0)?;
    let large = bytes.cast_unsigned() > budget;
-   let reset = confirmation
-      .filter(|probe| limits.reset_days && probe.single_key() && probe.cache() == cache);
+   // Operator-managed slices may expire, but are not whole-day reset targets.
+   let reset = confirmation.filter(|probe| {
+      limits.reset_days && !table.contains("_h") && probe.single_key() && probe.cache() == cache
+   });
    if large && reset.is_none() {
       tracing::warn!(
          table,

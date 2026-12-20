@@ -1,0 +1,10 @@
+[Unit]
+Description=Provision and expire Teapot answer slices
+
+[Timer]
+OnCalendar=*-*-* *:06,36:00 UTC
+Persistent=true
+Unit=teapot-cache-maintenance@expire.service
+
+[Install]
+WantedBy=timers.target

@@ -75,6 +75,7 @@ pub(super) fn search_endpoint(path: &str) -> Option<Endpoint> {
       segments.next(),
    ) {
       (Some("api"), Some("search"), None, None) => Some(Endpoint::Api),
+      (Some("api"), Some("communities"), Some("search"), None) => Some(Endpoint::CommunityApi),
       (Some("search"), Some("rss"), None, None) => Some(Endpoint::Rss),
       (Some(_), Some("search"), Some("rss"), None) => Some(Endpoint::ProfileRss),
       (Some("search"), None, None, None) => Some(Endpoint::Search),

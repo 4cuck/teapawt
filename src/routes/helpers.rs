@@ -1103,6 +1103,28 @@ pub(super) enum PostSearch<F> {
    Miss(F),
 }
 
+/// A pass holder can explicitly request just the community fallback. Never
+/// consult a live search page or turn a miss into a SearchTimeline call.
+pub(super) async fn get_cached_community_search(
+   state: &AppState,
+   query: &str,
+   cursor: Option<&str>,
+   product: &str,
+) -> Result<Timeline> {
+   let latest = product != "Top";
+   let key = store_keys::community_search(query, latest, cursor);
+   state
+      .store
+      .fetch_answer_if(
+         &key,
+         None,
+         GoodFor::Seconds(SEARCH_CURSOR_TTL),
+         Timeline::is_answer,
+         || state.api.global_communities_search(query, cursor, latest),
+      )
+      .await
+}
+
 pub(super) async fn lookup_post_search(
    state: &AppState,
    source: SearchSource,
@@ -1125,12 +1147,7 @@ pub(super) async fn lookup_post_search(
       }
       // The community fallback has its own key and freshness window. It can
       // also be a cache hit, but must never be served as a live result.
-      let fallback_product = if product == "Top" {
-         "GlobalCommunities"
-      } else {
-         "GlobalCommunitiesLatest"
-      };
-      key = store_keys::search(query, fallback_product, cursor);
+      key = store_keys::community_search(query, product != "Top", cursor);
       answer = state
          .store
          .answer(&key, None, GoodFor::Seconds(SEARCH_CURSOR_TTL))

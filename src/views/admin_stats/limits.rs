@@ -409,7 +409,7 @@ fn activity(panel: &Panel, directory: &LimitDirectory) -> Markup {
             div class="admin-kpi" {
                dt { "Search requests checked" }
                dd { (count(total.attempts())) }
-               dd class="admin-kpi-note" { "After access checks. Cached Quotes pages skip the quota check." }
+               dd class="admin-kpi-note" { "After access checks. Cached Quotes pages and community-only Search Pass API searches skip quota checks." }
             }
             div class="admin-kpi" {
                dt { "Allowed through" }

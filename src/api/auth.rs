@@ -10544,13 +10544,20 @@ mod tests {
       assert_eq!(pub_lease.id, 1);
       drop(pub_lease);
 
-      // Search Pass holder PREFERS view-pass account 2.
-      let pass_lease = super::super::budget::SEARCH_PASS
-         .scope(true, pool.acquire(detail_api, None))
-         .await
-         .unwrap();
-      assert_eq!(pass_lease.id, 2);
-      drop(pass_lease);
+      // Paid timeline reads prefer view-pass, including both queries that
+      // can back user_with_replies. They don't need SearchTimeline accounts.
+      for api in [
+         detail_api,
+         super::super::endpoints::GRAPH_COMMUNITY_TWEETS,
+         super::super::endpoints::GRAPH_USER_REPLIES,
+         super::super::endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
+      ] {
+         let pass_lease = super::super::budget::SEARCH_PASS
+            .scope(true, pool.acquire(api, None))
+            .await
+            .unwrap();
+         assert_eq!(pass_lease.id, 2, "{api}");
+      }
 
       // Enable view-clean pacing (120s interval): account 2 is paced after 1 call,
       // so Search Pass holder falls back to public clean account 1, then both are paced.

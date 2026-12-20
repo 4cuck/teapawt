@@ -1,0 +1,10 @@
+[Unit]
+Description=Compact one closed Teapot profile day
+
+[Timer]
+OnCalendar=*-*-* 03:12:00 UTC
+RandomizedDelaySec=5min
+Unit=teapot-cache-maintenance@compact.service
+
+[Install]
+WantedBy=timers.target

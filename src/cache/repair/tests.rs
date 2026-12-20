@@ -268,6 +268,48 @@ async fn a_shadow_table_competing_repair_or_invalid_index_prevents_a_rebuild() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable local PostgreSQL cluster"]
+async fn only_correctly_bounded_answer_slices_under_an_attached_day_can_be_repaired() {
+   let _turn = TURN.lock().await;
+   let url = isolated_url();
+   let client = connect(&url).await.unwrap();
+   client
+      .batch_execute(
+         "DROP TABLE IF EXISTS answers;
+          CREATE TABLE answers (kind smallint, key bigint, fetched bigint, body bytea NOT NULL,
+                                PRIMARY KEY (kind, key, fetched)) PARTITION BY RANGE (fetched);
+          CREATE TABLE answers_20000101 PARTITION OF answers
+            FOR VALUES FROM (946684800) TO (946771200) PARTITION BY RANGE (fetched);
+          CREATE TABLE answers_20000101_h00 PARTITION OF answers_20000101
+            FOR VALUES FROM (946684800) TO (946699200);
+          CREATE TABLE answers_20000101_h08 PARTITION OF answers_20000101
+            FOR VALUES FROM (946699200) TO (946713600);
+          INSERT INTO answers VALUES (1,1,946684801,'keep')",
+      )
+      .await
+      .unwrap();
+   let good = Damage::Index("answers_20000101_h00_pkey".into());
+   let wrong_time = Damage::Index("answers_20000101_h08_pkey".into());
+   assert!(!attempt(&url, Cache::Answers, &wrong_time, LIMITS, None).await);
+   assert!(!attempt(&url, Cache::Pages, &good, LIMITS, None).await);
+   assert!(attempt(&url, Cache::Answers, &good, LIMITS, None).await);
+   let row = client
+      .query_one("SELECT body FROM answers WHERE kind=1 AND key=1", &[])
+      .await
+      .unwrap();
+   assert_eq!(row.get::<_, &[u8]>(0), b"keep");
+   client
+      .batch_execute("ALTER TABLE answers DETACH PARTITION answers_20000101")
+      .await
+      .unwrap();
+   assert!(!attempt(&url, Cache::Answers, &good, LIMITS, None).await);
+   client
+      .batch_execute("DROP TABLE answers_20000101, answers")
+      .await
+      .unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable local checksummed PostgreSQL 18 cluster"]
 async fn a_toast_block_costs_only_its_own_parent_rows() {
    let _turn = TURN.lock().await;

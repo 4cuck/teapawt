@@ -120,6 +120,10 @@ pub enum Endpoint {
    Quotes,
    Api,
    WebSocket,
+   // Community search has no quota decisions, but can still receive an
+   // upstream or socket 429. Keep those distinct from live searches.
+   CommunityApi,
+   CommunityWebSocket,
    Rss,
    ProfileRss,
    Mcp,
@@ -130,8 +134,8 @@ impl Endpoint {
    pub const fn channel(self) -> Channel {
       match self {
          Self::Search | Self::Hashtag | Self::Profile | Self::Quotes => Channel::Browser,
-         Self::Api => Channel::Api,
-         Self::WebSocket => Channel::WebSocket,
+         Self::Api | Self::CommunityApi => Channel::Api,
+         Self::WebSocket | Self::CommunityWebSocket => Channel::WebSocket,
          Self::Rss | Self::ProfileRss => Channel::Rss,
          Self::Mcp | Self::A2a => Channel::Agent,
       }
@@ -145,6 +149,8 @@ impl Endpoint {
          Self::Quotes => "/{user}/status/{id}/quotes",
          Self::Api => "/api/search",
          Self::WebSocket => "/api/ws · search",
+         Self::CommunityApi => "/api/communities/search",
+         Self::CommunityWebSocket => "/api/ws · community_search",
          Self::Rss => "/search/rss",
          Self::ProfileRss => "/{user}/search/rss",
          Self::Mcp => "/mcp · search",

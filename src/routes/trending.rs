@@ -188,9 +188,36 @@ async fn load_story_header(state: &AppState, id: &str) -> Result<TrendStory> {
       .store
       .fetch_answer(&header_key, None, good, || async {
          let data = state.api.ai_trend(id).await?;
-         Ok(api::parse_trend_story(id, &data))
+         let mut story = api::parse_trend_story(id, &data);
+         if let Some(timeline) = api::story_post_refs(&data).timeline_ids.into_iter().next() {
+            story.timeline_id = timeline;
+         }
+         Ok(story)
       })
       .await
+}
+
+/// JSON clients send only the story id and cursor. Resolve the timeline
+/// from that story, never from an arbitrary client-supplied timeline id.
+pub(super) async fn load_story_page(
+   state: &AppState,
+   id: &str,
+   cursor: Option<&str>,
+) -> Result<TrendStory> {
+   let Some(cursor) = cursor else {
+      return load_story(state, id).await;
+   };
+   if !acceptable_cursor(cursor) {
+      return Err(Error::InvalidUrl("Invalid story cursor".into()));
+   }
+   let mut story = load_story_header(state, id).await?;
+   if !acceptable_timeline(&story.timeline_id) {
+      return Err(Error::InvalidUrl("This story has no further pages".into()));
+   }
+   let page = load_timeline(state, &story.timeline_id, Some(cursor)).await?;
+   story.tweets = page.tweets;
+   story.bottom = page.bottom;
+   Ok(story)
 }
 
 async fn load_story(state: &AppState, id: &str) -> Result<TrendStory> {
@@ -244,7 +271,7 @@ async fn load_story(state: &AppState, id: &str) -> Result<TrendStory> {
       .await
 }
 
-fn is_story_id(id: &str) -> bool {
+pub(super) fn is_story_id(id: &str) -> bool {
    (15..=22).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 

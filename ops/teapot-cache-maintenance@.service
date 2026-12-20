@@ -1,0 +1,27 @@
+[Unit]
+Description=Teapot cache maintenance (%i)
+After=postgresql@18-cache.service
+ConditionPathExists=/var/run/postgresql/.s.PGSQL.5433
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+Environment=TEAPOT_CACHE_MAX_GIB=1000
+EnvironmentFile=-/etc/default/teapot-cache-maintenance
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/teapot-cache-maintenance %i --apply --max-gib ${TEAPOT_CACHE_MAX_GIB}
+TimeoutStartSec=55min
+Restart=no
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

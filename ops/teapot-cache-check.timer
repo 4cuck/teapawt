@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify Teapot cache primary keys every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:10:00 UTC
+RandomizedDelaySec=3min
+Persistent=true
+Unit=teapot-cache-maintenance@check.service
+
+[Install]
+WantedBy=timers.target

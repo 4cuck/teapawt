@@ -358,7 +358,8 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
            p class="pass-price" { strong { (page.price) } span { "a month" } }
            p id="search-limits" class="pass-hint" {
                "Standard limits: " strong { (rate_label(limits.rates(0))) }
-               ". The two allowances are separate. WebSocket, RSS and agent searches count toward API usage."
+               ". The two allowances are separate. WebSocket, RSS and agent searches count toward API usage. "
+               a href="/api#community-search" { "Community-only API search" } " uses no quota."
            }
            @if limits.share_pass_ip {
                (network_notice())
@@ -571,7 +572,8 @@ fn search_limits(page: &AccountPage<'_>) -> Markup {
                    }
                }
                p class="pass-hint" {
-                   "Searches count by page, including infinite scroll. Cached Quotes pages and quota blocks don’t count. "
+                   "Searches count by page, including infinite scroll. Cached Quotes pages, quota blocks and "
+                   a href="/api#community-search" { "community-only API searches" } " don’t count. "
                    "Other searches count even when cached or unsuccessful. Older searches drop out after 60 seconds and 60 minutes. Refresh to update usage."
                }
            } @else {
@@ -683,7 +685,7 @@ fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
       },
       SearchGateMode::Off => "Off — search is open to everyone without a pass or checkbox.",
       SearchGateMode::AdminOnly => {
-         "Maintenance (admin only) — all web, RSS, agent, and /api/search requests are blocked \
+         "Maintenance (admin only) — all web, RSS, agent and HTTP API searches are blocked \
           except authenticated administrators. Non-search /api endpoints stay open for all Search \
           Pass holders."
       },
@@ -1180,8 +1182,7 @@ pub fn render_new_key(key: &str, origin: &str, search_restricted: bool) -> Marku
                    "It calls all non-search "
                    a href="/api" { "/api" }
                    " endpoints (profiles, posts, lists, communities, follows) while this pass is paid up; "
-                   code { "/api/search" }
-                   " and WebSocket search are restricted during search maintenance. To try a read:"
+                   "HTTP and WebSocket searches are restricted during search maintenance. To try a read:"
                } @else {
                    "It gives you access to "
                    a href="/api" { "/api" }
