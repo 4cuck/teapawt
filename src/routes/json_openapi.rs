@@ -182,6 +182,16 @@ pub fn document(origin: &str) -> Value {
                "The account's posts and replies.",
             )
          },
+         "/api/users/{username}/reposts": {
+            "get": operation(
+               "userReposts",
+               "User reposts",
+               "Reposts from one account. Pass meta.cursor back unchanged.",
+               with_page(vec![username()]),
+               &["PostPage"],
+               "The account's reposts.",
+            )
+         },
          "/api/users/{username}/about": {
             "get": operation(
                "aboutAccount",
@@ -963,6 +973,7 @@ mod tests {
          "/api/users/id/{id}",
          "/api/users/{username}/tweets",
          "/api/users/{username}/with_replies",
+         "/api/users/{username}/reposts",
          "/api/users/{username}/about",
          "/api/users/{username}/recommendations",
          "/api/users/{username}/following",

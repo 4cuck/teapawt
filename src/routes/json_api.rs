@@ -135,6 +135,9 @@ const READS: &[ReadRoute] = &[
       "/api/users/{username}/with_replies",
       || get(user_replies),
    ),
+   ("user_reposts", "/api/users/{username}/reposts", || {
+      get(user_reposts)
+   }),
    ("about", "/api/users/{username}/about", || get(about)),
    (
       "recommendations",
@@ -212,6 +215,7 @@ pub(super) fn owns(path: &str) -> bool {
             _,
             "tweets"
                | "with_replies"
+               | "reposts"
                | "about"
                | "recommendations"
                | "following"
@@ -936,6 +940,21 @@ async fn user_replies(
          state.api.get_user_tweets_and_replies(&user_id, after)
       })
       .await?;
+   Ok(posts_body(&state, timeline, &tweets, &users, after))
+}
+
+/// The Reposts tab. It reads through the cache that the web page and the RSS
+/// feed use, so the three share one answer and one record of an empty tab.
+async fn user_reposts(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(username): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let (tweets, users) = params.post_fields()?;
+   let after = params.cursor()?;
+   let (name, user_id) = timeline_owner(&state, &username, after.is_some()).await?;
+   let timeline = helpers::cached_reposts(&state, name, &user_id, after).await?;
    Ok(posts_body(&state, timeline, &tweets, &users, after))
 }
 
@@ -2893,6 +2912,7 @@ mod tests {
          "/api/users/jack",
          "/api/users/jack/tweets",
          "/api/users/jack/with_replies",
+         "/api/users/jack/reposts",
          "/api/users/jack/about",
          "/api/users/jack/recommendations",
          "/api/users/jack/following",

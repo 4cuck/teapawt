@@ -160,6 +160,7 @@ pub fn render_with_api_maintenance(
                r#"{"op":"tweets","request_id":"b1","ids":["20","21"]}"# "\n"
                r#"{"op":"user","request_id":"u1","username":"nasa"}"# "\n"
                r#"{"op":"user_with_replies","request_id":"u2","username":"nasa"}"# "\n"
+               r#"{"op":"user_reposts","request_id":"u3","username":"nasa"}"# "\n"
                r#"{"op":"community_tweets","request_id":"c1","id":"1500000000000000001","ranking":"latest"}"# "\n"
                r#"{"op":"community_search","request_id":"c2","q":"rust","f":"latest"}"# "\n"
                r#"{"op":"explore","request_id":"e1","tab":"news"}"# "\n"
@@ -480,6 +481,7 @@ pub fn render_with_api_maintenance(
                li { code { "GET /api/users/id/{id}" } " — UserByRestId." }
                li { code { "GET /api/users/{username}/tweets" } " — that account's posts." }
                li { code { "GET /api/users/{username}/with_replies" } " — posts and replies from one account, including conversation context." }
+               li { code { "GET /api/users/{username}/reposts" } " — UserRepostsTimeline. Each post has " code { "reposted_by" } " and " code { "repost_id" } "." }
                li { code { "GET /api/users/{username}/about" } " — AboutAccountQuery." }
                li { code { "GET /api/users/{username}/recommendations" } " — suggested accounts, with optional " code { "user.fields" } " and no cursor." }
                li { code { "GET /api/users/{username}/following" } " — Following." }
