@@ -144,7 +144,7 @@ pub(crate) fn maintenance(theme: &str, page: &MaintenancePage<'_>) -> Markup {
       section class="admin-stats-panel" aria-labelledby="maintenance-customers-heading" {
          h2 id="maintenance-customers-heading" { "Customer API search access" }
          p class="admin-gate-detail" {
-            "During configurable maintenance, approve an active Search Pass account to allow /api/search, /api/communities/search and both WebSocket searches with its API keys. Changes apply to open sockets. A whitelisted IP or a cookie alone is not enough. Approvals do not override admin-only or global API maintenance, or enable RSS or agent search."
+            "During configurable maintenance, approve an active Search Pass account to allow /api/search and WebSocket search with its API keys. Changes apply to open sockets. A whitelisted IP or a cookie alone is not enough. Community-only search (/api/communities/search and WebSocket community_search) stays open to all active Search Pass holders during search maintenance. Approvals do not override admin-only or global API maintenance, or enable RSS or agent search."
          }
          form class="admin-filters" action=(MAINTENANCE_PATH) method="get" {
             label class="admin-filter-field admin-filter-field--search" {

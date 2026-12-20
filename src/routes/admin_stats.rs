@@ -1761,8 +1761,8 @@ async fn set_search_gate(
             },
             crate::config::SearchGateMode::AdminOnly => {
                "Search maintenance mode is ON. Only authenticated administrators may run searches \
-                (web, RSS, agents and both HTTP API searches). Other API reads stay open for Search \
-                Pass holders."
+                (web, RSS, agents, and /api/search). Other /api endpoints (including \
+                /api/communities/search) stay open for Search Pass holders."
             },
             crate::config::SearchGateMode::BrowserMaintenance => {
                state.search_gate.status().browser_maintenance_detail()

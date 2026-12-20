@@ -48,15 +48,20 @@ pub fn render_with_api_maintenance(
                    "During search maintenance, WebSocket search and "
                    code { "/api/search" }
                    " require an API key from an approved, active Search Pass account. "
-                   "This includes " code { "/api/communities/search" } ". "
                    a href="/search" { "Browser search" }
-                   " requires Turnstile. All other API endpoints work normally."
+                   " requires Turnstile. All other API endpoints, including "
+                   code { "/api/communities/search" }
+                   " and WebSocket "
+                   code { "community_search" }
+                   ", work normally."
                }
            } @else if search_gate == SearchGateMode::AdminOnly {
                p class="pass-notice is-info" {
                    "Search maintenance is active: "
-                   code { "/api/search" } " and " code { "/api/communities/search" }
-                   " are restricted to administrators. WebSocket search is paused for everyone. All other API endpoints, including tweet and reply reads, work normally."
+                   code { "/api/search" }
+                   " is restricted to administrators. WebSocket search is paused for everyone. All other API endpoints, including "
+                   code { "/api/communities/search" }
+                   ", tweet and reply reads, work normally."
                }
            }
            p {
@@ -96,10 +101,15 @@ pub fn render_with_api_maintenance(
                code { "X-Api-Key: tpk_…" }
                " is the same key. "
                @if search_gate == SearchGateMode::BrowserMaintenance {
-                   "Cookies and whitelisted addresses still authenticate non-search HTTP reads. Keys do not bypass Turnstile on the browser search page."
+                   "Cookies and whitelisted addresses still authenticate other HTTP reads, including "
+                   code { "/api/communities/search" }
+                   ". Keys do not bypass Turnstile on the browser search page."
                } @else if search_gate == SearchGateMode::AdminOnly {
-                   "Cookies and whitelisted addresses still authenticate non-search HTTP reads. "
-                   "Both HTTP search endpoints are restricted to administrators during search maintenance."
+                   "Cookies and whitelisted addresses still authenticate other HTTP reads, including "
+                   code { "/api/communities/search" }
+                   ". "
+                   code { "/api/search" }
+                   " is restricted to administrators during search maintenance."
                } @else {
                    "A signed-in browser can use the "
                    code { "paid_search_pass" }
@@ -190,9 +200,10 @@ pub fn render_with_api_maintenance(
            }
            p {
                "During configurable search maintenance, use a key from an active account approved for "
-               code { "/api/search" } " to run " code { "search" } " or " code { "community_search" } ". A whitelisted IP alone is not enough. "
-               "Approvals and revocations take effect on open connections. Admin-only mode pauses WebSocket search for everyone. "
-               "All other reads still work in either search mode. Global API maintenance blocks upgrades and closes existing connections."
+               code { "/api/search" } " to run " code { "search" } ". A whitelisted IP alone is not enough. "
+               "Approvals and revocations take effect on open connections. Admin-only mode pauses WebSocket "
+               code { "search" } " for everyone. "
+               code { "community_search" } " and all other reads still work in either search mode. Global API maintenance blocks upgrades and closes existing connections."
            }
 
            h2 { "Search" }
@@ -331,7 +342,7 @@ pub fn render_with_api_maintenance(
                code { "GET /api/communities/search?q=rust&f=latest" } " or WebSocket "
                code { "community_search" } " searches across communities. No community ID is needed. "
                "This is the limited post source used for degraded search. It never switches to full search. "
-               "Pages use no local search quota or client budget, even with a cursor. Pass authentication, search maintenance, concurrency and upstream limits still apply."
+               "Pages use no local search quota or client budget, even with a cursor, and stay available to all active Search Pass holders during search maintenance. Pass authentication, global API maintenance, concurrency and upstream limits still apply."
            }
            p {
                "Use the same filters, fields and pagination as post search. Set " code { "f" }

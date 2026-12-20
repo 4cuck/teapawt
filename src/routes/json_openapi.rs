@@ -49,7 +49,7 @@ pub fn document(origin: &str) -> Value {
             "get": {
                "operationId": "openWebSocket",
                "summary": "Upgrade to a Search Pass WebSocket",
-               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search and community_search require a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. Global API maintenance disables the socket.",
+               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search requires a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. community_search and all other reads stay open in both search maintenance modes. Global API maintenance disables the socket.",
                "externalDocs": { "url": format!("{origin}/api#websocket") },
                "x-websocket-operations": {},
                "security": [{ "bearerAuth": [] }, { "apiKey": [] }],
@@ -107,7 +107,7 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "communitySearch",
                "Search community posts only",
-               "Opt in to the limited community results used for degraded post search. No local search quota or client budget is charged, even for cursor pages. The same access and maintenance rules as /api/search apply. Upstream and concurrency limits still apply. Never returns live SearchTimeline results. Use f=latest (default), top or media. Raw, people and list searches are not available here.",
+               "Opt in to the limited community results used for degraded post search. No local search quota or client budget is charged, even for cursor pages. Stays open to all active Search Pass holders during search maintenance (browser_maintenance and admin_only); global API maintenance, concurrency and upstream limits still apply. Never returns live SearchTimeline results. Use f=latest (default), top or media. Raw, people and list searches are not available here.",
                common_search_parameters(&["latest", "tweets", "top", "media"]),
                &["PostPage"],
                "Community posts in compact form with meta.notice and the applied meta.query.",

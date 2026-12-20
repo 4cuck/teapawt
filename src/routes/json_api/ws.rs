@@ -235,7 +235,7 @@ impl Access {
 /// Check after waiting for admission, before even a cache hit, and again
 /// before releasing a result if settings changed during a slow request.
 async fn authorize(State(access): State<Access>, request: Request, next: Next) -> Reply {
-   let search = request.extensions().get::<SearchEndpoint>().is_some();
+   let search = request.uri().path() == "/api/search";
    let owner = access.check(search)?;
    let read = budget::SEARCH_PASS.scope(true, next.run(request));
    let response = match owner {
@@ -256,8 +256,9 @@ struct Call {
 }
 
 impl Call {
-   /// Only these operations carry the server-set search marker. Both need
-   /// maintenance checks, even though only live search consumes quota.
+   /// Search operations carry a server-set endpoint marker for telemetry and
+   /// socket-concurrency 429 logging. Only `/api/search` is gated by search
+   /// maintenance and search quotas.
    fn search_endpoint(&self) -> Option<SearchEndpoint> {
       match self.params.get("op")?.as_str()? {
          "search" => Some(SearchEndpoint::WebSocket),

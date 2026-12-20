@@ -301,12 +301,13 @@ impl Refusal {
          status:      StatusCode::SERVICE_UNAVAILABLE,
          code:        "maintenance",
          message:     Cow::Borrowed(if mode == SearchGateMode::BrowserMaintenance {
-            "During maintenance, /api/search, /api/communities/search and WebSocket searches \
-             require a key from an approved, active Search Pass account. Other /api endpoints are \
-             unaffected."
+            "During maintenance, /api/search and WebSocket search require an API key from an \
+             approved, active Search Pass account. Other /api endpoints, including \
+             /api/communities/search, are unaffected."
          } else {
-            "/api/search and /api/communities/search are temporarily restricted to administrators. \
-             WebSocket search is paused for everyone. Other /api endpoints are unaffected."
+            "/api/search is temporarily in maintenance mode (administrators only). WebSocket \
+             search is paused for everyone. Other /api endpoints, including \
+             /api/communities/search, are unaffected."
          }),
          retry_after: None,
       }
@@ -432,7 +433,7 @@ impl FromRequestParts<AppState> for Pass {
 }
 
 /// Check the search gate before parsing a query or consulting the cache.
-/// Both live and community-only searches require the same access.
+/// Used exclusively by `/api/search`.
 struct SearchPass {
    jar:      CookieJar,
    endpoint: Endpoint,
@@ -759,9 +760,10 @@ async fn search(
 }
 
 /// Deliberately separate from `search`: this read never spends a search
-/// allowance, and can only fetch the community subset, even on cache misses.
+/// allowance, stays open during search maintenance, and can only fetch the
+/// community subset, even on cache misses.
 async fn community_search(
-   _: SearchPass,
+   _: Pass,
    State(state): State<AppState>,
    ApiQuery(params): ApiQuery<SearchParams>,
 ) -> Reply {
@@ -3310,14 +3312,15 @@ mod tests {
       browser_gate.set_maintenance_api_account(3, true).await.unwrap();
 
       crate::passes::scope_presented(2, async {
-         assert!(check_pass(&empty, &passes).is_ok());
+         assert!(check_api_pass(&empty, &passes, &browser_gate).is_ok());
          let err = check_search_pass(&empty, &passes, &browser_gate).unwrap_err();
          assert_eq!((err.status, err.code), (StatusCode::SERVICE_UNAVAILABLE, "maintenance"));
          assert!(err.message.contains("Other /api endpoints"));
+         assert!(err.message.contains("/api/communities/search"));
       })
       .await;
 
-      assert!(check_pass(&user_cookie, &passes).is_ok());
+      assert!(check_api_pass(&user_cookie, &passes, &browser_gate).is_ok());
       assert_eq!(
          check_search_pass(&user_cookie, &passes, &browser_gate)
             .unwrap_err()
@@ -3328,7 +3331,7 @@ mod tests {
       let whitelisted = crate::api::budget::ClientKey::from_ip("203.0.113.9".parse().unwrap());
       crate::api::budget::CLIENT
          .scope(whitelisted, async {
-            assert!(check_pass(&empty, &passes).is_ok());
+            assert!(check_api_pass(&empty, &passes, &browser_gate).is_ok());
             assert_eq!(
                check_search_pass(&empty, &passes, &browser_gate)
                   .unwrap_err()
@@ -3340,7 +3343,7 @@ mod tests {
 
       // Approved account's API key can call both non-search endpoints and /api/search.
       crate::passes::scope_presented(3, async {
-         assert!(check_pass(&empty, &passes).is_ok());
+         assert!(check_api_pass(&empty, &passes, &browser_gate).is_ok());
          assert!(check_search_pass(&empty, &passes, &browser_gate).is_ok());
       })
       .await;
@@ -3369,16 +3372,17 @@ mod tests {
       assert_eq!((no_pass.status, no_pass.code), (StatusCode::UNAUTHORIZED, "pass_required"));
 
       // AdminOnly: non-admin active customer can still call every non-search
-      // /api endpoint, while only admin can call /api/search.
+      // /api endpoint (including /api/communities/search), while only admin can call /api/search.
       let admin_gate = crate::search_gate::SearchGate::for_tests(SearchGateMode::AdminOnly);
       crate::passes::scope_presented(2, async {
-         assert!(check_pass(&empty, &passes).is_ok());
+         assert!(check_api_pass(&empty, &passes, &admin_gate).is_ok());
          let err = check_search_pass(&empty, &passes, &admin_gate).unwrap_err();
          assert_eq!((err.status, err.code), (StatusCode::SERVICE_UNAVAILABLE, "maintenance"));
          assert!(err.message.contains("Other /api endpoints"));
+         assert!(err.message.contains("/api/communities/search"));
       })
       .await;
-      assert!(check_pass(&user_cookie, &passes).is_ok());
+      assert!(check_api_pass(&user_cookie, &passes, &admin_gate).is_ok());
       assert_eq!(
          check_search_pass(&user_cookie, &passes, &admin_gate)
             .unwrap_err()
@@ -3399,6 +3403,7 @@ mod tests {
          let html = views::json_api::render("https://xitter.cf", true, mode).into_string();
          assert!(html.contains("/api/users/nasa"), "{mode:?}");
          assert!(html.contains("All other API endpoints"), "{mode:?}");
+         assert!(html.contains("<code>/api/communities/search</code>"), "{mode:?}");
          if mode == SearchGateMode::BrowserMaintenance {
             assert!(html.contains("WebSocket search and <code>/api/search</code> require"));
             assert!(!html.contains("WebSocket search is paused for everyone"));

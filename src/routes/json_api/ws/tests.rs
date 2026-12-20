@@ -34,6 +34,7 @@ use super::{
       SearchPass,
       Segment,
       batch_ids,
+      check_api_pass,
       check_query,
       check_search_pass,
       json_ok,
@@ -99,6 +100,8 @@ impl Fixture {
       let release = Arc::clone(&fixture.release);
       let search_passes = Arc::clone(&fixture.passes);
       let search_gate = fixture.gate.clone();
+      let community_passes = Arc::clone(&fixture.passes);
+      let community_gate = fixture.gate.clone();
       let mut reads = Router::new()
          .route("/api/search", get(move |Extension(endpoint): Extension<SearchEndpoint>, ApiQuery(params): ApiQuery<SearchParams>| {
             let started = Arc::clone(&started);
@@ -126,6 +129,15 @@ impl Fixture {
                })))
             }
          }))
+         .route("/api/communities/search", get(move |uri: Uri, ApiQuery(params): ApiQuery<PageParams>| {
+            let passes = Arc::clone(&community_passes);
+            let gate = community_gate.clone();
+            async move {
+               // Exercise the HTTP Pass authorization as the real community_search handler does.
+               check_api_pass(&HeaderMap::new(), &passes, &gate)?;
+               echo_read(uri, ApiQuery(params)).await
+            }
+         }))
          .route("/api/tweets/{id}", get(|Segment(id): Segment| async move {
             json_ok(&json!({
                "data": {"id": id},
@@ -140,7 +152,7 @@ impl Fixture {
             Ok::<_, Refusal>(json_ok(&json!({"data": [], "meta": {"cursor": params.cursor()?}})))
          }));
       for (op, path) in api_read_paths() {
-         if !matches!(op, "search" | "tweet" | "replies") {
+         if !matches!(op, "search" | "community_search" | "tweet" | "replies") {
             reads = reads.route(path, get(echo_read));
          }
       }
@@ -290,6 +302,7 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
       ("retweeters", "/api/tweets/20/retweeters"),
       ("list_tweets", "/api/lists/20/tweets"),
       ("community_tweets", "/api/communities/20/tweets"),
+      ("community_search", "/api/communities/search"),
       ("explore", "/api/explore/for-you"),
       ("trending", "/api/trending/1900000000000000011"),
       ("tweets", "/api/tweets"),
@@ -297,6 +310,8 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
       let mut frame = json!({"op":op,"request_id":op});
       if path.contains("/jack") {
          frame["username"] = json!("@jack");
+      } else if op == "community_search" {
+         frame["q"] = json!("rust");
       } else if op == "explore" {
          frame["tab"] = json!("For_You");
       } else if op == "trending" {
@@ -316,6 +331,8 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
             answer["body"]["query"],
             json!({"ids":"20,9007199254740993"})
          );
+      } else if op == "community_search" {
+         assert_eq!(answer["body"]["query"], json!({"q":"rust"}));
       } else {
          assert_eq!(answer["body"]["query"], json!({}));
       }
@@ -457,10 +474,12 @@ async fn sockets_share_the_http_quota_across_maintenance_changes() {
       .await
       .unwrap();
    assert_eq!(ask(&mut keyed, search.clone()).await["status"], 503);
-   assert_eq!(ask(&mut keyed, community.clone()).await["status"], 503);
-   api.gate.set_maintenance_api_account(2, true).await.unwrap();
-   assert_eq!(ask(&mut listed, community.clone()).await["status"], 503);
+   // Community-only search stays available during search maintenance without
+   // special approval, over both API keys and whitelisted IPs, using no quota.
    assert_eq!(ask(&mut keyed, community.clone()).await["status"], 200);
+   assert_eq!(ask(&mut listed, community.clone()).await["status"], 200);
+   assert_eq!(api.passes.search_usage(2).api.minute, 0);
+   api.gate.set_maintenance_api_account(2, true).await.unwrap();
    assert_eq!(ask(&mut keyed, search.clone()).await["status"], 200);
    assert_eq!(api.passes.search_usage(2).api.minute, 1);
    api.gate.save(SearchGateMode::Off).await.unwrap();
@@ -545,7 +564,8 @@ async fn sockets_share_the_http_quota_across_maintenance_changes() {
    );
    api.gate.save(SearchGateMode::AdminOnly).await.unwrap();
    assert_eq!(ask(&mut keyed, search).await["status"], 503);
-   assert_eq!(ask(&mut keyed, community).await["status"], 503);
+   assert_eq!(ask(&mut keyed, community.clone()).await["status"], 200);
+   assert_eq!(ask(&mut listed, community).await["status"], 200);
 }
 
 #[tokio::test]
@@ -599,6 +619,10 @@ async fn approvals_are_live_and_revocation_covers_pending_search_results() {
    assert_eq!(pending["status"], 503);
    assert_eq!(ask(&mut client, search).await["status"], 503);
    assert_eq!(
+      ask(&mut client, json!({"op":"community_search","q":"rust"})).await["status"],
+      200
+   );
+   assert_eq!(
       ask(&mut client, json!({"op":"replies","id":"20"})).await["status"],
       200
    );
@@ -610,9 +634,11 @@ async fn approval_cannot_override_admin_only_or_global_api_maintenance() {
    api.gate.set_maintenance_api_account(2, true).await.unwrap();
    let mut client = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
    let search = json!({"op":"search","q":"rust"});
+   let community = json!({"op":"community_search","q":"rust"});
    let read = json!({"op":"recommendations","username":"nasa"});
    api.gate.save(SearchGateMode::AdminOnly).await.unwrap();
    assert_eq!(ask(&mut client, search.clone()).await["status"], 503);
+   assert_eq!(ask(&mut client, community.clone()).await["status"], 200);
    assert_eq!(ask(&mut client, read.clone()).await["status"], 200);
    api.passes.set_test_key(&api.key, Some(1));
    assert_eq!(ask(&mut client, search.clone()).await["status"], 503);
@@ -624,6 +650,7 @@ async fn approval_cannot_override_admin_only_or_global_api_maintenance() {
    assert_eq!(ask(&mut client, search.clone()).await["status"], 200);
    api.gate.set_api_maintenance(true).await.unwrap();
    assert_eq!(ask(&mut client, search).await["status"], 503);
+   assert_eq!(ask(&mut client, community).await["status"], 503);
    assert_eq!(ask(&mut client, read).await["status"], 503);
    api.refused(&[("x-api-key", &api.key)], 503).await;
    advance(HEARTBEAT).await;

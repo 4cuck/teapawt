@@ -685,9 +685,9 @@ fn admin_search_gate_card(admin: &Admin<'_>) -> Markup {
       },
       SearchGateMode::Off => "Off — search is open to everyone without a pass or checkbox.",
       SearchGateMode::AdminOnly => {
-         "Maintenance (admin only) — all web, RSS, agent and HTTP API searches are blocked \
-          except authenticated administrators. Non-search /api endpoints stay open for all Search \
-          Pass holders."
+         "Maintenance (admin only) — all web, RSS, agent, and /api/search requests are blocked \
+          except authenticated administrators. Non-search /api endpoints and \
+          /api/communities/search stay open for all Search Pass holders."
       },
       SearchGateMode::BrowserMaintenance => gate.browser_maintenance_detail(),
    };
@@ -1181,8 +1181,11 @@ pub fn render_new_key(key: &str, origin: &str, search_restricted: bool) -> Marku
                @if search_restricted {
                    "It calls all non-search "
                    a href="/api" { "/api" }
-                   " endpoints (profiles, posts, lists, communities, follows) while this pass is paid up; "
-                   "HTTP and WebSocket searches are restricted during search maintenance. To try a read:"
+                   " endpoints (profiles, posts, lists, communities, follows) and "
+                   code { "/api/communities/search" }
+                   " while this pass is paid up; "
+                   code { "/api/search" }
+                   " and WebSocket search are restricted during search maintenance. To try a read:"
                } @else {
                    "It gives you access to "
                    a href="/api" { "/api" }

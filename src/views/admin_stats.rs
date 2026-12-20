@@ -1183,7 +1183,7 @@ fn search_gate_card(
             "bad",
             "Maintenance (admin only)",
             "Search maintenance mode is active. Only authenticated administrators (admin session \
-             or admin API key) can search; all other web, RSS, agent and HTTP API searches \
+             or admin API key) can search; all other web, RSS, agent, and /api/search callers \
              receive HTTP 503.",
          )
       },
