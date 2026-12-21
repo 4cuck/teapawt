@@ -402,7 +402,7 @@ fn common_search_parameters(tabs: &[&str]) -> Vec<Value> {
          "name": "q",
          "in": "query",
          "schema": { "type": "string", "maxLength": 512 },
-         "description": "Search text. Operators such as from:name, since:YYYY-MM-DD, until:YYYY-MM-DD, min_faves:N, and filter:images work inside it. Required unless from or another filter is set. At most 512 characters."
+         "description": "Search text. X search operators (quoted phrases, OR, -filter:retweets, min_replies:N, since_id:ID, lang:CODE, url:\"...\", from:name, etc.) are passed through unchanged. Required unless from or another filter is set. At most 512 characters."
       }),
       json!({
          "name": "f",

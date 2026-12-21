@@ -197,6 +197,43 @@ impl SearchQuery {
       }
    }
 
+   fn apply_filter_params(&self, filters: &mut Vec<String>, excludes: &mut Vec<String>) {
+      // The panel's toggles, then the comma lists the API takes.
+      let filter_toggles: &[(&Option<String>, &Option<String>, &str)] = &[
+         (&self.f_media, &self.e_media, "media"),
+         (&self.f_images, &self.e_images, "images"),
+         (&self.f_videos, &self.e_videos, "videos"),
+         (&self.f_links, &self.e_links, "links"),
+         (&self.f_news, &self.e_news, "news"),
+         (&self.f_quote, &self.e_quote, "quote"),
+         (&self.f_replies, &self.e_replies, "replies"),
+         (&self.f_spaces, &self.e_spaces, "spaces"),
+         (&self.f_native_video, &self.e_native_video, "native_video"),
+         (
+            &self.f_nativeretweets,
+            &self.e_nativeretweets,
+            "nativeretweets",
+         ),
+      ];
+      for &(include, exclude, name) in filter_toggles {
+         if selected(include) {
+            push_unique(filters, name);
+         }
+         if selected(exclude) {
+            push_unique(excludes, name);
+         }
+      }
+      if selected(&self.f_verified) {
+         push_unique(filters, "verified");
+      }
+      push_filter_list(&self.filters, filters);
+      push_filter_list(&self.exclude, excludes);
+      // A name both included and excluded keeps only the exclude, whichever
+      // of the toggles, the lists and the typed query each one came from. X
+      // answers `filter:images -filter:images` with nothing.
+      filters.retain(|name| !excludes.contains(name));
+   }
+
    /// Convert URL parameters to `Query` struct.
    pub(crate) fn to_query(&self) -> Query {
       let raw_query = self.query.as_deref().unwrap_or("");
@@ -241,42 +278,66 @@ impl SearchQuery {
          query.min_likes.clone_from(min);
       }
 
-      // The panel's toggles, then the comma lists the API takes.
-      let filter_toggles: &[(&Option<String>, &Option<String>, &str)] = &[
-         (&self.f_media, &self.e_media, "media"),
-         (&self.f_images, &self.e_images, "images"),
-         (&self.f_videos, &self.e_videos, "videos"),
-         (&self.f_links, &self.e_links, "links"),
-         (&self.f_news, &self.e_news, "news"),
-         (&self.f_quote, &self.e_quote, "quote"),
-         (&self.f_replies, &self.e_replies, "replies"),
-         (&self.f_spaces, &self.e_spaces, "spaces"),
-         (&self.f_native_video, &self.e_native_video, "native_video"),
-         (
-            &self.f_nativeretweets,
-            &self.e_nativeretweets,
-            "nativeretweets",
-         ),
-      ];
-      for &(include, exclude, name) in filter_toggles {
-         if selected(include) {
-            push_unique(&mut query.filters, name);
-         }
-         if selected(exclude) {
-            push_unique(&mut query.excludes, name);
-         }
-      }
-      if selected(&self.f_verified) {
-         push_unique(&mut query.filters, "verified");
-      }
-      push_filter_list(&self.filters, &mut query.filters);
-      push_filter_list(&self.exclude, &mut query.excludes);
-      // A name both included and excluded keeps only the exclude, whichever
-      // of the toggles, the lists and the typed query each one came from. X
-      // answers `filter:images -filter:images` with nothing.
-      query.filters.retain(|name| !query.excludes.contains(name));
+      self.apply_filter_params(&mut query.filters, &mut query.excludes);
 
       query
+   }
+
+   /// Build the post-search query string for the JSON and WebSocket APIs.
+   ///
+   /// `q` is passed through unchanged so X search operators (quoted phrases,
+   /// `OR`, `-filter:retweets`, `min_replies:`, `since_id:`, `lang:`,
+   /// `url:"..."`, etc.) are never parsed, reordered, or dropped. Any explicit
+   /// filter query parameters are appended alongside it.
+   pub(crate) fn api_query(&self) -> String {
+      let mut parts = Vec::new();
+      let raw = self.query.as_deref().unwrap_or("").trim();
+      if !raw.is_empty() {
+         parts.push(raw.to_owned());
+      }
+
+      if let Some(ref from) = self.from {
+         let mut users = Vec::new();
+         for user in from.split(',') {
+            let user = user.trim();
+            if !user.is_empty() && !users.iter().any(|existing: &String| existing == user) {
+               users.push(user.to_owned());
+            }
+         }
+         match users.as_slice() {
+            [] => {},
+            [one] => parts.push(format!("from:{one}")),
+            many => {
+               let clause = many
+                  .iter()
+                  .map(|user| format!("from:{user}"))
+                  .collect::<Vec<_>>()
+                  .join(" OR ");
+               parts.push(format!("({clause})"));
+            },
+         }
+      }
+
+      let mut includes = Vec::new();
+      let mut excludes = Vec::new();
+      self.apply_filter_params(&mut includes, &mut excludes);
+      for filter in &includes {
+         parts.push(format!("filter:{filter}"));
+      }
+      for exclude in &excludes {
+         parts.push(format!("-filter:{exclude}"));
+      }
+      if let Some(since) = self.since.as_deref().filter(|value| !value.is_empty()) {
+         parts.push(format!("since:{since}"));
+      }
+      if let Some(until) = self.until.as_deref().filter(|value| !value.is_empty()) {
+         parts.push(format!("until:{until}"));
+      }
+      if let Some(min) = self.min_faves.as_deref().filter(|value| !value.is_empty()) {
+         parts.push(format!("min_faves:{min}"));
+      }
+
+      parts.join(" ")
    }
 
    /// Search string for `/{username}/search`.

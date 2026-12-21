@@ -35,10 +35,10 @@ use super::{
       Segment,
       batch_ids,
       check_api_pass,
-      check_query,
       check_search_pass,
       json_ok,
       search_limit,
+      search_target,
    },
    *,
 };
@@ -112,20 +112,21 @@ impl Fixture {
                // Exercise the HTTP search authorization inside the socket's
                // key scope, as the real SearchPass extractor does.
                check_search_pass(&HeaderMap::new(), &passes, &gate)?;
-               check_query(&params.search)?;
+               let tab = params.tab()?;
+               let (query, cursor) = search_target(&params.search, tab)?;
                let pass = SearchPass { jar: CookieJar::new(), endpoint };
                if let Some(limited) = search_limit(&passes, &pass) {
                   return Ok(limited);
                }
-               if params.search.query.as_deref() == Some("upstream-limit") {
+               if query == "upstream-limit" {
                   return Err(Refusal::from(crate::error::Error::RateLimited));
                }
-               if params.search.query.as_deref() == Some("slow") {
+               if query == "slow" {
                   started.notify_one();
                   release.notified().await;
                }
                Ok::<_, Refusal>(json_ok(&json!({
-                  "data": [], "meta": {"query": params.search.query, "cursor": params.search.cursor}
+                  "data": [], "meta": {"query": query, "cursor": cursor}
                })))
             }
          }))
@@ -422,6 +423,14 @@ async fn reads_share_parameters_and_revocation_takes_effect_on_an_open_socket() 
       search["body"]["meta"],
       json!({"cursor":cursor, "query":query})
    );
+   let operators = r#"("football" OR "basketball") -filter:retweets min_replies:100 since_id:123456 lang:en url:"https://example.com/a?b=1&c=2""#;
+   let op_search = ask(
+      &mut socket,
+      json!({"op":"search","q":operators,"f":"latest"}),
+   )
+   .await;
+   assert_eq!(op_search["status"], 200);
+   assert_eq!(op_search["body"]["meta"]["query"], operators);
    let replies = ask(
       &mut socket,
       json!({"op":"replies","id":"20","cursor":cursor}),

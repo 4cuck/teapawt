@@ -307,10 +307,20 @@ pub fn render_with_api_maintenance(
                " and "
                code { "exclude=replies" }
                ". "
-               "Operators inside "
+               "X search operators inside "
                code { "q" }
-               " work as well, for example "
-               code { "from:name since:2024-01-01 filter:images" }
+               " are passed through unchanged, including quoted phrases, "
+               code { "OR" }
+               ", "
+               code { "-filter:retweets" }
+               ", "
+               code { "min_replies:" }
+               ", "
+               code { "since_id:" }
+               ", "
+               code { "lang:" }
+               ", and "
+               code { "url:\"...\"" }
                ". "
                "Checking both include and exclude for one name keeps the exclude."
            }

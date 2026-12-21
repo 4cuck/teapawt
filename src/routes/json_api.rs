@@ -1501,9 +1501,10 @@ fn search_text(params: &SearchQuery) -> Checked<&str> {
    Ok(text)
 }
 
-/// The text a post search runs on: `q` with the filters written into it.
+/// The text a post search runs on: `q` passed through unchanged, plus any
+/// explicit filter parameters.
 fn post_search_text(params: &SearchQuery) -> Checked<String> {
-   let built = params.to_query().build();
+   let built = params.api_query();
    if built.trim().is_empty() {
       return Err(Refusal::invalid("q is required."));
    }
@@ -3155,6 +3156,32 @@ mod tests {
       ] {
          assert_eq!(tab.product(), product);
       }
+   }
+
+   #[test]
+   fn post_search_passes_x_operators_through_unchanged() {
+      for raw in [
+         r#"("football" OR "basketball") -filter:retweets min_replies:100 since_id:123456"#,
+         r#"("artificial intelligence" OR "OpenAI") -filter:retweets min_replies:10"#,
+         r#"("ai" OR "ml") -filter:nativeretweets lang:en url:"https://example.com/a?b=1&c=2" -"fake news""#,
+         r#"(from:alice OR from:bob) filter:links OR filter:media min_faves:50"#,
+      ] {
+         let params = SearchQuery {
+            query: Some(raw.to_owned()),
+            ..SearchQuery::default()
+         };
+         assert_eq!(post_search_text(&params).unwrap(), raw);
+      }
+
+      // Separate filter parameters are appended without rewriting q.
+      let combined = search_params(
+         "q=%28%22football%22+OR+%22basketball%22%29+-filter%3Aretweets+min_replies%3A100&\
+          f-images=on&exclude=replies&since=2026-12-01",
+      );
+      assert_eq!(
+         post_search_text(&combined.search).unwrap(),
+         r#"("football" OR "basketball") -filter:retweets min_replies:100 filter:images -filter:replies since:2026-12-01"#
+      );
    }
 
    #[test]
