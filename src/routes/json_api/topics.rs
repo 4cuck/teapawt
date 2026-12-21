@@ -30,6 +30,7 @@ use crate::{
    types::{
       ExploreFeed,
       ExploreItem,
+      ExploreTab,
       Trend,
       TrendStory,
       normalize_slug,
@@ -45,6 +46,12 @@ fn story_id(raw: &str) -> Checked<&str> {
       return Err(Refusal::invalid("Invalid trending story id."));
    }
    numeric_id(raw, "a story")
+}
+
+/// The tabs of the Explore page, each named the way [`explore`] takes it.
+pub(super) async fn explore_tabs(_: Pass, State(state): State<AppState>) -> Reply {
+   let tabs = feeds::tabs_for(&state, &[]).await;
+   Ok(json_ok(&tab_page(&tabs)))
 }
 
 pub(super) async fn explore(
@@ -76,6 +83,26 @@ pub(super) async fn trending(
    let story = stories::load_story_page(&state, id, after).await?;
    helpers::remember_tweets(&state, &story.tweets);
    Ok(json_ok(&story_page(&story, after, &fields)))
+}
+
+#[derive(Serialize)]
+struct TabRow<'a> {
+   /// What the path and the socket call `tab`.
+   tab:   &'a str,
+   label: &'a str,
+}
+
+fn tab_page(tabs: &[ExploreTab]) -> Page<TabRow<'_>> {
+   let rows = tabs
+      .iter()
+      .map(|tab| {
+         TabRow {
+            tab:   &tab.slug,
+            label: &tab.label,
+         }
+      })
+      .collect();
+   Page::new(rows, None, None)
 }
 
 /// The same topic may appear in Explore or beside a related story. Only
@@ -190,9 +217,41 @@ mod tests {
    };
 
    use super::*;
-   use crate::types::Tweet;
+   use crate::types::{
+      Tweet,
+      merge_tabs,
+   };
 
    const STORY: &str = "1900000000000000011";
+
+   #[test]
+   fn listed_tabs_are_ready_to_send_back_as_a_tab() {
+      let found = ExploreTab {
+         slug:  "business_news".into(),
+         label: "Business News".into(),
+      };
+      let tabs = merge_tabs(&[found]);
+      let body = to_value(tab_page(&tabs)).unwrap();
+      let rows = body["data"].as_array().unwrap();
+      assert_eq!(rows[0], json!({"tab": "for-you", "label": "For you"}));
+      // A tab an account turned on is listed with the ones always there.
+      for name in [
+         "business_news",
+         "trending",
+         "news",
+         "sports",
+         "entertainment",
+         "highlights",
+      ] {
+         assert!(rows.iter().any(|row| row["tab"] == name), "{name}");
+      }
+      for row in rows {
+         let name = row["tab"].as_str().unwrap();
+         assert_eq!(tab(name).unwrap(), name);
+         assert!(!row["label"].as_str().unwrap().is_empty());
+      }
+      assert_eq!(body["meta"], json!({"result_count": rows.len()}));
+   }
 
    #[test]
    fn topic_paths_accept_only_single_segments_and_usable_story_ids() {

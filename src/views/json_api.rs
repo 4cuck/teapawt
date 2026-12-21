@@ -65,7 +65,7 @@ pub fn render_with_api_maintenance(
                }
            }
            p {
-               "Compact JSON for search, profiles, and posts. "
+               "Compact JSON for search, trending topics, profiles, and posts. "
                "A page of results is the posts themselves, without the HTML chrome, so a client downloads much less than "
                a href="/search" { "/search" }
                ". The machine-readable description is "
@@ -97,6 +97,10 @@ pub fn render_with_api_maintenance(
                ". It is 256 random bits, shown once. Send it on each HTTP request or once in the WebSocket handshake:"
            }
            pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) (example) "'" } }
+           p {
+               "A key works on every domain of this site, over HTTP and WebSocket, for as long as its pass is active. "
+               "It has no time window or list of allowed searches of its own."
+           }
            p {
                code { "X-Api-Key: tpk_…" }
                " is the same key. "
@@ -163,6 +167,7 @@ pub fn render_with_api_maintenance(
                r#"{"op":"user_reposts","request_id":"u3","username":"nasa"}"# "\n"
                r#"{"op":"community_tweets","request_id":"c1","id":"1500000000000000001","ranking":"latest"}"# "\n"
                r#"{"op":"community_search","request_id":"c2","q":"rust","f":"latest"}"# "\n"
+               r#"{"op":"explore_tabs","request_id":"e0"}"# "\n"
                r#"{"op":"explore","request_id":"e1","tab":"news"}"# "\n"
                r#"{"op":"trending","request_id":"e2","id":"1900000000000000011"}"# "\n"
                r#"{"op":"followers","request_id":"f1","username":"nasa","count":50,"user.fields":"verified"}"#
@@ -197,7 +202,8 @@ pub fn render_with_api_maintenance(
            }
            p {
                "Cloudflare or a network restart can still disconnect you. Allow at least 60 seconds for each answer. On disconnect, reconnect with exponential backoff and jitter; resend only unanswered reads. There is no automatic replay. For 408, retry with backoff. For 429, wait "
-               code { "retry_after" } " seconds. For 401, check the pass or key before reconnecting."
+               code { "retry_after" } " seconds. A 503 has no " code { "retry_after" } ": retry " code { "unavailable" }
+               " with backoff and wait out " code { "maintenance" } ". For 401, check the pass or key before reconnecting."
            }
            p {
                "During configurable search maintenance, use a key from an active account approved for "
@@ -249,6 +255,13 @@ pub fn render_with_api_maintenance(
                ". "
                code { "f=media" }
                " keeps posts that have an image, video, GIF, poll image, or link-card image."
+           }
+           p {
+               code { "latest" } " is newest first and " code { "top" } " is X's own ranking. Choose one on each request. "
+               "A page has up to 20 results, X's own page size, and there is no " code { "count" } " parameter here. "
+               "The answer to an identical compact search is reused for up to 5 minutes, or 10 for a cursor page. "
+               "To hear from X sooner, change the query, for example with a newer " code { "since_id:" }
+               ", or use " code { "format=raw" } "."
            }
            p {
                "The search page's filters work here too. "
@@ -342,7 +355,8 @@ pub fn render_with_api_maintenance(
     \"created_at\": \"2006-03-21T20:50:14Z\",
     \"lang\": \"en\",
     \"author\": {\"id\": \"12\", \"username\": \"jack\", \"name\": \"jack\"},
-    \"metrics\": {\"reposts\": 1, \"likes\": 2}
+    \"metrics\": {\"replies\": 3, \"reposts\": 1, \"likes\": 2},
+    \"conversation_id\": \"20\"
   }],
   \"meta\": {\"result_count\": 1, \"cursor\": \"…\"}
 }"
@@ -438,7 +452,7 @@ pub fn render_with_api_maintenance(
 }"
            } }
            p {
-               "Nothing is taken out on the way. Promoted entries, X's own prompts, and every repost of one post arrive as X listed them, and "
+               "Nothing is taken out on the way. Promoted entries, X's own prompts, every repost of one post, and the posts X shows above a matching reply on Top arrive as X listed them, and "
                code { "f=media" }
                " is X's Media tab as it is. "
                code { "tweet.fields" }
@@ -465,12 +479,35 @@ pub fn render_with_api_maintenance(
                "Only " code { "/api/search" } " supports " code { "format=raw" } "."
            }
 
-           h2 { "Explore and trending stories" }
+           h2 id="trending" { "Trending topics, news and stories" }
            p {
-               code { "GET /api/explore/{tab}" } " returns an ordered " code { "data" } " array. Try "
-               code { "for-you" } ", " code { "trending" } ", " code { "news" } ", " code { "sports" }
-               ", " code { "entertainment" } " or " code { "highlights" } ". Each row has a "
-               code { "type" } ": " code { "header" } " (section title), " code { "trend" }
+               code { "GET /api/explore/{tab}" } " or WebSocket " code { "explore" } " reads one tab of the "
+               a href="/explore" { "Explore page" } ": " code { "for-you" } ", " code { "trending" } ", " code { "news" }
+               ", " code { "sports" } ", " code { "entertainment" } " or " code { "highlights" } ". "
+               code { "GET /api/explore" } " or WebSocket " code { "explore_tabs" }
+               " lists every tab, including any that X has added. "
+               "A first page is reused for up to 10 minutes. None of this uses search quota."
+           }
+           pre { code {
+"{
+  \"data\": [
+    {\"type\": \"header\", \"title\": \"Today's News\"},
+    {
+      \"type\": \"trend\",
+      \"name\": \"Winter Solstice Marks the Shortest Day\",
+      \"query\": \"Winter Solstice Marks the Shortest Day\",
+      \"story_id\": \"1900000000000000011\",
+      \"category\": \"News\",
+      \"detail\": \"77K posts · 1 day ago\",
+      \"image\": \"https://pbs.twimg.com/…\"
+    }
+  ],
+  \"meta\": {\"result_count\": 2}
+}"
+           } }
+           p {
+               "Rows come in the order the page shows them. The " code { "type" } " of each is "
+               code { "header" } " (section title), " code { "trend" }
                " (topic name, query and optional " code { "story_id" } ") or " code { "tweet" } " (compact post)."
            }
            p {
@@ -522,7 +559,8 @@ pub fn render_with_api_maintenance(
                " and "
                code { "reposted_at" }
                ". A quote is nested once, without its own quote or video variant list. "
-               "Missing metric counts are zero. "
+               code { "metrics.replies" }
+               " is sent for every post X returned, even at 0. Other missing metric counts are zero. "
                code { "protected" }
                " and "
                code { "suspended" }
@@ -581,7 +619,7 @@ pub fn render_with_api_maintenance(
                    tr { td { code { "history" } } td { "Edit-history ids, when there is more than one." } }
                    tr { td { code { "variants" } } td { "Every video format. Implies " code { "media" } "." } }
                    tr { td { code { "labels" } } td { "Paid promotion and AI-generated flags." } }
-                   tr { td { code { "reply" } } td { code { "reply_to" } ", " code { "in_reply_to_status_id" } ", " code { "conversation_id" } "." } }
+                   tr { td { code { "reply" } } td { code { "reply_to" } ", " code { "in_reply_to_status_id" } ", " code { "conversation_id" } ". A post that is not a reply names itself as the conversation." } }
                    tr { td { code { "repost" } } td { code { "reposted_by" } ", " code { "repost_id" } ", " code { "reposted_at" } "." } }
                }
            }

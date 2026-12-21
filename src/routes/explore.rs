@@ -138,7 +138,7 @@ async fn render(
       feed.bottom = None;
    }
    remember_posts(state, &feed);
-   let tabs = tabs_for(state, &feed).await;
+   let tabs = tabs_for(state, &feed.tabs).await;
    let label = if let Some(tab) = tabs.iter().find(|tab| tab.slug == slug) {
       tab.label.as_str()
    } else {
@@ -347,8 +347,10 @@ fn curated(mut feed: ExploreFeed) -> ExploreFeed {
    feed
 }
 
-async fn tabs_for(state: &AppState, feed: &ExploreFeed) -> Vec<ExploreTab> {
-   let discovered = if feed.tabs.is_empty() {
+/// Every tab on offer: the ones the feed in hand `advertised`, or failing that
+/// the last ones stored, with the default tabs filled in. Never asks X.
+pub(super) async fn tabs_for(state: &AppState, advertised: &[ExploreTab]) -> Vec<ExploreTab> {
+   let discovered = if advertised.is_empty() {
       match state
          .store
          .answer::<Vec<ExploreTab>>(
@@ -362,7 +364,7 @@ async fn tabs_for(state: &AppState, feed: &ExploreFeed) -> Vec<ExploreTab> {
          Some(KeptAnswer::Old(_)) | None => Vec::new(),
       }
    } else {
-      feed.tabs.clone()
+      advertised.to_vec()
    };
    merge_tabs(&discovered)
 }

@@ -163,6 +163,7 @@ const READS: &[ReadRoute] = &[
    ("community_search", "/api/communities/search", || {
       get(community_search)
    }),
+   ("explore_tabs", "/api/explore", || get(topics::explore_tabs)),
    ("explore", "/api/explore/{tab}", || get(topics::explore)),
    ("trending", "/api/trending/{id}", || get(topics::trending)),
 ];
@@ -205,7 +206,7 @@ pub(super) fn owns(path: &str) -> bool {
    let segments: Vec<&str> = rest.split('/').collect();
    matches!(
       segments.as_slice(),
-      ["openapi.json" | "search" | "tweets" | "ws"]
+      ["openapi.json" | "search" | "tweets" | "explore" | "ws"]
          | ["lists" | "communities", _, "tweets"]
          | ["communities", "search"]
          | ["explore" | "trending" | "users", _]
@@ -2096,20 +2097,13 @@ fn post(tweet: &Tweet, fields: &TweetFields, users: &UserFields, nested: bool) -
       created_at:            fields.created_at.then(|| stamp(shown.time)).flatten(),
       lang:                  fields.lang.then(|| nonempty(&shown.lang)).flatten(),
       author:                fields.author.then(|| account(&shown.user, users)),
-      metrics:               fields.metrics.then(|| metrics(&shown.stats)).flatten(),
+      metrics:               fields.metrics.then(|| metrics(shown)).flatten(),
       reply_to:              fields
          .reply
          .then(|| shown.reply.clone())
          .unwrap_or_default(),
       in_reply_to_status_id: fields.reply.then(|| snowflake(shown.reply_id)).flatten(),
-      conversation_id:       fields
-         .reply
-         .then(|| {
-            (shown.thread_id != 0 && shown.thread_id != shown.id)
-               .then(|| snowflake(shown.thread_id))
-         })
-         .flatten()
-         .flatten(),
+      conversation_id:       fields.reply.then(|| conversation(shown)).flatten(),
       sensitive:             fields.sensitive && shown.sensitive,
       unavailable:           (!shown.available).then(|| {
          if shown.tombstone.is_empty() {
@@ -2167,10 +2161,20 @@ fn post(tweet: &Tweet, fields: &TweetFields, users: &UserFields, nested: bool) -
    }
 }
 
+/// The post that started this one's conversation: its own id when it is not a
+/// reply. A reply that names itself came from an embed preview, which does
+/// not say where the conversation began.
+fn conversation(tweet: &Tweet) -> Option<String> {
+   let unknown = tweet.reply_id != 0 && tweet.thread_id == tweet.id;
+   (!unknown).then(|| snowflake(tweet.thread_id)).flatten()
+}
+
 #[derive(Serialize)]
 struct Metrics {
-   #[serde(skip_serializing_if = "zero_i64")]
-   replies:   i64,
+   /// Sent even at zero, unlike the counts below. A client that picks threads
+   /// to watch has to tell a post with no replies from a missing count.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   replies:   Option<i64>,
    #[serde(skip_serializing_if = "zero_i64")]
    reposts:   i64,
    #[serde(skip_serializing_if = "zero_i64")]
@@ -2183,16 +2187,20 @@ struct Metrics {
    views:     i64,
 }
 
-fn metrics(stats: &crate::types::TweetStats) -> Option<Metrics> {
+fn metrics(tweet: &Tweet) -> Option<Metrics> {
+   let stats = &tweet.stats;
+   // A placeholder for a post X did not return has no counts, and an embed
+   // preview can lack them. Zero says nothing about either.
+   let counted = tweet.available && !tweet.syndicated;
    let metrics = Metrics {
-      replies:   stats.replies,
+      replies:   (counted || stats.replies != 0).then_some(stats.replies),
       reposts:   stats.retweets,
       likes:     stats.likes,
       bookmarks: stats.bookmarks,
       quotes:    stats.quotes,
       views:     stats.views,
    };
-   (metrics.replies != 0
+   (metrics.replies.is_some()
       || metrics.reposts != 0
       || metrics.likes != 0
       || metrics.bookmarks != 0
@@ -2524,13 +2532,17 @@ mod tests {
       http::Request,
    };
    use http_body_util::BodyExt as _;
+   use serde_json::json;
    use tower::ServiceExt as _;
 
    use super::*;
-   use crate::types::{
-      Photo,
-      TweetStats,
-      VideoVariant,
+   use crate::{
+      api::timeline_posts,
+      types::{
+         Photo,
+         TweetStats,
+         VideoVariant,
+      },
    };
 
    fn user(username: &str) -> User {
@@ -2547,6 +2559,7 @@ mod tests {
       let tweet = Tweet {
          id: 9_007_199_254_740_993,
          text: "hello".into(),
+         available: true,
          user: user("ada"),
          stats: TweetStats {
             likes: 3,
@@ -2573,7 +2586,7 @@ mod tests {
       assert!(value.get("bio").is_none());
       assert!(value["author"].get("avatar_url").is_none());
       assert_eq!(value["metrics"]["likes"], 3);
-      assert!(value["metrics"].get("replies").is_none());
+      assert_eq!(value["metrics"]["replies"], 0);
       assert!(value["metrics"].get("bookmarks").is_none());
       assert_eq!(value["media"][0]["type"], "photo");
       assert_eq!(
@@ -2585,15 +2598,184 @@ mod tests {
    }
 
    #[test]
-   fn bookmarks_alone_are_post_metrics() {
-      let stats = TweetStats {
+   fn a_reply_count_is_sent_at_zero_and_never_guessed() {
+      let counts = |available, syndicated, stats| {
+         serde_json::to_value(metrics(&Tweet {
+            available,
+            stats,
+            syndicated,
+            ..Tweet::default()
+         }))
+         .unwrap()
+      };
+      let bookmarked = TweetStats {
          bookmarks: 110,
          ..TweetStats::default()
       };
+      // A post X returned: its zero is a count.
       assert_eq!(
-         serde_json::to_value(metrics(&stats)).unwrap(),
-         serde_json::json!({"bookmarks": 110})
+         counts(true, false, TweetStats::default()),
+         json!({"replies": 0})
       );
+      assert_eq!(
+         counts(true, false, bookmarked.clone()),
+         json!({"replies": 0, "bookmarks": 110})
+      );
+      // A placeholder or an embed preview: a zero there is a missing count.
+      assert!(counts(false, false, TweetStats::default()).is_null());
+      assert!(counts(true, true, TweetStats::default()).is_null());
+      assert_eq!(counts(true, true, bookmarked), json!({"bookmarks": 110}));
+      let answered = TweetStats {
+         replies: 3,
+         ..TweetStats::default()
+      };
+      assert_eq!(counts(true, true, answered), json!({"replies": 3}));
+   }
+
+   /// A search page as X sends it: a long post with no replies, then a reply
+   /// that quotes a post and carries a photo and a link.
+   #[test]
+   fn search_posts_carry_every_field_a_reply_watcher_reads() {
+      let author = |id: &str, name: &str| {
+         json!({"user_results": {"result": {
+            "__typename": "User", "rest_id": id, "core": {"screen_name": name, "name": name}
+         }}})
+      };
+      let long = "football ".repeat(60).trim_end().to_owned();
+      let opener = json!({
+         "__typename": "Tweet",
+         "rest_id": "9007199254740993",
+         "core": author("12", "jack"),
+         "note_tweet": {"note_tweet_results": {"result": {"text": long}}},
+         "legacy": {
+            "id_str": "9007199254740993",
+            "conversation_id_str": "9007199254740993",
+            "created_at": "Mon Dec 21 15:57:38 +0000 2026",
+            "full_text": "football football…",
+            "lang": "en",
+            "reply_count": 0
+         }
+      });
+      let quoted = json!({
+         "__typename": "Tweet",
+         "rest_id": "20",
+         "core": author("12", "jack"),
+         "legacy": {
+            "id_str": "20",
+            "conversation_id_str": "20",
+            "full_text": "just setting up my twttr",
+            "reply_count": 0
+         }
+      });
+      let card = json!({"legacy": {
+         "name": "summary",
+         "url": "https://t.co/link",
+         "binding_values": [{"key": "title", "value": {"string_value": "Scores"}}]
+      }});
+      let answer = json!({
+         "__typename": "Tweet",
+         "rest_id": "9007199254740995",
+         "core": author("13", "ada"),
+         "card": card,
+         "quoted_status_result": {"result": quoted},
+         "legacy": {
+            "id_str": "9007199254740995",
+            "conversation_id_str": "9007199254740990",
+            "in_reply_to_status_id_str": "9007199254740993",
+            "in_reply_to_screen_name": "jack",
+            "created_at": "Mon Dec 21 15:58:00 +0000 2026",
+            "full_text": "final score https://t.co/link https://t.co/photo",
+            "lang": "en",
+            "reply_count": 104,
+            "entities": {"urls": [{
+               "url": "https://t.co/link",
+               "expanded_url": "https://example.com/scores",
+               "indices": [12, 29]
+            }]},
+            "extended_entities": {"media": [{
+               "type": "photo",
+               "url": "https://t.co/photo",
+               "media_url_https": "https://pbs.twimg.com/media/score.jpg",
+               "original_info": {"width": 10, "height": 20}
+            }]}
+         }
+      });
+      let entry = |id: &str, result: &serde_json::Value| {
+         json!({"entryId": format!("tweet-{id}"), "content": {"itemContent": {
+            "itemType": "TimelineTweet", "tweet_results": {"result": result}
+         }}})
+      };
+      let entries = [
+         entry("9007199254740993", &opener),
+         entry("9007199254740995", &answer),
+         json!({"entryId": "cursor-bottom-0", "content": {
+            "cursorType": "Bottom", "value": "NEXT"
+         }}),
+      ];
+      let timeline = json!({"instructions": [{"type": "TimelineAddEntries", "entries": entries}]});
+      let page = timeline_posts(&json!({
+         "search_by_raw_query": {"search_timeline": {"timeline": timeline}}
+      }));
+      let read = |fields: Option<&str>| {
+         let fields = TweetFields::parse(fields).unwrap();
+         let posts = page
+            .tweets
+            .iter()
+            .map(|tweet| post(tweet, &fields, &UserFields::stub(), false))
+            .collect();
+         serde_json::to_value(Page::new(posts, page.bottom.clone(), None)).unwrap()
+      };
+
+      let body = read(None);
+      assert_eq!(body["meta"], json!({"result_count": 2, "cursor": "NEXT"}));
+      assert_eq!(
+         body["data"][0],
+         json!({
+            "id": "9007199254740993",
+            "text": long,
+            "created_at": "2026-12-21T15:57:38Z",
+            "lang": "en",
+            "author": {"id": "12", "username": "jack", "name": "jack"},
+            "metrics": {"replies": 0},
+            "conversation_id": "9007199254740993"
+         })
+      );
+      let reply = &body["data"][1];
+      assert_eq!(reply["metrics"]["replies"], 104);
+      assert_eq!(reply["in_reply_to_status_id"], "9007199254740993");
+      assert_eq!(reply["conversation_id"], "9007199254740990");
+      assert_eq!(
+         reply["media"][0]["url"],
+         "https://pbs.twimg.com/media/score.jpg"
+      );
+      assert_eq!(reply["quote"]["id"], "20");
+      assert_eq!(reply["quote"]["metrics"]["replies"], 0);
+      assert!(reply.get("entities").is_none() && reply.get("card").is_none());
+
+      // Naming fields replaces the default, so metrics is named again here.
+      let asked = &read(Some("metrics,entities,card"))["data"][1];
+      assert_eq!(asked["metrics"]["replies"], 104);
+      assert_eq!(asked["entities"][0]["url"], "https://example.com/scores");
+      assert_eq!(asked["card"]["title"], "Scores");
+      assert_eq!(asked["card"]["url"], "https://example.com/scores");
+   }
+
+   #[test]
+   fn a_conversation_is_named_unless_it_is_unknown() {
+      let started_by = |id, thread_id, reply_id| {
+         conversation(&Tweet {
+            id,
+            thread_id,
+            reply_id,
+            ..Tweet::default()
+         })
+      };
+      assert_eq!(started_by(20, 20, 0).as_deref(), Some("20"));
+      assert_eq!(started_by(22, 20, 21).as_deref(), Some("20"));
+      // An embed preview names every reply as its own conversation.
+      assert_eq!(started_by(22, 22, 21), None);
+      // A placeholder for a post X did not return.
+      assert_eq!(started_by(0, 0, 0), None);
    }
 
    #[test]
@@ -2959,6 +3141,7 @@ mod tests {
          "/api/lists/1/tweets",
          "/api/communities/1/tweets",
          "/api/communities/search",
+         "/api/explore",
          "/api/explore/for-you",
          "/api/trending/1900000000000000011",
          "/api/users/id/12",
@@ -2987,8 +3170,8 @@ mod tests {
          "/api/",
          "/api/ws/other",
          "/api/communities/1/search",
-         "/api/explore",
          "/api/explore/news/posts",
+         "/api/trending",
          "/api/trending/1/rss",
          "/api/users",
          "/api/users/jack/media",

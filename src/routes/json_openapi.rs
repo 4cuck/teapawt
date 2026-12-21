@@ -69,7 +69,7 @@ pub fn document(origin: &str) -> Value {
             "get": operation(
                "searchTimeline",
                "SearchTimeline",
-               "Search posts, people, or lists. The same filters as the search page apply. format=raw answers with X's SearchTimeline response instead of this API's JSON. Each page uses one search against the pass's rolling API minute and hour limits, shared across keys, HTTP API, WebSocket, RSS and agents. Browser searches have separate limits. A shared IP limit may also apply across passes on one IPv4 address or IPv6 /64. See /search-pass for usage and upgrades. On 429, wait Retry-After seconds (retry_after on WebSocket). Only local search quota errors contain errors[0].quota.",
+               "Search posts, people, or lists. The same filters as the search page apply. A page has up to 20 results, X's own page size, and there is no count parameter. Continue with meta.cursor. The answer to an identical compact search is reused for up to 5 minutes, or 10 for a cursor page. format=raw always asks X and answers with X's SearchTimeline response instead of this API's JSON. Each page uses one search against the pass's rolling API minute and hour limits, shared across keys, HTTP API, WebSocket, RSS and agents. Browser searches have separate limits. A shared IP limit may also apply across passes on one IPv4 address or IPv6 /64. See /search-pass for usage and upgrades. On 429, wait Retry-After seconds (retry_after on WebSocket). Only local search quota errors contain errors[0].quota.",
                search_parameters(),
                &["PostPage", "AccountPage", "ListPage", "RawSearchTimeline"],
                "Search results. Posts unless f is users or lists. With format=raw, the body X sent, on any f.",
@@ -113,16 +113,26 @@ pub fn document(origin: &str) -> Value {
                "Community posts in compact form with meta.notice and the applied meta.query.",
             )
          },
+         "/api/explore": {
+            "get": operation(
+               "exploreTabs",
+               "List the Explore tabs",
+               "Every tab /api/explore/{tab} takes, in the order the Explore page shows them. for-you, trending, news, sports, entertainment and highlights are always listed, and X can add more.",
+               vec![],
+               &["ExploreTabPage"],
+               "The tabs.",
+            )
+         },
          "/api/explore/{tab}": {
             "get": operation(
                "explore",
-               "Explore topics and posts",
-               "Ordered header, trend and tweet rows. Follow a trend's story_id with /api/trending/{id} when present, or search its query. Only continue when meta.cursor is present.",
+               "Trending topics, news and posts by Explore tab",
+               "Ordered header, trend and tweet rows. Follow a trend's story_id with /api/trending/{id} when present, or search its query. Only continue when meta.cursor is present. A first page is reused for up to 10 minutes. No search quota is used.",
                with_page(vec![json!({
                   "name": "tab", "in": "path", "required": true,
                   "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$" },
-                  "description": "Explore tab slug, e.g. for-you, trending, news, sports, entertainment or highlights.",
-                  "example": "trending"
+                  "description": "A tab from /api/explore, such as for-you, trending, news, sports, entertainment or highlights.",
+                  "example": "news"
                })]),
                &["ExplorePage"],
                "Explore rows in display order.",
@@ -408,7 +418,7 @@ fn common_search_parameters(tabs: &[&str]) -> Vec<Value> {
          "name": "f",
          "in": "query",
          "schema": { "type": "string", "enum": tabs },
-         "description": "Result tab. latest and tweets are the same. Default latest."
+         "description": "Result tab, chosen on each request. latest is newest first and top is X's own ranking. latest and tweets are the same. Default latest."
       }),
       json!({ "$ref": "#/components/parameters/Cursor" }),
       json!({ "$ref": "#/components/parameters/TweetFields" }),
@@ -552,6 +562,18 @@ fn components() -> Value {
          }
       }),
    );
+   schemas.insert(
+      "ExploreTab".into(),
+      json!({
+         "type": "object",
+         "required": ["tab", "label"],
+         "properties": {
+            "tab": { "type": "string", "description": "Send it as tab to /api/explore/{tab}." },
+            "label": { "type": "string", "description": "The name to show for it." }
+         }
+      }),
+   );
+   schemas.insert("ExploreTabPage".into(), page_schema("ExploreTab"));
    schemas.insert("ExploreRow".into(), json!({
       "oneOf": [
          {
@@ -613,9 +635,9 @@ fn components() -> Value {
       "Metrics".into(),
       json!({
          "type": "object",
-         "description": "Zero or unavailable counts are omitted.",
+         "description": "replies is sent for every post X returned, even at 0. The other counts are omitted at zero. A post that is unavailable can have none.",
          "properties": {
-            "replies": { "type": "integer" },
+            "replies": { "type": "integer", "minimum": 0 },
             "reposts": { "type": "integer" },
             "likes": { "type": "integer" },
             "bookmarks": { "type": "integer" },
@@ -838,8 +860,8 @@ fn post_schema() -> Value {
          "author": { "$ref": "#/components/schemas/Account" },
          "metrics": { "$ref": "#/components/schemas/Metrics" },
          "reply_to": { "type": "array", "items": { "type": "string" } },
-         "in_reply_to_status_id": { "type": "string" },
-         "conversation_id": { "type": "string" },
+         "in_reply_to_status_id": { "type": "string", "description": "The post this one answers. Omitted when it is not a reply." },
+         "conversation_id": { "type": "string", "description": "The post that started the conversation. A post that is not a reply names itself." },
          "sensitive": { "type": "boolean" },
          "unavailable": { "type": "string" },
          "pinned": { "type": "boolean" },
@@ -968,6 +990,7 @@ mod tests {
          "/api/lists/{id}/tweets",
          "/api/communities/{id}/tweets",
          "/api/communities/search",
+         "/api/explore",
          "/api/explore/{tab}",
          "/api/trending/{id}",
          "/api/users/{username}",
@@ -996,7 +1019,7 @@ mod tests {
          json!([{ "bearerAuth": [] }, { "apiKey": [] }])
       );
       let operations = ws["x-websocket-operations"].as_object().unwrap();
-      assert_eq!(operations.len(), 21);
+      assert_eq!(operations.len(), 22);
       assert_eq!(paths.len(), operations.len() + 1);
       assert!(ws.get("x-websocket-op").is_none());
       for (op, path) in operations {
@@ -1027,6 +1050,18 @@ mod tests {
          json!(["latest", "tweets", "top", "media"])
       );
       assert!(!parameter_names(community).contains(&"format"));
+      assert_eq!(operations["explore_tabs"], "/api/explore");
+      let tabs = &paths["/api/explore"]["get"];
+      assert!(parameter_names(tabs).is_empty());
+      assert_eq!(
+         tabs["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+         "#/components/schemas/ExploreTabPage"
+      );
+      assert_eq!(
+         doc["components"]["schemas"]["ExploreTabPage"]["properties"]["data"]["items"]["$ref"],
+         "#/components/schemas/ExploreTab"
+      );
+      assert!(doc["components"]["schemas"]["ExploreTab"].is_object());
       for (op, path, key, schema) in [
          ("explore", "/api/explore/{tab}", "tab", "ExplorePage"),
          ("trending", "/api/trending/{id}", "id", "StoryPage"),

@@ -305,6 +305,7 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
       ("list_tweets", "/api/lists/20/tweets"),
       ("community_tweets", "/api/communities/20/tweets"),
       ("community_search", "/api/communities/search"),
+      ("explore_tabs", "/api/explore"),
       ("explore", "/api/explore/for-you"),
       ("trending", "/api/trending/1900000000000000011"),
       ("tweets", "/api/tweets"),
@@ -320,7 +321,7 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
          frame["id"] = json!("1900000000000000011");
       } else if op == "tweets" {
          frame["ids"] = json!(["20", "9007199254740993"]);
-      } else {
+      } else if op != "explore_tabs" {
          frame["id"] = json!("20");
       }
       let answer = ask(&mut client, frame).await;

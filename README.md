@@ -192,12 +192,17 @@ Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the fu
 | `/api/users/{username}/with_replies` | `{"op":"user_with_replies","username":"nasa"}` | The account’s posts and replies |
 | `/api/users/{username}/reposts` | `{"op":"user_reposts","username":"nasa"}` | The account’s reposts |
 | `/api/communities/search?q=rust` | `{"op":"community_search","q":"rust","f":"latest"}` | Limited post search across communities |
+| `/api/explore` | `{"op":"explore_tabs"}` | The tabs `explore` takes, as `tab` and `label` |
 | `/api/explore/{tab}` | `{"op":"explore","tab":"news"}` | Ordered `header`, `trend` and `tweet` rows in `data` |
 | `/api/trending/{id}` | `{"op":"trending","id":"1900000000000000011"}` | Story details and related topics in `story`, posts in `data` |
 
 Use `community_search` for the community-only source behind degraded search, even when the live search allowance is exhausted or search maintenance is active. It never runs or returns a full `SearchTimeline` search. It has no local pass, shared-IP or `clientBudget` charge. Authentication, global API maintenance, concurrency and upstream limits still apply. Use `f=latest` (default), `top` or `media` and the usual post filters, fields and cursor. Responses include `meta.notice`. People, lists and `format=raw` are not supported here. This opt-in does not depend on the public degraded-search switch or change `/api/search`.
 
-Try `for-you`, `trending`, `news`, `sports`, `entertainment` or `highlights` for Explore. On a `type: "trend"` row, use `story_id` as the `trending` ID if present; otherwise use `query` as a search seed. Keep the same ID or tab when passing `meta.cursor` back. These reads and the timeline reads above do not spend search quota.
+Explore always has the `for-you`, `trending`, `news`, `sports`, `entertainment` and `highlights` tabs. `/api/explore` (`explore_tabs`) also lists any X has added, from the stored tab directory, so it never calls X. On a `type: "trend"` row, use `story_id` as the `trending` ID if present; otherwise use `query` as a search seed. Keep the same ID or tab when passing `meta.cursor` back. These reads and the timeline reads above do not spend search quota.
+
+On `search`, `f` picks the order for each request: `latest` (default) is newest first and `top` is X's ranking. On Top, X lists a matching reply under the posts it answers. Only the posts that matched are returned, except with `format=raw`. A page has up to 20 results and there is no `count`: every search asks X for 20, as X's own web client does. `q` goes to X unchanged, unless X has refused that exact string before; then `include:nativeretweets` is put in front of it. Compact answers are stored per query, tab and cursor for 5 minutes (10 for a cursor page), and a stored answer still spends one search. Letter case in the query does not separate stored answers except for `OR`, which X reads as an operator only in capitals. `format=raw` is never stored.
+
+A post X returned always has `metrics.replies`, even at 0. The other counts are left out at 0. `conversation_id` is on every post whose conversation is known, and a post that is not a reply names itself.
 
 ```json
 {"op":"search","request_id":"s1","q":"rust","f":"latest"}
@@ -225,7 +230,7 @@ Try `for-you`, `trending`, `news`, `sports`, `entertainment` or `highlights` for
 
 Answers look like `{"request_id":"r1","status":200,"body":{"data":[],"meta":{"result_count":0}}}`. `body` is the HTTP JSON, including `errors` on failure. Send `body.meta.cursor` as an unencoded string for the next socket page. Use unique `request_id` strings for concurrent reads: up to four can finish out of order. Requests are limited to 16 KiB. Each operation uses the HTTP admission pool and 45-second deadline. Open sockets are separately capped at `server.httpMaxConnections`.
 
-Keep reading frames and let your client respond to control Pings (every 20 seconds; the server closes after 60 seconds without a Pong). Pings do not extend the operation deadline. Allow at least 60 seconds per response; [Cloudflare can disconnect a healthy socket](https://developers.cloudflare.com/network/websockets/). Reconnect with jittered exponential backoff and retry only unanswered reads. There is no replay or deduplication across connections. Respect `retry_after` in seconds on 429. Check credentials after 401. Wait out `503 maintenance`.
+Keep reading frames and let your client respond to control Pings (every 20 seconds; the server closes after 60 seconds without a Pong). Pings do not extend the operation deadline. Allow at least 60 seconds per response; [Cloudflare can disconnect a healthy socket](https://developers.cloudflare.com/network/websockets/). Reconnect with jittered exponential backoff and retry only unanswered reads. There is no replay or deduplication across connections. Respect `retry_after` in seconds on 429. Check credentials after 401. A 503 has no `retry_after`: retry `unavailable` with backoff and wait out `maintenance`.
 
 In `browser_maintenance`, the same active account keys approved for `/api/search` can run WebSocket `search`. IP-only connections cannot use this exception. Changes to approvals take effect on open connections. `admin_only` still pauses WebSocket `search` for everyone. `community_search` and all non-search reads work in either search maintenance mode. Global `apiMaintenance` refuses upgrades, blocks reads and closes connected sockets.
 
