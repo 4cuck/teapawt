@@ -112,15 +112,35 @@ pub fn nfl_game(id: &str, page: &str) -> String {
    format!("nfl_game|{id}|{page}")
 }
 
+/// Search text as it goes into a key. X ignores letter case except in `OR`,
+/// which is an operator in capitals and an ordinary word otherwise. `a OR b`
+/// and `a or b` are two searches, so they must not share a stored page.
+fn search_text(query: &str) -> String {
+   query
+      .split_inclusive(|ch: char| !ch.is_alphanumeric())
+      .map(|word| {
+         if word.trim_end_matches(|ch: char| !ch.is_alphanumeric()) == "OR" {
+            word.to_owned()
+         } else {
+            word.to_lowercase()
+         }
+      })
+      .collect()
+}
+
 pub fn search(query: &str, product: &str, cursor: Option<&str>) -> String {
-   format!("search|{}|{product}|{}", query.to_lowercase(), cursor.unwrap_or(""))
+   format!(
+      "search|{}|{product}|{}",
+      search_text(query),
+      cursor.unwrap_or("")
+   )
 }
 
 /// Shared by the free fallback and explicit Search Pass community searches.
 /// Keep these apart from live search, even with delimiters in a query or
 /// cursor.
 pub fn community_search(query: &str, latest: bool, cursor: Option<&str>) -> String {
-   let query = query.to_lowercase();
+   let query = search_text(query);
    format!(
       "community_search|{latest}|{}|{query}|{}",
       query.len(),
@@ -133,7 +153,7 @@ pub fn search_cursor(query: &str, product: &str, cursor: &str) -> String {
 }
 
 pub fn search_users(query: &str, cursor: Option<&str>) -> String {
-   format!("search_users|{}|{}", query.to_lowercase(), cursor.unwrap_or(""))
+   format!("search_users|{}|{}", search_text(query), cursor.unwrap_or(""))
 }
 
 pub fn search_users_cursor(query: &str, cursor: &str) -> String {
@@ -141,7 +161,7 @@ pub fn search_users_cursor(query: &str, cursor: &str) -> String {
 }
 
 pub fn search_lists(query: &str, cursor: Option<&str>) -> String {
-   format!("search_lists|{}|{}", query.to_lowercase(), cursor.unwrap_or(""))
+   format!("search_lists|{}|{}", search_text(query), cursor.unwrap_or(""))
 }
 
 pub fn article(id: &str) -> String {
@@ -187,8 +207,31 @@ mod tests {
    use super::{
       community_search,
       search,
+      search_lists,
+      search_users,
       tab,
    };
+
+   #[test]
+   fn letter_case_joins_searches_except_for_the_or_operator() {
+      let either = r#"("Football" OR "Basketball") -filter:retweets min_replies:100"#;
+      assert_eq!(
+         search(either, "Latest", None),
+         r#"search|("football" OR "basketball") -filter:retweets min_replies:100|Latest|"#
+      );
+      let keys: [fn(&str) -> String; 4] = [
+         |query| search(query, "Latest", None),
+         |query| community_search(query, true, None),
+         |query| search_users(query, None),
+         |query| search_lists(query, None),
+      ];
+      for key in keys {
+         assert_ne!(key("cats OR dogs"), key("cats or dogs"));
+         assert_eq!(key("Cats OR (Dogs)"), key("cats OR (dogs)"));
+         // Only the whole word is the operator.
+         assert_eq!(key("ORLANDO FOR"), key("orlando for"));
+      }
+   }
 
    #[test]
    fn community_results_are_separate_by_source_order_query_and_cursor() {
