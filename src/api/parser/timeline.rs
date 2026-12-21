@@ -6,6 +6,7 @@ use crate::{
       Entry,
       Instruction,
       InstructionType,
+      Item,
       ListTimelineData,
       SearchTimelineData,
       UserTimelineData,
@@ -299,6 +300,23 @@ fn find_instructions(value: &Value) -> Option<&Value> {
    }
 }
 
+/// The posts in a search conversation that matched the search.
+///
+/// The Top tab lists a matching reply under the posts it answers. Those are
+/// context: they can miss the words that were searched for, or break a filter
+/// such as `min_replies:` or `since_id:`. If X marks no post in the
+/// conversation as a match, all of them are kept so that none is lost.
+fn search_matches(entry: &Entry) -> Tweets {
+   let items = entry.items();
+   let marked = items.iter().any(Item::is_search_match);
+   items
+      .iter()
+      .filter(|item| !marked || item.is_search_match())
+      .filter_map(Item::tweet_result)
+      .filter_map(|result| parse_tweet_object(result).ok())
+      .collect()
+}
+
 /// Parse search results.
 pub fn parse_search_timeline(data: &SearchTimelineData) -> Timeline {
    let raw_instructions = data.instructions();
@@ -326,11 +344,15 @@ pub fn parse_search_timeline(data: &SearchTimelineData) -> Timeline {
             if entry_id.contains("promoted") {
                continue;
             }
-            if entry_id.starts_with("tweet-") || entry_id.starts_with("search-grid-") {
-               let entry_tweets = parse_timeline_entry(entry);
-               if !entry_tweets.is_empty() {
-                  tweets.push(entry_tweets);
-               }
+            let entry_tweets = if entry_id.starts_with("search-conversation-") {
+               search_matches(entry)
+            } else if entry_id.starts_with("tweet-") || entry_id.starts_with("search-grid-") {
+               parse_timeline_entry(entry)
+            } else {
+               continue;
+            };
+            if !entry_tweets.is_empty() {
+               tweets.push(entry_tweets);
             }
          }
       }
@@ -349,6 +371,65 @@ pub fn parse_search_timeline(data: &SearchTimelineData) -> Timeline {
 mod tests {
    use super::*;
    use crate::api::schema::ProfileSpotlightsData;
+
+   #[test]
+   fn a_reply_on_top_is_kept_without_the_posts_it_answers() {
+      use serde_json::json;
+
+      let post = |id: i64| {
+         json!({"tweet_results": {"result": {
+            "__typename": "Tweet", "rest_id": id.to_string(), "legacy": {"full_text": "Post"}
+         }}})
+      };
+      let details = json!({
+         "component": "result", "element": "tweet",
+         "details": {"timelinesDetails": {"controllerData": "DAACDAAF"}}
+      });
+      let plain = |id: i64| {
+         json!({"entryId": format!("tweet-{id}"), "content": {
+            "itemContent": post(id), "clientEventInfo": details
+         }})
+      };
+      let conversation = |posts: &[(i64, &Value)]| {
+         let items: Vec<_> = posts
+            .iter()
+            .map(|&(id, info)| {
+               json!({"entryId": format!("search-conversation-7-tweet-{id}"), "item": {
+                  "itemContent": post(id), "clientEventInfo": info
+               }})
+            })
+            .collect();
+         json!({"entryId": "search-conversation-7", "content": {"items": items}})
+      };
+      let read = |posts: &[(i64, &Value)]| {
+         let data = serde_json::from_value(json!({"search_by_raw_query": {"search_timeline": {
+            "timeline": {"instructions": [{"type": "TimelineAddEntries", "entries": [
+               plain(1),
+               conversation(posts),
+               plain(9),
+               {"entryId": "cursor-bottom-0", "content": {"value": "next"}}
+            ]}]}
+         }}}))
+         .unwrap();
+         let page = parse_search_timeline(&data);
+         assert_eq!(page.bottom.as_deref(), Some("next"));
+         let ids = |group: &Tweets| group.iter().map(|tweet| tweet.id).collect::<Vec<_>>();
+         page.content.iter().map(ids).collect::<Vec<_>>()
+      };
+      let context = json!({"component": "result", "element": "tweet"});
+
+      // The reply matched. The two posts above it are there to be read with it.
+      let reply = read(&[(4, &context), (5, &context), (6, &details)]);
+      assert_eq!(reply, [vec![1], vec![6], vec![9]]);
+      // A post and a reply to it that both matched are both results.
+      let both = read(&[(5, &details), (6, &details)]);
+      assert_eq!(both, [vec![1], vec![5, 6], vec![9]]);
+      // Without a mark X is known to send, nothing is lost and nothing fails.
+      for unknown in [json!(null), json!("tweet"), json!({"details": ["new"]})] {
+         let kept = read(&[(5, &unknown), (6, &unknown)]);
+         assert_eq!(kept, [vec![1], vec![5, 6], vec![9]], "{unknown}");
+      }
+   }
 
    #[test]
    fn global_community_search_is_read_wherever_x_nests_the_timeline() {

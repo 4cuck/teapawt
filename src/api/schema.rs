@@ -12,6 +12,7 @@ use serde::{
       IgnoredAny,
    },
 };
+use serde_json::Value;
 
 use crate::utils::formatters::parse_twitter_time;
 
@@ -183,6 +184,14 @@ pub struct ItemInner {
    #[serde(rename = "itemContent")]
    pub item_content: Option<ItemContent>,
    pub content:      Option<ItemContent>,
+   /// X sends search details with every post that matched a search, and not
+   /// with one it only shows for context.
+   #[serde(
+      default,
+      rename = "clientEventInfo",
+      deserialize_with = "deser_search_match"
+   )]
+   pub search_match: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -281,6 +290,10 @@ impl Item {
          .as_ref()?
          .result
          .as_deref()
+   }
+
+   pub fn is_search_match(&self) -> bool {
+      self.item.as_ref().is_some_and(|inner| inner.search_match)
    }
 
    pub fn display_type(&self) -> Option<&str> {
@@ -887,6 +900,18 @@ where
    D: Deserializer<'de>,
 {
    IgnoredAny::deserialize(de).map(|_| true)
+}
+
+/// Whether `clientEventInfo` has the details X sends with a search match.
+/// Every timeline has this object, so any shape is accepted: one that is not
+/// known is no match, never a page that fails to parse.
+fn deser_search_match<'de, D>(de: D) -> result::Result<bool, D::Error>
+where
+   D: Deserializer<'de>,
+{
+   Ok(Value::deserialize(de)?
+      .pointer("/details/timelinesDetails/controllerData")
+      .is_some_and(Value::is_string))
 }
 
 /// Flatten `{note_tweet_results: {result: NoteTweet}}` → `Option<NoteTweet>`.
