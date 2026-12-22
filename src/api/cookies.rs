@@ -156,7 +156,7 @@ impl Jar {
       Ok(Self::new(store.load_cookies().await?))
    }
 
-   #[cfg(test)]
+   /// A jar that is not written out, and starts empty.
    pub(super) fn memory() -> Arc<Self> {
       Self::new(CookieBags::new())
    }

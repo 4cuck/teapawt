@@ -55,7 +55,6 @@ use super::{
       Budget,
       RequestMethods,
       Verb,
-      Verbs,
    },
    queue::{
       AccountQueue,
@@ -84,8 +83,8 @@ use crate::{
       SessionKind,
       SessionLimits,
       Spend,
-      is_closed_to_suspended,
-      is_profile_op,
+      closed_to_suspended,
+      is_profile_call,
       is_self_service,
       key_for,
       operation_name,
@@ -1102,6 +1101,13 @@ const SCAN_CLAIM_RETRIES: usize = 3;
 /// than there are threads picking at a time: a search that kept fewer could
 /// find every one of its own taken, and would have to look again.
 const SEARCH_TOP_K: usize = 64;
+/// Every key a search is counted under: the web client's `GET`, its `POST`,
+/// and the Android app's own query.
+const SEARCH_KEYS: [&str; 3] = [
+   super::endpoints::GRAPH_SEARCH_TIMELINE,
+   super::endpoints::GRAPH_SEARCH_TIMELINE_POST,
+   super::android::SEARCH_KEY,
+];
 /// Passes a search makes while the accounts it keeps are taken by other
 /// searches before it can take one. It is not a limit on the searches sent
 /// at once. A pass that comes to nothing means [`SEARCH_TOP_K`] other
@@ -1137,8 +1143,8 @@ impl<'a> ApiSpec<'a> {
          op_name,
          is_search: op_name == "SearchTimeline",
          self_service: is_self_service(op_name),
-         profile_op: is_profile_op(op_name),
-         closed_to_suspended: is_closed_to_suspended(op_name),
+         profile_op: is_profile_call(api),
+         closed_to_suspended: closed_to_suspended(api),
       }
    }
 
@@ -1146,7 +1152,9 @@ impl<'a> ApiSpec<'a> {
    /// last one it reported has run out, for ranking an account that is due
    /// a fresh one.
    fn full_window(&self) -> i32 {
-      if self.is_search {
+      if let Some(query) = super::android::query(self.api) {
+         query.window
+      } else if self.is_search {
          if self.api == super::endpoints::GRAPH_SEARCH_TIMELINE_POST {
             SEARCH_DEFAULT_LIMIT_POST
          } else {
@@ -1166,23 +1174,29 @@ struct KeysInForce<'a> {
    get:  &'a str,
    post: String,
    verb: Verb,
+   /// Its key as X's Android app's, while it goes out as that.
+   app:  Option<&'static str>,
 }
 
 impl<'a> KeysInForce<'a> {
    /// `key` is the query's endpoint, or either of its keys. A call that is
    /// no query an operator can set has the one key it is made under.
-   fn new(verbs: Verbs, key: &'a str) -> Self {
+   fn new(methods: &RequestMethods, key: &'a str) -> Self {
       let endpoint = key.strip_prefix(POST_PREFIX).unwrap_or(key);
       Self {
          get:  endpoint,
          post: format!("{POST_PREFIX}{endpoint}"),
-         verb: verbs.verb(operation_name(endpoint)),
+         verb: methods.verb(operation_name(endpoint)),
+         app:  super::android::key_for(methods.send_as(), endpoint),
       }
    }
 
    /// The key to count the accounts under, and the second one where the
    /// query goes out both ways.
    fn specs(&self) -> (ApiSpec<'_>, Option<ApiSpec<'_>>) {
+      if let Some(app) = self.app {
+         return (ApiSpec::new(app), None);
+      }
       match self.verb {
          Verb::Get => (ApiSpec::new(self.get), None),
          Verb::Post => (ApiSpec::new(&self.post), None),
@@ -1634,8 +1648,12 @@ impl SessionPool {
          // newer recordings. What the last run kept under the id before
          // follows the query: a spent window stays spent, and an account
          // sitting search out goes on sitting it out.
+         // The Android app's keys change with the version they are taken from.
          previous.follow_query_id(super::endpoints::GRAPH_SEARCH_TIMELINE);
          previous.follow_query_id(super::endpoints::GRAPH_SEARCH_TIMELINE_POST);
+         for query in super::android::QUERIES {
+            previous.follow_query_id(query.key);
+         }
          previous.forget_lapsed_rests(now);
          previous.seed_search_first_used();
          if previous.resting.values().any(|rest| rest.until > now) {
@@ -2678,8 +2696,9 @@ impl SessionPool {
    ///
    /// `other` is the second key of a query that goes out both ways, its
    /// `POST` beside its `GET`: X counts them against separate windows, so
-   /// the account is ready while either has room. The search query's two
-   /// keys are read from its request mode instead.
+   /// the account is ready while either has room. The search query's keys
+   /// are read from which client searches go out as, and its request mode,
+   /// instead.
    fn count_slot(
       &self,
       count: &mut PoolCount,
@@ -2712,7 +2731,9 @@ impl SessionPool {
          // Each search key is its own window.
          let get_key = super::endpoints::GRAPH_SEARCH_TIMELINE;
          let post_key = super::endpoints::GRAPH_SEARCH_TIMELINE_POST;
+         let app_key = super::android::SEARCH_KEY;
          match pacing.effective_request_mode() {
+            _ if self.methods.send_as().covers(spec.op_name) => stands(app_key, app_key),
             crate::types::SearchRequestMode::Get => stands(get_key, get_key),
             crate::types::SearchRequestMode::Post => stands(post_key, post_key),
             crate::types::SearchRequestMode::Both => {
@@ -2795,20 +2816,19 @@ impl SessionPool {
       // against: its `GET`'s, its `POST`'s, or either where it goes out both
       // ways. X counts the two apart, so an account with nothing left as a
       // `GET` is not spent for a query that is being posted.
-      let verbs = self.methods.current();
       let open_view_keys = [
          super::endpoints::GRAPH_USER_BY_ID,
          super::endpoints::GRAPH_USER_MEDIA_V2,
          super::endpoints::GRAPH_RETWEETERS,
       ]
-      .map(|endpoint| KeysInForce::new(verbs, endpoint));
+      .map(|endpoint| KeysInForce::new(&self.methods, endpoint));
       let clean_view_keys = [
          super::endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
          super::endpoints::GRAPH_USER_ORIGINALS,
          super::endpoints::GRAPH_USER_REPLIES,
          super::endpoints::GRAPH_TWEET_DETAIL,
       ]
-      .map(|endpoint| KeysInForce::new(verbs, endpoint));
+      .map(|endpoint| KeysInForce::new(&self.methods, endpoint));
       let open_view_specs = open_view_keys.each_ref().map(KeysInForce::specs);
       let clean_view_specs = clean_view_keys.each_ref().map(KeysInForce::specs);
       let search_spec = ApiSpec::new(super::endpoints::GRAPH_SEARCH_TIMELINE);
@@ -2863,9 +2883,10 @@ impl SessionPool {
                for (index, &(spec, other)) in open_view_specs.iter().enumerate() {
                   self.count_slot(&mut open_view_counts[index], slot, &lim, spec, other, now);
                }
-               if !lim.suspended && !lim.retired {
-                  census.view_clean += 1;
-                  for (index, &(spec, other)) in clean_view_specs.iter().enumerate() {
+               let clean = !lim.suspended && !lim.retired;
+               census.view_clean += usize::from(clean);
+               for (index, &(spec, other)) in clean_view_specs.iter().enumerate() {
+                  if clean || !spec.closed_to_suspended {
                      self.count_slot(&mut clean_view_counts[index], slot, &lim, spec, other, now);
                   }
                }
@@ -2901,29 +2922,23 @@ impl SessionPool {
       let [user_by_id, media_v2, retweeters] = open_view_counts;
       let [replies_v2, originals, user_replies, tweet_detail] = clean_view_counts;
       let [vp_replies_v2, vp_originals, vp_user_replies, vp_tweet_detail] = view_pass_counts;
+      // The web client is refused these on a suspended account. X's Android
+      // app is not, and then they are the whole view pool's.
+      let clean_row = |index: usize, operation: &str, count: PoolCount| {
+         if clean_view_specs[index].0.closed_to_suspended {
+            make_row(operation, "view-clean", census.view_clean, count)
+         } else {
+            make_row(operation, "view", census.view, count)
+         }
+      };
       census.operations = vec![
          make_row("UserResultByIdQuery", "view", census.view, user_by_id),
          make_row("MediaTimelineV2", "view", census.view, media_v2),
          make_row("Retweeters", "view", census.view, retweeters),
-         make_row(
-            "UserWithProfileTweetsAndRepliesQueryV2",
-            "view-clean",
-            census.view_clean,
-            replies_v2,
-         ),
-         make_row(
-            "UserOriginalsTimeline",
-            "view-clean",
-            census.view_clean,
-            originals,
-         ),
-         make_row(
-            "UserRepliesTimeline",
-            "view-clean",
-            census.view_clean,
-            user_replies,
-         ),
-         make_row("TweetDetail", "view-clean", census.view_clean, tweet_detail),
+         clean_row(0, "UserWithProfileTweetsAndRepliesQueryV2", replies_v2),
+         clean_row(1, "UserOriginalsTimeline", originals),
+         clean_row(2, "UserRepliesTimeline", user_replies),
+         clean_row(3, "TweetDetail", tweet_detail),
          make_row(
             "UserWithProfileTweetsAndRepliesQueryV2",
             "view-pass",
@@ -3229,7 +3244,7 @@ impl SessionPool {
       // The operation was last asked for under one of its keys. Its accounts
       // are read against the window its calls are sent against, and against
       // either where it goes out both ways, as the dashboard reads them.
-      let keys = KeysInForce::new(self.methods.current(), api);
+      let keys = KeysInForce::new(&self.methods, api);
       let (spec, other) = keys.specs();
       let mut count = PoolCount::default();
       for slot in self.slots().iter() {
@@ -3971,18 +3986,19 @@ impl SessionPool {
       Some(secs)
    }
 
-   /// The edge answered this account's call of `api` with its rate-limit
-   /// page, which says how long it refuses the visitor the query. The
-   /// account sits the query out for that long and no longer.
+   /// Leave this account out of `api` for `rest`, with nothing held against
+   /// it: the rest does not grow with the next one, and it is moved nowhere
+   /// for it.
    ///
-   /// It is not X refusing the account ([`exit_limits`]): nothing is counted
-   /// against it, the rest does not grow with the next one, and it is moved
-   /// nowhere for it.
-   pub(crate) fn sit_out_edge_ban(&self, session_id: i64, api: &str, secs: u64) {
+   /// That is for a refusal that is not of the account. The edge answered its
+   /// call with a rate-limit page, which says how long it refuses the visitor
+   /// the query ([`exit_limits`]). Or X would not take a call from it as its
+   /// Android app ([`super::android`]).
+   pub(crate) fn sit_out(&self, session_id: i64, api: &str, rest: Duration) {
       let Some(slot) = self.slot(session_id) else {
          return;
       };
-      let secs = i64::try_from(secs).unwrap_or(i64::MAX);
+      let secs = i64::try_from(rest.as_secs()).unwrap_or(i64::MAX);
       slot.write_limits(|lim| lim.rest_for(api, secs));
    }
 
@@ -4053,11 +4069,10 @@ impl SessionPool {
       }
       let from = Self::pool_of(lim);
       let to = settings.destination(from)?;
-      let name = operation_name(api);
       let moves = if from.is_search() {
-         name == "SearchTimeline"
+         operation_name(api) == "SearchTimeline"
       } else {
-         is_closed_to_suspended(name)
+         closed_to_suspended(api)
             && !lim.demoted_from_search
             && !lim.refuses_at("SearchTimeline", now)
       };
@@ -5564,15 +5579,15 @@ impl SessionPool {
       last > 0 && now.saturating_sub(last) <= TWEET_SEARCH_HEALTHY_WINDOW_SECS
    }
 
-   /// Rest all `SearchTimeline` rate-limit buckets (`GET`, `POST`, and the
+   /// Rest all `SearchTimeline` rate-limit buckets ([`SEARCH_KEYS`], and the
    /// exact `endpoint` key if distinct) so an account that failed a search is
-   /// never immediately reused through the opposite bucket in `Both` mode.
+   /// never immediately reused through another bucket: the opposite verb in
+   /// `Both` mode, or another client's when that is switched.
    fn rest_all_search_buckets_at(lim: &mut SessionLimits, endpoint: &str, secs: i64, now: i64) {
-      let get_key = super::endpoints::GRAPH_SEARCH_TIMELINE;
-      let post_key = super::endpoints::GRAPH_SEARCH_TIMELINE_POST;
-      lim.rest_for_at(get_key, secs, now);
-      lim.rest_for_at(post_key, secs, now);
-      if endpoint != get_key && endpoint != post_key {
+      for key in SEARCH_KEYS {
+         lim.rest_for_at(key, secs, now);
+      }
+      if !SEARCH_KEYS.contains(&endpoint) {
          lim.rest_for_at(endpoint, secs, now);
       }
    }
@@ -11001,6 +11016,110 @@ mod tests {
       ));
    }
 
+   /// Calls that go out as X's Android app: a suspended account is answered
+   /// them, goes first, and is counted for them; what they are refused or run
+   /// out of is theirs alone, and stops no call of the web client's.
+   #[tokio::test]
+   async fn the_android_app_is_served_by_suspended_accounts_and_judges_none() {
+      use super::super::{
+         android,
+         endpoints,
+         methods::SendAs,
+      };
+
+      let web = endpoints::GRAPH_TWEET_DETAIL;
+      let app = android::key_for(SendAs::Android, web).unwrap();
+      let pool = SessionPool::empty(2);
+      let accounts = (1..=3).map(view_account).collect();
+      assert_eq!(pool.append_sessions(accounts).await, 3);
+      // Suspended, as X's web client was told of it.
+      for id in [2, 3] {
+         let slot = pool.slot(id).unwrap();
+         slot.write_limits(|lim| lim.suspended = true);
+      }
+      // A working account is paced on what only it is answered.
+      pool.set_view_pacing(crate::config::ViewPacingConfig {
+         enabled:               true,
+         min_interval_secs:     600,
+         daily_cap:             0,
+         warmup_days:           0,
+         warmup_start_fraction: 1.0,
+      });
+      assert_eq!(pool.available_for(web).await, 1);
+      assert_eq!(pool.available_for(app).await, 3);
+      for _ in 0..12 {
+         let lease = pool.acquire(app, None).await.unwrap();
+         assert_ne!(lease.id, 1, "the working account is spared");
+      }
+
+      // The dashboard reads the window calls are sent against now.
+      let detail = |census: &super::PoolCensus| {
+         let row = census
+            .operations
+            .iter()
+            .find(|row| row.operation == "TweetDetail" && row.pool != "view-pass")
+            .unwrap();
+         (row.pool, row.accounts, row.free, row.spent + row.resting)
+      };
+      let methods = pool.request_methods().clone();
+      methods.set_send_as(SendAs::Android);
+      assert_eq!(detail(&pool.census().await), ("view", 3, 3, 0));
+      let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
+      pool.update_session_limit(2, app, 187, 0, reset).await;
+      assert_eq!(detail(&pool.census().await), ("view", 3, 2, 1));
+      methods.set_send_as(SendAs::AndroidSearch);
+      assert_eq!(detail(&pool.census().await), ("view-clean", 1, 1, 0));
+
+      // However often the working account runs out of the app's calls, its
+      // profile pages are not taken from it. The web client's take two.
+      for _ in 0..5 {
+         pool.mark_endpoint_limited(1, app).await;
+      }
+      let state = pool.account_state(1).await.unwrap();
+      assert_eq!((state.profile_strikes, state.profile_banned), (0, false));
+      assert_eq!(pool.available_for(app).await, 1);
+      assert_eq!(pool.available_for(web).await, 1);
+      // Refused one, it sits that one out and nothing else.
+      pool.sit_out(3, app, android::REFUSED_REST);
+      assert_eq!(pool.available_for(app).await, 0);
+      let other = android::key_for(SendAs::Android, endpoints::GRAPH_USER_ORIGINALS).unwrap();
+      assert_eq!(pool.available_for(other).await, 3);
+      for id in 1..=3 {
+         let state = pool.account_state(id).await.unwrap();
+         assert!(!state.credentials_rejected && !state.retired && !state.ct0_dead);
+      }
+   }
+
+   /// A failed search rests its account whichever client searches go out as,
+   /// and a rest is kept across a change of that.
+   #[tokio::test]
+   async fn a_failed_search_is_sat_out_by_every_client() {
+      use super::super::{
+         android,
+         endpoints,
+      };
+
+      let pool = SessionPool::empty(1);
+      let mut account = view_account(1);
+      account.pool = "search".to_owned();
+      assert_eq!(pool.append_sessions(vec![account]).await, 1);
+      pool
+         .mark_verified(1, endpoints::GRAPH_SEARCH_TIMELINE)
+         .await;
+      let keys = [
+         endpoints::GRAPH_SEARCH_TIMELINE,
+         endpoints::GRAPH_SEARCH_TIMELINE_POST,
+         android::SEARCH_KEY,
+      ];
+      for key in keys {
+         assert_eq!(pool.available_for(key).await, 1, "{key}");
+      }
+      pool.rest_search_failure(1, android::SEARCH_KEY, 60);
+      for key in keys {
+         assert_eq!(pool.available_for(key).await, 0, "{key}");
+      }
+   }
+
    /// The dashboard counts each query's accounts against the window its
    /// calls are being sent against, and against either where it goes out
    /// both ways.
@@ -11494,7 +11613,7 @@ mod tests {
 
       // Refused with the page five times over, as it was all day.
       for _ in 0..5 {
-         pool.sit_out_edge_ban(1, detail, ban.secs);
+         pool.sit_out(1, detail, Duration::from_secs(ban.secs));
       }
       // It sits that query out, as a GET and as a POST, and no other.
       assert!(matches!(

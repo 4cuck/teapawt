@@ -57,6 +57,7 @@ use crate::types::{
    CardKind,
    EntityKind,
    Tweet,
+   UNKNOWN_COUNT,
    User,
 };
 
@@ -89,6 +90,9 @@ pub const POSTS_UNASKED_FOR: i64 = DAY;
 /// The three numbers on X's account record that move when an account's first
 /// page does: how many posts it has, how many of them carry media, and which
 /// one is pinned.
+///
+/// The record X gives its Android app does not have the second. Two sets of
+/// numbers are compared by what both have ([`Self::agree`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Counts {
    pub posts:  i32,
@@ -104,10 +108,35 @@ impl Counts {
          pinned: user.pinned_tweet,
       }
    }
+
+   /// Whether nothing the two say tells them apart. A number that one of them
+   /// does not have is no sign of a change: taken for one, every stored page
+   /// would be read again when calls begin to go out as the Android app, and
+   /// again when they stop.
+   pub const fn agree(self, other: Self) -> bool {
+      not_told_apart(self.posts, other.posts)
+         && self.media_agrees(other)
+         && self.pinned == other.pinned
+   }
+
+   /// [`Self::agree`] of the media count alone.
+   pub const fn media_agrees(self, other: Self) -> bool {
+      not_told_apart(self.media, other.media)
+   }
+}
+
+/// [`UNKNOWN_COUNT`] as a column holds it.
+const UNKNOWN: i32 = -1;
+
+const fn not_told_apart(one: i32, other: i32) -> bool {
+   one == other || one == UNKNOWN || other == UNKNOWN
 }
 
 /// A count as its `integer` column holds it.
 fn column(count: i64) -> i32 {
+   if count == UNKNOWN_COUNT {
+      return UNKNOWN;
+   }
    i32::try_from(count.max(0)).unwrap_or(i32::MAX)
 }
 
@@ -122,7 +151,8 @@ pub enum Standing {
    Current,
    /// The three numbers match, but the copy is past [`PROFILE_SERVED_FOR`].
    TooOld,
-   /// A number moved. `rail_stands` when the media count did not.
+   /// A number moved. `rail_stands` when the media count is known not to
+   /// have.
    Changed { rail_stands: bool },
 }
 
@@ -140,9 +170,9 @@ impl Standing {
          return Self::Closed;
       }
       let now = Counts::of(user);
-      if now != stored || !user.username.eq_ignore_ascii_case(&owner.username) {
+      if !now.agree(stored) || !user.username.eq_ignore_ascii_case(&owner.username) {
          return Self::Changed {
-            rail_stands: now.media == stored.media,
+            rail_stands: now.media == stored.media && now.media != UNKNOWN,
          };
       }
       if age > PROFILE_SERVED_FOR {
@@ -580,7 +610,7 @@ mod tests {
          pinned: 7,
       });
       let odd = User {
-         tweets: -1,
+         tweets: -5,
          media: i64::MAX,
          ..User::default()
       };
@@ -630,6 +660,45 @@ mod tests {
          Standing::of(&owner(), stored, HOUR, &photographed),
          Standing::Changed { rail_stands: false }
       );
+   }
+
+   /// The record X gives its Android app has no media count. Whichever of the
+   /// two is without one, the page stands until something else moves; and what
+   /// is then not known to stand is the rail.
+   #[test]
+   fn a_number_x_did_not_give_is_no_sign_of_a_change() {
+      let untold = User {
+         media: UNKNOWN_COUNT,
+         ..owner()
+      };
+      let (told_page, untold_page) = (Counts::of(&owner()), Counts::of(&untold));
+      assert_ne!(told_page, untold_page);
+      assert!(told_page.agree(untold_page) && untold_page.agree(told_page));
+      for (stored, user) in [
+         (told_page, &untold),
+         (untold_page, &owner()),
+         (untold_page, &untold),
+      ] {
+         assert_eq!(
+            Standing::of(&owner(), stored, HOUR, user),
+            Standing::Current
+         );
+         let posted = User {
+            tweets: 1201,
+            ..user.clone()
+         };
+         assert_eq!(
+            Standing::of(&owner(), stored, HOUR, &posted),
+            Standing::Changed { rail_stands: false }
+         );
+      }
+      // An account with no media is one X said so of.
+      let none = User {
+         media: 0,
+         ..owner()
+      };
+      assert!(!Counts::of(&none).agree(told_page));
+      assert!(!Counts::of(&none).media_agrees(told_page));
    }
 
    #[test]

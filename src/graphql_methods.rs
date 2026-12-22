@@ -7,7 +7,12 @@
 //! Postgres and is in force over the configuration file at every start until
 //! reset.
 //!
-//! The request path does not come here: it reads the verbs from
+//! The same row keeps which of X's clients calls go out as ([`SendAs`]): the
+//! web client, whose verbs these are, or X's Android app, for searches or for
+//! everything it can ask. The two choices are saved apart, so that going back
+//! to the web client finds the verbs as they were.
+//!
+//! The request path does not come here: it reads both from
 //! [`RequestMethods`], which this keeps in step. What the choice costs and
 //! buys at X is written up in [`crate::api::methods`].
 
@@ -45,6 +50,7 @@ use crate::{
       OPERATIONS,
       RequestMethods,
       SHARED_POST_WINDOW,
+      SendAs,
       Verb,
       Verbs,
    },
@@ -171,20 +177,59 @@ impl Store for PgStore {
 /// What is kept in Postgres: the names, so a build that lists its operations
 /// in another order, or lists more of them, reads the same choice. A row
 /// saved before a query could go out both ways has only `post`.
+///
+/// What was not saved here is left out, and is the configuration file's.
 #[derive(Serialize, Deserialize)]
 struct Saved {
-   post: Vec<String>,
-   #[serde(default)]
-   both: Vec<String>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   post:    Option<Vec<String>>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   both:    Option<Vec<String>>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   send_as: Option<SendAs>,
 }
 
 impl Saved {
-   fn of(verbs: Verbs) -> Self {
-      let names = |verb| verbs.names(verb).into_iter().map(str::to_owned).collect();
+   fn of(verbs: Option<Verbs>, send_as: Option<SendAs>) -> Self {
+      let names = |verb| {
+         verbs.map(|verbs| {
+            verbs
+               .names(verb)
+               .into_iter()
+               .map(str::to_owned)
+               .collect::<Vec<_>>()
+         })
+      };
       Self {
          post: names(Verb::Post),
          both: names(Verb::Both),
+         send_as,
       }
+   }
+}
+
+/// JSON sent by the buttons that choose the client on `/admin/stats/pacing`.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct SendAsInput {
+   #[serde(rename = "sendAs")]
+   pub send_as: SendAs,
+}
+
+/// What the choice of client comes to, in a sentence or two, for the banner
+/// after it is made and for its card.
+#[must_use]
+pub const fn describe_client(send_as: SendAs) -> &'static str {
+   match send_as {
+      SendAs::Web => "Every call goes out as X's web client.",
+      SendAs::AndroidSearch => {
+         "Searches go out as X's Android app. Profiles, posts and everything else go out as the \
+          web client."
+      },
+      SendAs::Android => {
+         "Searches, profiles, posts and reposters go out as X's Android app. What it is not asked \
+          here goes out as the web client: follower lists, lists, communities, Explore, articles, \
+          Spaces and broadcasts."
+      },
    }
 }
 
@@ -297,6 +342,10 @@ pub fn describe(verbs: Verbs) -> String {
 /// Snapshot rendered on `/admin/stats/pacing`.
 #[derive(Clone, Debug)]
 pub struct MethodsPanel {
+   /// The client calls go out as.
+   pub send_as:      SendAs,
+   /// The configuration file's choice of it, where another was saved here.
+   pub file_send_as: Option<SendAs>,
    /// The verbs in force.
    pub verbs:        Verbs,
    /// The configuration file's.
@@ -308,12 +357,16 @@ pub struct MethodsPanel {
 }
 
 struct Live {
-   saved_at:    Option<i64>,
-   store_error: Option<String>,
+   /// When the verbs in force were saved, if they were.
+   saved_at:      Option<i64>,
+   /// Whether the client in force was.
+   send_as_saved: bool,
+   store_error:   Option<String>,
 }
 
 struct Inner {
    file:         Verbs,
+   file_send_as: SendAs,
    file_unknown: Vec<String>,
    /// The verbs the request path reads. It is the one copy of the choice in
    /// force: nothing here holds a second.
@@ -357,17 +410,20 @@ impl GraphqlMethods {
             "[graphqlMethods] names operations this build does not send; they are ignored"
          );
       }
-      let file = file.verbs();
+      let (file, file_send_as) = (file.verbs(), file.send_as);
       methods.set(file);
+      methods.set_send_as(file_send_as);
       Self {
          inner: Arc::new(Inner {
             file,
+            file_send_as,
             file_unknown,
             methods,
             store,
             live: RwLock::new(Live {
-               saved_at:    None,
-               store_error: None,
+               saved_at:      None,
+               send_as_saved: false,
+               store_error:   None,
             }),
             changing: Mutex::new(()),
          }),
@@ -387,15 +443,46 @@ impl GraphqlMethods {
          .store_error = Some(error);
    }
 
-   fn settle(&self, verbs: Verbs, saved_at: Option<i64>) {
-      self.inner.methods.set(verbs);
-      let mut live = self
+   /// Put a choice in force: the saved verbs with the time they were saved
+   /// at, and the saved client. What is `None` is the configuration file's.
+   fn settle(&self, verbs: Option<(Verbs, i64)>, send_as: Option<SendAs>) {
+      let inner = &self.inner;
+      inner
+         .methods
+         .set(verbs.map_or(inner.file, |(verbs, _)| verbs));
+      inner
+         .methods
+         .set_send_as(send_as.unwrap_or(inner.file_send_as));
+      let mut live = inner.live.write().unwrap_or_else(PoisonError::into_inner);
+      live.saved_at = verbs.map(|(_, at)| at);
+      live.send_as_saved = send_as.is_some();
+      live.store_error = None;
+   }
+
+   /// What is in force and was saved here, as [`Self::settle`] takes it.
+   fn saved(&self) -> (Option<(Verbs, i64)>, Option<SendAs>) {
+      let live = self
          .inner
          .live
-         .write()
+         .read()
          .unwrap_or_else(PoisonError::into_inner);
-      live.saved_at = saved_at;
-      live.store_error = None;
+      let methods = &self.inner.methods;
+      (
+         live.saved_at.map(|at| (methods.current(), at)),
+         live.send_as_saved.then(|| methods.send_as()),
+      )
+   }
+
+   /// Keep both choices in Postgres and put them in force.
+   async fn keep(
+      &self,
+      verbs: Option<(Verbs, i64)>,
+      send_as: Option<SendAs>,
+   ) -> Result<(), String> {
+      let body = json!(Saved::of(verbs.map(|(verbs, _)| verbs), send_as));
+      self.inner.store.save(&body, now_unix()).await?;
+      self.settle(verbs, send_as);
+      Ok(())
    }
 
    /// Read the saved choice again and put it in force.
@@ -406,11 +493,20 @@ impl GraphqlMethods {
          Err(err) => return self.note_store_error(err),
       };
       let Some((body, saved_at)) = stored else {
-         return self.settle(self.inner.file, None);
+         return self.settle(None, None);
       };
       match serde_json::from_value::<Saved>(body) {
          Ok(saved) => {
-            let (verbs, unknown) = Verbs::from_names(&saved.post, &saved.both);
+            if let Some(send_as) = saved.send_as {
+               tracing::info!(
+                  client = send_as.label(),
+                  "the client calls go out as was saved in Postgres"
+               );
+            }
+            let Some(post) = saved.post else {
+               return self.settle(None, saved.send_as);
+            };
+            let (verbs, unknown) = Verbs::from_names(&post, &saved.both.unwrap_or_default());
             if !unknown.is_empty() {
                // Saved by a build that sent them. Nothing sends them now.
                tracing::info!(
@@ -423,7 +519,7 @@ impl GraphqlMethods {
                both = %verbs.names(Verb::Both).join(", "),
                "GraphQL request methods saved in Postgres are in force over the configuration file"
             );
-            self.settle(verbs, Some(saved_at));
+            self.settle(Some((verbs, saved_at)), saved.send_as);
          },
          Err(_) => {
             self.note_store_error("the saved GraphQL request methods cannot be read".to_owned());
@@ -451,6 +547,8 @@ impl GraphqlMethods {
          .read()
          .unwrap_or_else(PoisonError::into_inner);
       MethodsPanel {
+         send_as:      self.inner.methods.send_as(),
+         file_send_as: live.send_as_saved.then_some(self.inner.file_send_as),
          verbs:        self.inner.methods.current(),
          file:         self.inner.file,
          file_unknown: self.inner.file_unknown.clone(),
@@ -464,12 +562,13 @@ impl GraphqlMethods {
    /// choice.
    pub async fn save(&self, verbs: Verbs) -> Result<(), String> {
       let _changing = self.inner.changing.lock().await;
-      let now = now_unix();
-      let body = json!(Saved::of(verbs));
-      self.inner.store.save(&body, now).await.map_err(|err| {
-         format!("Could not save the GraphQL request methods ({err}). Nothing was changed.")
-      })?;
-      self.settle(verbs, Some(now));
+      let (_, send_as) = self.saved();
+      self
+         .keep(Some((verbs, now_unix())), send_as)
+         .await
+         .map_err(|err| {
+            format!("Could not save the GraphQL request methods ({err}). Nothing was changed.")
+         })?;
       tracing::info!(
          post = %verbs.names(Verb::Post).join(", "),
          both = %verbs.names(Verb::Both).join(", "),
@@ -478,16 +577,35 @@ impl GraphqlMethods {
       Ok(())
    }
 
-   /// Forget what was saved and go back to `[graphqlMethods]`.
+   /// Keep in Postgres which client calls go out as, and put it in force.
+   /// Calls already on their way end as they began; the next one goes out as
+   /// this. The verbs stay what they are.
+   pub async fn save_send_as(&self, send_as: SendAs) -> Result<(), String> {
+      let _changing = self.inner.changing.lock().await;
+      let (verbs, _) = self.saved();
+      self
+         .keep(verbs, Some(send_as))
+         .await
+         .map_err(|err| format!("Could not save the client ({err}). Nothing was changed."))?;
+      tracing::info!(
+         client = send_as.label(),
+         "the client calls go out as was changed"
+      );
+      Ok(())
+   }
+
+   /// Forget the verbs that were saved and go back to `[graphqlMethods]`. The
+   /// client calls go out as stays what it is.
    pub async fn use_file(&self) -> Result<bool, String> {
       let _changing = self.inner.changing.lock().await;
-      let existed = self
-         .inner
-         .store
-         .clear()
-         .await
+      let (verbs, send_as) = self.saved();
+      let kept = match send_as {
+         Some(_) => self.keep(None, send_as).await.map(|()| verbs.is_some()),
+         None => self.inner.store.clear().await,
+      };
+      let existed = kept
          .map_err(|err| format!("Could not clear the saved GraphQL request methods ({err})."))?;
-      self.settle(self.inner.file, None);
+      self.settle(None, send_as);
       tracing::info!("GraphQL request methods reset to the configuration file");
       Ok(existed)
    }
@@ -506,7 +624,7 @@ pub(crate) mod tests {
    pub(crate) fn file(post: &[&str]) -> GraphqlMethodsConfig {
       GraphqlMethodsConfig {
          post: owned(post),
-         both: Vec::new(),
+         ..GraphqlMethodsConfig::default()
       }
    }
 
@@ -529,6 +647,61 @@ pub(crate) mod tests {
       let (verbs, unknown) = Verbs::from_names(post, both);
       assert!(unknown.is_empty(), "{unknown:?}");
       verbs
+   }
+
+   /// Which client calls go out as is a choice of its own: the verbs are what
+   /// they were when it is made, and it is what it was when they are saved or
+   /// forgotten. A start finds both.
+   #[tokio::test]
+   async fn the_client_is_chosen_apart_from_the_verbs_and_kept_with_them() {
+      let config = GraphqlMethodsConfig {
+         send_as: SendAs::AndroidSearch,
+         ..file(&["TweetDetail"])
+      };
+      let (controller, store, methods) = rig(MemStore::default(), &config);
+      controller.restore().await;
+      assert_eq!(methods.send_as(), SendAs::AndroidSearch);
+      assert_eq!(controller.panel().file_send_as, None);
+
+      // Saved alone, it leaves the verbs the file's: the row has none.
+      controller.save_send_as(SendAs::Android).await.unwrap();
+      assert_eq!(methods.send_as(), SendAs::Android);
+      assert_eq!(methods.current(), config.verbs());
+      assert_eq!(store.row().unwrap().0, json!({ "send_as": "android" }));
+      let panel = controller.panel();
+      assert_eq!(panel.file_send_as, Some(SendAs::AndroidSearch));
+      assert!(panel.saved_at.is_none());
+
+      let chosen = verbs(&["Retweeters"], &[]);
+      controller.save(chosen).await.unwrap();
+      assert_eq!(methods.send_as(), SendAs::Android);
+      controller.save_send_as(SendAs::Web).await.unwrap();
+      assert_eq!(methods.current(), chosen);
+      let (body, _) = store.row().unwrap();
+      assert_eq!(
+         body,
+         json!({ "post": ["Retweeters"], "both": [], "send_as": "web" })
+      );
+
+      // The next start reads both back, over a file that says otherwise.
+      let (later, _, read) = rig(MemStore::holding(body, 7), &config);
+      assert_eq!(read.send_as(), SendAs::AndroidSearch);
+      later.restore().await;
+      assert_eq!((read.send_as(), read.current()), (SendAs::Web, chosen));
+      assert!(later.panel().saved_at.is_some());
+
+      // Forgetting the verbs forgets the verbs.
+      assert!(later.use_file().await.unwrap());
+      assert_eq!(
+         (read.send_as(), read.current()),
+         (SendAs::Web, config.verbs())
+      );
+      assert!(!later.use_file().await.unwrap());
+      later.restore().await;
+      assert_eq!(
+         (read.send_as(), read.current()),
+         (SendAs::Web, config.verbs())
+      );
    }
 
    #[tokio::test]
@@ -654,6 +827,7 @@ pub(crate) mod tests {
       let (controller, _, methods) = rig(MemStore::default(), &GraphqlMethodsConfig {
          post: owned(&["TweetDetail", "TweetDetails", "Followers"]),
          both: owned(&["Retweeters", "Retweeter"]),
+         ..GraphqlMethodsConfig::default()
       });
       assert_eq!(
          methods.current(),

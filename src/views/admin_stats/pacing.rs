@@ -20,6 +20,7 @@ use crate::{
       Operation,
       PostWindow,
       SHARED_POST_WINDOW,
+      SendAs,
       Verb,
    },
    config::{
@@ -242,6 +243,7 @@ fn content(
             }
          }
          (maintenance_card(search_gate))
+         (client_card(methods))
          section class="admin-section" aria-labelledby="search-pacing-section-title" {
             div class="admin-section-heading" {
                div {
@@ -249,7 +251,12 @@ fn content(
                   p { "HTTP method mode, per-account spacing, UTC daily caps, and warm-up across search and search-pass accounts." }
                }
             }
-            (status_card(panel, now))
+            @if methods.send_as.covers("SearchTimeline") {
+               (not_the_apps(
+                  "Searches go out as X's Android app now, which has one way to send them (50 in 15 minutes per account). The pace set here holds for them. The request method does not."
+               ))
+            }
+            (status_card(panel, methods.send_as, now))
             (settings_form(panel))
          }
          section class="admin-section" aria-labelledby="view-pacing-section-title" {
@@ -270,6 +277,52 @@ fn content(
          (super::refused::section(refused))
          (methods_section(methods))
       }
+   }
+}
+
+/// Which of X's clients calls go out as, a button for each. One click changes
+/// it for every call from the next on, and can be taken back with another.
+fn client_card(methods: &MethodsPanel) -> Markup {
+   let chosen = methods.send_as;
+   html! {
+      div id="client-card" class="admin-gate-card admin-gate-card--ok" {
+         div class="admin-gate-header" {
+            strong { "Client X sees" }
+            div class="admin-badge-row" {
+               span class="admin-badge admin-badge--ok" { (chosen.label()) }
+            }
+         }
+         p class="admin-gate-detail" {
+            strong { (graphql_methods::describe_client(chosen)) }
+            " A choice is in force from the next call on, and is kept across restarts."
+         }
+         div class="admin-action-buttons" {
+            @for choice in SendAs::ALL {
+               button
+                  class=(if choice == chosen { "admin-btn admin-btn--primary" } else { "admin-btn" })
+                  type="button"
+                  data-send-as=(choice.as_str())
+                  aria-pressed=(choice == chosen)
+               {
+                  (choice.label())
+               }
+            }
+         }
+         p class="autobuy-hint" {
+            "As the Android app an account has 50 calls of each query in 15 minutes, and 187 of a post's page. X answers suspended accounts through it too, so those are asked first and the working ones are spared. X does not give the app a profile's number of likes and media, and profile pages leave them out. If X stops answering the app, those calls fail until the web client is chosen again: the accounts it refuses are rested for an hour, and none is taken for dead."
+            @if let Some(file) = methods.file_send_as.filter(|&file| file != chosen) {
+               " " (file_note(true, file.label()))
+            }
+         }
+      }
+   }
+}
+
+/// Said above settings that are the web client's alone, while calls they are
+/// for go out as the Android app.
+fn not_the_apps(text: &str) -> Markup {
+   html! {
+      p class="admin-notice" { (text) }
    }
 }
 
@@ -466,6 +519,11 @@ fn methods_section(methods: &MethodsPanel) -> Markup {
                "The request methods saved here could not be read (" (error) "), so the site is running on [graphqlMethods] from the configuration file. Reload this page to try again. Saving now replaces what was saved before."
             }
          }
+         @if methods.send_as == SendAs::Android {
+            (not_the_apps(
+               "Most of these queries go out as X's Android app now, which has one way to send each. The verbs are kept for when they go out as the web client again, and still hold for the ones that do."
+            ))
+         }
          @if !methods.file_unknown.is_empty() {
             p class="admin-notice admin-notice--warn" {
                "[graphqlMethods] in the configuration file names operations this site does not send, and they are ignored: "
@@ -584,7 +642,7 @@ fn live_throughput_summary(panel: &Panel) -> String {
    )
 }
 
-fn status_card(panel: &Panel, now: i64) -> Markup {
+fn status_card(panel: &Panel, send_as: SendAs, now: i64) -> Markup {
    let stats = panel.stats;
    let settings = &panel.settings;
    html! {
@@ -593,7 +651,13 @@ fn status_card(panel: &Panel, now: i64) -> Markup {
          dl class="admin-gate-facts" {
             div {
                dt { "Search request mode" }
-               dd { (settings.effective_request_mode().label()) }
+               dd {
+                  @if send_as.covers("SearchTimeline") {
+                     "Android app"
+                  } @else {
+                     (settings.effective_request_mode().label())
+                  }
+               }
             }
             div {
                dt { "Ready search accounts" }

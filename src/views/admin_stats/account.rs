@@ -11,6 +11,7 @@ use super::{
 use crate::{
    routes::AccountData,
    types::{
+      ANDROID_PREFIX,
       POST_PREFIX,
       SHARED_WINDOW_KEY,
       SessionKind,
@@ -483,7 +484,8 @@ fn bad_flag(label: &str, active: bool) -> Markup {
 
 /// How a window's key reads in the table. X counts a query's `GET` and its
 /// `POST` apart, so each has a row: the endpoint as it is for the `GET`, and
-/// marked for the `POST`. One row is no single call's: the window X keeps
+/// marked for the `POST`. The query X's Android app sends for the same thing
+/// has one too, marked as its. One row is no single call's: the window X keeps
 /// for every call that has none of its own.
 fn window_label(key: &str) -> Markup {
    html! {
@@ -495,6 +497,9 @@ fn window_label(key: &str) -> Markup {
          }
       } @else if let Some(endpoint) = key.strip_prefix(POST_PREFIX) {
          span class="admin-badge admin-badge--neutral" { "POST" }
+         " " (endpoint)
+      } @else if let Some(endpoint) = key.strip_prefix(ANDROID_PREFIX) {
+         span class="admin-badge admin-badge--neutral" { "Android" }
          " " (endpoint)
       } @else {
          (key)
@@ -569,6 +574,8 @@ mod tests {
       assert_eq!(window_label("x/TweetDetail").into_string(), "x/TweetDetail");
       let post = window_label("post:x/TweetDetail").into_string();
       assert!(post.ends_with(">POST</span> x/TweetDetail"), "{post}");
+      let app = window_label("android:x/SearchTimeline").into_string();
+      assert!(app.ends_with(">Android</span> x/SearchTimeline"), "{app}");
       // The shared window is named for what it is, not by its key.
       let shared = window_label(SHARED_WINDOW_KEY).into_string();
       assert!(shared.contains(">Shared</span> window"), "{shared}");

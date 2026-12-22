@@ -60,6 +60,10 @@
 //!
 //! `SearchTimeline` is not listed. Its verb is the request mode on the same
 //! page, which can also send both and keeps a window for each.
+//!
+//! All of this is of the web client's queries. Calls can go out as X's Android
+//! app instead, for searches or for everything the app has a query for
+//! ([`SendAs`]), and a call that does has no verb to choose.
 
 use std::{
    array,
@@ -71,6 +75,7 @@ use std::{
          AtomicI32,
          AtomicU32,
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
    },
@@ -78,6 +83,11 @@ use std::{
       Duration,
       Instant,
    },
+};
+
+use serde::{
+   Deserialize,
+   Serialize,
 };
 
 /// Calls per account per 15 minutes in the window X keeps for every `POST`
@@ -512,6 +522,60 @@ impl Verb {
    }
 }
 
+/// Which of X's clients the calls of cookie sessions go out as.
+///
+/// X's Android app asks queries of its own on `api.x.com`
+/// ([`super::android`]). Where a call goes out as the app's, the verbs here
+/// and the search request mode say nothing: the app has one way to ask each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendAs {
+   /// The web client, for every call.
+   #[default]
+   Web,
+   /// The Android app for searches, and the web client for the rest.
+   AndroidSearch,
+   /// The Android app for every call it has a query of its own for, and the
+   /// web client for the few it has none for.
+   Android,
+}
+
+impl SendAs {
+   pub const ALL: [Self; 3] = [Self::Web, Self::AndroidSearch, Self::Android];
+
+   /// The value the form on `/admin/stats/pacing` carries for it, which is
+   /// also how it is saved and written in the configuration file.
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::Web => "web",
+         Self::AndroidSearch => "android_search",
+         Self::Android => "android",
+      }
+   }
+
+   /// As an operator reads it.
+   #[must_use]
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Web => "Web client for everything",
+         Self::AndroidSearch => "Android app for searches",
+         Self::Android => "Android app for everything it can ask",
+      }
+   }
+
+   /// Whether the call `operation` goes out as the app's, if it has a query
+   /// for it.
+   #[must_use]
+   pub fn covers(self, operation: &str) -> bool {
+      match self {
+         Self::Web => false,
+         Self::AndroidSearch => operation == "SearchTimeline",
+         Self::Android => true,
+      }
+   }
+}
+
 /// The verb of every operation.
 ///
 /// A bit each for the operations sent as a `POST` and for the ones sent both
@@ -701,6 +765,8 @@ pub enum Budget {
 #[derive(Debug)]
 struct Live {
    verbs:       RwLock<Verbs>,
+   /// The place of the [`SendAs`] in force in [`SendAs::ALL`].
+   send_as:     AtomicUsize,
    /// Calls made of each operation, so that one sent both ways alternates.
    turns:       [AtomicU32; SLOTS],
    /// For each operation's `GET` and its `POST`: when the pool was last read
@@ -744,6 +810,7 @@ impl RequestMethods {
       Self {
          live: Arc::new(Live {
             verbs:       RwLock::new(verbs),
+            send_as:     AtomicUsize::new(0),
             turns:       array::from_fn(|_| AtomicU32::new(0)),
             looks:       array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)]),
             started:     Instant::now(),
@@ -774,6 +841,23 @@ impl RequestMethods {
          .verbs
          .write()
          .unwrap_or_else(PoisonError::into_inner) = verbs;
+   }
+
+   /// Which client calls go out as.
+   #[must_use]
+   pub fn send_as(&self) -> SendAs {
+      SendAs::ALL
+         .get(self.live.send_as.load(Ordering::Relaxed))
+         .copied()
+         .unwrap_or_default()
+   }
+
+   pub fn set_send_as(&self, send_as: SendAs) {
+      let place = SendAs::ALL
+         .iter()
+         .position(|&listed| listed == send_as)
+         .unwrap_or_default();
+      self.live.send_as.store(place, Ordering::Relaxed);
    }
 
    /// Whether this call of a query sent both ways starts as a `POST`. Every

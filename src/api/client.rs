@@ -42,6 +42,7 @@ use super::{
    SessionPool,
    SuspensionProbe,
    TidClient,
+   android,
    budget::{
       self,
       ClientBudget,
@@ -49,6 +50,7 @@ use super::{
    cookies::Jar,
    endpoints,
    exit_limits,
+   guest::GuestTokens,
    http::{
       Egress,
       HttpClient,
@@ -130,6 +132,7 @@ use crate::{
       Translation,
       Tweet,
       User,
+      is_app_call,
       is_community_op,
       is_list_op,
       is_suspended_closed_profile_op,
@@ -654,11 +657,18 @@ fn sends_post(kind: SessionKind, endpoint: &str) -> bool {
 /// other: asked for first, the spent one would be turned away, and counted
 /// and logged as a call out of quota, before the call went out the way that
 /// still has room.
+///
+/// Where calls go out as X's Android app and it has a query for this one,
+/// that is the one way it is sent. There is no web client's to fall back on:
+/// an operator who chose the app chose not to send that.
 async fn query_order<'a>(
    methods: &RequestMethods,
    sessions: &SessionPool,
    endpoint: &'a str,
 ) -> (Cow<'a, str>, Option<Cow<'a, str>>) {
+   if let Some(app) = android::key_for(methods.send_as(), endpoint) {
+      return (Cow::Borrowed(app), None);
+   }
    // A caller that already chose the `POST` key is sent as it asked.
    if endpoint.starts_with(POST_PREFIX) {
       return (Cow::Borrowed(endpoint), None);
@@ -744,6 +754,40 @@ mod order_tests {
          order(&methods, &pool, other).await,
          (other.to_owned(), None)
       );
+   }
+
+   /// Where calls go out as X's Android app, one it has a query for has that
+   /// one key, whatever the verbs say, and nothing to fall back on.
+   #[tokio::test]
+   async fn a_call_that_goes_out_as_the_android_app_has_its_one_key() {
+      use crate::api::methods::SendAs;
+
+      let (pool, methods) = pool().await;
+      let app = |endpoint: &str| {
+         android::key_for(SendAs::Android, endpoint)
+            .unwrap()
+            .to_owned()
+      };
+      for verb in [Verb::Get, Verb::Post, Verb::Both] {
+         methods.set(Verbs::all(verb));
+         methods.set_send_as(SendAs::Android);
+         for query in android::QUERIES {
+            let endpoint = format!("anId/{}", operation_name(query.key));
+            assert_eq!(
+               order(&methods, &pool, &endpoint).await,
+               (query.key.to_owned(), None)
+            );
+         }
+         let detail = endpoints::GRAPH_TWEET_DETAIL;
+         assert_eq!(order(&methods, &pool, detail).await, (app(detail), None));
+         // What the app is not asked goes out by its verb, as ever.
+         let (first, _) = order(&methods, &pool, endpoints::GRAPH_FOLLOWING).await;
+         assert!(!is_app_call(&first), "{first}");
+         // Searches alone: a post's page is the web client's.
+         methods.set_send_as(SendAs::AndroidSearch);
+         let (first, _) = order(&methods, &pool, detail).await;
+         assert!(!is_app_call(&first), "{first}");
+      }
    }
 
    #[tokio::test]
@@ -1161,9 +1205,10 @@ const SEARCH_CURSOR_REFUSED: &str = "X does not know that cursor. It is not one 
 /// How much of X's own wording about a refused search is passed on.
 const SEARCH_REFUSAL_DETAIL_CHARS: usize = 160;
 
-/// Closed-gate token X returns on `SearchTimeline` when the requesting cookie
-/// account is suspended into read-only mode.
-const SUSPENDED_SEARCH_GATE: &str = "LatestTabSrpDenySuspendedUsers";
+/// Closed-gate token X returns on `SearchTimeline` when the requesting
+/// account is suspended into read-only mode. Each tab has a gate of its own:
+/// `LatestTabSrpDenySuspendedUsers`, `TopTabSrpDenySuspendedUsers`.
+const SUSPENDED_SEARCH_GATE: &str = "TabSrpDenySuspendedUsers";
 
 /// True when X's `SearchTimeline` error explicitly identifies the requesting
 /// account as suspended (no corroboration or canary needed).
@@ -1825,6 +1870,11 @@ impl Drop for InflightGuard {
 #[derive(Clone)]
 pub struct ApiClient {
    pub(crate) client:              HttpClient,
+   /// The same exits as X's Android app reaches them, for the calls that go
+   /// out as its.
+   app:                            HttpClient,
+   /// The token each account sends with those calls.
+   guests:                         Arc<GuestTokens>,
    pub(crate) sessions:            SessionPool,
    proxies:                        Option<Arc<ProxyPool>>,
    tid:                            TidClient,
@@ -1964,6 +2014,8 @@ impl ApiClient {
       );
 
       Ok(Self {
+         app: client.for_app(),
+         guests: Arc::default(),
          client,
          sessions,
          proxies,
@@ -2448,9 +2500,11 @@ impl ApiClient {
                   tracing::info!("profile timelines {}", report.line);
                }
             }
-            let parked = api.client.parked_exits();
-            if !parked.is_empty() {
-               tracing::info!(?parked, "proxy exits parked (port, seconds left)");
+            for (client, stack) in [("web", &api.client), ("Android app", &api.app)] {
+               let parked = stack.parked_exits();
+               if !parked.is_empty() {
+                  tracing::info!(client, ?parked, "proxy exits parked (port, seconds left)");
+               }
             }
          }
       });
@@ -2682,18 +2736,19 @@ impl ApiClient {
    ///
    /// Until 2026-12-18 it took the verbs in turn, and every second search
    /// was a `POST`, which no browser sends for this query.
+   ///
+   /// The mode is the web client's. X's Android app has one way to search,
+   /// and a search that goes out as the app's has nothing to go on to.
    fn search_endpoint_order(&self) -> (&'static str, Option<&'static str>) {
-      search_order(self.sessions.search_pacing().effective_request_mode())
+      android::key_for(self.methods.send_as(), endpoints::GRAPH_SEARCH_TIMELINE).map_or_else(
+         || search_order(self.sessions.search_pacing().effective_request_mode()),
+         |app| (app, None),
+      )
    }
 
    /// Bucket key used by operator probes and `search_check`.
    pub(super) fn search_probe_endpoint(&self) -> &'static str {
-      match self.sessions.search_pacing().effective_request_mode() {
-         crate::types::SearchRequestMode::Post => endpoints::GRAPH_SEARCH_TIMELINE_POST,
-         crate::types::SearchRequestMode::Get | crate::types::SearchRequestMode::Both => {
-            endpoints::GRAPH_SEARCH_TIMELINE
-         },
-      }
+      self.search_endpoint_order().0
    }
 
    /// [`graphql_request`](Self::graphql_request), and the body the answer was
@@ -2701,6 +2756,10 @@ impl ApiClient {
    ///
    /// A caller that joined a request already in flight gets that request's
    /// successful body or the denial alone, never a refusal body.
+   ///
+   /// The body of a call that went out as X's Android app is in the web
+   /// client's shape, and not X's own bytes. One that has to be X's own
+   /// ([`android::as_web`]) is a request of its own and joins no other.
    async fn graphql_answer<T>(
       &self,
       endpoint: &str,
@@ -2711,14 +2770,13 @@ impl ApiClient {
    where
       T: DeserializeOwned,
    {
-      let key = if endpoint.ends_with("/SearchTimeline") && budget::has_search_pass() {
-         format!(
-            "pass\0{}",
-            Self::inflight_key(endpoint, variables, field_toggles)
-         )
-      } else {
-         Self::inflight_key(endpoint, variables, field_toggles)
-      };
+      let mut key = Self::inflight_key(endpoint, variables, field_toggles);
+      if android::is_as_web() {
+         key.insert_str(0, "web\0");
+      }
+      if endpoint.ends_with("/SearchTimeline") && budget::has_search_pass() {
+         key.insert_str(0, "pass\0");
+      }
       self
          .join_or_lead(key)
          .resolve(self.fetch_graphql_answer(endpoint, variables, features, field_toggles))
@@ -2726,9 +2784,13 @@ impl ApiClient {
    }
 
    /// The key in force for a call that is made on one named account and has
-   /// no second try: `endpoint` for a `GET`, its `POST` key for a `POST`,
-   /// and each in turn for a query that goes out both ways.
+   /// no second try: X's Android app's where calls go out as that, or else
+   /// `endpoint` for a `GET`, its `POST` key for a `POST`, and each in turn
+   /// for a query that goes out both ways.
    pub(super) fn query_key<'a>(&self, endpoint: &'a str) -> Cow<'a, str> {
+      if let Some(app) = android::key_for(self.methods.send_as(), endpoint) {
+         return Cow::Borrowed(app);
+      }
       let name = operation_name(endpoint);
       let post = match self.methods.verb(name) {
          Verb::Get => false,
@@ -3100,8 +3162,11 @@ impl ApiClient {
       // transient failures can retry after refreshing the operation ID.
       // For `SearchTimeline`, never reuse the account that just failed: drop
       // its lease and acquire a fresh untried account under the new query id.
+      // The Android app's query is not one of the web client's, and says
+      // nothing of their ids.
       if let Some(current) = session.as_ref()
          && current.kind == SessionKind::Cookie
+         && !is_app_call(endpoint)
          && matches!(last, Err(Error::TransientUpstream))
       {
          let before = self
@@ -3438,10 +3503,9 @@ impl ApiClient {
    }
 
    /// Every budget a call to `endpoint` is charged against, whichever verb
-   /// its key is for.
+   /// or client its key is for.
    fn budgets_for(&self, endpoint: &str) -> impl Iterator<Item = &ClientBudget> {
-      let list_page =
-         endpoint.strip_prefix(POST_PREFIX).unwrap_or(endpoint) == endpoints::GRAPH_RETWEETERS;
+      let list_page = operation_name(endpoint) == operation_name(endpoints::GRAPH_RETWEETERS);
       iter::once(&self.budget).chain(list_page.then_some(&self.list_budget))
    }
 
@@ -3518,20 +3582,23 @@ impl ApiClient {
    where
       T: DeserializeOwned,
    {
-      // The key this session spends, as the pool read it when it was leased:
-      // an OAuth session sends a `GET` whatever the call was asked under.
+      // The key this session spends, as the pool read it when it was leased.
       let endpoint = key_for(endpoint, session.kind);
       let is_search = endpoint.ends_with("/SearchTimeline");
+      // What the web client has and X's Android app does not: a clearance
+      // from Cloudflare's check, a transaction id, and query ids to be read
+      // from its scripts.
+      let from_web = session.kind == SessionKind::Cookie && !is_app_call(endpoint);
       // Search rides a cf_clearance cookie. Mint one for this session first
       // (no-op once it has a fresh one, or once the breaker has tripped).
-      if is_search {
+      if is_search && from_web {
          self.ensure_search_clearance(session).await;
       }
-      let sent_tid = self.tid_enabled && session.kind == SessionKind::Cookie;
+      let sent_tid = self.tid_enabled && from_web;
       // A cookie session sends the web client's own id for a query. One
       // that has never been read from the web client has only the compiled
       // id, as old as this build, so the web client is read first.
-      if session.kind == SessionKind::Cookie && self.operations.unread(endpoint) {
+      if from_web && self.operations.unread(endpoint) {
          self.tid.read_operations_first().await;
       }
       let wire = self.wire_operation(session, endpoint, features);
@@ -3594,7 +3661,9 @@ impl ApiClient {
       // GET, on the same account, so the refusal does not reach the reader. The
       // retry keeps the POST endpoint key it was charged under, as the TID
       // retry above does: the local spend was already refunded by the refusal.
+      // X's Android app has no `GET` for the query it posts.
       if wire.post
+         && from_web
          && matches!(&result, Err(Error::TwitterApi(message)) if is_invalid_json_body(message))
       {
          let get_wire = WireOp {
@@ -3629,6 +3698,17 @@ impl ApiClient {
       endpoint: &'a str,
       features: &'a str,
    ) -> WireOp<'a> {
+      // The Android app's own query and its own features. `endpoint` names it
+      // as the web client's, whose current id must not be sent for it.
+      if let Some(query) = android::query(endpoint) {
+         return WireOp {
+            path:             WireStr::Borrowed(query.path),
+            features:         WireStr::Borrowed(query.features),
+            // The query writes its own URL ([`android::Query::request`]).
+            encoded_features: WireStr::Borrowed(""),
+            post:             query.post,
+         };
+      }
       let post = sends_post(session.kind, endpoint);
       let wire_endpoint = endpoint.strip_prefix(POST_PREFIX).unwrap_or(endpoint);
       if session.kind == SessionKind::Cookie
@@ -3677,10 +3757,15 @@ impl ApiClient {
       let use_post = wire.post;
       let method = if use_post { "POST" } else { "GET" };
 
+      let from_app = android::query(endpoint);
+
       // The web client names no features for a query that has none. An
       // OAuth session is not the web client, and goes on as it did.
       let featureless = session.kind == SessionKind::Cookie && has_no_features(features);
-      let (url, body) = if use_post {
+      let (url, body) = if let Some(query) = from_app {
+         let (url, body) = query.request(variables)?;
+         (url, Bytes::from(body))
+      } else if use_post {
          (
             format!("{base_url}/{path}"),
             graphql_post_body(
@@ -3702,19 +3787,31 @@ impl ApiClient {
             Bytes::new(),
          )
       };
-      let headers = match self
-         .graphql_headers(
-            session,
-            method,
-            base_url,
-            path,
-            variables,
-            features,
-            field_toggles,
-            with_tid,
-         )
-         .await
-      {
+      let is_search = endpoint.ends_with("/SearchTimeline");
+      // SearchTimeline leaves through the account's residential provider;
+      // every other call keeps the SOCKS5 exit.
+      let egress = if is_search {
+         self.egress_for_search(session)
+      } else {
+         self.egress_for(session)
+      };
+      let headers = if from_app.is_some() {
+         self.android_headers(session, &url, use_post, &egress)
+      } else {
+         self
+            .graphql_headers(
+               session,
+               method,
+               base_url,
+               path,
+               variables,
+               features,
+               field_toggles,
+               with_tid,
+            )
+            .await
+      };
+      let headers = match headers {
          Ok(headers) => headers,
          Err(Error::NoTransactionId) => {
             self.sessions.refund_if_metered(session, endpoint).await;
@@ -3724,14 +3821,6 @@ impl ApiClient {
          Err(err) => return Err(err),
       };
 
-      let is_search = endpoint.ends_with("/SearchTimeline");
-      // SearchTimeline leaves through the account's residential provider;
-      // every other call keeps the SOCKS5 exit.
-      let egress = if is_search {
-         self.egress_for_search(session)
-      } else {
-         self.egress_for(session)
-      };
       let transport_fault = |err: &Error| -> Option<crate::residential_proxies::ProxyFault> {
          if is_search && self.residential.enabled() {
             classify_transport_fault(&err.to_string())
@@ -3746,24 +3835,21 @@ impl ApiClient {
       // It reads and changes nothing, so the verb an operator chose for it
       // does not cost it the second connection.
       let deadline = Some(self.latency.header_deadline(endpoint));
+      let stack = self.stack_for(endpoint);
       let sent = if use_post && is_search {
-         self
-            .client
+         stack
             .post_once_on_with_deadline(&url, &headers, body, Some(&egress), deadline)
             .await
       } else if use_post {
-         self
-            .client
+         stack
             .post_query_on_with_deadline(&url, &headers, body, Some(&egress), deadline)
             .await
       } else if is_search {
-         self
-            .client
+         stack
             .get_once_on_with_deadline(&url, &headers, Some(&egress), deadline)
             .await
       } else {
-         self
-            .client
+         stack
             .get_on_with_deadline(&url, &headers, Some(&egress), deadline)
             .await
       };
@@ -3781,6 +3867,12 @@ impl ApiClient {
       let (bytes, response_limits) = self
          .account_response_inner(session, endpoint, Some((path, variables)), response)
          .await?;
+      // From here on an answer is read, kept and shared in one shape,
+      // whichever way it was sent.
+      let bytes = match from_app {
+         Some(query) => android::web_answer(query, &bytes).map_or(bytes, Bytes::from),
+         None => bytes,
+      };
 
       if endpoint.ends_with("/SearchTimeline") && bytes.iter().all(u8::is_ascii_whitespace) {
          tracing::warn!(
@@ -3800,8 +3892,8 @@ impl ApiClient {
          Ok(resp) => resp,
          Err(err) => {
             if let Err(api_err) = Self::check_api_errors(&bytes) {
-               if matches!(api_err, Error::SessionRejected(_)) {
-                  self.sessions.mark_rejected(session.id).await;
+               if let Error::SessionRejected(said) = api_err {
+                  return Err(self.credentials_refused(session, endpoint, said).await);
                } else if matches!(api_err, Error::RateLimited) {
                   if response_limits.limit_recorded {
                      self.sessions.record_event(
@@ -3877,7 +3969,7 @@ impl ApiClient {
                   session.id,
                   crate::stats::Restriction::Suspended,
                   endpoint,
-                  "SearchTimeline refused by suspended-users gate (LatestTabSrpDenySuspendedUsers)",
+                  "SearchTimeline refused by suspended-users gate",
                )
                .upstream(200, Some(-1)),
             );
@@ -3887,7 +3979,7 @@ impl ApiClient {
                   session.id,
                   SuspensionProbe::SearchGate,
                   None,
-                  "SearchTimeline refused by suspended-users gate (LatestTabSrpDenySuspendedUsers)",
+                  "SearchTimeline refused by suspended-users gate",
                )
                .await;
             return Err(Error::AccountRefused);
@@ -3918,9 +4010,8 @@ impl ApiClient {
          );
       }
       let api_check = Self::map_api_errors(&serious);
-      if let Err(Error::SessionRejected(ref msg)) = api_check {
-         self.sessions.mark_rejected(session.id).await;
-         return Err(Error::SessionRejected(msg.clone()));
+      if let Err(Error::SessionRejected(said)) = api_check {
+         return Err(self.credentials_refused(session, endpoint, said).await);
       }
       if matches!(api_check, Err(Error::RateLimited)) {
          if response_limits.limit_recorded {
@@ -4131,7 +4222,7 @@ impl ApiClient {
             let ray = cloudflare_ray(&body);
             let egress = self.egress_for(session);
             if let Some(proxy) = egress.proxy.as_ref()
-               && self.client.ban_exit(proxy)
+               && self.stack_for(endpoint).ban_exit(proxy)
             {
                tracing::warn!(
                   port = proxy.port,
@@ -4203,7 +4294,7 @@ impl ApiClient {
                   log_events::note(Event::Edge429);
                   self
                      .sessions
-                     .sit_out_edge_ban(session.id, endpoint, ban.secs);
+                     .sit_out(session.id, endpoint, Duration::from_secs(ban.secs));
                   self.sessions.refund_if_metered(session, endpoint).await;
                   return Err(Error::IpThrottled);
                }
@@ -4211,7 +4302,8 @@ impl ApiClient {
                // refusing this account the call. Refunded, it stayed the
                // fullest account and was picked again about a thousand
                // times a minute, each pick a visitor's retry and often a 429.
-               if self.client.exit_still_served(&self.egress_for(session)) {
+               let egress = self.egress_for(session);
+               if self.stack_for(endpoint).exit_still_served(&egress) {
                   self.sessions.disarm_meter(session);
                   let rest_secs = self.sessions.rest_endpoint(session.id, endpoint).await;
                   if endpoint.ends_with("/SearchTimeline") {
@@ -4307,6 +4399,20 @@ impl ApiClient {
             );
             self.sessions.disarm_meter(session);
             return Err(Error::ProtectedUser(format!("Status {status}: {shown}")));
+         }
+         // A call as X's Android app is signed in with a web client's cookies
+         // ([`android`]), which X can stop taking from the app on any day and
+         // from every account at once. What would be the end of the account
+         // had its web client been told it is then no more than a rest from
+         // this one query. X's own replacement for a `ct0` is still taken.
+         if is_app_call(endpoint)
+            && fresh_ct0.is_none()
+            && (status.as_u16() == 401
+               || (status.as_u16() == 403 && twitter_error_code(&body).is_some()))
+         {
+            self.sessions.disarm_meter(session);
+            let said = format!("Status {status}: {}", log_upstream(&body));
+            return Err(self.credentials_refused(session, endpoint, said).await);
          }
          if status.as_u16() == 401
             || (status.as_u16() == 403 && twitter_error_code(&body) == Some(326))
@@ -4439,15 +4545,24 @@ impl ApiClient {
                      proxy_port = self.pinned_port(session.id).unwrap_or(0),
                      query = search_query_of(variables),
                      operation_id,
-                     browser_profile = %super::browser::identity_for(session.id),
+                     client = %if is_app_call(endpoint) {
+                        "Android app".to_owned()
+                     } else {
+                        super::browser::identity_for(session.id).to_string()
+                     },
                      http_status = status.as_u16(),
                      content_type = content_type.as_ref().and_then(|v| v.to_str().ok()).unwrap_or(""),
                      ?body_bytes,
                      "search came back as an empty 404"
                   );
                   log_events::note(Event::SearchEmpty);
-                  self.tid.invalidate_session(session.id);
-                  self.sessions.record_search_404(session.id).await;
+                  // The app's query answered nothing says that its id is no
+                  // more, or that X will not have the app asked for. It is
+                  // no word on the account, whose web searches are its own.
+                  if !is_app_call(endpoint) {
+                     self.tid.invalidate_session(session.id);
+                     self.sessions.record_search_404(session.id).await;
+                  }
                   self.sessions.refund_if_metered(session, endpoint).await;
                   return Err(Error::SearchRefused);
                } else {
@@ -4500,7 +4615,7 @@ impl ApiClient {
             } else {
                self.egress_for(session)
             };
-            self.client.retire(Some(&egress));
+            self.stack_for(endpoint).retire(Some(&egress));
          } else if status.is_server_error() {
             tracing::error!(
                session_id = session.id,
@@ -4529,6 +4644,145 @@ impl ApiClient {
 
       self.sessions.disarm_meter(session);
       Ok((response.bytes().await?, response_limits))
+   }
+
+   /// The connections a call made under the key `endpoint` goes out on: the
+   /// account's browser, or X's Android app.
+   fn stack_for(&self, endpoint: &str) -> &HttpClient {
+      if is_app_call(endpoint) {
+         &self.app
+      } else {
+         &self.client
+      }
+   }
+
+   /// X will not take the credentials of `session` for the call made under
+   /// `endpoint`: what the caller is told, once the account has been put
+   /// where that leaves it.
+   ///
+   /// Said to the web client it is the end of the account. Said to X's
+   /// Android app it is not ([`Self::app_call_refused`]).
+   async fn credentials_refused(
+      &self,
+      session: &SessionLease,
+      endpoint: &str,
+      said: String,
+   ) -> Error {
+      if is_app_call(endpoint) {
+         self.app_call_refused(session, endpoint, &said);
+         return Error::AccountRefused;
+      }
+      self.sessions.mark_rejected(session.id).await;
+      Error::SessionRejected(said)
+   }
+
+   /// X refused an account a call made as its Android app. The account sits
+   /// that query out as the app, and nothing else is held against it.
+   fn app_call_refused(&self, session: &SessionLease, endpoint: &str, said: &str) {
+      log_events::note(Event::AppRefused);
+      tracing::debug!(
+         session_id = session.id,
+         session_user = %session.username,
+         endpoint,
+         "X refused this account a call as its Android app: {said}"
+      );
+      self.sessions.record_event(crate::stats::AccountEvent::new(
+         session.id,
+         crate::stats::Restriction::OperationRefused,
+         endpoint,
+         "X refused this call as its Android app; other calls are not affected",
+      ));
+      self
+         .sessions
+         .sit_out(session.id, endpoint, android::REFUSED_REST);
+   }
+
+   /// The guest token this account sends with a call as X's Android app that
+   /// leaves by `via`, if it has been given one. One that is due another is
+   /// asked for it meanwhile ([`super::guest`]).
+   fn guest_token(&self, credential: &str, via: &Egress) -> Option<Arc<str>> {
+      let (token, ask) = self.guests.turn(via, Instant::now());
+      if ask {
+         let (api, credential, via) = (self.clone(), credential.to_owned(), via.clone());
+         tokio::spawn(async move {
+            let given = api.ask_guest_token(&credential, &via).await;
+            if given.is_none() {
+               tracing::debug!(session_id = via.session, "X gave no guest token");
+            }
+            api.guests.answered(&via, given, Instant::now());
+         });
+      }
+      token
+   }
+
+   /// Ask X for a guest token as the app does, with nothing of the account's.
+   async fn ask_guest_token(&self, credential: &str, via: &Egress) -> Option<String> {
+      let form = android::Form::Rest;
+      let mut headers = android::headers(via.session, credential, form, None).ok()?;
+      headers.insert(
+         header::AUTHORIZATION,
+         header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
+      );
+      android::finish_headers(&mut headers, form);
+      let answer = self
+         .app
+         .post_once_on(android::GUEST_URL, &headers, Bytes::new(), Some(via))
+         .await
+         .ok()?;
+      if !answer.status().is_success() {
+         return None;
+      }
+      android::guest_token(&answer.bytes().await.ok()?)
+   }
+
+   /// The headers of X's Android app on a call to `url`, signed in as
+   /// `session`.
+   ///
+   /// The app signs with the `OAuth` 1.0a token it was given at login. An
+   /// account held as cookies has none, and they let it in as well, beside the
+   /// app's bearer token, which asks for no transaction id.
+   fn android_headers(
+      &self,
+      session: &SessionLease,
+      url: &str,
+      post: bool,
+      via: &Egress,
+   ) -> Result<header::HeaderMap> {
+      let form = if post {
+         android::Form::Post
+      } else {
+         android::Form::Get
+      };
+      let credential = match session.kind {
+         SessionKind::Cookie => &session.auth_token,
+         SessionKind::OAuth => &session.oauth_token,
+      };
+      let guest = self.guest_token(credential, via);
+      let mut headers = android::headers(session.id, credential, form, guest.as_deref())?;
+      match session.kind {
+         SessionKind::Cookie => {
+            headers.insert(
+               header::AUTHORIZATION,
+               header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
+            );
+            let ct0 = self
+               .sessions
+               .ct0(session.id)
+               .unwrap_or_else(|| session.ct0.clone());
+            install_csrf(&mut headers, &session.auth_token, &ct0)?;
+         },
+         SessionKind::OAuth => {
+            let signed = android::sign(url, post, &session.oauth_token, &session.oauth_secret);
+            headers.insert(
+               header::AUTHORIZATION,
+               signed
+                  .parse()
+                  .map_err(|_| Error::Internal("invalid OAuth header value".into()))?,
+            );
+         },
+      }
+      android::finish_headers(&mut headers, form);
+      Ok(headers)
    }
 
    async fn graphql_headers(
@@ -4898,6 +5152,31 @@ mod tests {
       assert!(sends_post(SessionKind::Cookie, post));
    }
 
+   /// X's answer to the app from an account it had suspended, as recorded on
+   /// 2026-12-22. Read in the app's shape it named no field of the web
+   /// client's search, and the account went on being asked.
+   #[test]
+   fn an_account_suspended_from_search_is_known_by_the_apps_answer() {
+      let app = android::query(android::SEARCH_KEY).unwrap();
+      for tab in ["Latest", "Top"] {
+         let body = format!(
+            r#"{{"data":{{"search":{{"rest_id":"lol","timeline_response":{{"id":"VGltZWxpbmU6"}}}}}},"errors":[{{"extensions":{{"kind":"Validation","name":"InvalidArgument","source":"Client"}},"kind":"Validation","locations":[{{"column":3,"line":2632}}],"message":"InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline ({tab}TabSrpDenySuspendedUsers)","name":"InvalidArgument","path":["search","timeline_response","timeline"],"source":"Client"}}]}}"#
+         );
+         let web = android::web_answer(app, body.as_bytes()).unwrap();
+         let envelope: GqlResponse<SearchTimelineData> = serde_json::from_slice(&web).unwrap();
+         let message = search_timeline_failure(&web, &envelope.errors).unwrap();
+         assert!(is_suspended_search_gate(message), "{message}");
+         assert_eq!(search_request_refusal(message), None);
+         assert!(search_answer_is_empty(&web));
+      }
+      let found = android::web_answer(
+         app,
+         br#"{"data":{"search":{"timeline_response":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[{"entry_id":"tweet-1","content":{"content":{"tweet_results":{"result":{"rest_id":"1"}}}}}]}]}}}}}"#,
+      )
+      .unwrap();
+      assert!(!search_answer_is_empty(&found));
+   }
+
    #[test]
    fn a_query_with_no_features_names_none() {
       // Chrome's `NFLSchedule` of 2026-12-16, the whole request URL: its
@@ -5153,6 +5432,456 @@ mod tests {
       assert_eq!(restart.ct0(id).as_deref(), Some("fresh"));
       assert_eq!(restart.available_for("SearchTimeline").await, 0);
       assert_eq!(restart.available_for("TweetDetail").await, 2);
+   }
+
+   /// What X says to a call made as its Android app is held against that call
+   /// alone. The same words to the web client are the end of the account.
+   #[tokio::test]
+   #[ignore = "requires a fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn what_x_says_to_the_android_app_ends_no_account() {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      use crate::api::methods::SendAs;
+
+      /// One answer of X's, as the HTTP client hands it on.
+      async fn answer(head: &str, body: &str) -> super::super::http::Response {
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let uri = format!("http://{}/", listener.local_addr().unwrap());
+         let sent = format!(
+            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+         );
+         tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket.write_all(sent.as_bytes()).await.unwrap();
+         });
+         HttpClient::new("", "", Purpose::Api)
+            .get_once_on_with_deadline(&uri, &header::HeaderMap::new(), None, None)
+            .await
+            .unwrap()
+      }
+
+      let store = AccountStore::connect().await.unwrap();
+      let fixture =
+         r#"{"id":1,"username":"view","kind":"cookie","auth_token":"fixture","ct0":"old"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let account = |id: i64, pool: &str| {
+         crate::types::Session {
+            id,
+            username: format!("account_{id}"),
+            kind: SessionKind::Cookie,
+            auth_token: format!("auth{id}"),
+            ct0: format!("csrf{id}"),
+            pool: pool.to_owned(),
+            ..crate::types::Session::default()
+         }
+      };
+      let accounts = (1..=40).map(|id| account(id, if id > 30 { "search" } else { "" }));
+      assert_eq!(pool.append_sessions(accounts.collect()).await, 40);
+      let api = ApiClient::new(
+         &Config::for_tests(),
+         pool.clone(),
+         None,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+
+      let web = endpoints::GRAPH_TWEET_DETAIL;
+      let app = android::key_for(SendAs::Android, web).unwrap();
+      let hear = async |id: i64, endpoint: &str, head: &str, body: &str| {
+         let lease = pool.probe_lease(id).await.unwrap();
+         let response = answer(head, body).await;
+         let heard = api
+            .account_response_inner(&lease, endpoint, Some(("id/Name", "{}")), response)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+         (heard, pool.account_state(id).await.unwrap())
+      };
+      let error = |code: i64| format!(r#"{{"errors":[{{"code":{code},"message":"no"}}]}}"#);
+      let mut ids = 1..=30;
+      for (head, body) in [
+         ("401 Unauthorized", error(32)),
+         ("401 Unauthorized", String::new()),
+         ("403 Forbidden", error(64)),
+         ("403 Forbidden", error(326)),
+         ("403 Forbidden", error(353)),
+         ("403 Forbidden", error(37)),
+      ] {
+         let id = ids.next().unwrap();
+         let (heard, state) = hear(id, app, head, &body).await;
+         assert!(
+            matches!(heard, Error::AccountRefused),
+            "{head} {body}: {heard:?}"
+         );
+         assert!(
+            !state.credentials_rejected
+               && !state.suspended
+               && !state.retired
+               && !state.ct0_dead
+               && state.refused_operations.is_empty()
+               && state.available,
+            "{head} {body}: {state:?}"
+         );
+         // It sits out the one query, as the app, and answers the web client.
+         let lease = pool.acquire_id(id, app).await;
+         assert!(lease.is_err(), "{head} {body}");
+         assert!(pool.acquire_id(id, web).await.is_ok(), "{head} {body}");
+         let other = android::key_for(SendAs::Android, endpoints::GRAPH_USER_ORIGINALS).unwrap();
+         assert!(pool.acquire_id(id, other).await.is_ok(), "{head} {body}");
+      }
+      // The same words to the web client.
+      let (heard, state) = hear(20, web, "401 Unauthorized", &error(32)).await;
+      assert!(matches!(heard, Error::SessionRejected(_)), "{heard:?}");
+      assert!(state.credentials_rejected);
+      let (_, state) = hear(21, web, "403 Forbidden", &error(353)).await;
+      assert!(state.ct0_dead);
+
+      // X's replacement for a token is taken, whichever client is sent it.
+      let head = "403 Forbidden\r\nSet-Cookie: ct0=replacement; Path=/";
+      let (heard, state) = hear(22, app, head, &error(353)).await;
+      assert!(matches!(heard, Error::TransientUpstream), "{heard:?}");
+      assert!(!state.ct0_dead);
+      assert_eq!(pool.ct0(22).as_deref(), Some("replacement"));
+
+      // A page of the edge's own names no account.
+      let (heard, state) = hear(23, app, "403 Forbidden", "<html>denied</html>").await;
+      assert!(!matches!(heard, Error::AccountRefused), "{heard:?}");
+      assert!(state.available && !state.suspended);
+
+      // An empty 404 says that the app's search is gone, and not the account's
+      // use for searches: that is said of the web client's.
+      let search = endpoints::GRAPH_SEARCH_TIMELINE;
+      for (id, key, cools) in [(31, android::SEARCH_KEY, false), (32, search, true)] {
+         pool.mark_verified(id, search).await;
+         assert!(pool.acquire_id(id, search).await.is_ok(), "{key}");
+         let (heard, _) = hear(id, key, "404 Not Found", "").await;
+         assert!(matches!(heard, Error::SearchRefused), "{key}: {heard:?}");
+         assert_eq!(pool.acquire_id(id, search).await.is_err(), cools, "{key}");
+      }
+   }
+
+   /// Everything teapot asks that X's Android app has a query for, asked as
+   /// the web client and then as the app, on a real account. What was read
+   /// from the two is compared, and what differs is printed.
+   ///
+   /// `TEAPOT_ANDROID_ACCOUNT` is `ct0:auth_token`. Exits are read from the
+   /// directory it is run in, which holds a `proxies.txt`; nothing is sent
+   /// from this host's own address. It makes some sixty calls, two seconds
+   /// apart.
+   #[tokio::test]
+   #[ignore = "asks X as TEAPOT_ANDROID_ACCOUNT; requires a fresh isolated PostgreSQL cluster on a \
+               /tmp Unix socket"]
+   async fn a_real_account_is_told_the_same_as_the_android_app() {
+      use serde_json::{
+         Value,
+         json,
+      };
+
+      use crate::api::methods::SendAs;
+
+      /// Where two answers differ, by path, but for what the app is not told.
+      fn differ(at: &str, web: &Value, app: &Value, out: &mut Vec<String>) {
+         match (web, app) {
+            (Value::Object(web), Value::Object(app)) => {
+               for (name, web) in web {
+                  differ(&format!("{at}.{name}"), web, &app[name], out);
+               }
+            },
+            (Value::Array(web), Value::Array(app)) if web.len() == app.len() => {
+               for (place, (web, app)) in web.iter().zip(app).enumerate() {
+                  differ(&format!("{at}[{place}]"), web, app, out);
+               }
+            },
+            _ if web != app => {
+               let show = |value: &Value| value.to_string().chars().take(160).collect::<String>();
+               out.push(format!("{at}: web {} app {}", show(web), show(app)));
+            },
+            _ => {},
+         }
+      }
+
+      async fn compare(api: &ApiClient, name: &str, ask: impl AsyncFn() -> Result<Value>) -> Value {
+         let mut read = Vec::new();
+         for send_as in [SendAs::Web, SendAs::Android] {
+            api.methods.set_send_as(send_as);
+            sleep(Duration::from_secs(2)).await;
+            match ask().await {
+               Ok(answer) => read.push(answer),
+               Err(err) => {
+                  eprintln!("== {name} as {}: {err:?}", send_as.as_str());
+                  read.push(Value::Null);
+               },
+            }
+         }
+         let app = read.pop().unwrap();
+         let web = read.pop().unwrap();
+         // Lists are matched by what is in them: the two are asked seconds
+         // apart, and X orders replies as it likes.
+         let ids = |read: &Value| -> std::collections::BTreeMap<String, Value> {
+            read["items"]
+               .as_array()
+               .into_iter()
+               .flatten()
+               .map(|item| (item["id"].to_string(), item.clone()))
+               .collect()
+         };
+         let (held, seen) = (ids(&web), ids(&app));
+         let shared = held.keys().filter(|id| seen.contains_key(*id)).count();
+         let mut out = Vec::new();
+         for (id, item) in &held {
+            if let Some(other) = seen.get(id) {
+               differ("", item, other, &mut out);
+            }
+         }
+         let (mut web_rest, mut app_rest) = (web.clone(), app.clone());
+         for rest in [&mut web_rest, &mut app_rest] {
+            if let Some(rest) = rest.as_object_mut() {
+               rest.remove("items");
+            }
+         }
+         differ("", &web_rest, &app_rest, &mut out);
+         eprintln!(
+            "== {name}: web {} app {} shared {shared}",
+            held.len(),
+            seen.len()
+         );
+         let mut told = std::collections::BTreeMap::<String, (usize, String)>::new();
+         for line in out {
+            let path = line.split(": ").next().unwrap_or_default();
+            let path: String = path.chars().filter(|sign| !sign.is_ascii_digit()).collect();
+            told.entry(path).or_insert((0, line)).0 += 1;
+         }
+         for (count, line) in told.values() {
+            eprintln!("   {count}x {line}");
+         }
+         app
+      }
+
+      let line = std::env::var("TEAPOT_ANDROID_ACCOUNT").unwrap();
+      let (ct0, auth_token) = line.trim().split_once(':').unwrap();
+      let store = AccountStore::connect().await.unwrap();
+      let fixture =
+         r#"{"id":1,"username":"view","kind":"cookie","auth_token":"fixture","ct0":"old"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let held = |id: i64, pool: &str| {
+         crate::types::Session {
+            id,
+            username: format!("live_{id}"),
+            kind: SessionKind::Cookie,
+            auth_token: auth_token.to_owned(),
+            ct0: ct0.to_owned(),
+            pool: pool.to_owned(),
+            ..crate::types::Session::default()
+         }
+      };
+      let accounts = vec![held(900_001, ""), held(900_002, "search")];
+      assert_eq!(pool.append_sessions(accounts).await, 2);
+      pool
+         .mark_verified(900_002, endpoints::GRAPH_SEARCH_TIMELINE)
+         .await;
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config,
+         pool.clone(),
+         exits,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+
+      let posts = |page: &Timeline| -> Value {
+         let all: Vec<_> = page.content.iter().flatten().collect();
+         json!({"items": all, "more": page.bottom.is_some()})
+      };
+      let handle = std::env::var("TEAPOT_LIVE_HANDLE").unwrap_or_else(|_| "nasa".to_owned());
+      let user = compare(&api, "get_user", async || {
+         Ok(json!(api.get_user(&handle).await?))
+      })
+      .await;
+      let id = user["id"].as_str().unwrap().to_owned();
+      compare(&api, "get_user_by_id", async || {
+         Ok(json!(api.get_user_by_id(&id).await?))
+      })
+      .await;
+      compare(&api, "id of a handle", async || {
+         let found = api
+            .graphql_request::<ProfileSpotlightsData>(
+               endpoints::GRAPH_PROFILE_SPOTLIGHTS,
+               &endpoints::profile_spotlights_vars(&handle),
+               "{}",
+               None,
+            )
+            .await?;
+         Ok(json!({"id": found.rest_id()}))
+      })
+      .await;
+      let mut cursors = Vec::new();
+      for (filter, popular) in [
+         ("posts", false),
+         ("posts", true),
+         ("highlights", false),
+         ("", false),
+      ] {
+         let name = format!("posts {filter:?} popular {popular}");
+         compare(&api, &name, async || {
+            Ok(posts(
+               &api.get_filtered_posts(&id, None, filter, popular).await?,
+            ))
+         })
+         .await;
+         let first = api
+            .get_filtered_posts(&id, None, filter, popular)
+            .await
+            .unwrap();
+         cursors.push((filter, popular, first.bottom));
+      }
+      for (filter, popular, cursor) in cursors {
+         let name = format!("posts {filter:?} popular {popular}, page 2, the app's cursor");
+         compare(&api, &name, async || {
+            Ok(posts(
+               &api
+                  .get_filtered_posts(&id, cursor.as_deref(), filter, popular)
+                  .await?,
+            ))
+         })
+         .await;
+      }
+      compare(&api, "replies", async || {
+         Ok(posts(&api.get_user_tweets_and_replies(&id, None).await?))
+      })
+      .await;
+      compare(&api, "reposts", async || {
+         let (page, empty) = api.get_user_reposts(&id, None).await?;
+         let mut read = posts(&page);
+         read["empty"] = empty.into();
+         Ok(read)
+      })
+      .await;
+      compare(&api, "media", async || {
+         Ok(posts(&api.get_user_media(&id, None).await?))
+      })
+      .await;
+      compare(&api, "articles", async || {
+         Ok(posts(&api.get_user_articles(&id, None).await?))
+      })
+      .await;
+      compare(&api, "livestreams", async || {
+         Ok(posts(&api.get_user_livestreams(&id, None).await?))
+      })
+      .await;
+
+      let page = |read: &Conversation| -> Value {
+         let chain =
+            |chain: &crate::types::Chain| json!({"posts": chain.content, "more": chain.has_more});
+         let replies: Vec<Value> = read
+            .replies
+            .content
+            .iter()
+            .filter_map(|chain| {
+               let first = chain.content.first()?;
+               Some(json!({"id": first.id, "posts": chain.content, "more": chain.has_more}))
+            })
+            .collect();
+         json!({
+            "tweet": read.tweet, "before": chain(&read.before), "after": chain(&read.after),
+            "items": replies, "next": read.replies.bottom.is_some()
+         })
+      };
+      let threads = std::env::var("TEAPOT_LIVE_POSTS").unwrap_or_else(|_| "20".to_owned());
+      for post in threads.split(',') {
+         for mode in ["Relevance", "Recency", "Likes"] {
+            compare(&api, &format!("post {post} by {mode}"), async || {
+               Ok(page(&api.get_conversation(post, None, mode).await?))
+            })
+            .await;
+            if post != "20" {
+               break;
+            }
+         }
+         let first = api.get_conversation(post, None, "Relevance").await;
+         if let Some(cursor) = first.ok().and_then(|first| first.replies.bottom) {
+            compare(
+               &api,
+               &format!("post {post}, page 2, the app's cursor"),
+               async || {
+                  Ok(page(
+                     &api
+                        .get_conversation(post, Some(&cursor), "Relevance")
+                        .await?,
+                  ))
+               },
+            )
+            .await;
+         }
+         compare(&api, &format!("post {post} alone"), async || {
+            Ok(json!(api.get_tweet(post).await?))
+         })
+         .await;
+      }
+      compare(&api, "reposters", async || {
+         let read = api.get_retweeters("20", None).await?;
+         Ok(json!({"items": read.content, "more": read.bottom.is_some()}))
+      })
+      .await;
+      if let Ok(edited) = std::env::var("TEAPOT_LIVE_EDITED") {
+         compare(&api, "edit history", async || {
+            let read = api.get_edit_history(&edited).await?;
+            Ok(json!({"latest": read.latest, "items": read.history}))
+         })
+         .await;
+      }
+      for tab in ["Latest", "Top", "Media"] {
+         compare(&api, &format!("search {tab}"), async || {
+            Ok(posts(&api.search("weather", None, tab).await?))
+         })
+         .await;
+      }
+      compare(&api, "search People", async || {
+         let read = api.search_users("weather", None).await?;
+         Ok(json!({"items": read.content, "more": read.bottom.is_some()}))
+      })
+      .await;
+      compare(&api, "search Lists", async || {
+         let read = api.search_lists("weather", None).await?;
+         Ok(json!({"items": read.content, "more": read.bottom.is_some()}))
+      })
+      .await;
+      for id in [900_001, 900_002] {
+         let (token, _) = api.guests.turn(&api.egress_for_id(id), Instant::now());
+         assert!(token.is_some(), "{id} was given a guest token");
+         let mut windows: Vec<_> = pool
+            .account_state(id)
+            .await
+            .unwrap()
+            .rate_limits
+            .into_iter()
+            .map(|(key, window)| format!("{key} {}/{}", window.remaining, window.limit))
+            .collect();
+         windows.sort();
+         eprintln!("{id}: {windows:#?}");
+      }
    }
 
    #[test]

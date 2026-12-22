@@ -51,6 +51,7 @@ use crate::{
       self,
       GraphqlMethods,
       MethodsInput,
+      SendAsInput,
    },
    refused_accounts::{
       self,
@@ -135,6 +136,7 @@ fn routes<B: Backend>() -> Router<B> {
          "/admin/stats/pacing/view/settings",
          post(save_view_settings::<B>),
       )
+      .route("/admin/stats/pacing/client", post(save_client::<B>))
       .route("/admin/stats/pacing/view/reset", post(use_view_file::<B>))
       .route(
          "/admin/stats/pacing/methods/settings",
@@ -430,6 +432,30 @@ async fn save_methods<B: Backend>(
    }
 }
 
+/// Choose which of X's clients calls go out as, from the next one on.
+async fn save_client<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return refused(StatusCode::BAD_REQUEST, "Could not read request body.");
+   };
+   let Ok(SendAsInput { send_as }) = serde_json::from_slice(&body) else {
+      return refused(
+         StatusCode::BAD_REQUEST,
+         "Expected JSON with \"sendAs\": \"web\", \"android_search\" or \"android\".",
+      );
+   };
+   match state.methods().save_send_as(send_as).await {
+      Ok(()) => done(graphql_methods::describe_client(send_as)),
+      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   }
+}
+
 async fn use_methods_file<B: Backend>(
    State(state): State<B>,
    jar: CookieJar,
@@ -537,6 +563,7 @@ mod tests {
          methods::{
             OPERATIONS,
             RequestMethods,
+            SendAs,
             Verb,
             Verbs,
          },
@@ -903,15 +930,16 @@ mod tests {
       assert!(html.contains("Rests up to 6 hours · no moves"));
    }
 
-   const METHOD_PATHS: [&str; 2] = [
+   const METHOD_PATHS: [&str; 3] = [
       "/admin/stats/pacing/methods/settings",
       "/admin/stats/pacing/methods/reset",
+      "/admin/stats/pacing/client",
    ];
 
    #[tokio::test]
    async fn only_the_administrator_on_this_site_can_change_request_methods() {
       let site = site();
-      let body = json!({ "post": ["TweetDetail"] }).to_string();
+      let body = json!({ "post": ["TweetDetail"], "sendAs": "android" }).to_string();
       for path in METHOD_PATHS {
          for (session, origin) in [
             (None, ORIGIN),
@@ -937,7 +965,61 @@ mod tests {
          assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
       }
       assert_eq!(site.methods.current(), Verbs::defaults());
+      assert_eq!(site.methods.send_as(), SendAs::Web);
       assert!(site.methods_store.row().is_none());
+   }
+
+   #[tokio::test]
+   async fn admin_switches_the_client_at_a_click() {
+      let site = site();
+      let choose = |body: &str| {
+         site.app.clone().oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/client",
+            Some(ADMIN),
+            ORIGIN,
+            body,
+         ))
+      };
+      let page = async || {
+         let request = call(Method::GET, "/admin/stats/pacing", Some(ADMIN), ORIGIN, "");
+         text(site.app.clone().oneshot(request).await.unwrap()).await
+      };
+      let pressed = |html: &str, choice: SendAs| {
+         let button = format!(r#"data-send-as="{}" aria-pressed="true""#, choice.as_str());
+         html.contains(&button)
+      };
+      assert!(pressed(&page().await, SendAs::Web));
+      assert!(!page().await.contains("go out as X's Android app now"));
+      for choice in [SendAs::Android, SendAs::AndroidSearch, SendAs::Web] {
+         let body = json!({ "sendAs": choice.as_str() }).to_string();
+         let response = choose(&body).await.unwrap();
+         assert_eq!(response.status(), StatusCode::OK);
+         let said = text(response).await;
+         assert!(
+            said.contains(graphql_methods::describe_client(choice)),
+            "{said}"
+         );
+         assert_eq!(site.methods.send_as(), choice);
+         let html = page().await;
+         for other in SendAs::ALL {
+            assert_eq!(pressed(&html, other), other == choice);
+         }
+         // The settings that are the web client's say so while they are idle.
+         assert_eq!(
+            html.contains("Searches go out as X's Android app now"),
+            choice != SendAs::Web
+         );
+         assert_eq!(
+            html.contains("Most of these queries go out as X's Android app now"),
+            choice == SendAs::Android
+         );
+      }
+      for wrong in [r#"{"sendAs":"iphone"}"#, r#"{"post":[]}"#, "android", ""] {
+         let response = choose(wrong).await.unwrap();
+         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{wrong}");
+      }
+      assert_eq!(site.methods.send_as(), SendAs::Web);
    }
 
    #[tokio::test]

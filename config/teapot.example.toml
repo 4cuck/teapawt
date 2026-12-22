@@ -261,7 +261,9 @@ enabled = false
 # "get" (50/15m) is what X's web client sends. "post" (50/15m) is answered
 # too, against a window of its own. "both" sends the GET and falls back to the
 # POST on another account when the GET is refused, comes back empty, or no
-# account has a GET left (50 GET + 50 POST = 100/15m).
+# account has a GET left (50 GET + 50 POST = 100/15m). A search that goes out
+# as X's Android app ([graphqlMethods].sendAs) has one way out, 50/15m, and
+# keeps to the same pacing.
 requestMode = "get"
 minIntervalSecs = 15
 dailyCap = 0
@@ -291,7 +293,18 @@ warmupStartFraction = 0.15
 #
 # Left out, the lists are the ones below: on 2026-12-01 X answered the GET of
 # ListLatestTweetsTimeline with an empty 404 and answered its POST.
+#
+# sendAs is which of X's clients calls go out as, and can be changed live on the
+# same page. "web" is the web client, for everything. "android_search" is X's
+# Android app for searches. "android" is the app for searches, profiles, posts,
+# replies and reposters, and the web client for the little it is not asked here
+# (follower lists, lists, communities, Explore, articles, Spaces). The app's
+# windows are 50 calls per query per account, 187 for a post's page, and X
+# answers suspended accounts through it as it answers working ones. It does not
+# give the app a profile's number of likes and media. The two lists and
+# requestMode are for calls that go out as the web client.
 [graphqlMethods]
+sendAs = "web"
 post = [ "ListLatestTweetsTimeline" ]
 both = []
 

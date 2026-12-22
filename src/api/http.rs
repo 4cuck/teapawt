@@ -265,12 +265,15 @@ pub enum Purpose {
    Media,
    /// The web client's own script chunks, loaded by x.com from abs.twimg.com.
    Script,
+   /// Calls X's Android app makes to its API: no browser, whichever account
+   /// they are for ([`super::android`]).
+   App,
 }
 
 impl Purpose {
    const fn timeout(self) -> Duration {
       match self {
-         Self::Api => REQUEST_TIMEOUT,
+         Self::Api | Self::App => REQUEST_TIMEOUT,
          Self::Media | Self::Script => MEDIA_TIMEOUT,
       }
    }
@@ -332,7 +335,9 @@ impl ExitSamples {
 /// only this exit's mutex instead of a pool-wide map.
 struct ExitSlot {
    tag:           u64,
-   banned:        AtomicBool,
+   /// One flag for this exit in a pool and in those [`PrimaryPool::apart`]
+   /// from it.
+   banned:        Arc<AtomicBool>,
    blocked_until: AtomicU64,
    served:        AtomicU64,
    samples:       Mutex<ExitSamples>,
@@ -347,7 +352,7 @@ impl ExitSlot {
    fn new(tag: u64) -> Self {
       Self {
          tag,
-         banned: AtomicBool::new(false),
+         banned: Arc::new(AtomicBool::new(false)),
          blocked_until: AtomicU64::new(0),
          served: AtomicU64::new(0),
          samples: Mutex::new(ExitSamples::default()),
@@ -371,6 +376,8 @@ struct PrimaryPool {
    /// flags.
    banned_file_lock: Mutex<()>,
    banned_file:      Option<PathBuf>,
+   /// Whether this was made by [`Self::apart`].
+   is_apart:         bool,
 }
 
 impl PrimaryPool {
@@ -394,7 +401,24 @@ impl PrimaryPool {
          park_lock: Mutex::new(()),
          banned_file_lock: Mutex::new(()),
          banned_file: None,
+         is_apart: false,
       }
+   }
+
+   /// The same exits, for the calls of a client X's edge tells from this
+   /// one's.
+   ///
+   /// The exits the ban file names are out for both. What is learned of an
+   /// exit from here on, by either, is its own: that the edge blocks one
+   /// client's calls, limits them or is slow to answer them says nothing of
+   /// the other's.
+   fn apart(&self) -> Self {
+      let mut apart = Self::new(self.proxies.clone());
+      for (slot, held) in apart.slots.iter_mut().zip(&self.slots) {
+         slot.banned = Arc::clone(&held.banned);
+      }
+      apart.is_apart = true;
+      apart
    }
 
    fn slot_by_tag(&self, tag: u64) -> Option<&ExitSlot> {
@@ -468,6 +492,14 @@ impl PrimaryPool {
       let Some(slot) = self.slot_for(proxy) else {
          return false;
       };
+      if self.is_apart {
+         // The file and the flag are for every client. This one's calls stay
+         // off the exit for as long.
+         let now = unix_millis();
+         let ban = u64::try_from(CLOUDFLARE_BAN_FOR.as_millis()).unwrap_or(u64::MAX);
+         let until = now.saturating_add(ban);
+         return slot.blocked_until.swap(until, Ordering::AcqRel) <= now;
+      }
       let Ok(guard) = self.banned_file_lock.lock() else {
          return false;
       };
@@ -750,6 +782,12 @@ impl PrimaryPool {
 
 type SessionClientShard = RwLock<HashMap<(i64, u64), Arc<KoonClient>>>;
 
+fn no_clients() -> Arc<[SessionClientShard]> {
+   (0..SESSION_CLIENT_SHARDS)
+      .map(|_| RwLock::new(HashMap::new()))
+      .collect()
+}
+
 fn session_client_shard(key: (i64, u64)) -> usize {
    let mixed = key.0.cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15)
       ^ key.1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -871,13 +909,33 @@ impl HttpClient {
          primary_pool: None,
          direct_blocked_until: Arc::new(AtomicU64::new(0)),
          extra_headers,
-         sessions: (0..SESSION_CLIENT_SHARDS)
-            .map(|_| RwLock::new(HashMap::new()))
-            .collect::<Vec<_>>()
-            .into(),
+         sessions: no_clients(),
          media_rr: Arc::new(AtomicUsize::new(0)),
          cookies: None,
       }
+   }
+
+   /// This client's exits, for the calls X's Android app makes.
+   ///
+   /// The exits are all the two have in common. An exit the edge blocks the
+   /// app on is left to the web client, and the other way round
+   /// ([`PrimaryPool::apart`]). Cloudflare gives its `__cf_bm` to one TLS
+   /// fingerprint, and an account that handed the app's back from a browser,
+   /// or the other way round, would be two devices on one visit. The app's
+   /// cookies are kept for as long as this process runs.
+   #[must_use]
+   pub fn for_app(&self) -> Self {
+      let mut app = self.clone();
+      app.purpose = Purpose::App;
+      app.sessions = no_clients();
+      app.cookies = Some(Jar::memory());
+      app.direct_blocked_until = Arc::new(AtomicU64::new(0));
+      app.primary_pool = self
+         .primary_pool
+         .as_ref()
+         .map(|pool| Arc::new(pool.apart()));
+      app.rebuild_default();
+      app
    }
 
    /// Keep and replay the cookies each account is handed. Every response is
@@ -1126,7 +1184,12 @@ impl HttpClient {
          &self.extra_headers,
          pooled,
       )?;
-      tracing::debug!(session_id = egress.session, %identity, "browser client built");
+      tracing::debug!(
+         session_id = egress.session,
+         purpose = ?self.purpose,
+         %identity,
+         "client built"
+      );
       if let Ok(mut clients) = shard.write() {
          clients.entry(key).or_insert_with(|| Arc::clone(&client));
       }
@@ -1498,7 +1561,7 @@ impl HttpClient {
       let total = self.purpose.timeout();
       let header_wait = header_deadline
          .unwrap_or(match self.purpose {
-            Purpose::Api => API_HEADER_DEADLINE,
+            Purpose::Api | Purpose::App => API_HEADER_DEADLINE,
             Purpose::Media => MEDIA_HEADER_DEADLINE,
             Purpose::Script => total,
          })
@@ -1721,7 +1784,7 @@ impl HttpClient {
             .map_err(describe);
       }
 
-      if self.purpose == Purpose::Api {
+      if matches!(self.purpose, Purpose::Api | Purpose::App) {
          let probe = ExitProbe::start(self, via);
          let mut first = pin!(send());
          let response = match timeout_at(spec.next_window(), first.as_mut()).await {
@@ -1907,7 +1970,7 @@ impl HttpClient {
 
 fn header_stall(purpose: Purpose) -> Error {
    let message = match purpose {
-      Purpose::Api => {
+      Purpose::Api | Purpose::App => {
          log_events::note(Event::HeaderStall);
          "API headers stalled"
       },
@@ -2036,7 +2099,11 @@ fn build_client(
    extra_headers: &HeaderMap,
    pooled: bool,
 ) -> Result<Arc<KoonClient>> {
-   let mut profile = identity.profile();
+   let mut profile = if purpose == Purpose::App {
+      super::android::profile()
+   } else {
+      identity.profile()
+   };
    let has_fetch_metadata = profile
       .headers
       .iter()
@@ -2145,6 +2212,8 @@ fn purpose_headers(
          }
          out
       },
+      // Each call brings all of its headers, in the app's order.
+      Purpose::App => Vec::new(),
    };
    headers.extend(header_map_to_pairs(extra));
    headers
@@ -3230,6 +3299,164 @@ mod tests {
             .any(|l| l == "cookie: auth_token=fake-auth; ct0=fake-csrf")
       );
       assert!(request.lines().any(|l| l == "x-csrf-token: fake-csrf"));
+   }
+
+   /// What the Android app's client puts on the wire, for a search and for a
+   /// post's page: the headers it was given, in their order, the length of a
+   /// body where the app has it, and nothing of a browser's. The account's web
+   /// cookies stay with its browser, and the ones the app is handed with it.
+   #[tokio::test]
+   async fn the_android_client_sends_what_the_app_does_and_nothing_of_a_browser() {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      use super::super::{
+         android::{
+            self,
+            Form,
+         },
+         client::install_csrf,
+         cookies::Jar,
+      };
+
+      let jar = Jar::memory();
+      let mut handed = HeaderMap::new();
+      for cookie in ["guest_id=g; Path=/", "__cf_bm=browser; Path=/"] {
+         handed.append(header::SET_COOKIE, HeaderValue::from_static(cookie));
+      }
+      jar.absorb(7, &handed).await;
+      let app = HttpClient::new("", "", Purpose::Api)
+         .with_cookies(Arc::clone(&jar))
+         .for_app();
+      let egress = Egress {
+         session: 7,
+         proxy:   None,
+      };
+
+      let mut cookies = Vec::new();
+      for form in [Form::Get, Form::Post] {
+         let mut headers = android::headers(7, "fake-auth", form, Some("1234")).unwrap();
+         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("signed"));
+         install_csrf(&mut headers, "fake-auth", "fake-csrf").unwrap();
+         android::finish_headers(&mut headers, form);
+
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let uri = format!("http://{}/graphql/a/b", listener.local_addr().unwrap());
+         let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+               let len = socket.read(&mut buf).await.unwrap();
+               assert_ne!(len, 0);
+               request.extend_from_slice(&buf[..len]);
+            }
+            socket
+               .write_all(
+                  b"HTTP/1.1 200 OK\r\nSet-Cookie: __cf_bm=app; Path=/\r\nContent-Length: \
+                    0\r\nConnection: close\r\n\r\n",
+               )
+               .await
+               .unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+         });
+         let sent = async {
+            if form == Form::Post {
+               let body = Bytes::from_static(b"packed");
+               app.post_query_on_with_deadline(&uri, &headers, body, Some(&egress), None)
+                  .await
+            } else {
+               app.get_once_on_with_deadline(&uri, &headers, Some(&egress), None)
+                  .await
+            }
+         };
+         tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .unwrap()
+            .unwrap();
+         let request = server.await.unwrap();
+         let (head, _) = request.split_once("\r\n\r\n").unwrap();
+         let fields: Vec<(String, String)> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(": "))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+            .collect();
+         let names: Vec<&str> = fields
+            .iter()
+            .map(|(name, _)| name.as_str())
+            // The connection's own, which HTTP/2 does not send.
+            .filter(|name| !matches!(*name, "host" | "connection"))
+            .collect();
+         let length = (form == Form::Post).then_some("content-length");
+         let given: Vec<&str> = headers
+            .keys()
+            .map(axum::http::HeaderName::as_str)
+            .filter(|name| *name != "cookie")
+            .chain(length)
+            .chain(["cookie"])
+            .collect();
+         assert_eq!(names, given);
+         let value = |name: &str| {
+            let (_, value) = fields.iter().find(|(held, _)| held == name).unwrap();
+            value.clone()
+         };
+         assert_eq!(value("user-agent"), android::user_agent(7));
+         assert_eq!(value("accept-encoding"), "br, gzip");
+         assert_eq!(value("x-guest-token"), "1234");
+         if form == Form::Post {
+            assert_eq!(value("content-type"), "application/json");
+            assert_eq!(value("content-encoding"), "gzip");
+            assert_eq!(value("content-length"), "6");
+         }
+         cookies.push(value("cookie"));
+      }
+      assert_eq!(cookies, [
+         "auth_token=fake-auth; ct0=fake-csrf",
+         "auth_token=fake-auth; ct0=fake-csrf; __cf_bm=app",
+      ]);
+      assert_eq!(jar.snapshot(7).await["__cf_bm"], "browser");
+   }
+
+   /// An exit the edge blocks one client on is left to the other. One the ban
+   /// file names is out for both.
+   #[test]
+   fn the_android_client_has_a_breaker_of_its_own() {
+      let exits: Vec<_> = (0..6)
+         .map(|port| {
+            ProxyConfig {
+               host:     "exit.example".to_owned(),
+               port:     9000 + port,
+               kind:     ProxyKind::Socks5,
+               username: None,
+               password: None,
+            }
+         })
+         .collect();
+      let web = PrimaryPool::new(exits.clone());
+      let app = web.apart();
+      assert!(app.ban(&exits[0]));
+      assert!(!app.ban(&exits[0]), "it is news once");
+      assert!(app.is_blocked(&exits[0]) && !web.is_blocked(&exits[0]));
+      assert_eq!(app.parked().len(), 1);
+      assert!(web.banned_ports().is_empty() && web.parked().is_empty());
+
+      assert!(web.block(&exits[1]).is_some());
+      assert!(web.is_blocked(&exits[1]) && !app.is_blocked(&exits[1]));
+      app.note_served(&exits[2]);
+      assert!(app.recently_served(&exits[2]) && !web.recently_served(&exits[2]));
+
+      // What the file says is read into the flags both hold.
+      web.slot_for(&exits[3])
+         .unwrap()
+         .banned
+         .store(true, Ordering::Release);
+      assert!(web.is_blocked(&exits[3]) && app.is_blocked(&exits[3]));
    }
 
    /// Cloudflare's clearance cookie reaches the server on a search and on

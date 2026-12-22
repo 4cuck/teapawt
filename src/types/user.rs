@@ -13,6 +13,11 @@ pub enum VerifiedType {
    Government,
 }
 
+/// What a [`User`]'s number of posts, likes or media is when X's answer did not
+/// say. The Android app's search asks for fewer of an author's numbers than the
+/// web client's, and 0 would be a wrong answer.
+pub const UNKNOWN_COUNT: i64 = -1;
+
 #[expect(
    clippy::struct_field_names,
    reason = "user_pic matches the API field name"

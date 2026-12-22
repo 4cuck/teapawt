@@ -1077,6 +1077,48 @@ pub(crate) fn operation_name(api: &str) -> &str {
 /// or without.
 pub(crate) const POST_PREFIX: &str = "post:";
 
+/// In front of an endpoint, the key of the query X's Android app sends for the
+/// same thing (`api::android`).
+///
+/// The app's queries are its own and X counts each against a window of its
+/// own, so they are kept apart from the web client's `GET` and `POST` as those
+/// two are from each other. The endpoint is the app's query id with the web
+/// client's name for the call, so that [`operation_name`] reads one name
+/// however a call is sent.
+pub(crate) const ANDROID_PREFIX: &str = "android:";
+
+/// Whether a call made under `api` goes out as X's Android app.
+pub(crate) fn is_app_call(api: &str) -> bool {
+   api.starts_with(ANDROID_PREFIX)
+}
+
+/// Whether X refuses a suspended account the call made under `api`.
+///
+/// That is known of the web client's calls by name
+/// ([`is_closed_to_suspended`]). The app's are open: on 2026-12-22 a suspended
+/// account was answered every one of them, with the posts a working account was
+/// given.
+pub(crate) fn closed_to_suspended(api: &str) -> bool {
+   !is_app_call(api) && is_closed_to_suspended(operation_name(api))
+}
+
+/// Whether a 429 to the call made under `api` is held against the account's
+/// profile reads ([`is_profile_op`]), which a second one takes it off for
+/// good. The app's windows are a tenth the size of the web client's and are
+/// run out sooner, which says nothing of the account.
+pub(crate) fn is_profile_call(api: &str) -> bool {
+   !is_app_call(api) && is_profile_op(operation_name(api))
+}
+
+/// What stands in front of a key's endpoint: [`POST_PREFIX`],
+/// [`ANDROID_PREFIX`], or nothing for a `GET`.
+fn key_prefix(key: &str) -> &'static str {
+   [POST_PREFIX, ANDROID_PREFIX]
+      .into_iter()
+      .find(|prefix| key.starts_with(prefix))
+      .unwrap_or("")
+}
+
 /// What the one window X keeps for every call it has given none of its own
 /// is recorded under. It is 187 calls per account, and any such call spends
 /// it for all of them. Never a call's own key: only where a window is kept.
@@ -1322,8 +1364,8 @@ impl SessionLimits {
          op_name,
          op_name == "SearchTimeline",
          is_self_service(op_name),
-         is_profile_op(op_name),
-         is_closed_to_suspended(op_name),
+         is_profile_call(api),
+         closed_to_suspended(api),
          now,
       )
    }
@@ -1600,7 +1642,7 @@ impl SessionLimits {
    }
 
    /// Bring what is kept under a query's former id to the key it has now:
-   /// `current`, with [`POST_PREFIX`] in front or without. A start does this
+   /// `current`, with a [`key_prefix`] in front or without. A start does this
    /// to what it reads back, for a query whose window is its own.
    ///
    /// A window and a rest are kept under the query's endpoint, id and all
@@ -1614,11 +1656,10 @@ impl SessionLimits {
    /// Of two windows for the one key the one that resets later stands, and
    /// two rests are folded as [`Self::fold_rests`] folds them.
    pub(crate) fn follow_query_id(&mut self, current: &str) {
-      let post = current.starts_with(POST_PREFIX);
+      let prefix = key_prefix(current);
       let name = operation_name(current);
-      let former = |key: &String| {
-         key != current && key.starts_with(POST_PREFIX) == post && operation_name(key) == name
-      };
+      let former =
+         |key: &String| key != current && key_prefix(key) == prefix && operation_name(key) == name;
       if window_key(current) == current {
          let moved: Vec<String> = self
             .apis
@@ -1672,7 +1713,22 @@ impl SessionLimits {
    #[must_use]
    pub fn refuses(&self, api: &str) -> bool {
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
-      self.refuses_at(operation_name(api), now)
+      self.refuses_call_at(api, now)
+   }
+
+   /// [`Self::refuses`] by the caller's clock. It goes by the key and not the
+   /// name alone: the same thing asked for as X's Android app is not refused
+   /// where the web client's call would be.
+   fn refuses_call_at(&self, api: &str, now: i64) -> bool {
+      let name = operation_name(api);
+      self.refuses_at_classified(
+         name,
+         name == "SearchTimeline",
+         is_self_service(name),
+         is_profile_call(api),
+         closed_to_suspended(api),
+         now,
+      )
    }
 
    pub(crate) fn refuses_at(&self, name: &str, now: i64) -> bool {
@@ -1853,10 +1909,8 @@ impl SessionLimits {
    ) -> Spend {
       let op_name = operation_name(api);
       let is_search = op_name == "SearchTimeline";
-      let is_view_clean = !is_search
-         && !is_self_service(op_name)
-         && is_closed_to_suspended(op_name);
-      if self.rejected || self.is_globally_limited_at(now) || self.refuses_at(op_name, now) {
+      let is_view_clean = !is_search && !is_self_service(op_name) && closed_to_suspended(api);
+      if self.rejected || self.is_globally_limited_at(now) || self.refuses_call_at(api, now) {
          return Spend::Denied;
       }
       if self.resting_at(api, now) {
@@ -2072,7 +2126,7 @@ impl SessionLimits {
          self.refuse(api);
          return Damage::Search;
       }
-      if is_profile_op(name) {
+      if is_profile_call(api) {
          self.profile_strikes = self.profile_strikes.saturating_add(1);
          if self.profile_strikes >= 2 {
             self.profile_banned = true;
@@ -2102,6 +2156,7 @@ pub struct Session {
    // Cookie credentials
    pub auth_token:   String,
    pub ct0:          String,
+
    /// `"search"` or `"search-pass"` keeps this account out of profile and
    /// tweet reads. Absent means the shared view pool, which is every account
    /// already on disk.
@@ -3079,6 +3134,35 @@ mod tests {
       limits.follow_query_id("post:z/Retweeters");
       assert_eq!(limits.window("post:y/Retweeters").unwrap().remaining, 90);
       assert_eq!(limits.apis.len(), 4);
+   }
+
+   /// The three ways a search is sent go by one name and have three windows.
+   /// A start that took the app's for a former id of the web client's would
+   /// fold a spent one into one with calls left.
+   #[test]
+   fn the_apps_search_window_is_not_taken_for_the_web_clients() {
+      let now = 1_000_000;
+      let (get, post) = ("new/SearchTimeline", "post:new/SearchTimeline");
+      let app = "android:new/SearchTimeline";
+      let mut limits = SessionLimits::default();
+      limits.reserve_for_search();
+      limits.update_limit("old/SearchTimeline", 50, 40, now + 100);
+      limits.update_limit("post:old/SearchTimeline", 50, 30, now + 200);
+      limits.update_limit("android:old/SearchTimeline", 50, 0, now + 300);
+      limits.rest_for_at("android:old/SearchTimeline", 60, now);
+
+      for key in [get, post, app] {
+         limits.follow_query_id(key);
+      }
+      let left = |key: &str| limits.window(key).unwrap().remaining;
+      assert_eq!([left(get), left(post), left(app)], [40, 30, 0]);
+      assert_eq!(limits.apis.len(), 3);
+      assert!(limits.resting_at(app, now));
+      assert!(!limits.resting_at(get, now) && !limits.resting_at(post, now));
+      // The query has one name however it is sent, and a window of its own.
+      assert_eq!(operation_name(app), "SearchTimeline");
+      assert_eq!(window_key(app), app);
+      assert_eq!(key_for(app, SessionKind::OAuth), app);
    }
 
    #[test]

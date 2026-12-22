@@ -93,6 +93,7 @@ use crate::{
       Poll,
       Timeline,
       Tweet,
+      UNKNOWN_COUNT,
       User,
       VerifiedType,
       Video,
@@ -1991,6 +1992,11 @@ struct Account {
    suspended:       bool,
 }
 
+/// A count, unless X's answer did not give it.
+fn known(count: i64) -> Option<i64> {
+   (count != UNKNOWN_COUNT).then_some(count)
+}
+
 fn account(user: &User, fields: &UserFields) -> Account {
    let verified = fields
       .verified
@@ -2016,9 +2022,10 @@ fn account(user: &User, fields: &UserFields) -> Account {
       website: fields.website.then(|| nonempty(&user.website)).flatten(),
       followers: fields.followers.then_some(user.followers),
       following: fields.following.then_some(user.following),
-      posts: fields.posts.then_some(user.tweets),
-      likes: fields.likes.then_some(user.likes),
-      media: fields.media.then_some(user.media),
+      // One X's answer left out is left out here too, and not called 0.
+      posts: known(user.tweets).filter(|_| fields.posts),
+      likes: known(user.likes).filter(|_| fields.likes),
+      media: known(user.media).filter(|_| fields.media),
       joined_at: fields.joined.then(|| stamp(user.join_date)).flatten(),
       pinned_tweet_id: fields
          .pinned
@@ -3024,6 +3031,15 @@ mod tests {
          value["banner_url"],
          "https://pbs.twimg.com/profile_banners/7/1/1500x500"
       );
+   }
+
+   #[test]
+   fn a_count_x_did_not_give_is_left_out_and_a_zero_is_not() {
+      let mut ada = user("ada");
+      (ada.tweets, ada.likes, ada.media) = (0, UNKNOWN_COUNT, UNKNOWN_COUNT);
+      let value = serde_json::to_value(account(&ada, &UserFields::full())).unwrap();
+      assert_eq!(value["posts"], 0);
+      assert!(value.get("likes").is_none() && value.get("media").is_none());
    }
 
    #[test]

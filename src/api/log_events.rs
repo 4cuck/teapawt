@@ -38,6 +38,9 @@ pub enum Event {
    Account429,
    /// An upstream 403 with no more specific classification.
    UpstreamForbidden,
+   /// X refused an account a call it made as X's Android app. Many a minute
+   /// say that X no longer takes the web client's cookies from the app.
+   AppRefused,
    /// A call moved to another account.
    SessionRetry,
    /// X answered a search with an empty page or an empty 404.
@@ -57,7 +60,7 @@ pub enum Event {
 }
 
 impl Event {
-   const ALL: [Self; 23] = [
+   const ALL: [Self; 24] = [
       Self::HeaderStall,
       Self::LateHeaders,
       Self::StalledTwice,
@@ -71,6 +74,7 @@ impl Event {
       Self::BackoffAsked,
       Self::Account429,
       Self::UpstreamForbidden,
+      Self::AppRefused,
       Self::SessionRetry,
       Self::SearchEmpty,
       Self::SearchRested,
@@ -98,6 +102,7 @@ impl Event {
          Self::BackoffAsked => "answers asking for backoff",
          Self::Account429 => "account 429s",
          Self::UpstreamForbidden => "unclassified 403s",
+         Self::AppRefused => "calls refused as the Android app",
          Self::SessionRetry => "session retries",
          Self::SearchEmpty => "empty searches",
          Self::SearchRested => "searches rested",

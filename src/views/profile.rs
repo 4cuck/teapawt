@@ -19,6 +19,7 @@ use crate::{
       Prefs,
       Profile,
       TimelineKind,
+      UNKNOWN_COUNT,
       User,
    },
    utils::{
@@ -472,7 +473,10 @@ fn render_user_card(user: &User, config: &Config, prefs: Option<&Prefs>) -> Mark
                        (render_stat(user.tweets, "posts", "Tweets", None))
                        (render_stat(user.following, "following", "", Some(&format!("/{}/following", user.username))))
                        (render_stat(user.followers, "followers", "", Some(&format!("/{}/followers", user.username))))
-                       (render_stat(user.likes, "likes", "", None))
+                       // Not on the record X gives its Android app.
+                       @if user.likes != UNKNOWN_COUNT {
+                           (render_stat(user.likes, "likes", "", None))
+                       }
                    }
                    // Neither feed can be inferred from the regular post or media count.
                    @if !user.protected && !user.suspended {
@@ -510,8 +514,14 @@ fn render_banner(user: &User, config: &Config, proxy: bool) -> Markup {
 
 /// Render photo rail showing recent media.
 fn render_photo_rail(photos: &[GalleryPhoto], user: &User, config: &Config, proxy: bool) -> Markup {
-   let count = compact_profile_stat(user.media);
-   let exact_count = formatters::format_with_commas(user.media);
+   // Not on the record X gives its Android app.
+   let badge = html! {
+       @if user.media != UNKNOWN_COUNT {
+           span class="photo-rail-media-badge" title=(formatters::format_with_commas(user.media)) {
+               (compact_profile_stat(user.media))
+           }
+       }
+   };
 
    html! {
        div class="photo-rail-card" {
@@ -519,7 +529,7 @@ fn render_photo_rail(photos: &[GalleryPhoto], user: &User, config: &Config, prox
                a href=(format!("/{}/media", user.username)) {
                    span class="photo-rail-icon-wrap" {
                        span class="icon-picture photo-rail-media-icon" aria-hidden="true" {}
-                       span class="photo-rail-media-badge" title=(exact_count) { (&count) }
+                       (badge)
                    }
                    span class="photo-rail-media-label" { "Media" }
                }
@@ -531,7 +541,7 @@ fn render_photo_rail(photos: &[GalleryPhoto], user: &User, config: &Config, prox
                div class="photo-rail-header-mobile-inner" {
                    span class="photo-rail-icon-wrap" {
                        span class="icon-picture photo-rail-media-icon" aria-hidden="true" {}
-                       span class="photo-rail-media-badge" title=(exact_count) { (&count) }
+                       (badge)
                    }
                    span { "Media" }
                }

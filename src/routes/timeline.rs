@@ -186,7 +186,7 @@ async fn fetch_profile(
          }
          // We already have first_pages. Never read it again or wait on an
          // upstream media request just to fill a missing strip of thumbnails.
-         let missing = !skip_rail && page.rail.is_none() && user.media > 0;
+         let missing = !skip_rail && page.rail.is_none() && user.media != 0;
          let media_id = missing.then(|| user.id.clone());
          let cached_rail = async {
             let id = media_id.as_deref()?;

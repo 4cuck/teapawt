@@ -11,6 +11,7 @@ use std::{
 
 use super::{
    super::{
+      android,
       budget,
       log_events::{
          self,
@@ -1467,7 +1468,7 @@ impl ApiClient {
             },
             HintedOutcome::Reassigned(user) => {
                media.cancel();
-               let fresh_rail = if want_media && user.media > 0 {
+               let fresh_rail = if want_media && user.media != 0 {
                   None
                } else {
                   Some(Vec::new())
@@ -1775,7 +1776,9 @@ impl ApiClient {
    /// [`search_users`](Self::search_users), and
    /// [`search_lists`](Self::search_lists) send for that tab. It runs on the
    /// same accounts, passes the same checks, and a denylisted string is
-   /// remembered and rewritten the same way. Only the reading differs.
+   /// remembered and rewritten the same way. Only the reading differs, and
+   /// that it is made as the web client whichever client searches go out as:
+   /// the body is X's answer to that ([`android::as_web`]).
    pub async fn search_raw(
       &self,
       query: &str,
@@ -1783,7 +1786,7 @@ impl ApiClient {
       product: &str,
    ) -> Result<RawSearch> {
       let sent = self.denylist.prepare(query);
-      match self.fetch_search_raw(&sent, cursor, product).await {
+      match android::as_web(Box::pin(self.fetch_search_raw(&sent, cursor, product))).await {
          Err(Error::SearchDenylisted) => {
             tracing::info!(query = sent, "X denylisted this search, remembering it");
             self.denylist.remember(&sent);
@@ -1791,7 +1794,7 @@ impl ApiClient {
             if retry == sent {
                return Err(Error::SearchDenylisted);
             }
-            match self.fetch_search_raw(&retry, cursor, product).await {
+            match android::as_web(Box::pin(self.fetch_search_raw(&retry, cursor, product))).await {
                Err(Error::SearchDenylisted) => {
                   self.denylist.remember(&retry);
                   Err(Error::SearchDenylisted)
@@ -2069,16 +2072,18 @@ impl ApiClient {
    /// Get a tweet with its inline article data.
    ///
    /// Uses `TweetDetail` (not `TweetResultByIdQuery`) because only the detail
-   /// endpoint supports `withArticleRichContentState`.
+   /// endpoint supports `withArticleRichContentState`. It is asked as the web
+   /// client whichever client calls go out as: X's Android app is not given
+   /// the text of an article.
    pub async fn get_article_tweet(&self, tweet_id: &str) -> Result<(Tweet, Article)> {
-      let data = self
-         .graphql_request::<ConversationData>(
-            endpoints::GRAPH_TWEET_DETAIL,
-            &endpoints::tweet_detail_vars(tweet_id, None, "Relevance"),
-            endpoints::GQL_FEATURES,
-            Some(endpoints::TWEET_DETAIL_FIELD_TOGGLES),
-         )
-         .await?;
+      let variables = endpoints::tweet_detail_vars(tweet_id, None, "Relevance");
+      let data = android::as_web(Box::pin(self.graphql_request::<ConversationData>(
+         endpoints::GRAPH_TWEET_DETAIL,
+         &variables,
+         endpoints::GQL_FEATURES,
+         Some(endpoints::TWEET_DETAIL_FIELD_TOGGLES),
+      )))
+      .await?;
 
       // Parse the conversation to get the Tweet (reuses proven logic).
       let conversation = parser::parse_conversation(&data, tweet_id, false)?;

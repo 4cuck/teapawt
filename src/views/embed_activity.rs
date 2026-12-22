@@ -932,7 +932,7 @@ pub fn build_activity_pub_with_reply(
          header_static:    header_url,
          followers_count:  tweet.user.followers,
          following_count:  tweet.user.following,
-         statuses_count:   tweet.user.tweets,
+         statuses_count:   tweet.user.tweets.max(0),
          hide_collections: false,
          noindex:          false,
          emojis:           vec![],

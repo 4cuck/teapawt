@@ -415,8 +415,8 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=26";
-            script src="/js/admin-stats.js?v=39" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=27";
+            script src="/js/admin-stats.js?v=40" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
@@ -2833,8 +2833,8 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=26"));
-      assert!(markup.contains("/js/admin-stats.js?v=39"));
+      assert!(markup.contains("/css/admin-stats.css?v=27"));
+      assert!(markup.contains("/js/admin-stats.js?v=40"));
       assert!(markup.contains("/admin/stats/search-limits#search-429s"));
       assert!(markup.contains("<a href=\"/admin/stats/search-limits\">Search limits</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));

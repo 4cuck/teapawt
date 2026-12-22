@@ -2810,7 +2810,7 @@
     if (pacingBusy) return;
     pacingBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset'
+      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset, [data-send-as]'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
@@ -3024,6 +3024,22 @@
       '/admin/stats/pacing/methods/settings',
       { post: methodNames(selects, 'post'), both: methodNames(selects, 'both') },
       'Request methods saved.'
+    );
+  }
+
+  // Which of X's clients calls go out as: a button each, in force at a click.
+  function handleSendAs(button) {
+    if (button.getAttribute('aria-pressed') === 'true') return;
+    if (pacingDirty && !window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    void runPacingAction(
+      'Changing the client...',
+      '/admin/stats/pacing/client',
+      { sendAs: button.getAttribute('data-send-as') },
+      'The client was changed.'
     );
   }
 
@@ -4142,6 +4158,13 @@
     if (target.closest('#view-pacing-reset')) {
       event.preventDefault();
       handleViewPacingReset();
+      return;
+    }
+
+    const sendAs = target.closest('[data-send-as]');
+    if (sendAs) {
+      event.preventDefault();
+      handleSendAs(sendAs);
       return;
     }
 

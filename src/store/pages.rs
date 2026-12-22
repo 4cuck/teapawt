@@ -1523,8 +1523,8 @@ impl Inner {
                has_rail,
                ..
             } if now - previous.fetched >= REWRITE_FLOOR
-               && old != counts
-               && (!has_rail || live.rail.is_some() || old.media != counts.media) =>
+               && !old.agree(counts)
+               && (!has_rail || live.rail.is_some() || !old.media_agrees(counts)) =>
             {
                Some(name::REPLACED)
             },
@@ -1561,13 +1561,13 @@ impl Inner {
       };
       // A page read without its rail, for a feed, does not cost the stored
       // page the rail it was read with while the media count stands.
-      if live.rail.is_none() && stored.counts.media == counts.media {
+      if live.rail.is_none() && stored.counts.media_agrees(counts) {
          live.rail.clone_from(&copy.rail);
       }
       let gained_rail = live.rail.is_some() && copy.rail.is_none();
       // A page stored under the handle the account had before is not the
       // page any more: every post on it links to that handle.
-      let still_the_page = stored.counts == counts
+      let still_the_page = stored.counts.agree(counts)
          && copy.user.username == live.user.username
          && judge::same_posts(&copy, &live).all
          && !gained_rail;

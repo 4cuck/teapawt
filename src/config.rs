@@ -18,6 +18,7 @@ pub use crate::types::{
 };
 use crate::{
    api::methods::{
+      SendAs,
       Verb,
       Verbs,
    },
@@ -432,13 +433,19 @@ pub struct GraphqlMethodsConfig {
    /// lists goes out both ways. Every query on neither goes out as a `GET`.
    #[serde(default)]
    pub both: Vec<String>,
+   /// Which of X's clients calls go out as: `web`, `android_search` for its
+   /// Android app on searches, or `android` for the app on all it can ask. The
+   /// two lists are the web client's.
+   #[serde(default, rename = "sendAs")]
+   pub send_as: SendAs,
 }
 
 impl Default for GraphqlMethodsConfig {
    fn default() -> Self {
       Self {
-         post: default_graphql_post(),
-         both: Vec::new(),
+         post:    default_graphql_post(),
+         both:    Vec::new(),
+         send_as: SendAs::Web,
       }
    }
 }
@@ -2349,7 +2356,8 @@ mod tests {
       assert_eq!(example.graphql_methods.unknown(), Vec::<String>::new());
 
       // A configuration file written before the section existed has none.
-      let section = "[graphqlMethods]\npost = [ \"ListLatestTweetsTimeline\" ]\nboth = []\n";
+      let section =
+         "[graphqlMethods]\nsendAs = \"web\"\npost = [ \"ListLatestTweetsTimeline\" ]\nboth = []\n";
       assert!(text.contains(section), "the example's section moved");
       let older: Config = toml::from_str(&text.replace(section, "")).unwrap();
       assert_eq!(older.graphql_methods, GraphqlMethodsConfig::default());
@@ -2382,6 +2390,17 @@ mod tests {
       ]);
       let omitted: GraphqlMethodsConfig = toml::from_str("").unwrap();
       assert_eq!(omitted, GraphqlMethodsConfig::default());
+      assert_eq!(omitted.send_as, SendAs::Web);
+
+      // The client calls go out as is written the way the form saves it, and
+      // leaves the verbs alone. One there is not is a mistake to hear about.
+      for send_as in SendAs::ALL {
+         let text = format!("sendAs = \"{}\"", send_as.as_str());
+         let read: GraphqlMethodsConfig = toml::from_str(&text).unwrap();
+         assert_eq!(read.send_as, send_as);
+         assert_eq!(read.verbs(), Verbs::defaults());
+      }
+      assert!(toml::from_str::<GraphqlMethodsConfig>("sendAs = \"iphone\"").is_err());
    }
 
    #[test]
