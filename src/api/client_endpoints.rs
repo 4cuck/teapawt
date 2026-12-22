@@ -377,7 +377,8 @@ impl OpenProfile {
 
 /// One page of a search as X answered it.
 pub struct RawSearch {
-   /// The response body, unparsed: what X sent, byte for byte.
+   /// The response body, unparsed: what X sent, byte for byte. The Android
+   /// app's is in the web client's shape instead.
    pub body:  bytes::Bytes,
    /// Whether the page holds no post, account, or list.
    pub empty: bool,
@@ -1777,16 +1778,17 @@ impl ApiClient {
    /// [`search_lists`](Self::search_lists) send for that tab. It runs on the
    /// same accounts, passes the same checks, and a denylisted string is
    /// remembered and rewritten the same way. Only the reading differs, and
-   /// that it is made as the web client whichever client searches go out as:
-   /// the body is X's answer to that ([`android::as_web`]).
+   /// which client it is made as ([`android::as_raw`]). Where raw searches are
+   /// turned off, the API refuses one before it gets here.
    pub async fn search_raw(
       &self,
       query: &str,
       cursor: Option<&str>,
       product: &str,
    ) -> Result<RawSearch> {
+      let raw = self.methods.raw_searches();
       let sent = self.denylist.prepare(query);
-      match android::as_web(Box::pin(self.fetch_search_raw(&sent, cursor, product))).await {
+      match android::as_raw(raw, Box::pin(self.fetch_search_raw(&sent, cursor, product))).await {
          Err(Error::SearchDenylisted) => {
             tracing::info!(query = sent, "X denylisted this search, remembering it");
             self.denylist.remember(&sent);
@@ -1794,7 +1796,8 @@ impl ApiClient {
             if retry == sent {
                return Err(Error::SearchDenylisted);
             }
-            match android::as_web(Box::pin(self.fetch_search_raw(&retry, cursor, product))).await {
+            let again = Box::pin(self.fetch_search_raw(&retry, cursor, product));
+            match android::as_raw(raw, again).await {
                Err(Error::SearchDenylisted) => {
                   self.denylist.remember(&retry);
                   Err(Error::SearchDenylisted)

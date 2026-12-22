@@ -67,6 +67,7 @@ use super::{
 };
 use crate::{
    AppState,
+   api::methods::RawSearches,
    config::SearchGateMode,
    error::{
       Error,
@@ -643,6 +644,7 @@ async fn docs(State(state): State<AppState>, jar: CookieJar) -> Response {
       state.passes.admits(&jar),
       search_gate,
       api_maintenance,
+      state.api.request_methods().raw_body(),
    );
    let markup = PageLayout::new(&state.config, "API", content)
       .description("JSON API for search, profiles, and posts. A search pass is required.")
@@ -811,6 +813,8 @@ fn post_search_page(
 /// The body is not stored for the next call. It is the largest answer this
 /// API gives, and the page store is capped by entries, not by bytes.
 async fn raw_search(state: &AppState, pass: &SearchPass, params: &SearchParams, tab: Tab) -> Reply {
+   // Before anything is counted: a search refused here costs its pass nothing.
+   raw_answered(state.api.request_methods().raw_searches())?;
    let (text, after) = raw_request(params, tab)?;
    if let Some(response) = search_limit(&state.passes, pass) {
       return Ok(response);
@@ -820,6 +824,17 @@ async fn raw_search(state: &AppState, pass: &SearchPass, params: &SearchParams, 
       json_bytes(StatusCode::OK, found.body),
       found.empty,
    ))
+}
+
+/// Whether raw searches are answered here at all. Asking again does not help
+/// where they are not, so one is told what a `format` nobody knows is.
+fn raw_answered(raw: RawSearches) -> Checked<()> {
+   if raw == RawSearches::Off {
+      return Err(Refusal::invalid(
+         "format=raw is turned off on this site. Leave format out for the compact format.",
+      ));
+   }
+   Ok(())
 }
 
 /// What a `format=raw` search sends X: the text and the cursor, each checked
@@ -2544,7 +2559,10 @@ mod tests {
 
    use super::*;
    use crate::{
-      api::timeline_posts,
+      api::{
+         methods::RawBody,
+         timeline_posts,
+      },
       types::{
          Photo,
          TweetStats,
@@ -3488,6 +3506,51 @@ mod tests {
             .unwrap()
             .contains("format=raw")
       );
+   }
+
+   #[test]
+   fn a_raw_search_is_refused_only_where_they_are_turned_off() {
+      for raw in [RawSearches::Web, RawSearches::Same] {
+         assert!(raw_answered(raw).is_ok(), "{raw:?}");
+      }
+      let refusal = raw_answered(RawSearches::Off).unwrap_err();
+      assert_eq!(
+         (refusal.status, refusal.code),
+         (StatusCode::BAD_REQUEST, "invalid")
+      );
+      assert!(refusal.retry_after.is_none());
+      assert!(refusal.message.contains("format=raw is turned off"));
+   }
+
+   /// The page promises X's own bytes only while that is what is sent.
+   #[test]
+   fn the_page_says_what_a_raw_search_is_given_now() {
+      let page = |raw| {
+         views::json_api::render_with_api_maintenance(
+            "https://xitter.cf",
+            true,
+            SearchGateMode::Off,
+            false,
+            raw,
+         )
+         .into_string()
+      };
+      let exact = page(RawBody::Exact);
+      assert!(exact.contains("byte for byte"));
+      assert!(!exact.contains("Android app"));
+      assert!(exact.contains(", or use <code>format=raw</code>."));
+
+      let reshaped = page(RawBody::Reshaped);
+      assert!(!reshaped.contains("byte for byte"));
+      assert!(reshaped.contains("as its Android app gets it"));
+      assert!(reshaped.contains("/api/search?q=rust&amp;f=latest&amp;format=raw"));
+
+      let off = page(RawBody::Refused);
+      assert!(off.contains("<h2>Raw search</h2>"));
+      assert!(off.contains("turned off on this site"));
+      assert!(!off.contains("byte for byte"));
+      assert!(!off.contains(", or use <code>format=raw</code>."));
+      assert!(!off.contains("&amp;format=raw"));
    }
 
    async fn body_of(response: Response) -> serde_json::Value {

@@ -5,19 +5,24 @@ use maud::{
    html,
 };
 
-use crate::config::SearchGateMode;
+use crate::{
+   api::methods::RawBody,
+   config::SearchGateMode,
+};
 
 /// The docs page. `open` means the visitor has a Search Pass.
 pub fn render(origin: &str, open: bool, search_gate: SearchGateMode) -> Markup {
-   render_with_api_maintenance(origin, open, search_gate, false)
+   render_with_api_maintenance(origin, open, search_gate, false, RawBody::Exact)
 }
 
-/// The docs page with global API maintenance notice support.
+/// The docs page with global API maintenance notice support. `raw` is what a
+/// search with `format=raw` is given now.
 pub fn render_with_api_maintenance(
    origin: &str,
    open: bool,
    search_gate: SearchGateMode,
    api_maintenance: bool,
+   raw: RawBody,
 ) -> Markup {
    let search_restricted = matches!(
       search_gate,
@@ -261,7 +266,10 @@ pub fn render_with_api_maintenance(
                "A page has up to 20 results, X's own page size, and there is no " code { "count" } " parameter here. "
                "The answer to an identical compact search is reused for up to 5 minutes, or 10 for a cursor page. "
                "To hear from X sooner, change the query, for example with a newer " code { "since_id:" }
-               ", or use " code { "format=raw" } "."
+               @if raw != RawBody::Refused {
+                   ", or use " code { "format=raw" }
+               }
+               "."
            }
            p {
                "The search page's filters work here too. "
@@ -376,108 +384,7 @@ pub fn render_with_api_maintenance(
                "Raw responses, people and lists are unavailable. For one community’s timeline use " code { "community_tweets" } " with its ID."
            }
 
-           h2 { "Raw search" }
-           p {
-               "A client that already reads X's own JSON can have it. Add "
-               code { "format=raw" }
-               " to "
-               code { "GET /api/search" }
-               " and the answer is X's "
-               code { "SearchTimeline" }
-               " response as it arrived: the same JSON, byte for byte, with nothing mapped, renamed, or left out. "
-               "Without "
-               code { "format" }
-               ", or with "
-               code { "format=compact" }
-               ", a search answers in the compact format the rest of this page describes."
-           }
-           pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) "/api/search?q=rust&f=latest&format=raw'" } }
-           p {
-               code { "q" }
-               ", "
-               code { "f" }
-               ", the filters, and "
-               code { "cursor" }
-               " work as they do above, on every tab. The results are under "
-               code { "data.search_by_raw_query.search_timeline.timeline.instructions" }
-               ". The cursor for the next page is in there too: the cursor entry whose "
-               code { "cursorType" }
-               " is "
-               code { "Bottom" }
-               " holds it as "
-               code { "value" }
-               ". On a later page X can send that entry in a "
-               code { "TimelineReplaceEntry" }
-               " instruction instead of among the entries. Send the value back as "
-               code { "cursor" }
-               ". It is the same token as "
-               code { "meta.cursor" }
-               ", so one format can carry on from the other."
-           }
-           p {
-               "The last page carries a "
-               code { "TimelineTerminateTimeline" }
-               " instruction whose "
-               code { "direction" }
-               " is "
-               code { "Bottom" }
-               " or "
-               code { "TopAndBottom" }
-               ". It can come with the last results or on an empty page after them, so read that page and stop. "
-               "Do not wait for the cursor to disappear or repeat: X usually sends one on the last page too, and it is a new token each time. "
-               "If the instruction never comes, stop after two pages in a row with no results."
-           }
-           p { "A first page, cut down to the parts named above:" }
-           pre { code {
-"{
-  \"data\": {\"search_by_raw_query\": {\"search_timeline\": {\"timeline\": {
-    \"instructions\": [{
-      \"type\": \"TimelineAddEntries\",
-      \"entries\": [
-        {
-          \"entryId\": \"tweet-20\",
-          \"content\": {\"itemContent\": {\"tweet_results\": {\"result\": {
-            \"rest_id\": \"20\",
-            \"legacy\": {\"full_text\": \"just setting up my twttr\", …},
-            …
-          }}}}
-        },
-        {
-          \"entryId\": \"cursor-bottom-0\",
-          \"content\": {\"cursorType\": \"Bottom\", \"value\": \"…\"}
-        }
-      ]
-    }]
-  }}}}
-}"
-           } }
-           p {
-               "Nothing is taken out on the way. Promoted entries, X's own prompts, every repost of one post, and the posts X shows above a matching reply on Top arrive as X listed them, and "
-               code { "f=media" }
-               " is X's Media tab as it is. "
-               code { "tweet.fields" }
-               " and "
-               code { "user.fields" }
-               " choose from the compact format, so a call that sends either with "
-               code { "format=raw" }
-               " is refused as "
-               code { "invalid" }
-               ". Fields about the viewer, such as "
-               code { "favorited" }
-               " and "
-               code { "following" }
-               ", describe the account the search ran on, not you."
-           }
-           p {
-               "The shape is X's, and X changes it without notice. "
-               "A call that fails still answers in the error shape below, with a status that is not 200. "
-               "When X could not fill one field of a page, its own "
-               code { "errors" }
-               " array arrives beside "
-               code { "data" }
-               ", under a 200. "
-               "Only " code { "/api/search" } " supports " code { "format=raw" } "."
-           }
+           (raw_section(origin, raw))
 
            h2 id="trending" { "Trending topics, news and stories" }
            p {
@@ -693,6 +600,134 @@ pub fn render_with_api_maintenance(
                    tr { td { code { "error" } } td { "500" } td { "The call failed on this side." } }
                }
            }
+       }
+   }
+}
+
+/// How to ask for X's own answer, for as long as there is one to ask for.
+fn raw_section(origin: &str, raw: RawBody) -> Markup {
+   if raw == RawBody::Refused {
+      return html! {
+       h2 { "Raw search" }
+       p {
+           "Raw search is turned off on this site. A search with "
+           code { "format=raw" }
+           " is refused as "
+           code { "invalid" }
+           ". Leave "
+           code { "format" }
+           " out for the compact format the rest of this page describes."
+       }
+      };
+   }
+   html! {
+       h2 { "Raw search" }
+       p {
+           "A client that already reads X's own JSON can have it. Add "
+           code { "format=raw" }
+           " to "
+           code { "GET /api/search" }
+           " and the answer is X's "
+           code { "SearchTimeline" }
+           @if raw == RawBody::Reshaped {
+               " response as its Android app gets it, put in the shape X's web client gets. It is not X's own bytes. What X does not give the app is missing, such as the sizes of a picture and the conversation a reply belongs to, and an author's numbers of posts, likes and media are "
+               code { "-1" }
+               ". "
+           } @else {
+               " response as it arrived: the same JSON, byte for byte, with nothing mapped, renamed, or left out. "
+           }
+           "Without "
+           code { "format" }
+           ", or with "
+           code { "format=compact" }
+           ", a search answers in the compact format the rest of this page describes."
+       }
+       pre { code { "curl -sS --compressed \\\n  -H 'Authorization: Bearer tpk_…' \\\n  '" (origin) "/api/search?q=rust&f=latest&format=raw'" } }
+       p {
+           code { "q" }
+           ", "
+           code { "f" }
+           ", the filters, and "
+           code { "cursor" }
+           " work as they do above, on every tab. The results are under "
+           code { "data.search_by_raw_query.search_timeline.timeline.instructions" }
+           ". The cursor for the next page is in there too: the cursor entry whose "
+           code { "cursorType" }
+           " is "
+           code { "Bottom" }
+           " holds it as "
+           code { "value" }
+           ". On a later page X can send that entry in a "
+           code { "TimelineReplaceEntry" }
+           " instruction instead of among the entries. Send the value back as "
+           code { "cursor" }
+           ". It is the same token as "
+           code { "meta.cursor" }
+           ", so one format can carry on from the other."
+       }
+       p {
+           "The last page carries a "
+           code { "TimelineTerminateTimeline" }
+           " instruction whose "
+           code { "direction" }
+           " is "
+           code { "Bottom" }
+           " or "
+           code { "TopAndBottom" }
+           ". It can come with the last results or on an empty page after them, so read that page and stop. "
+           "Do not wait for the cursor to disappear or repeat: X usually sends one on the last page too, and it is a new token each time. "
+           "If the instruction never comes, stop after two pages in a row with no results."
+       }
+       p { "A first page, cut down to the parts named above:" }
+       pre { code {
+"{
+  \"data\": {\"search_by_raw_query\": {\"search_timeline\": {\"timeline\": {
+    \"instructions\": [{
+      \"type\": \"TimelineAddEntries\",
+      \"entries\": [
+        {
+          \"entryId\": \"tweet-20\",
+          \"content\": {\"itemContent\": {\"tweet_results\": {\"result\": {
+            \"rest_id\": \"20\",
+            \"legacy\": {\"full_text\": \"just setting up my twttr\", …},
+            …
+          }}}}
+        },
+        {
+          \"entryId\": \"cursor-bottom-0\",
+          \"content\": {\"cursorType\": \"Bottom\", \"value\": \"…\"}
+        }
+      ]
+    }]
+  }}}}
+}"
+       } }
+       p {
+           "Nothing is taken out on the way. Promoted entries, X's own prompts, every repost of one post, and the posts X shows above a matching reply on Top arrive as X listed them, and "
+           code { "f=media" }
+           " is X's Media tab as it is. "
+           code { "tweet.fields" }
+           " and "
+           code { "user.fields" }
+           " choose from the compact format, so a call that sends either with "
+           code { "format=raw" }
+           " is refused as "
+           code { "invalid" }
+           ". Fields about the viewer, such as "
+           code { "favorited" }
+           " and "
+           code { "following" }
+           ", describe the account the search ran on, not you."
+       }
+       p {
+           "The shape is X's, and X changes it without notice. "
+           "A call that fails still answers in the error shape below, with a status that is not 200. "
+           "When X could not fill one field of a page, its own "
+           code { "errors" }
+           " array arrives beside "
+           code { "data" }
+           ", under a 200. "
+           "Only " code { "/api/search" } " supports " code { "format=raw" } "."
        }
    }
 }

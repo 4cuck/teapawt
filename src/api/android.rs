@@ -69,7 +69,10 @@ use time::{
 
 use super::{
    endpoints,
-   methods::SendAs,
+   methods::{
+      RawSearches,
+      SendAs,
+   },
 };
 use crate::{
    error::{
@@ -166,12 +169,23 @@ tokio::task_local! {
 
 /// Make the calls in `work` as the web client, whatever is chosen.
 ///
-/// That is for what the app's answer does not have. A raw search is promised
-/// as X's own `SearchTimeline` answer, byte for byte, and the app's in the web
-/// client's shape is not what X sent. The app is given the title of an article
-/// and the picture above it, and not the article.
+/// That is for what the app's answer does not have. A raw search is X's own
+/// `SearchTimeline` answer, byte for byte, unless an operator chose otherwise
+/// ([`as_raw`]), and the app's in the web client's shape is not what X sent.
+/// The app is given the title of an article and the picture above it, and not
+/// the article.
 pub fn as_web<F: Future>(work: F) -> impl Future<Output = F::Output> {
    AS_WEB.scope((), work)
+}
+
+/// Make the search in `work`, whose answer is given raw, as the client that is
+/// chosen for those: the web client, or the one every other search goes out as.
+pub async fn as_raw<F: Future>(raw: RawSearches, work: F) -> F::Output {
+   if raw == RawSearches::Same {
+      work.await
+   } else {
+      as_web(work).await
+   }
 }
 
 /// Whether this is being run inside [`as_web`].
@@ -938,6 +952,7 @@ fn web_post(post: &mut Value) {
       "retweeted_status_result",
    )]);
    result_in(&mut legacy, "retweeted_status_result", web_post);
+   web_post_facts(it, &mut legacy);
    it.insert("legacy".to_owned(), legacy.into());
 
    if let Some(core) = object_in(it, "core") {
@@ -969,6 +984,38 @@ fn web_post(post: &mut Value) {
       && let Some(cover) = cover.get_mut("result")
    {
       article.insert("cover_media".to_owned(), cover.take());
+   }
+}
+
+/// What the web client is told of a post in `legacy` and the app is told
+/// elsewhere or in other words. The pages here do without, and a program that
+/// reads a raw search does not.
+fn web_post_facts(post: &Object, legacy: &mut Object) {
+   if let Some(time) = legacy
+      .get("created_at_ms")
+      .and_then(Value::as_i64)
+      .and_then(web_time)
+   {
+      legacy.insert("created_at".to_owned(), time.into());
+   }
+   if let Some(author) = post.get("core").and_then(|core| {
+      core
+         .pointer("/user_results/rest_id")
+         .or_else(|| core.pointer("/user_results/result/rest_id"))
+   }) {
+      legacy.insert("user_id_str".to_owned(), author.clone());
+   }
+   if !legacy.contains_key("is_quote_status") {
+      legacy.insert("is_quote_status".to_owned(), false.into());
+   }
+   // A post that answers nobody began the conversation it is in. Which one an
+   // answer or a repost is in is not said.
+   let elsewhere = ["reply_to_results", "reply_to_user_results"]
+      .iter()
+      .any(|name| post.contains_key(*name))
+      || legacy.contains_key("retweeted_status_result");
+   if !elsewhere && let Some(id) = post.get("rest_id") {
+      legacy.insert("conversation_id_str".to_owned(), id.clone());
    }
 }
 

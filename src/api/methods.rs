@@ -576,6 +576,59 @@ impl SendAs {
    }
 }
 
+/// What a raw search is given: one the API is asked for with `format=raw`,
+/// which is answered with X's body and not with a page read from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawSearches {
+   /// X's answer to its web client, byte for byte, whichever client the other
+   /// searches go out as.
+   #[default]
+   Web,
+   /// The answer to the client the other searches go out as. The Android
+   /// app's is put in the web client's shape, and is not X's own bytes.
+   Same,
+   /// A refusal. X is not asked.
+   Off,
+}
+
+impl RawSearches {
+   pub const ALL: [Self; 3] = [Self::Web, Self::Same, Self::Off];
+
+   /// The value the form on `/admin/stats/pacing` carries for it, which is
+   /// also how it is saved and written in the configuration file.
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::Web => "web",
+         Self::Same => "same",
+         Self::Off => "off",
+      }
+   }
+
+   /// As an operator reads it.
+   #[must_use]
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Web => "Web client, X's exact bytes",
+         Self::Same => "Same client as other searches",
+         Self::Off => "Off",
+      }
+   }
+}
+
+/// What the body of a raw search is while a [`SendAs`] and a [`RawSearches`]
+/// are in force together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawBody {
+   /// X's own bytes.
+   Exact,
+   /// X's answer to its Android app, in the web client's shape.
+   Reshaped,
+   /// There is none: the search is refused.
+   Refused,
+}
+
 /// The verb of every operation.
 ///
 /// A bit each for the operations sent as a `POST` and for the ones sent both
@@ -767,6 +820,8 @@ struct Live {
    verbs:       RwLock<Verbs>,
    /// The place of the [`SendAs`] in force in [`SendAs::ALL`].
    send_as:     AtomicUsize,
+   /// The place of the [`RawSearches`] in force in [`RawSearches::ALL`].
+   raw:         AtomicUsize,
    /// Calls made of each operation, so that one sent both ways alternates.
    turns:       [AtomicU32; SLOTS],
    /// For each operation's `GET` and its `POST`: when the pool was last read
@@ -811,6 +866,7 @@ impl RequestMethods {
          live: Arc::new(Live {
             verbs:       RwLock::new(verbs),
             send_as:     AtomicUsize::new(0),
+            raw:         AtomicUsize::new(0),
             turns:       array::from_fn(|_| AtomicU32::new(0)),
             looks:       array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)]),
             started:     Instant::now(),
@@ -858,6 +914,33 @@ impl RequestMethods {
          .position(|&listed| listed == send_as)
          .unwrap_or_default();
       self.live.send_as.store(place, Ordering::Relaxed);
+   }
+
+   /// What a raw search is given.
+   #[must_use]
+   pub fn raw_searches(&self) -> RawSearches {
+      RawSearches::ALL
+         .get(self.live.raw.load(Ordering::Relaxed))
+         .copied()
+         .unwrap_or_default()
+   }
+
+   pub fn set_raw_searches(&self, raw: RawSearches) {
+      let place = RawSearches::ALL
+         .iter()
+         .position(|&listed| listed == raw)
+         .unwrap_or_default();
+      self.live.raw.store(place, Ordering::Relaxed);
+   }
+
+   /// What the body of a raw search is now.
+   #[must_use]
+   pub fn raw_body(&self) -> RawBody {
+      match self.raw_searches() {
+         RawSearches::Off => RawBody::Refused,
+         RawSearches::Same if self.send_as().covers("SearchTimeline") => RawBody::Reshaped,
+         RawSearches::Web | RawSearches::Same => RawBody::Exact,
+      }
    }
 
    /// Whether this call of a query sent both ways starts as a `POST`. Every

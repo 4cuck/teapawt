@@ -487,7 +487,7 @@ fn search_parameters() -> Vec<Value> {
       "name": "format",
       "in": "query",
       "schema": { "type": "string", "enum": ["compact", "raw"], "default": "compact" },
-      "description": "compact is this API's JSON: PostPage, AccountPage, or ListPage. raw is X's SearchTimeline response as it arrived, byte for byte, with nothing mapped or left out: RawSearchTimeline. With raw, q, f, the filters, and cursor work the same, the next cursor is the value of the cursor entry whose cursorType is Bottom, and tweet.fields and user.fields are refused."
+      "description": "compact is this API's JSON: PostPage, AccountPage, or ListPage. raw is X's SearchTimeline response as it arrived, byte for byte, with nothing mapped or left out: RawSearchTimeline. A site can turn raw off, and then refuses it as invalid, or can answer it with what X sends its Android app, in the same shape but not X's own bytes; /api says which is in force. With raw, q, f, the filters, and cursor work the same, the next cursor is the value of the cursor entry whose cursorType is Bottom, and tweet.fields and user.fields are refused."
    }));
    parameters
 }
@@ -890,7 +890,7 @@ fn raw_search_schema() -> Value {
    let open = json!({ "type": "object", "additionalProperties": true });
    json!({
       "type": "object",
-      "description": "X's SearchTimeline response, passed on byte for byte when a search is called with format=raw. The shape is X's and X changes it without notice, so only its outline is described here. The results are the entries in data.search_by_raw_query.search_timeline.timeline.instructions. The cursor entry whose cursorType is Bottom holds the next page's cursor as value; on a later page X can send that entry in a TimelineReplaceEntry instruction. The last page carries a TimelineTerminateTimeline instruction whose direction is Bottom or TopAndBottom, with or without results on it; X usually still sends a cursor there, a new token each time. Nothing is deduplicated or dropped. Fields about the viewer, such as favorited and following, describe the account the search ran on.",
+      "description": "X's SearchTimeline response, passed on byte for byte when a search is called with format=raw, unless the site answers raw searches as X's Android app (see format). The shape is X's and X changes it without notice, so only its outline is described here. The results are the entries in data.search_by_raw_query.search_timeline.timeline.instructions. The cursor entry whose cursorType is Bottom holds the next page's cursor as value; on a later page X can send that entry in a TimelineReplaceEntry instruction. The last page carries a TimelineTerminateTimeline instruction whose direction is Bottom or TopAndBottom, with or without results on it; X usually still sends a cursor there, a new token each time. Nothing is deduplicated or dropped. Fields about the viewer, such as favorited and following, describe the account the search ran on.",
       "required": ["data"],
       "additionalProperties": true,
       "properties": {

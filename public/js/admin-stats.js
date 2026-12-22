@@ -2810,7 +2810,7 @@
     if (pacingBusy) return;
     pacingBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset, [data-send-as]'
+      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset, [data-send-as], [data-raw-searches]'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
@@ -3027,19 +3027,35 @@
     );
   }
 
-  // Which of X's clients calls go out as: a button each, in force at a click.
-  function handleSendAs(button) {
+  // A choice with a button for each answer, in force at a click. The pressed
+  // one is in force already.
+  function handleChoice(button, pending, path, body, fallback) {
     if (button.getAttribute('aria-pressed') === 'true') return;
     if (pacingDirty && !window.confirm(
       'The settings have changes that are not saved, and this will discard them. Go on?'
     )) {
       return;
     }
-    void runPacingAction(
+    void runPacingAction(pending, path, body, fallback);
+  }
+
+  function handleSendAs(button) {
+    handleChoice(
+      button,
       'Changing the client...',
       '/admin/stats/pacing/client',
       { sendAs: button.getAttribute('data-send-as') },
       'The client was changed.'
+    );
+  }
+
+  function handleRawSearches(button) {
+    handleChoice(
+      button,
+      'Changing raw API searches...',
+      '/admin/stats/pacing/raw',
+      { rawSearches: button.getAttribute('data-raw-searches') },
+      'Raw API searches were changed.'
     );
   }
 
@@ -4165,6 +4181,13 @@
     if (sendAs) {
       event.preventDefault();
       handleSendAs(sendAs);
+      return;
+    }
+
+    const rawSearches = target.closest('[data-raw-searches]');
+    if (rawSearches) {
+      event.preventDefault();
+      handleRawSearches(rawSearches);
       return;
     }
 

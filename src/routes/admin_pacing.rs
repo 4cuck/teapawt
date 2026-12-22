@@ -51,6 +51,7 @@ use crate::{
       self,
       GraphqlMethods,
       MethodsInput,
+      RawSearchesInput,
       SendAsInput,
    },
    refused_accounts::{
@@ -137,6 +138,7 @@ fn routes<B: Backend>() -> Router<B> {
          post(save_view_settings::<B>),
       )
       .route("/admin/stats/pacing/client", post(save_client::<B>))
+      .route("/admin/stats/pacing/raw", post(save_raw::<B>))
       .route("/admin/stats/pacing/view/reset", post(use_view_file::<B>))
       .route(
          "/admin/stats/pacing/methods/settings",
@@ -456,6 +458,33 @@ async fn save_client<B: Backend>(
    }
 }
 
+/// Choose what raw searches are given, from the next one on.
+async fn save_raw<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return refused(StatusCode::BAD_REQUEST, "Could not read request body.");
+   };
+   let Ok(RawSearchesInput { raw_searches }) = serde_json::from_slice(&body) else {
+      return refused(
+         StatusCode::BAD_REQUEST,
+         "Expected JSON with \"rawSearches\": \"web\", \"same\" or \"off\".",
+      );
+   };
+   match state.methods().save_raw_searches(raw_searches).await {
+      Ok(()) => {
+         let send_as = state.methods().panel().send_as;
+         done(graphql_methods::describe_raw(raw_searches, send_as))
+      },
+      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   }
+}
+
 async fn use_methods_file<B: Backend>(
    State(state): State<B>,
    jar: CookieJar,
@@ -562,6 +591,7 @@ mod tests {
          SessionPool,
          methods::{
             OPERATIONS,
+            RawSearches,
             RequestMethods,
             SendAs,
             Verb,
@@ -930,16 +960,18 @@ mod tests {
       assert!(html.contains("Rests up to 6 hours · no moves"));
    }
 
-   const METHOD_PATHS: [&str; 3] = [
+   const METHOD_PATHS: [&str; 4] = [
       "/admin/stats/pacing/methods/settings",
       "/admin/stats/pacing/methods/reset",
       "/admin/stats/pacing/client",
+      "/admin/stats/pacing/raw",
    ];
 
    #[tokio::test]
    async fn only_the_administrator_on_this_site_can_change_request_methods() {
       let site = site();
-      let body = json!({ "post": ["TweetDetail"], "sendAs": "android" }).to_string();
+      let body =
+         json!({ "post": ["TweetDetail"], "sendAs": "android", "rawSearches": "off" }).to_string();
       for path in METHOD_PATHS {
          for (session, origin) in [
             (None, ORIGIN),
@@ -966,7 +998,60 @@ mod tests {
       }
       assert_eq!(site.methods.current(), Verbs::defaults());
       assert_eq!(site.methods.send_as(), SendAs::Web);
+      assert_eq!(site.methods.raw_searches(), RawSearches::Web);
       assert!(site.methods_store.row().is_none());
+   }
+
+   #[tokio::test]
+   async fn admin_chooses_what_raw_searches_are_given_at_a_click() {
+      let site = site();
+      let post = |path: &str, body: &str| {
+         site
+            .app
+            .clone()
+            .oneshot(call(Method::POST, path, Some(ADMIN), ORIGIN, body))
+      };
+      let page = async || {
+         let request = call(Method::GET, "/admin/stats/pacing", Some(ADMIN), ORIGIN, "");
+         text(site.app.clone().oneshot(request).await.unwrap()).await
+      };
+      let pressed = |html: &str, choice: RawSearches| {
+         let button = format!(
+            r#"data-raw-searches="{}" aria-pressed="true""#,
+            choice.as_str()
+         );
+         html.contains(&button)
+      };
+      assert!(pressed(&page().await, RawSearches::Web));
+
+      let chosen = post("/admin/stats/pacing/client", r#"{"sendAs":"android"}"#).await;
+      assert_eq!(chosen.unwrap().status(), StatusCode::OK);
+      let still_web = "raw API searches, which still go out as the web client";
+      assert!(page().await.contains(still_web));
+
+      for choice in [RawSearches::Off, RawSearches::Same, RawSearches::Web] {
+         let body = json!({ "rawSearches": choice.as_str() }).to_string();
+         let response = post("/admin/stats/pacing/raw", &body).await.unwrap();
+         assert_eq!(response.status(), StatusCode::OK);
+         let said = text(response).await;
+         assert!(
+            said.contains(graphql_methods::describe_raw(choice, SendAs::Android)),
+            "{said}"
+         );
+         assert_eq!(site.methods.raw_searches(), choice);
+         let html = page().await;
+         for other in RawSearches::ALL {
+            assert_eq!(pressed(&html, other), other == choice);
+         }
+         assert_eq!(html.contains(still_web), choice == RawSearches::Web);
+         // The client the other searches go out as is left alone.
+         assert_eq!(site.methods.send_as(), SendAs::Android);
+      }
+      for wrong in [r#"{"rawSearches":"on"}"#, r#"{"sendAs":"web"}"#, "off", ""] {
+         let response = post("/admin/stats/pacing/raw", wrong).await.unwrap();
+         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{wrong}");
+      }
+      assert_eq!(site.methods.raw_searches(), RawSearches::Web);
    }
 
    #[tokio::test]

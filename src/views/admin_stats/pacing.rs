@@ -19,6 +19,7 @@ use crate::{
       OPERATIONS,
       Operation,
       PostWindow,
+      RawSearches,
       SHARED_POST_WINDOW,
       SendAs,
       Verb,
@@ -244,6 +245,7 @@ fn content(
          }
          (maintenance_card(search_gate))
          (client_card(methods))
+         (raw_card(methods))
          section class="admin-section" aria-labelledby="search-pacing-section-title" {
             div class="admin-section-heading" {
                div {
@@ -252,9 +254,11 @@ fn content(
                }
             }
             @if methods.send_as.covers("SearchTimeline") {
-               (not_the_apps(
+               (not_the_apps(if methods.raw == RawSearches::Web {
+                  "Searches go out as X's Android app now, which has one way to send them (50 in 15 minutes per account). The pace set here holds for them. The request method is only for raw API searches, which still go out as the web client."
+               } else {
                   "Searches go out as X's Android app now, which has one way to send them (50 in 15 minutes per account). The pace set here holds for them. The request method does not."
-               ))
+               }))
             }
             (status_card(panel, methods.send_as, now))
             (settings_form(panel))
@@ -311,6 +315,46 @@ fn client_card(methods: &MethodsPanel) -> Markup {
          p class="autobuy-hint" {
             "As the Android app an account has 50 calls of each query in 15 minutes, and 187 of a post's page. X answers suspended accounts through it too, so those are asked first and the working ones are spared. X does not give the app a profile's number of likes and media, and profile pages leave them out. If X stops answering the app, those calls fail until the web client is chosen again: the accounts it refuses are rested for an hour, and none is taken for dead."
             @if let Some(file) = methods.file_send_as.filter(|&file| file != chosen) {
+               " " (file_note(true, file.label()))
+            }
+         }
+      }
+   }
+}
+
+/// What raw searches are given, a button for each. They are the searches that
+/// can go out as another client than the one chosen above.
+fn raw_card(methods: &MethodsPanel) -> Markup {
+   let chosen = methods.raw;
+   html! {
+      div id="raw-card" class="admin-gate-card admin-gate-card--ok" {
+         div class="admin-gate-header" {
+            strong { "Raw API searches" }
+            div class="admin-badge-row" {
+               span class=(if chosen == RawSearches::Off { "admin-badge admin-badge--neutral" } else { "admin-badge admin-badge--ok" }) {
+                  (chosen.label())
+               }
+            }
+         }
+         p class="admin-gate-detail" {
+            strong { (graphql_methods::describe_raw(chosen, methods.send_as)) }
+            " A choice is in force from the next search on, and is kept across restarts."
+         }
+         div class="admin-action-buttons" {
+            @for choice in RawSearches::ALL {
+               button
+                  class=(if choice == chosen { "admin-btn admin-btn--primary" } else { "admin-btn" })
+                  type="button"
+                  data-raw-searches=(choice.as_str())
+                  aria-pressed=(choice == chosen)
+               {
+                  (choice.label())
+               }
+            }
+         }
+         p class="autobuy-hint" {
+            "These are API searches with " code { "format=raw" } ", made by programs that read X's own JSON. As the web client they spend its search window on the same accounts that search as the app, so an account can show both."
+            @if let Some(file) = methods.file_raw.filter(|&file| file != chosen) {
                " " (file_note(true, file.label()))
             }
          }

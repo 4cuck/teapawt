@@ -9,10 +9,11 @@
 //!
 //! The same row keeps which of X's clients calls go out as ([`SendAs`]): the
 //! web client, whose verbs these are, or X's Android app, for searches or for
-//! everything it can ask. The two choices are saved apart, so that going back
-//! to the web client finds the verbs as they were.
+//! everything it can ask. And it keeps what a raw search is given
+//! ([`RawSearches`]). The choices are saved apart, so that going back to the
+//! web client finds the verbs as they were.
 //!
-//! The request path does not come here: it reads both from
+//! The request path does not come here: it reads all three from
 //! [`RequestMethods`], which this keeps in step. What the choice costs and
 //! buys at X is written up in [`crate::api::methods`].
 
@@ -48,6 +49,7 @@ use tokio_postgres::{
 use crate::{
    api::methods::{
       OPERATIONS,
+      RawSearches,
       RequestMethods,
       SHARED_POST_WINDOW,
       SendAs,
@@ -182,17 +184,29 @@ impl Store for PgStore {
 #[derive(Serialize, Deserialize)]
 struct Saved {
    #[serde(default, skip_serializing_if = "Option::is_none")]
-   post:    Option<Vec<String>>,
+   post:         Option<Vec<String>>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
-   both:    Option<Vec<String>>,
+   both:         Option<Vec<String>>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
+   send_as:      Option<SendAs>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   raw_searches: Option<RawSearches>,
+}
+
+/// The choices that were saved here. One that is `None` was not, and is the
+/// configuration file's.
+#[derive(Clone, Copy, Default)]
+struct Choices {
+   /// The verbs, and when they were saved.
+   verbs:   Option<(Verbs, i64)>,
    send_as: Option<SendAs>,
+   raw:     Option<RawSearches>,
 }
 
 impl Saved {
-   fn of(verbs: Option<Verbs>, send_as: Option<SendAs>) -> Self {
+   fn of(chosen: Choices) -> Self {
       let names = |verb| {
-         verbs.map(|verbs| {
+         chosen.verbs.map(|(verbs, _)| {
             verbs
                .names(verb)
                .into_iter()
@@ -201,9 +215,10 @@ impl Saved {
          })
       };
       Self {
-         post: names(Verb::Post),
-         both: names(Verb::Both),
-         send_as,
+         post:         names(Verb::Post),
+         both:         names(Verb::Both),
+         send_as:      chosen.send_as,
+         raw_searches: chosen.raw,
       }
    }
 }
@@ -229,6 +244,37 @@ pub const fn describe_client(send_as: SendAs) -> &'static str {
          "Searches, profiles, posts and reposters go out as X's Android app. What it is not asked \
           here goes out as the web client: follower lists, lists, communities, Explore, articles, \
           Spaces and broadcasts."
+      },
+   }
+}
+
+/// JSON sent by the buttons that choose what raw searches are given.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct RawSearchesInput {
+   #[serde(rename = "rawSearches")]
+   pub raw_searches: RawSearches,
+}
+
+/// What the choice for raw searches comes to while calls go out as `send_as`,
+/// for the banner after it is made and for its card.
+#[must_use]
+pub fn describe_raw(raw: RawSearches, send_as: SendAs) -> &'static str {
+   match (raw, send_as.covers("SearchTimeline")) {
+      (RawSearches::Web, true) => {
+         "Raw searches go out as X's web client while the other searches go out as its Android \
+          app. They are answered with X's exact bytes."
+      },
+      (RawSearches::Same, true) => {
+         "Raw searches go out as X's Android app, like the other searches. The answer has the web \
+          client's shape, without a few fields X does not give the app, such as picture sizes."
+      },
+      (RawSearches::Web | RawSearches::Same, false) => {
+         "Raw searches go out as X's web client, like the other searches, and are answered with \
+          X's exact bytes."
+      },
+      (RawSearches::Off, _) => {
+         "Raw searches are refused, and X is not asked. The API tells the caller to leave format \
+          out."
       },
    }
 }
@@ -346,6 +392,10 @@ pub struct MethodsPanel {
    pub send_as:      SendAs,
    /// The configuration file's choice of it, where another was saved here.
    pub file_send_as: Option<SendAs>,
+   /// What a raw search is given.
+   pub raw:          RawSearches,
+   /// The configuration file's choice of it, where another was saved here.
+   pub file_raw:     Option<RawSearches>,
    /// The verbs in force.
    pub verbs:        Verbs,
    /// The configuration file's.
@@ -361,12 +411,15 @@ struct Live {
    saved_at:      Option<i64>,
    /// Whether the client in force was.
    send_as_saved: bool,
+   /// Whether what raw searches are given was.
+   raw_saved:     bool,
    store_error:   Option<String>,
 }
 
 struct Inner {
    file:         Verbs,
    file_send_as: SendAs,
+   file_raw:     RawSearches,
    file_unknown: Vec<String>,
    /// The verbs the request path reads. It is the one copy of the choice in
    /// force: nothing here holds a second.
@@ -410,19 +463,22 @@ impl GraphqlMethods {
             "[graphqlMethods] names operations this build does not send; they are ignored"
          );
       }
-      let (file, file_send_as) = (file.verbs(), file.send_as);
+      let (file, file_send_as, file_raw) = (file.verbs(), file.send_as, file.raw_searches);
       methods.set(file);
       methods.set_send_as(file_send_as);
+      methods.set_raw_searches(file_raw);
       Self {
          inner: Arc::new(Inner {
             file,
             file_send_as,
+            file_raw,
             file_unknown,
             methods,
             store,
             live: RwLock::new(Live {
                saved_at:      None,
                send_as_saved: false,
+               raw_saved:     false,
                store_error:   None,
             }),
             changing: Mutex::new(()),
@@ -443,45 +499,46 @@ impl GraphqlMethods {
          .store_error = Some(error);
    }
 
-   /// Put a choice in force: the saved verbs with the time they were saved
-   /// at, and the saved client. What is `None` is the configuration file's.
-   fn settle(&self, verbs: Option<(Verbs, i64)>, send_as: Option<SendAs>) {
+   /// Put the saved choices in force, and the configuration file's where none
+   /// was saved.
+   fn settle(&self, chosen: Choices) {
       let inner = &self.inner;
       inner
          .methods
-         .set(verbs.map_or(inner.file, |(verbs, _)| verbs));
+         .set(chosen.verbs.map_or(inner.file, |(verbs, _)| verbs));
       inner
          .methods
-         .set_send_as(send_as.unwrap_or(inner.file_send_as));
+         .set_send_as(chosen.send_as.unwrap_or(inner.file_send_as));
+      inner
+         .methods
+         .set_raw_searches(chosen.raw.unwrap_or(inner.file_raw));
       let mut live = inner.live.write().unwrap_or_else(PoisonError::into_inner);
-      live.saved_at = verbs.map(|(_, at)| at);
-      live.send_as_saved = send_as.is_some();
+      live.saved_at = chosen.verbs.map(|(_, at)| at);
+      live.send_as_saved = chosen.send_as.is_some();
+      live.raw_saved = chosen.raw.is_some();
       live.store_error = None;
    }
 
    /// What is in force and was saved here, as [`Self::settle`] takes it.
-   fn saved(&self) -> (Option<(Verbs, i64)>, Option<SendAs>) {
+   fn saved(&self) -> Choices {
       let live = self
          .inner
          .live
          .read()
          .unwrap_or_else(PoisonError::into_inner);
       let methods = &self.inner.methods;
-      (
-         live.saved_at.map(|at| (methods.current(), at)),
-         live.send_as_saved.then(|| methods.send_as()),
-      )
+      Choices {
+         verbs:   live.saved_at.map(|at| (methods.current(), at)),
+         send_as: live.send_as_saved.then(|| methods.send_as()),
+         raw:     live.raw_saved.then(|| methods.raw_searches()),
+      }
    }
 
-   /// Keep both choices in Postgres and put them in force.
-   async fn keep(
-      &self,
-      verbs: Option<(Verbs, i64)>,
-      send_as: Option<SendAs>,
-   ) -> Result<(), String> {
-      let body = json!(Saved::of(verbs.map(|(verbs, _)| verbs), send_as));
+   /// Keep the choices in Postgres and put them in force.
+   async fn keep(&self, chosen: Choices) -> Result<(), String> {
+      let body = json!(Saved::of(chosen));
       self.inner.store.save(&body, now_unix()).await?;
-      self.settle(verbs, send_as);
+      self.settle(chosen);
       Ok(())
    }
 
@@ -493,7 +550,7 @@ impl GraphqlMethods {
          Err(err) => return self.note_store_error(err),
       };
       let Some((body, saved_at)) = stored else {
-         return self.settle(None, None);
+         return self.settle(Choices::default());
       };
       match serde_json::from_value::<Saved>(body) {
          Ok(saved) => {
@@ -503,8 +560,19 @@ impl GraphqlMethods {
                   "the client calls go out as was saved in Postgres"
                );
             }
+            if let Some(raw) = saved.raw_searches {
+               tracing::info!(
+                  raw = raw.label(),
+                  "what raw searches are given was saved in Postgres"
+               );
+            }
+            let chosen = Choices {
+               verbs:   None,
+               send_as: saved.send_as,
+               raw:     saved.raw_searches,
+            };
             let Some(post) = saved.post else {
-               return self.settle(None, saved.send_as);
+               return self.settle(chosen);
             };
             let (verbs, unknown) = Verbs::from_names(&post, &saved.both.unwrap_or_default());
             if !unknown.is_empty() {
@@ -519,7 +587,10 @@ impl GraphqlMethods {
                both = %verbs.names(Verb::Both).join(", "),
                "GraphQL request methods saved in Postgres are in force over the configuration file"
             );
-            self.settle(Some((verbs, saved_at)), saved.send_as);
+            self.settle(Choices {
+               verbs: Some((verbs, saved_at)),
+               ..chosen
+            });
          },
          Err(_) => {
             self.note_store_error("the saved GraphQL request methods cannot be read".to_owned());
@@ -549,6 +620,8 @@ impl GraphqlMethods {
       MethodsPanel {
          send_as:      self.inner.methods.send_as(),
          file_send_as: live.send_as_saved.then_some(self.inner.file_send_as),
+         raw:          self.inner.methods.raw_searches(),
+         file_raw:     live.raw_saved.then_some(self.inner.file_raw),
          verbs:        self.inner.methods.current(),
          file:         self.inner.file,
          file_unknown: self.inner.file_unknown.clone(),
@@ -562,9 +635,11 @@ impl GraphqlMethods {
    /// choice.
    pub async fn save(&self, verbs: Verbs) -> Result<(), String> {
       let _changing = self.inner.changing.lock().await;
-      let (_, send_as) = self.saved();
       self
-         .keep(Some((verbs, now_unix())), send_as)
+         .keep(Choices {
+            verbs: Some((verbs, now_unix())),
+            ..self.saved()
+         })
          .await
          .map_err(|err| {
             format!("Could not save the GraphQL request methods ({err}). Nothing was changed.")
@@ -582,9 +657,11 @@ impl GraphqlMethods {
    /// this. The verbs stay what they are.
    pub async fn save_send_as(&self, send_as: SendAs) -> Result<(), String> {
       let _changing = self.inner.changing.lock().await;
-      let (verbs, _) = self.saved();
       self
-         .keep(verbs, Some(send_as))
+         .keep(Choices {
+            send_as: Some(send_as),
+            ..self.saved()
+         })
          .await
          .map_err(|err| format!("Could not save the client ({err}). Nothing was changed."))?;
       tracing::info!(
@@ -594,18 +671,41 @@ impl GraphqlMethods {
       Ok(())
    }
 
+   /// Keep in Postgres what raw searches are given, and put it in force from
+   /// the next one on.
+   pub async fn save_raw_searches(&self, raw: RawSearches) -> Result<(), String> {
+      let _changing = self.inner.changing.lock().await;
+      self
+         .keep(Choices {
+            raw: Some(raw),
+            ..self.saved()
+         })
+         .await
+         .map_err(|err| {
+            format!("Could not save what raw searches are given ({err}). Nothing was changed.")
+         })?;
+      tracing::info!(raw = raw.label(), "what raw searches are given was changed");
+      Ok(())
+   }
+
    /// Forget the verbs that were saved and go back to `[graphqlMethods]`. The
-   /// client calls go out as stays what it is.
+   /// client calls go out as, and what raw searches are given, stay what they
+   /// are.
    pub async fn use_file(&self) -> Result<bool, String> {
       let _changing = self.inner.changing.lock().await;
-      let (verbs, send_as) = self.saved();
-      let kept = match send_as {
-         Some(_) => self.keep(None, send_as).await.map(|()| verbs.is_some()),
-         None => self.inner.store.clear().await,
+      let saved = self.saved();
+      let rest = Choices {
+         verbs: None,
+         ..saved
+      };
+      let kept = if rest.send_as.is_some() || rest.raw.is_some() {
+         self.keep(rest).await.map(|()| saved.verbs.is_some())
+      } else {
+         self.inner.store.clear().await
       };
       let existed = kept
          .map_err(|err| format!("Could not clear the saved GraphQL request methods ({err})."))?;
-      self.settle(None, send_as);
+      self.settle(rest);
       tracing::info!("GraphQL request methods reset to the configuration file");
       Ok(existed)
    }
@@ -702,6 +802,51 @@ pub(crate) mod tests {
          (read.send_as(), read.current()),
          (SendAs::Web, config.verbs())
       );
+   }
+
+   /// What raw searches are given is kept beside the other two, and neither
+   /// changing nor forgetting one of them changes it.
+   #[tokio::test]
+   async fn what_raw_searches_are_given_is_kept_apart_from_the_rest() {
+      let config = GraphqlMethodsConfig {
+         raw_searches: RawSearches::Same,
+         ..file(&["TweetDetail"])
+      };
+      let (controller, store, methods) = rig(MemStore::default(), &config);
+      controller.restore().await;
+      assert_eq!(methods.raw_searches(), RawSearches::Same);
+      assert_eq!(controller.panel().file_raw, None);
+
+      controller
+         .save_raw_searches(RawSearches::Off)
+         .await
+         .unwrap();
+      assert_eq!(methods.raw_searches(), RawSearches::Off);
+      assert_eq!(store.row().unwrap().0, json!({ "raw_searches": "off" }));
+      let panel = controller.panel();
+      assert_eq!(panel.raw, RawSearches::Off);
+      assert_eq!(panel.file_raw, Some(RawSearches::Same));
+
+      controller.save_send_as(SendAs::Android).await.unwrap();
+      controller.save(verbs(&["Retweeters"], &[])).await.unwrap();
+      assert!(controller.use_file().await.unwrap());
+      assert_eq!(methods.raw_searches(), RawSearches::Off);
+      let (body, _) = store.row().unwrap();
+      assert_eq!(body, json!({ "send_as": "android", "raw_searches": "off" }));
+
+      // The next start reads it back, over a file that says otherwise.
+      let (later, _, read) = rig(MemStore::holding(body, 7), &config);
+      assert_eq!(read.raw_searches(), RawSearches::Same);
+      later.restore().await;
+      assert_eq!(
+         (read.raw_searches(), read.send_as()),
+         (RawSearches::Off, SendAs::Android)
+      );
+      // And a row saved before there was a choice leaves it to the file.
+      let old = MemStore::holding(json!({ "send_as": "android" }), 7);
+      let (older, _, read) = rig(old, &config);
+      older.restore().await;
+      assert_eq!(read.raw_searches(), RawSearches::Same);
    }
 
    #[tokio::test]

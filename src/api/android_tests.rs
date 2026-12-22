@@ -1,6 +1,11 @@
 use super::*;
 use crate::{
    api::{
+      methods::{
+         RawBody,
+         RequestMethods,
+         Verbs,
+      },
       parser,
       schema::{
          ConversationData,
@@ -244,15 +249,40 @@ fn a_call_is_the_apps_where_the_choice_says_so() {
    }
 }
 
-/// A raw search is promised as X's answer to the web client.
+/// A raw search is X's answer to the web client, unless raw searches are to go
+/// out as the others do.
 #[tokio::test]
-async fn a_raw_search_is_the_web_clients_whatever_is_chosen() {
+async fn a_raw_search_is_the_web_clients_until_it_is_to_be_the_same() {
    let search = endpoints::GRAPH_SEARCH_TIMELINE;
-   as_web(async {
-      assert_eq!(key_for(SendAs::Android, search), None);
-   })
-   .await;
-   assert_eq!(key_for(SendAs::Android, search), Some(SEARCH_KEY));
+   for send_as in SendAs::ALL {
+      let others = key_for(send_as, search);
+      assert_eq!(
+         others,
+         send_as.covers("SearchTimeline").then_some(SEARCH_KEY)
+      );
+      let asked = async || key_for(send_as, search);
+      assert_eq!(as_raw(RawSearches::Web, asked()).await, None);
+      assert_eq!(as_raw(RawSearches::Same, asked()).await, others);
+
+      let methods = RequestMethods::new(Verbs::defaults());
+      methods.set_send_as(send_as);
+      for (raw, body) in [
+         (RawSearches::Web, RawBody::Exact),
+         (
+            RawSearches::Same,
+            if others.is_some() {
+               RawBody::Reshaped
+            } else {
+               RawBody::Exact
+            },
+         ),
+         (RawSearches::Off, RawBody::Refused),
+      ] {
+         methods.set_raw_searches(raw);
+         assert_eq!(methods.raw_searches(), raw);
+         assert_eq!(methods.raw_body(), body, "{send_as:?} {raw:?}");
+      }
+   }
 }
 
 #[test]
@@ -499,6 +529,35 @@ fn a_post_is_read_whole() {
    assert_eq!(user.join_date.unwrap().unix_timestamp(), 1_142_974_214);
    // What the app's search does not say is not taken for none.
    assert_eq!([user.tweets, user.likes, user.media], [UNKNOWN_COUNT; 3]);
+}
+
+/// The date, the author and the conversation are where a program that reads the
+/// web client's posts looks for them, and what the app is not told is left out.
+#[test]
+fn a_post_is_dated_and_signed_as_the_web_clients_is() {
+   let legacy = |mut raw: Value| {
+      web_post(&mut raw);
+      raw["legacy"].take()
+   };
+   let own = legacy(post("20", "just setting up my twttr"));
+   assert_eq!(own["created_at"], "Fri Dec 18 04:32:15 +0000 2026");
+   assert_eq!(own["user_id_str"], "7");
+   assert_eq!(own["conversation_id_str"], "20");
+   assert_eq!(own["is_quote_status"], false);
+
+   let mut reply = post("21", "@ada hi");
+   reply["reply_to_results"] = json!({"rest_id": "20"});
+   assert!(legacy(reply).get("conversation_id_str").is_none());
+   // One whose post was taken down still names who it answers.
+   let mut orphan = post("22", "@ada hi");
+   orphan["reply_to_user_results"] = json!({"rest_id": "7"});
+   assert!(legacy(orphan).get("conversation_id_str").is_none());
+
+   let mut quote = post("23", "this");
+   quote["quoted_tweet_results"] = json!({"rest_id": "20"});
+   let quote = legacy(quote);
+   assert_eq!(quote["is_quote_status"], true);
+   assert_eq!(quote["quoted_status_id_str"], "20");
 }
 
 #[test]

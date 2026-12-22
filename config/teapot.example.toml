@@ -303,8 +303,16 @@ warmupStartFraction = 0.15
 # answers suspended accounts through it as it answers working ones. It does not
 # give the app a profile's number of likes and media. The two lists and
 # requestMode are for calls that go out as the web client.
+#
+# rawSearches is what an API search with format=raw is given, and can be changed
+# live on the same page too. "web" is X's answer to its web client, byte for
+# byte: those searches go out as the web client whatever sendAs says, and spend
+# its window. "same" is the answer to the client sendAs has searches go out as.
+# The app's is put in the web client's shape, and is not X's own bytes. "off"
+# refuses them.
 [graphqlMethods]
 sendAs = "web"
+rawSearches = "web"
 post = [ "ListLatestTweetsTimeline" ]
 both = []
 
