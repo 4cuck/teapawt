@@ -4753,33 +4753,35 @@ impl ApiClient {
       } else {
          android::Form::Get
       };
-      let credential = match session.kind {
-         SessionKind::Cookie => &session.auth_token,
-         SessionKind::OAuth => &session.oauth_token,
+      // An account the app's own way of signing in is known for, its `OAuth`
+      // 1.0a token, signs with that as the app does. One held as cookies alone
+      // sends the app's bearer token and its cookies, which X takes too.
+      let has_oauth = !session.oauth_token.is_empty() && !session.oauth_secret.is_empty();
+      let credential = if has_oauth {
+         &session.oauth_token
+      } else {
+         &session.auth_token
       };
       let guest = self.guest_token(credential, via);
       let mut headers = android::headers(session.id, credential, form, guest.as_deref())?;
-      match session.kind {
-         SessionKind::Cookie => {
-            headers.insert(
-               header::AUTHORIZATION,
-               header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
-            );
-            let ct0 = self
-               .sessions
-               .ct0(session.id)
-               .unwrap_or_else(|| session.ct0.clone());
-            install_csrf(&mut headers, &session.auth_token, &ct0)?;
-         },
-         SessionKind::OAuth => {
-            let signed = android::sign(url, post, &session.oauth_token, &session.oauth_secret);
-            headers.insert(
-               header::AUTHORIZATION,
-               signed
-                  .parse()
-                  .map_err(|_| Error::Internal("invalid OAuth header value".into()))?,
-            );
-         },
+      if has_oauth {
+         let signed = android::sign(url, post, &session.oauth_token, &session.oauth_secret);
+         headers.insert(
+            header::AUTHORIZATION,
+            signed
+               .parse()
+               .map_err(|_| Error::Internal("invalid OAuth header value".into()))?,
+         );
+      } else {
+         headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
+         );
+         let ct0 = self
+            .sessions
+            .ct0(session.id)
+            .unwrap_or_else(|| session.ct0.clone());
+         install_csrf(&mut headers, &session.auth_token, &ct0)?;
       }
       android::finish_headers(&mut headers, form);
       Ok(headers)
@@ -5572,6 +5574,120 @@ mod tests {
          assert!(matches!(heard, Error::SearchRefused), "{key}: {heard:?}");
          assert_eq!(pool.acquire_id(id, search).await.is_err(), cools, "{key}");
       }
+   }
+
+   /// An account the app's way of signing in is known for signs its app calls
+   /// with its `OAuth` token, as the app does, and carries no web cookie or csrf
+   /// header. One held as cookies alone sends the app's bearer and its cookies.
+   #[tokio::test]
+   #[ignore = "requires a fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn an_account_with_a_token_signs_the_apps_calls() {
+      let store = AccountStore::connect().await.unwrap();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let token = "1234567890123456789-abcDEF0123456789abcDEF0123456789abcdef01";
+      let account = |id: i64, oauth: bool| {
+         crate::types::Session {
+            id,
+            username: format!("a{id}"),
+            kind: SessionKind::Cookie,
+            auth_token: format!("auth{id}"),
+            ct0: format!("csrf{id}"),
+            oauth_token: if oauth { token.to_owned() } else { String::new() },
+            oauth_secret: if oauth { "secretsecretsecret".to_owned() } else { String::new() },
+            ..crate::types::Session::default()
+         }
+      };
+      assert_eq!(pool.append_sessions(vec![account(1, true), account(2, false)]).await, 2);
+      let api = ApiClient::new(
+         &Config::for_tests(),
+         pool.clone(),
+         None,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      let url = "https://api.x.com/graphql/x/SearchTimelineQuery?variables=%7B%7D";
+      let via = Egress { session: 1, proxy: None };
+      let head = async |id: i64| {
+         let lease = pool.probe_lease(id).await.unwrap();
+         api.android_headers(&lease, url, false, &via).unwrap()
+      };
+      let signed = head(1).await;
+      assert!(signed[header::AUTHORIZATION].to_str().unwrap().starts_with("OAuth "));
+      assert!(!signed.contains_key("x-csrf-token"));
+      let held = head(2).await;
+      assert!(held[header::AUTHORIZATION].to_str().unwrap().starts_with("Bearer "));
+      assert!(held.contains_key("x-csrf-token"));
+   }
+
+   /// An account imported with its access token, asked everything the app has a
+   /// query for through the whole of teapot: it signs with the token, and reads
+   /// back real answers.
+   ///
+   /// `TEAPOT_OAUTH_LINE` is one export line
+   /// (`...:oauthToken:oauthSecret:authToken:ct0`). It is run in a directory with
+   /// a `proxies.txt`, and nothing leaves by this host's own address.
+   #[tokio::test]
+   #[ignore = "asks X as TEAPOT_OAUTH_LINE; requires a fresh isolated PostgreSQL cluster on a /tmp \
+               Unix socket"]
+   async fn an_imported_token_account_is_served_as_the_app() {
+      use crate::api::methods::SendAs;
+      let line = std::env::var("TEAPOT_OAUTH_LINE").unwrap();
+      let parsed = crate::accounts::parse_import_for_tests(line.trim());
+      assert!(!parsed.oauth_token.is_empty(), "no access token on the line");
+      let store = AccountStore::connect().await.unwrap();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let with = |id: i64, home: &str| crate::types::Session {
+         id,
+         pool: home.to_owned(),
+         ..parsed.clone()
+      };
+      assert_eq!(pool.append_sessions(vec![with(900_101, ""), with(900_102, "search")]).await, 2);
+      pool.mark_verified(900_102, endpoints::GRAPH_SEARCH_TIMELINE).await;
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config, pool.clone(), exits, Vec::new(), store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      ).await.unwrap();
+      api.methods.set_send_as(SendAs::Android);
+
+      let user = api.get_user("nasa").await.unwrap();
+      assert_eq!(user.id, "11348282");
+      let post = api.get_tweet("20").await.unwrap();
+      assert_eq!(post.id, 20);
+      let media = api.get_user_media(&user.id, None).await.unwrap();
+      assert!(!media.content.is_empty());
+      let talk = api.get_conversation("20", None, "Relevance").await.unwrap();
+      assert_eq!(talk.tweet.id, 20);
+      let found = api.search("nasa", None, "Latest").await.unwrap();
+      assert!(!found.content.is_empty());
+
+      // Every one of those was the app's own query, signed with the token.
+      for (id, query) in [
+         (900_101, "UserResultByIdQuery"),
+         (900_101, "TweetDetail"),
+         (900_102, "SearchTimeline"),
+      ] {
+         let window = pool.account_state(id).await.unwrap().rate_limits;
+         let app = window.keys().any(|key| key.starts_with("android:") && key.ends_with(query));
+         assert!(app, "{id} spent the app's {query}: {:?}", window.keys().collect::<Vec<_>>());
+      }
+      println!(
+         "OK as the app: @{} user/post/media/conversation/search all answered",
+         parsed.username
+      );
    }
 
    /// Everything teapot asks that X's Android app has a query for, asked as

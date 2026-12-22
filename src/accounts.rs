@@ -1323,6 +1323,13 @@ fn parse_import(text: &str) -> (Vec<(Session, CookieJar)>, ImportSummary) {
    (accounts, summary)
 }
 
+/// One export line as it would be stored, for a live test of the account.
+#[cfg(test)]
+#[allow(dead_code, reason = "only the live test asks")]
+pub(crate) fn parse_import_for_tests(line: &str) -> Session {
+   parse_export(line).expect("an account line")
+}
+
 /// What an import of `text` would find, without storing anything: the
 /// `auth_token` of each account, and how many lines are not an account.
 #[cfg(test)]
@@ -1467,11 +1474,50 @@ fn parse_export_with(line: &str, separator: &str) -> Option<Session> {
    if username.is_empty() || username.chars().any(char::is_control) {
       return None;
    }
-   Some(cookie_session(
+   let mut session = cookie_session(
       username.to_owned(),
       auth_token.to_owned(),
       ct0.to_owned(),
-   ))
+   );
+   // A line that carries the account's `OAuth` 1.0a access token, as X's app is
+   // given one at login, signs the app's calls with it ([`crate::api::android`]).
+   // The cookies are kept too, for the calls the app has no query for.
+   if let Some((token, secret)) = oauth_pair(&fields) {
+      session.oauth_token = token.to_owned();
+      session.oauth_secret = secret.to_owned();
+   }
+   Some(session)
+}
+
+/// An access token and its secret, wherever a line carries them. The token is
+/// the account's numeric id, a dash and a run of letters and digits; its secret
+/// is the field that follows it.
+fn oauth_pair<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
+   let at = fields.iter().position(|field| is_oauth_token(field))?;
+   let secret = fields
+      .get(at + 1)
+      .copied()
+      .filter(|field| is_oauth_secret(field))?;
+   Some((fields[at], secret))
+}
+
+/// `1234567890123456789-...`: the owner's id and the token X issued it.
+fn is_oauth_token(field: &str) -> bool {
+   field.split_once('-').is_some_and(|(id, token)| {
+      id.len() >= 6
+         && id.bytes().all(|byte| byte.is_ascii_digit())
+         && token.len() >= 20
+         && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+   })
+}
+
+/// The secret beside a token: letters and digits, and neither of the two hex
+/// cookies a line also carries.
+fn is_oauth_secret(field: &str) -> bool {
+   (20..=60).contains(&field.len())
+      && field.bytes().all(|byte| byte.is_ascii_alphanumeric())
+      && !is_hex(field, 40)
+      && !is_hex(field, 160)
 }
 
 fn cookie_session(username: String, auth_token: String, ct0: String) -> Session {
@@ -1610,6 +1656,61 @@ mod tests {
       assert_eq!(accounts[4].0.username, "missing");
       assert_eq!(accounts[4].0.auth_token, auth);
       assert!(accounts[4].0.ct0.is_empty());
+   }
+
+   /// `user:pass:2fa:email:emailPass:2faBackup:oauthToken:oauthSecret:authToken:ct0`,
+   /// the export of X's app. The access token and its secret are kept with the
+   /// account, so its app calls sign with them; the cookies are kept for the
+   /// rest. A line without one is a cookie account as before.
+   #[test]
+   fn an_export_with_an_access_token_keeps_it() {
+      let token = "1234567890123456789-abcDEF0123456789abcDEF0123456789abcdef01";
+      let secret = "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABC";
+      let auth = "a".repeat(40);
+      let ct0 = "b".repeat(160);
+      let line = format!("someone9x:pass:SEEDBASE32XYZ:m@e.com:emailpw_99a:BACKUP123:{token}:{secret}:{auth}:{ct0}");
+      let session = parse_export(&line).unwrap();
+      assert_eq!(session.username, "someone9x");
+      assert_eq!(session.oauth_token, token);
+      assert_eq!(session.oauth_secret, secret);
+      assert_eq!(session.auth_token, auth);
+      assert_eq!(session.ct0, ct0);
+      // It stays a cookie account: the app's calls favor the token, and the
+      // calls the app has no query for still have the cookies.
+      assert_eq!(session.kind, SessionKind::Cookie);
+
+      // A plain cookie line has no token to favor, and stays as it was.
+      let plain = format!("someone9x:pass:{ct0}:{auth}");
+      let session = parse_export(&plain).unwrap();
+      assert!(session.oauth_token.is_empty() && session.oauth_secret.is_empty());
+      assert_eq!((session.auth_token, session.ct0), (auth.clone(), ct0.clone()));
+
+      // Neither hex cookie is taken for a token or a secret.
+      assert!(!is_oauth_token(&auth) && !is_oauth_token(&ct0));
+      assert!(!is_oauth_secret(&auth) && !is_oauth_secret(&ct0));
+      assert!(is_oauth_token(token) && is_oauth_secret(secret));
+   }
+
+   /// The way an import really goes: through the store and back into a pool. The
+   /// access token has to come out the other end, or its account would sign in
+   /// with cookies after a restart.
+   #[tokio::test]
+   #[ignore = "requires a fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn an_access_token_survives_an_import_and_a_load() {
+      let store = AccountStore::connect().await.unwrap();
+      let seed = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", seed).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let token = "1234567890123456789-abcDEF0123456789abcDEF0123456789abcdef01";
+      let secret = "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABCDE";
+      let (auth, ct0) = ("c".repeat(40), "d".repeat(160));
+      let line = format!("importme:pass:2fa:m@e.com:epw:backup:{token}:{secret}:{auth}:{ct0}");
+      let done = store.import_text(&line, AccountPool::View).await.unwrap();
+      assert_eq!((done.imported, done.invalid), (1, 0));
+      let held = store.load().await.unwrap();
+      let account = held.iter().find(|held| held.username == "importme").unwrap();
+      assert_eq!((account.oauth_token.as_str(), account.oauth_secret.as_str()), (token, secret));
+      assert_eq!((account.auth_token.as_str(), account.ct0.as_str()), (auth.as_str(), ct0.as_str()));
    }
 
    #[test]

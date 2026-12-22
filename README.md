@@ -129,6 +129,7 @@ This reads `TEAPOT_SESSIONS_FILE` (default: `sessions.jsonl`) and optional `TEAP
 `import-accounts import` (and the live admin upload form at `/admin/import`) accepts:
 
 - `username:...:ct0:auth_token`, `username|...|auth_token|ct0|...`, or `username----...----auth_token----ct0` lines (40-hex `auth_token`, 160-hex `ct0`)
+- the same lines with the account's X app token in them, such as `username:pass:2fa:email:emailPass:2faBackup:oauthToken:oauthSecret:auth_token:ct0`. The `oauthToken` (`<user id>-<token>`) and `oauthSecret` are kept, and the account's calls as X's Android app are signed with them, as the app does. Its cookies are kept too, for the calls the app has no query for. The token must have been issued to the Android app's consumer key
 - `Cookie: auth_token=...; ct0=...` headers (or bare semicolon-separated cookie pairs)
 - JSON objects or arrays (`{ "auth_token": "...", "ct0": "..." }`, `{ "cookies": ... }`, or browser cookie-editor JSON exports)
 - Netscape HTTP cookie files
