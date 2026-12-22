@@ -376,15 +376,76 @@ pub fn finish_headers(headers: &mut HeaderMap, form: Form) {
    }
 }
 
+/// The key an account's own settings are written under as the app's.
+pub const SETTINGS_KEY: &str = "android:account/settings";
+
+/// The key what an account's searches leave out is kept under as the app's.
+pub const SAFETY_KEY: &str = "android:search/searchSafety";
+
+/// Where the app writes an account's settings, and what it has X send back.
+/// The one setting that changes is the body. As a phone sent it, turning off
+/// another one, in a recording of 2026-12-22.
+pub const SETTINGS_URL: &str = concat!(
+   "https://api.x.com/1.1/account/settings.json",
+   "?include_ext_dm_nsfw_media_filter=true&include_mention_filter=true",
+   "&include_universal_quality_filtering=true",
+   "&include_ext_sharing_audiospaces_listening_data_with_followers=true",
+);
+
+/// Where the app keeps what an account's searches leave out: "Hide sensitive
+/// content" and "Remove blocked and muted accounts".
+///
+/// Version 12.53.0 shows no switch for either, and has the code to write both.
+#[must_use]
+pub fn safety_url(user_id: &str) -> String {
+   format!("https://api.x.com/1.1/strato/column/User/{user_id}/search/searchSafety")
+}
+
+/// The body of a call that is no query of the app's. Neither kind goes out
+/// compressed: the app does that to one of over 512 bytes.
+#[derive(Clone, Copy, Debug)]
+pub enum Body {
+   /// The fields of a form, which are signed with the call.
+   Fields(&'static str),
+   Json(&'static str),
+}
+
+impl Body {
+   #[must_use]
+   pub const fn text(self) -> &'static str {
+      match self {
+         Self::Fields(text) | Self::Json(text) => text,
+      }
+   }
+
+   #[must_use]
+   pub const fn content_type(self) -> &'static str {
+      match self {
+         Self::Fields(_) => "application/x-www-form-urlencoded",
+         Self::Json(_) => "application/json; charset=UTF8",
+      }
+   }
+
+   /// What of it is signed.
+   #[must_use]
+   pub const fn signed(self) -> &'static str {
+      match self {
+         Self::Fields(text) => text,
+         Self::Json(_) => "",
+      }
+   }
+}
+
 /// The `Authorization` of a call to `url` by an account that holds the `OAuth`
 /// 1.0a token the app is given at login.
 ///
-/// The variables and features in the URL are signed with it. The body of a
-/// `POST` is not: only the fields of a form are, and the app's is JSON.
-pub fn sign(url: &str, post: bool, token: &str, secret: &str) -> String {
+/// What the URL asks is signed with it, and so are the `fields` of a form. A
+/// body of any other kind is not.
+pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) -> String {
    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-   let fields: Vec<(&str, String)> = query
-      .split('&')
+   let fields: Vec<(&str, String)> = [query, fields]
+      .iter()
+      .flat_map(|part| part.split('&'))
       .filter_map(|field| field.split_once('='))
       .map(|(name, value)| {
          (
@@ -397,13 +458,7 @@ pub fn sign(url: &str, post: bool, token: &str, secret: &str) -> String {
       .iter()
       .map(|(name, value)| (*name, value.as_str()))
       .collect();
-   super::oauth1_sign(
-      if post { "POST" } else { "GET" },
-      base,
-      &fields,
-      token,
-      secret,
-   )
+   super::oauth1_sign(method, base, &fields, token, secret)
 }
 
 /// How long an account X refused a call as the app sits that query out.

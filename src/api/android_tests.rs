@@ -401,13 +401,101 @@ fn a_guest_token_is_read_from_its_answer() {
 #[test]
 fn a_call_is_signed_as_its_url_reads() {
    let url = url_for("it's #1", None, "Top");
-   let signed = sign(&url, false, "7-token", "secret");
+   let signed = sign("GET", &url, "", "7-token", "secret");
    assert!(signed.starts_with("OAuth "), "{signed}");
    assert!(signed.contains(r#"oauth_token="7-token""#), "{signed}");
    assert!(
       signed.contains(r#"oauth_consumer_key="3nVuSoBZnx6U4vzUxf5w""#),
       "{signed}"
    );
+}
+
+/// X reads the fields of a form into what is signed, and a body of any other
+/// kind not. Signed without its fields a settings write is refused as if the
+/// account's token were dead.
+#[test]
+fn a_form_is_signed_with_its_fields_and_json_is_not() {
+   use ring::hmac;
+
+   const KEPT: &AsciiSet = &NON_ALPHANUMERIC
+      .remove(b'-')
+      .remove(b'.')
+      .remove(b'_')
+      .remove(b'~');
+   let encode = |text: &str| utf8_percent_encode(text, KEPT).to_string();
+   for (body, extra) in [
+      (
+         Body::Fields("display_sensitive_media=true"),
+         Some(("display_sensitive_media", "true")),
+      ),
+      (Body::Json(r#"{"optInFiltering":false}"#), None),
+   ] {
+      let signed = sign("POST", SETTINGS_URL, body.signed(), "7-token", "secret");
+      let given = |name: &str| -> String {
+         let from = signed.split_once(&format!("{name}=\"")).unwrap().1;
+         percent_decode_str(from.split_once('"').unwrap().0)
+            .decode_utf8()
+            .unwrap()
+            .into_owned()
+      };
+      let (base, query) = SETTINGS_URL.split_once('?').unwrap();
+      let mut all: Vec<(String, String)> = query
+         .split('&')
+         .filter_map(|field| field.split_once('='))
+         .chain(extra)
+         .map(|(name, value)| (name.to_owned(), value.to_owned()))
+         .collect();
+      for name in [
+         "oauth_consumer_key",
+         "oauth_nonce",
+         "oauth_signature_method",
+         "oauth_timestamp",
+         "oauth_token",
+         "oauth_version",
+      ] {
+         all.push((name.to_owned(), given(name)));
+      }
+      all.sort();
+      let all: Vec<String> = all
+         .iter()
+         .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+         .collect();
+      let text = format!("POST&{}&{}", encode(base), encode(&all.join("&")));
+      let key = format!("{}&secret", encode(endpoints::CONSUMER_SECRET));
+      let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes());
+      let expected = BASE64.encode(hmac::sign(&key, text.as_bytes()).as_ref());
+      assert_eq!(given("oauth_signature"), expected, "{body:?}");
+   }
+}
+
+/// An account's own settings go where the app sends them, in the shape it
+/// sends them in.
+#[test]
+fn the_settings_that_hide_posts_are_written_where_the_app_writes_them() {
+   assert_eq!(
+      SETTINGS_URL,
+      "https://api.x.com/1.1/account/settings.json?include_ext_dm_nsfw_media_filter=true&\
+       include_mention_filter=true&include_universal_quality_filtering=true&\
+       include_ext_sharing_audiospaces_listening_data_with_followers=true"
+   );
+   assert_eq!(
+      safety_url("42"),
+      "https://api.x.com/1.1/strato/column/User/42/search/searchSafety"
+   );
+   let form = Body::Fields("a=b");
+   assert_eq!(
+      (form.content_type(), form.text(), form.signed()),
+      ("application/x-www-form-urlencoded", "a=b", "a=b")
+   );
+   let json = Body::Json("{}");
+   assert_eq!(
+      (json.content_type(), json.text(), json.signed()),
+      ("application/json; charset=UTF8", "{}", "")
+   );
+   // A search account is let make both, which are about itself.
+   for key in [SETTINGS_KEY, SAFETY_KEY] {
+      assert!(crate::types::is_app_call(key), "{key}");
+   }
 }
 
 // ── Answers ─────────────────────────────────────────────────────────────

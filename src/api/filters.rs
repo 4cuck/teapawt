@@ -5,6 +5,11 @@
 //! teapawt search, so each cookie session is asked once to show sensitive
 //! media and to switch both search settings off.
 //!
+//! The account is asked as the client its searches go out as. As the web
+//! client that takes a visit to x.com, for the check Cloudflare makes there
+//! and for a transaction id. As X's Android app it is the writes alone, and an
+//! account that is only ever used as the app is never seen in a browser.
+//!
 //! The adult birthdate that lifts X's age gate is written during signup, so
 //! nothing here touches the profile. Rewriting it on an account that already
 //! had one was what broke the signup flow.
@@ -27,8 +32,10 @@ use tokio::time::sleep;
 use super::{
    ApiClient,
    SessionLease,
+   android,
    auth::SuspensionProbe,
    endpoints,
+   methods::SendAs,
 };
 use crate::{
    error::{
@@ -50,6 +57,10 @@ const DISPLAY_SENSITIVE_BODY: &str = concat!(
 /// "Hide sensitive content", `optInBlocking` is "Remove blocked and muted
 /// accounts". Both are on for a new account.
 const SEARCH_SAFETY_BODY: &str = r#"{"optInFiltering":false,"optInBlocking":false}"#;
+
+/// The media toggle as the Android app writes it: the one setting that
+/// changes, where the web client's form names what it has X send back too.
+const DISPLAY_SENSITIVE_FIELD: &str = "display_sensitive_media=true";
 
 /// Gap between two accounts, so a restart does not reach X as a burst. A
 /// settings write is a page-level action, not a read: one account every five
@@ -167,11 +178,42 @@ impl BatchOutcome {
    }
 }
 
+/// What an account's searches leave out, as X keeps it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchSafety {
+   opt_in_filtering: bool,
+   opt_in_blocking:  bool,
+}
+
+/// Whether X's answer to a settings write says that sensitive media is shown.
+fn sensitive_media_is_on(answer: &[u8]) -> Result<()> {
+   #[derive(Deserialize)]
+   struct Settings {
+      display_sensitive_media: bool,
+   }
+   if serde_json::from_slice::<Settings>(answer)
+      .is_ok_and(|settings| settings.display_sensitive_media)
+   {
+      return Ok(());
+   }
+   Err(Error::Internal(
+      "account settings did not enable display_sensitive_media".into(),
+   ))
+}
+
 /// The importer names accounts `x-<id>` when it has a `twid` cookie.
 fn imported_user_id(username: &str) -> Option<&str> {
    username
       .strip_prefix("x-")
       .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The account's own id, which the `OAuth` token X gives the app at login
+/// starts with: `<id>-<the rest>`.
+fn token_user_id(token: &str) -> Option<&str> {
+   let (id, _) = token.split_once('-')?;
+   (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
 }
 
 /// The account's own id from its `twid` cookie, which X sets on every visit.
@@ -190,8 +232,20 @@ mod tests {
 
    use super::{
       imported_user_id,
+      token_user_id,
       twid_user_id,
    };
+
+   #[test]
+   fn an_app_token_names_the_account_id() {
+      assert_eq!(
+         token_user_id("1234567890123456789-abcDEF0123456789abcDEF0123456"),
+         Some("1234567890123456789")
+      );
+      for token in ["", "-abc", "12/3-abc", "x12-abc", "1234567890"] {
+         assert_eq!(token_user_id(token), None, "{token}");
+      }
+   }
 
    #[test]
    fn only_imported_numeric_user_ids_are_used_for_search_safety() {
@@ -224,6 +278,131 @@ mod tests {
          assert_eq!(twid_user_id(&cookies), None, "{value}");
       }
       assert_eq!(twid_user_id(&BTreeMap::new()), None);
+   }
+
+   /// Both settings are turned off through X's Android app on a real account,
+   /// and nothing is asked of X as its web client on the way. They are turned
+   /// on first, so that finding them off afterwards says who did it.
+   ///
+   /// `TEAPOT_OAUTH_LINE` is one export line
+   /// (`...:oauthToken:oauthSecret:authToken:ct0`), and `TEAPOT_LIVE_ID` the
+   /// account's number here, which decides its exit and its phone. With
+   /// `TEAPOT_LIVE_COOKIES` set it signs in with its cookies alone, as an
+   /// account without the token does. It is run in a directory with a
+   /// `proxies.txt`, and nothing leaves by this host's own address.
+   #[tokio::test]
+   #[ignore = "changes the settings of TEAPOT_OAUTH_LINE at X; requires a fresh isolated \
+               PostgreSQL cluster on a /tmp Unix socket"]
+   async fn a_real_account_s_settings_are_turned_off_through_the_app() {
+      use crate::{
+         accounts::AccountStore,
+         api::{
+            android,
+            auth::SessionPool,
+            client::ApiClient,
+            methods::SendAs,
+            proxy_pool::ProxyPool,
+         },
+         config::Config,
+      };
+
+      let line = std::env::var("TEAPOT_OAUTH_LINE").unwrap();
+      let id: i64 = std::env::var("TEAPOT_LIVE_ID").unwrap().parse().unwrap();
+      let mut parsed = crate::accounts::parse_import_for_tests(line.trim());
+      let user_id = token_user_id(&parsed.oauth_token).unwrap().to_owned();
+      if std::env::var_os("TEAPOT_LIVE_COOKIES").is_some() {
+         parsed.oauth_token.clear();
+         parsed.oauth_secret.clear();
+         parsed.username = format!("x-{user_id}");
+      }
+      let store = AccountStore::connect().await.unwrap();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let account = crate::types::Session {
+         id,
+         pool: "search".to_owned(),
+         ..parsed
+      };
+      assert_eq!(pool.append_sessions(vec![account]).await, 1);
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config,
+         pool.clone(),
+         exits,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      api.request_methods().set_send_as(SendAs::Android);
+
+      let shown = async || {
+         let session = pool.acquire_id(id, android::SETTINGS_KEY).await.unwrap();
+         let safety = api.search_safety_as_app(&session, &user_id).await.unwrap();
+         let answer = api
+            .send_own_as_app(&session, android::SETTINGS_URL, None)
+            .await
+            .unwrap();
+         let settings: serde_json::Value =
+            serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+         (
+            safety.opt_in_filtering,
+            safety.opt_in_blocking,
+            settings["display_sensitive_media"].as_bool().unwrap(),
+         )
+      };
+      eprintln!(
+         "hides sensitive, hides blocked, shows media: {:?}",
+         shown().await
+      );
+
+      {
+         let session = pool.acquire_id(id, android::SETTINGS_KEY).await.unwrap();
+         let url = android::safety_url(&user_id);
+         for (url, body) in [
+            (
+               url.as_str(),
+               android::Body::Json(r#"{"optInFiltering":true,"optInBlocking":true}"#),
+            ),
+            (
+               android::SETTINGS_URL,
+               android::Body::Fields("display_sensitive_media=false"),
+            ),
+         ] {
+            let answer = api
+               .send_own_as_app(&session, url, Some(body))
+               .await
+               .unwrap();
+            let (status, text) = (answer.status(), answer.text().await.unwrap());
+            eprintln!("{body:?}: {status}, {} bytes", text.len());
+            assert!(status.is_success(), "{text}");
+         }
+      }
+      assert_eq!(
+         shown().await,
+         (true, true, false),
+         "as a new account has them"
+      );
+
+      // The job as it runs after an import.
+      assert!(api.clear_session_filters(id).await.unwrap());
+      assert_eq!(shown().await, (false, false, true));
+
+      let asked = pool.account_state(id).await.unwrap().rate_limits;
+      assert!(asked.contains_key(android::SETTINGS_KEY));
+      for key in asked.keys() {
+         assert!(
+            crate::types::is_app_call(key),
+            "asked as the web client: {key}"
+         );
+      }
    }
 }
 
@@ -370,7 +549,9 @@ impl ApiClient {
                // Code 34 is X refusing the transaction id, not the account.
                // Believing it for a day is what left every imported account
                // hiding NSFW posts after a bad id generator shipped.
-               let wait = if matches!(err, Error::AccountSettingsNotFound) {
+               // Nor is X refusing the write to its Android app, which it can
+               // stop taking from every account at once.
+               let wait = if matches!(err, Error::AccountSettingsNotFound | Error::AccountRefused) {
                   UNEXPLAINED_REFUSAL
                } else {
                   REFUSAL_MEMORY
@@ -414,45 +595,108 @@ impl ApiClient {
       outcome
    }
 
+   /// Whether an account's own settings are written as X's Android app: where
+   /// that is the client its searches go out as.
+   fn writes_as_app(&self, session_id: i64) -> bool {
+      match self.request_methods().send_as() {
+         SendAs::Web => false,
+         SendAs::AndroidSearch => self.sessions.is_search_session(session_id),
+         SendAs::Android => true,
+      }
+   }
+
    /// Write both settings for one account.
    ///
    /// `false` means the media toggle landed but `searchSafety` could not be
    /// written because the numeric id it is keyed by was not resolvable — not
    /// that the account is fine.
    async fn clear_session_filters(&self, session_id: i64) -> Result<bool> {
+      let as_app = self.writes_as_app(session_id);
       // Resolve the id first. Its fallbacks make their own calls, and holding
       // this account's lease while they run would nest one lease inside
       // another on the same slot.
-      let Some(user_id) = self.session_user_id(session_id).await else {
-         // The media toggle is still worth writing; it is the one that hides
-         // NSFW media. `false` records that search safety is outstanding.
-         let session = self
-            .sessions
-            .acquire_id(session_id, endpoints::ACCOUNT_SETTINGS)
-            .await?;
-         if session.kind == SessionKind::Cookie {
-            // A freshly imported cookie solves the JSD challenge before its
-            // first write to x.com, so the settings call carries cf_clearance.
-            self.ensure_search_clearance(&session).await;
-            self.set_display_sensitive_media(&session).await?;
-         }
-         return Ok(false);
+      let user_id = self.session_user_id(session_id, as_app).await;
+      let key = if as_app {
+         android::SETTINGS_KEY
+      } else {
+         endpoints::ACCOUNT_SETTINGS
       };
-
-      let session = self
-         .sessions
-         .acquire_id(session_id, endpoints::ACCOUNT_SETTINGS)
-         .await?;
+      let session = self.sessions.acquire_id(session_id, key).await?;
       if session.kind != SessionKind::Cookie {
-         return Ok(true);
+         return Ok(user_id.is_some());
       }
 
+      // The media toggle is worth writing without the id too: it is the one
+      // that hides NSFW media. `false` records that search safety is
+      // outstanding.
+      if as_app {
+         self.show_sensitive_media_as_app(&session).await?;
+         let Some(user_id) = user_id else {
+            return Ok(false);
+         };
+         self.clear_search_safety_as_app(&session, &user_id).await?;
+         return Ok(true);
+      }
       // A freshly imported cookie solves the JSD challenge before its first
       // write to x.com, so the settings calls carry cf_clearance.
       self.ensure_search_clearance(&session).await;
       self.set_display_sensitive_media(&session).await?;
+      let Some(user_id) = user_id else {
+         return Ok(false);
+      };
       self.set_search_safety(&session, &user_id).await?;
       Ok(true)
+   }
+
+   /// Turn the media toggle on as X's Android app does.
+   async fn show_sensitive_media_as_app(&self, session: &SessionLease) -> Result<()> {
+      let body = android::Body::Fields(DISPLAY_SENSITIVE_FIELD);
+      let bytes = self
+         .send_minting(session, android::SETTINGS_KEY, || {
+            self.send_own_as_app(session, android::SETTINGS_URL, Some(body))
+         })
+         .await?;
+      Self::check_api_errors(&bytes)?;
+      sensitive_media_is_on(&bytes)
+   }
+
+   /// Turn both search settings off as X's Android app would, and see that they
+   /// are.
+   ///
+   /// The app has the call and, in the version these are from, no switch that
+   /// makes it, so X's answer to it is not taken for the settings having
+   /// changed. They are read back, which the app does before a first search.
+   async fn clear_search_safety_as_app(&self, session: &SessionLease, user_id: &str) -> Result<()> {
+      let url = android::safety_url(user_id);
+      let body = android::Body::Json(SEARCH_SAFETY_BODY);
+      self
+         .send_minting(session, android::SAFETY_KEY, || {
+            self.send_own_as_app(session, &url, Some(body))
+         })
+         .await?;
+      let kept = self.search_safety_as_app(session, user_id).await?;
+      if kept.opt_in_filtering || kept.opt_in_blocking {
+         return Err(Error::Internal(
+            "X took the search settings from its Android app and did not change them".into(),
+         ));
+      }
+      Ok(())
+   }
+
+   /// What an account's searches leave out, as X's Android app asks.
+   async fn search_safety_as_app(
+      &self,
+      session: &SessionLease,
+      user_id: &str,
+   ) -> Result<SearchSafety> {
+      let url = format!("{}Readonly", android::safety_url(user_id));
+      let bytes = self
+         .send_minting(session, android::SAFETY_KEY, || {
+            self.send_own_as_app(session, &url, None)
+         })
+         .await?;
+      serde_json::from_slice(&bytes)
+         .map_err(|err| Error::Internal(format!("search settings were not readable: {err}")))
    }
 
    /// The numeric id `searchSafety` is keyed by.
@@ -462,10 +706,16 @@ impl ApiClient {
    /// `verify_credentials` answer is asked for it: that call names the session
    /// itself, so it works whatever the import was called, and it does not
    /// depend on the profile query X sometimes refuses.
-   async fn session_user_id(&self, session_id: i64) -> Option<String> {
+   ///
+   /// `as_app` leaves that call out: it is the web client's. An account of the
+   /// app's has its id in the token it signs with, and one held as cookies
+   /// alone is looked up by its handle.
+   async fn session_user_id(&self, session_id: i64, as_app: bool) -> Option<String> {
       let credentials = self.sessions.credentials(session_id)?;
       let username = credentials.username.as_str();
-      if let Some(id) = imported_user_id(username) {
+      if let Some(id) =
+         token_user_id(&credentials.oauth_token).or_else(|| imported_user_id(username))
+      {
          return Some(id.to_owned());
       }
       if let Some(id) = crate::cache::ids::get(username) {
@@ -475,7 +725,7 @@ impl ApiClient {
          crate::cache::ids::remember(username, &id);
          return Some(id);
       }
-      if let Some(id) = self.own_user_id(session_id).await {
+      if !as_app && let Some(id) = self.own_user_id(session_id).await {
          crate::cache::ids::remember(username, &id);
          return Some(id);
       }
@@ -788,18 +1038,7 @@ impl ApiClient {
          .post_account_settings(session, DISPLAY_SENSITIVE_BODY)
          .await?;
 
-      #[derive(Deserialize)]
-      struct Settings {
-         display_sensitive_media: bool,
-      }
-      if !serde_json::from_slice::<Settings>(&bytes)
-         .is_ok_and(|settings| settings.display_sensitive_media)
-      {
-         return Err(Error::Internal(
-            "account settings did not enable display_sensitive_media".into(),
-         ));
-      }
-      Ok(())
+      sensitive_media_is_on(&bytes)
    }
 
    async fn set_search_safety(&self, session: &SessionLease, user_id: &str) -> Result<()> {

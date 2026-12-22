@@ -117,6 +117,7 @@ use crate::{
       classify_transport_fault,
    },
    types::{
+      ANDROID_PREFIX,
       AccountContext,
       Article,
       CardKind,
@@ -1596,11 +1597,18 @@ fn a_closed_target_is_not_a_dead_token() {
    }
 }
 
+/// The endpoint of a call an account makes about itself, whichever of X's
+/// clients it goes out as.
+fn own_endpoint(key: &str) -> &str {
+   key.strip_prefix(ANDROID_PREFIX).unwrap_or(key)
+}
+
 fn is_settings_not_found(endpoint: &str, body: &str) -> bool {
-   endpoint == endpoints::ACCOUNT_SETTINGS && twitter_error_code(body) == Some(34)
+   own_endpoint(endpoint) == endpoints::ACCOUNT_SETTINGS && twitter_error_code(body) == Some(34)
 }
 
 fn is_settings_probe_endpoint(endpoint: &str) -> bool {
+   let endpoint = own_endpoint(endpoint);
    endpoint == endpoints::ACCOUNT_SETTINGS
       || endpoint == endpoints::VERIFY_CREDENTIALS
       || endpoint == endpoints::SEARCH_SAFETY
@@ -1696,6 +1704,7 @@ fn a_refused_community_call_is_told_from_a_refused_read() {
 fn code_34_is_special_only_for_account_settings() {
    let missing = r#"{"errors":[{"code":34}]}"#;
    assert!(is_settings_not_found(endpoints::ACCOUNT_SETTINGS, missing));
+   assert!(is_settings_not_found(android::SETTINGS_KEY, missing));
    assert!(!is_settings_not_found(
       endpoints::GRAPH_SEARCH_TIMELINE,
       missing
@@ -1714,6 +1723,14 @@ fn auxiliary_endpoints_use_settings_suspension_probe() {
    assert!(is_settings_probe_endpoint(endpoints::VERIFY_CREDENTIALS));
    assert!(is_settings_probe_endpoint(endpoints::SEARCH_SAFETY));
    assert!(is_settings_probe_endpoint(endpoints::STRATO_TRANSLATE));
+   // As the app's they are the same two calls, and none of its queries is.
+   for own in [android::SETTINGS_KEY, android::SAFETY_KEY] {
+      assert!(is_app_call(own) && is_settings_probe_endpoint(own), "{own}");
+      assert_eq!(refusal_probe(own), SuspensionProbe::Settings, "{own}");
+   }
+   for query in android::QUERIES {
+      assert!(!is_settings_probe_endpoint(query.key), "{}", query.key);
+   }
    assert!(!is_settings_probe_endpoint(
       endpoints::GRAPH_SEARCH_TIMELINE
    ));
@@ -3796,7 +3813,12 @@ impl ApiClient {
          self.egress_for(session)
       };
       let headers = if from_app.is_some() {
-         self.android_headers(session, &url, use_post, &egress)
+         let form = if use_post {
+            android::Form::Post
+         } else {
+            android::Form::Get
+         };
+         self.android_headers(session, method, &url, "", form, &egress)
       } else {
          self
             .graphql_headers(
@@ -4404,9 +4426,14 @@ impl ApiClient {
          // ([`android`]), which X can stop taking from the app on any day and
          // from every account at once. What would be the end of the account
          // had its web client been told it is then no more than a rest from
-         // this one query. X's own replacement for a `ct0` is still taken.
+         // this one query. X's own replacement for a `ct0` is still taken. So
+         // is its word that the account is suspended, to a write of the
+         // account's own settings: that costs it nothing but the next write.
+         let own_suspension =
+            is_settings_probe_endpoint(endpoint) && twitter_error_code(&body) == Some(64);
          if is_app_call(endpoint)
             && fresh_ct0.is_none()
+            && !own_suspension
             && (status.as_u16() == 401
                || (status.as_u16() == 403 && twitter_error_code(&body).is_some()))
          {
@@ -4738,21 +4765,19 @@ impl ApiClient {
    /// The headers of X's Android app on a call to `url`, signed in as
    /// `session`.
    ///
-   /// The app signs with the `OAuth` 1.0a token it was given at login. An
-   /// account held as cookies has none, and they let it in as well, beside the
-   /// app's bearer token, which asks for no transaction id.
+   /// The app signs with the `OAuth` 1.0a token it was given at login, the
+   /// `fields` of a form included. An account held as cookies has none, and
+   /// they let it in as well, beside the app's bearer token, which asks for no
+   /// transaction id.
    fn android_headers(
       &self,
       session: &SessionLease,
+      method: &str,
       url: &str,
-      post: bool,
+      fields: &str,
+      form: android::Form,
       via: &Egress,
    ) -> Result<header::HeaderMap> {
-      let form = if post {
-         android::Form::Post
-      } else {
-         android::Form::Get
-      };
       // An account the app's own way of signing in is known for, its `OAuth`
       // 1.0a token, signs with that as the app does. One held as cookies alone
       // sends the app's bearer token and its cookies, which X takes too.
@@ -4765,7 +4790,13 @@ impl ApiClient {
       let guest = self.guest_token(credential, via);
       let mut headers = android::headers(session.id, credential, form, guest.as_deref())?;
       if has_oauth {
-         let signed = android::sign(url, post, &session.oauth_token, &session.oauth_secret);
+         let signed = android::sign(
+            method,
+            url,
+            fields,
+            &session.oauth_token,
+            &session.oauth_secret,
+         );
          headers.insert(
             header::AUTHORIZATION,
             signed
@@ -4785,6 +4816,36 @@ impl ApiClient {
       }
       android::finish_headers(&mut headers, form);
       Ok(headers)
+   }
+
+   /// Make a call an account makes about itself as X's Android app: one that is
+   /// no query of the app's. It is a `POST` of `body`, or a `GET` without one.
+   ///
+   /// A phone has one address, so a search account's leaves through the exit
+   /// its searches leave through.
+   pub(super) async fn send_own_as_app(
+      &self,
+      session: &SessionLease,
+      url: &str,
+      body: Option<android::Body>,
+   ) -> Result<super::http::Response> {
+      let via = if self.sessions.is_search_session(session.id) {
+         self.egress_for_search(session)
+      } else {
+         self.egress_for(session)
+      };
+      let form = android::Form::Rest;
+      let Some(body) = body else {
+         let headers = self.android_headers(session, "GET", url, "", form, &via)?;
+         return self.app.get_on(url, &headers, Some(&via)).await;
+      };
+      let mut headers = self.android_headers(session, "POST", url, body.signed(), form, &via)?;
+      headers.insert(
+         header::CONTENT_TYPE,
+         header::HeaderValue::from_static(body.content_type()),
+      );
+      let text = bytes::Bytes::from_static(body.text().as_bytes());
+      self.app.post_on(url, &headers, text, Some(&via)).await
    }
 
    async fn graphql_headers(
@@ -5615,7 +5676,8 @@ mod tests {
       let via = Egress { session: 1, proxy: None };
       let head = async |id: i64| {
          let lease = pool.probe_lease(id).await.unwrap();
-         api.android_headers(&lease, url, false, &via).unwrap()
+         api.android_headers(&lease, "GET", url, "", android::Form::Get, &via)
+            .unwrap()
       };
       let signed = head(1).await;
       assert!(signed[header::AUTHORIZATION].to_str().unwrap().starts_with("OAuth "));

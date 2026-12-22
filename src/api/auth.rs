@@ -7311,6 +7311,12 @@ mod tests {
       assert!(pool.acquire_id(1, search).await.is_err());
       assert!(pool.acquire_id(1, "id/UserTweets").await.is_err());
       assert!(pool.acquire_id(1, "account/settings").await.is_ok());
+      assert!(
+         pool
+            .acquire_id(1, crate::api::android::SETTINGS_KEY)
+            .await
+            .is_ok()
+      );
       assert_eq!(pool.acquire_id(2, search).await.unwrap().id, 2);
       assert!(pool.acquire(search, None).await.is_err());
       assert!(pool.acquire_free(search, None).await.is_err());
