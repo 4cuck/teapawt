@@ -74,8 +74,9 @@ pub const GRAPH_LIST_BY_SLUG: &str = "K6wihoTiTrzNzSF8y1aeKQ/ListBySlug";
 pub const GRAPH_LIST_TWEETS: &str = "wD-euF_1WoOc5VygdYIhYA/ListLatestTweetsTimeline";
 pub const GRAPH_LIST_MEMBERS: &str = "BQp2IEYkgxuSxqbTAr1e1g/ListMembers";
 pub const GRAPH_USER_TWEETS_AND_REPLIES: &str = "kkaJ0Mf34PZVarrxzLihjg/UserTweetsAndReplies";
-/// Web query for a profile's Replies tab (replaces `UserTweetsAndReplies` on
-/// X's current web client and works on read-only suspended accounts).
+/// Web query for a profile's Replies tab. It lists replies and threads alone:
+/// X's current web client has no tab with the account's other posts beside
+/// them, which is what `UserTweetsAndReplies` was for.
 pub const GRAPH_USER_REPLIES: &str = "wx8Axy-IrFCQnwCuW2NuRA/UserRepliesTimeline";
 /// Web query for a profile's Reposts tab, from a logged-in Chrome capture.
 pub const GRAPH_USER_REPOSTS: &str = "X3Yar4H4vE0i_QHX-mVGVg/UserRepostsTimeline";
@@ -88,6 +89,7 @@ pub const GRAPH_USER_ORIGINALS: &str = "keNl-IeO-93-eEGwf92lug/UserOriginalsTime
 /// The web client's `/{user}/highlights` and `/{user}/media?filter=live`.
 pub const GRAPH_USER_HIGHLIGHTS: &str = "FJucF1E-ZTqvcHgxiGghTQ/UserHighlightsTweets";
 pub const GRAPH_USER_LIVE: &str = "HYiLvzCZDY3WoTNBFv5elA/UserLiveTimeline";
+/// An account's posts, reposts and replies in one timeline, newest first.
 pub const GRAPH_USER_TWEETS_AND_REPLIES_V2: &str =
    "BDX77Xzqypdt11-mDfgdpQ/UserWithProfileTweetsAndRepliesQueryV2";
 pub const GRAPH_TWEET_EDIT_HISTORY: &str = "upS9teTSG45aljmP9oTuXA/TweetEditHistory";

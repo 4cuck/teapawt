@@ -494,6 +494,7 @@ pub fn render_list_header(list: &List, active_tab: &str, config: &Config, proxy:
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::types::User;
 
    #[test]
    fn only_an_actual_continuation_gets_a_profile_pager() {
@@ -505,6 +506,48 @@ mod tests {
       // Filtering an entire page of replies must not discard its next cursor.
       let html = fragment(Some("A+/="));
       assert!(html.contains(r#"href="/OpenAI?cursor=A%2B%2F%3D""#));
+   }
+
+   #[test]
+   fn a_pinned_post_is_marked_and_shown_once() {
+      let post = |id, pinned| {
+         Tweet {
+            id,
+            pinned,
+            available: true,
+            user: User {
+               username: "owner".to_owned(),
+               ..User::default()
+            },
+            ..Tweet::default()
+         }
+      };
+      // X lists a pinned thread at its own date as well.
+      let groups = [vec![post(7, true)], vec![post(9, false)], vec![
+         post(7, false),
+         post(8, false),
+      ]];
+      let pinned = groups.iter().flatten().find(|tweet| tweet.pinned);
+      for (hide_pins, times) in [(false, 1), (true, 0)] {
+         let prefs = Prefs {
+            hide_pins,
+            ..Prefs::default()
+         };
+         let html = render_timeline_with_pinned_and_prefs(
+            &groups,
+            &Config::for_tests(),
+            None,
+            Some("/owner/with_replies"),
+            pinned,
+            Some(&prefs),
+            None,
+         )
+         .into_string();
+         assert_eq!(html.matches("Pinned Tweet").count(), times);
+         let card = |id| format!(r#"class="tweet-link" href="/owner/status/{id}"#);
+         assert_eq!(html.matches(&card(7)).count(), times);
+         assert!(html.contains(&card(8)) && html.contains(&card(9)));
+      }
    }
 
    #[test]

@@ -910,20 +910,35 @@ async fn user_tab_handler(
          }
          let newer = has_request_cursor.then_some(base_url.as_str());
 
+         let feed = if tab == TimelineKind::Replies {
+            // X sends the pinned post on top of the first page here as well.
+            let pinned = tweets.iter().flatten().find(|tweet| tweet.pinned);
+            timeline::render_timeline_with_pinned_and_prefs(
+               &tweets,
+               &state.config,
+               next_cursor.as_deref(),
+               Some(&base_url),
+               pinned,
+               Some(prefs),
+               newer,
+            )
+         } else {
+            timeline::render_timeline_with_view(
+               &tweets,
+               &state.config,
+               next_cursor.as_deref(),
+               Some(&base_url),
+               prefs,
+               newer,
+               view,
+               empty,
+            )
+         };
          let timeline_content = html! {
              @if tab.is_media() {
                  (timeline::render_profile_media_tabs(username, tab, view))
              }
-             (timeline::render_timeline_with_view(
-                 &tweets,
-                 &state.config,
-                 next_cursor.as_deref(),
-                 Some(&base_url),
-                 prefs,
-                 newer,
-                 view,
-                 empty,
-             ))
+             (feed)
          };
          let show_articles = if tab == TimelineKind::Articles {
             let has = tweets.iter().flatten().next().is_some();

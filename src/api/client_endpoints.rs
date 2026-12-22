@@ -124,6 +124,11 @@ impl<'a> PostsCursor<'a> {
    }
 }
 
+/// Tag on the next cursor of a Tweets & Replies page that came from
+/// `UserWithProfileTweetsAndRepliesQueryV2`. An untagged cursor of that tab is
+/// `UserRepliesTimeline`'s.
+const V2_CURSOR: &str = "v2:";
+
 /// A cursor page must stay below the post already shown. X repeats the pin
 /// and sometimes answers with the first page, or with a cursor back to it.
 fn without_repeated_pin(mut timeline: Timeline, cursor: Option<&str>) -> Timeline {
@@ -131,6 +136,69 @@ fn without_repeated_pin(mut timeline: Timeline, cursor: Option<&str>) -> Timelin
       timeline.confine_to_cursor(cursor);
    }
    timeline
+}
+
+/// The page below `cursor` of the timeline `ask` reads.
+///
+/// A blank answer, or the first page under this cursor, is asked for once
+/// more. X does both for a cursor that does have a later page.
+async fn page_below<F, Fut>(cursor: &str, ask: F) -> Result<Timeline>
+where
+   F: Fn() -> Fut + Send + Sync,
+   Fut: Future<Output = Result<Timeline>> + Send,
+{
+   let kept = without_repeated_pin(ask().await?, Some(cursor));
+   if kept.has_posts() || kept.bottom.is_some() {
+      return Ok(kept);
+   }
+   if let Ok(again) = ask().await {
+      let retried = without_repeated_pin(again, Some(cursor));
+      if retried.has_posts() || retried.bottom.is_some() {
+         return Ok(retried);
+      }
+   }
+   Ok(kept)
+}
+
+/// A page of a profile's Tweets & Replies tab.
+///
+/// `all` is the timeline with an account's posts and its replies. `replies`
+/// is the one with its replies alone, which leaves out every other post. It
+/// stands in for a first page X did not answer with `all`, and it answers the
+/// cursors it gave out.
+async fn posts_and_replies<'a, A, All, R, Replies>(
+   cursor: Option<&'a str>,
+   all: A,
+   replies: R,
+) -> Result<Timeline>
+where
+   A: Fn(Option<&'a str>) -> All + Send + Sync,
+   All: Future<Output = Result<Timeline>> + Send,
+   R: FnOnce(Option<&'a str>) -> Replies + Send,
+   Replies: Future<Output = Result<Timeline>> + Send,
+{
+   // `?cursor=` is the first page, and is stored as it.
+   if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+      let Some(below) = cursor.strip_prefix(V2_CURSOR) else {
+         return replies(Some(cursor)).await;
+      };
+      return page_below(below, || all(Some(below)))
+         .await
+         .map(|page| tag_cursor(page, V2_CURSOR));
+   }
+
+   match recheck_empty(all(None).await, || all(None)).await {
+      Err(err) if another_route_may_answer(&err) => {
+         let mut page = FirstPage::default();
+         let _ = page.hear(Err(err));
+         // An account with no replies can still have posts, so an empty page
+         // here is not the tab's answer.
+         page
+            .hear(replies(None).await)
+            .unwrap_or_else(|| Err(page.unsettled()))
+      },
+      first => first.map(|page| tag_cursor(page, V2_CURSOR)),
+   }
 }
 
 /// Prefix the next-page cursor and keep the top cursor, so the page store
@@ -1113,11 +1181,10 @@ impl ApiClient {
       Some(settled)
    }
 
-   /// Fetch a profile timeline page via `UserWithProfileTweetsAndRepliesQueryV2`
-   /// and strip replies to other accounts. The pinned post stays on the first
-   /// page and is left off a continuation, along with original posts,
-   /// self-threads, retweets, and both cursors.
-   async fn profile_posts_v2(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+   /// One answer of `UserWithProfileTweetsAndRepliesQueryV2`: an account's
+   /// posts, reposts and replies in one timeline, newest first. A reply comes
+   /// with the post it answers, and the pinned post is on top of every page.
+   async fn posts_and_replies_v2(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
       let data = self
          .graphql_request::<UserTimelineData>(
             endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
@@ -1126,29 +1193,24 @@ impl ApiClient {
             None,
          )
          .await?;
-      let mut timeline = parser::parse_timeline(&data)?;
+      parser::parse_timeline(&data)
+   }
+
+   /// Fetch a profile timeline page via `UserWithProfileTweetsAndRepliesQueryV2`
+   /// and strip replies to other accounts. The pinned post stays on the first
+   /// page and is left off a continuation, along with original posts,
+   /// self-threads, retweets, and both cursors.
+   async fn profile_posts_v2(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+      let mut timeline = self.posts_and_replies_v2(user_id, cursor).await?;
       timeline.keep_posts();
       Ok(timeline)
    }
 
    async fn fetch_user_tweets_v2(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
-      let timeline = self.profile_posts_v2(user_id, cursor).await?;
-      let Some(cursor) = cursor else {
-         return Ok(timeline);
-      };
-      // A blank answer, or the first page under this cursor, is asked for
-      // once more. X does both for a cursor that does have a later page.
-      let kept = without_repeated_pin(timeline, Some(cursor));
-      if kept.has_posts() || kept.bottom.is_some() {
-         return Ok(kept);
+      match cursor {
+         Some(below) => page_below(below, || self.profile_posts_v2(user_id, cursor)).await,
+         None => self.profile_posts_v2(user_id, None).await,
       }
-      if let Ok(again) = self.profile_posts_v2(user_id, Some(cursor)).await {
-         let retried = without_repeated_pin(again, Some(cursor));
-         if retried.has_posts() || retried.bottom.is_some() {
-            return Ok(retried);
-         }
-      }
-      Ok(kept)
    }
 
    async fn originals_once(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
@@ -2019,57 +2081,38 @@ impl ApiClient {
       Ok(parser::parse_retweeters(&data))
    }
 
-   /// Get user's tweets and replies timeline.
+   /// Get user's tweets and replies timeline: everything the account posted,
+   /// newest first, with each reply under the post it answers.
    ///
-   /// Uses X's web `UserRepliesTimeline` (all active view accounts, full
-   /// conversation thread modules), falling back to
-   /// `UserWithProfileTweetsAndRepliesQueryV2` (500/15m across all active view
-   /// accounts) when `UserRepliesTimeline` has no reply threads on page 1 or
-   /// errors.
+   /// This is `UserWithProfileTweetsAndRepliesQueryV2`. The Replies tab of X's
+   /// web client is another timeline, `UserRepliesTimeline`, that has none of
+   /// the account's other posts. It is only the fallback when X does not answer
+   /// the first page of V2.
    pub async fn get_user_tweets_and_replies(
       &self,
       user_id: &str,
       cursor: Option<&str>,
    ) -> Result<Timeline> {
-      if let Some(v2_cursor) = cursor.and_then(|cur| cur.strip_prefix("v2:")) {
-         let data = self
-            .graphql_request::<UserTimelineData>(
-               endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
-               &endpoints::user_tweets_and_replies_v2_vars(user_id, Some(v2_cursor)),
-               endpoints::GQL_FEATURES,
-               None,
-            )
-            .await?;
-         return parser::parse_timeline(&data).map(|timeline| tag_cursor(timeline, "v2:"));
-      }
+      posts_and_replies(
+         cursor,
+         |cursor| self.posts_and_replies_v2(user_id, cursor),
+         |cursor| self.replies_alone(user_id, cursor),
+      )
+      .await
+   }
 
-      let primary = self
+   /// One answer of `UserRepliesTimeline`: an account's replies and threads,
+   /// without its other posts.
+   async fn replies_alone(&self, user_id: &str, cursor: Option<&str>) -> Result<Timeline> {
+      let data = self
          .graphql_request::<UserTimelineData>(
             endpoints::GRAPH_USER_REPLIES,
             &endpoints::user_replies_vars(user_id, cursor),
             endpoints::USER_REPOSTS_FEATURES,
             Some(endpoints::USER_REPOSTS_FIELD_TOGGLES),
          )
-         .await
-         .and_then(|data| parser::parse_timeline(&data));
-
-      match primary {
-         Ok(timeline) if !timeline.content.is_empty() || cursor.is_some() => Ok(timeline),
-         Err(err @ Error::UpstreamForbidden) => Err(err),
-         Ok(_) | Err(_) if cursor.is_none() => {
-            let data = self
-               .graphql_request::<UserTimelineData>(
-                  endpoints::GRAPH_USER_TWEETS_AND_REPLIES_V2,
-                  &endpoints::user_tweets_and_replies_v2_vars(user_id, None),
-                  endpoints::GQL_FEATURES,
-                  None,
-               )
-               .await?;
-            parser::parse_timeline(&data).map(|timeline| tag_cursor(timeline, "v2:"))
-         },
-         Ok(timeline) => Ok(timeline),
-         Err(err) => Err(err),
-      }
+         .await?;
+      parser::parse_timeline(&data)
    }
 
    /// Get a tweet with its inline article data.
@@ -3229,6 +3272,167 @@ mod first_page_tests {
          has_highlights: true,
          ..User::default()
       }));
+   }
+}
+
+/// The pages and their quirks are X's of 2026-12-22.
+#[cfg(test)]
+mod replies_tab_tests {
+   use std::{
+      future::{
+         Ready,
+         ready,
+      },
+      sync::atomic::{
+         AtomicUsize,
+         Ordering,
+      },
+   };
+
+   use super::{
+      Error,
+      Result,
+      Timeline,
+      Tweet,
+      posts_and_replies,
+   };
+
+   // From @tim_cook, newest first. The reply is under the post it answers.
+   const DEC_15: i64 = 2_132_811_255_551_262_838;
+   const DEC_14: i64 = 2_132_442_497_850_679_596;
+   const DEC_5: i64 = 2_129_263_701_010_317_638;
+   const REPLY: [i64; 2] = [2_119_837_937_466_786_073, 2_119_960_316_960_534_878];
+   const NOV_9: i64 = 2_119_787_912_824_770_607;
+
+   /// A cursor as X writes one, with the post it stands on in it as text.
+   fn standing_on(post: i64) -> String {
+      data_encoding::BASE64URL_NOPAD.encode(format!("\u{c}{post}\u{8}").as_bytes())
+   }
+
+   fn page(groups: &[&[i64]], next: Option<i64>) -> Timeline {
+      let post = |&id: &i64| {
+         Tweet {
+            id,
+            ..Tweet::default()
+         }
+      };
+      Timeline {
+         content: groups
+            .iter()
+            .map(|ids| ids.iter().map(post).collect())
+            .collect(),
+         bottom: next.map(standing_on),
+         ..Timeline::default()
+      }
+   }
+
+   fn ids(page: &Timeline) -> Vec<Vec<i64>> {
+      page
+         .content
+         .iter()
+         .map(|group| group.iter().map(|tweet| tweet.id).collect())
+         .collect()
+   }
+
+   fn unasked(_: Option<&str>) -> Ready<Result<Timeline>> {
+      unreachable!("asked the wrong timeline")
+   }
+
+   #[tokio::test]
+   async fn the_tab_shows_an_accounts_posts_among_its_replies() {
+      let groups: [&[i64]; 5] = [&[DEC_15], &[DEC_14], &[DEC_5], &REPLY, &[NOV_9]];
+      let all = |cursor: Option<&str>| {
+         assert_eq!(cursor, None);
+         ready(Ok(page(&groups, Some(NOV_9))))
+      };
+      // `?cursor=` is stored as the first page, so it has to be the same page.
+      for first in [None, Some("")] {
+         let shown = posts_and_replies(first, all, unasked).await.unwrap();
+         assert_eq!(ids(&shown), groups);
+         assert_eq!(shown.bottom, Some(format!("v2:{}", standing_on(NOV_9))));
+      }
+   }
+
+   #[tokio::test]
+   async fn a_cursor_goes_back_to_the_timeline_it_came_from() {
+      let next = standing_on(DEC_14);
+      let answer = |cursor: Option<&str>| {
+         assert_eq!(cursor, Some(next.as_str()));
+         ready(Ok(page(&[&[DEC_5]], Some(DEC_5))))
+      };
+      let tagged = format!("v2:{next}");
+      let below = posts_and_replies(Some(&tagged), answer, unasked)
+         .await
+         .unwrap();
+      assert_eq!(below.bottom, Some(format!("v2:{}", standing_on(DEC_5))));
+      // Links from before V2 was asked first carry the other timeline's.
+      let old = posts_and_replies(Some(&next), unasked, answer)
+         .await
+         .unwrap();
+      assert_eq!(old.bottom, Some(standing_on(DEC_5)));
+   }
+
+   #[tokio::test]
+   async fn a_later_page_drops_the_pin_and_keeps_a_threads_first_post() {
+      // The first page ended inside a thread of @OpenAI's. The next one has
+      // the rest of it, under the post that began it.
+      let below = format!("v2:{}", standing_on(2_133_960_982_728_946_135));
+      let thread = [2_133_960_979_360_985_268, 2_133_960_980_988_342_624];
+      // Old enough that the cursor alone would let it through.
+      let pin = 1_002_103_360_646_823_936;
+      let all = |_: Option<&str>| {
+         let mut answer = page(&[&[pin], &thread, &[DEC_15]], Some(DEC_15));
+         answer.content[0][0].pinned = true;
+         ready(Ok(answer))
+      };
+      let shown = posts_and_replies(Some(&below), all, unasked).await.unwrap();
+      assert_eq!(ids(&shown), [&thread[..], &[DEC_15]]);
+   }
+
+   #[tokio::test]
+   async fn a_blank_later_page_is_asked_for_once_more() {
+      // X sent no posts and the cursor it was given, then the page itself.
+      let below = format!("v2:{}", standing_on(DEC_14));
+      let blank = || page(&[], Some(DEC_14));
+      for (second, found) in [
+         (page(&[&[DEC_5]], Some(DEC_5)), true),
+         // Blank both times is the end, and offers no cursor to go round on.
+         (blank(), false),
+      ] {
+         let asked = AtomicUsize::new(0);
+         let all = |_: Option<&str>| {
+            let first = asked.fetch_add(1, Ordering::Relaxed) == 0;
+            ready(Ok(if first { blank() } else { second.clone() }))
+         };
+         let shown = posts_and_replies(Some(&below), all, unasked).await.unwrap();
+         assert_eq!(asked.load(Ordering::Relaxed), 2);
+         assert_eq!(shown.has_posts(), found);
+         assert_eq!(shown.bottom.is_some(), found);
+      }
+   }
+
+   #[tokio::test]
+   async fn the_replies_alone_only_stand_in_for_an_answer_x_did_not_give() {
+      let found = |_: Option<&str>| ready(Ok(page(&[&REPLY], Some(REPLY[1]))));
+      let nothing = |_: Option<&str>| ready(Ok(page(&[], None)));
+      let limited = |_: Option<&str>| ready(Err(Error::RateLimited));
+      let suspended = |_: Option<&str>| ready(Err(Error::UserSuspended("x".into())));
+
+      // Their cursor is untagged, so the next page is asked of them again.
+      let stand_in = posts_and_replies(None, limited, found).await.unwrap();
+      assert_eq!(stand_in.bottom, Some(standing_on(REPLY[1])));
+
+      // An account with nothing in both has no replies either.
+      let empty = posts_and_replies(None, nothing, unasked).await.unwrap();
+      assert!(!empty.has_posts());
+      let gone = posts_and_replies(None, suspended, unasked).await;
+      assert!(matches!(gone, Err(Error::UserSuspended(_))));
+
+      // No replies says nothing of the posts X did not send.
+      let unknown = posts_and_replies(None, limited, nothing).await;
+      assert!(matches!(unknown, Err(Error::TransientUpstream)));
+      let spent = posts_and_replies(None, limited, limited).await;
+      assert!(matches!(spent, Err(Error::RateLimited)));
    }
 }
 

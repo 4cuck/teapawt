@@ -244,7 +244,7 @@ pub const OPERATIONS: &[Operation] = &[
       ..op(
          "UserWithProfileTweetsAndRepliesQueryV2",
          Group::ProfileTabs,
-         "Profile posts, and the replies fallback",
+         "Tweets & Replies tab, and the profile posts fallback",
          Some(500),
          PostWindow::Own(500),
       )
@@ -259,7 +259,7 @@ pub const OPERATIONS: &[Operation] = &[
    op(
       "UserRepliesTimeline",
       Group::ProfileTabs,
-      "Replies tab",
+      "Tweets & Replies fallback, with replies alone",
       Some(50),
       PostWindow::Own(50),
    ),
