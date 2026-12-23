@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt13";
-pub const CLEAN_CSS: &str = "/css/clean.css?teapawt62";
+pub const CLEAN_CSS: &str = "/css/clean.css?teapawt63";
 pub const FONTELLO_CSS: &str = "/css/fontello.css?teapawt1";
 pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=13";
 

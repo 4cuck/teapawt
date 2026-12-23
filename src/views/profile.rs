@@ -75,14 +75,16 @@ pub fn render_profile_with_prefs(
 
    html! {
        div class="profile-tabs" {
+           // Spans the sidebar and the timeline
+           @if !hide_banner {
+               div class="profile-banner" {
+                   (render_banner(&profile.user, config, prefs.is_some_and(|pref| pref.proxy_media)))
+               }
+           }
+
            // Left sidebar with profile card and photo rail
            div class=(profile_tab_class) {
                div class="profile-header" {
-                   @if !hide_banner {
-                       div class="profile-banner" {
-                           (render_banner(&profile.user, config, prefs.is_some_and(|pref| pref.proxy_media)))
-                       }
-                   }
                    (render_user_card(&profile.user, config, prefs))
                }
 
@@ -154,13 +156,14 @@ pub fn render_profile_page(
    html! {
        div class=(tabs_class) {
            @if !is_gallery {
+               @if !hide_banner {
+                   div class="profile-banner" {
+                       (render_banner(user, config, prefs.proxy_media))
+                   }
+               }
+
                div class=(profile_tab_class) {
                    div class="profile-header" {
-                       @if !hide_banner {
-                           div class="profile-banner" {
-                               (render_banner(user, config, prefs.proxy_media))
-                           }
-                       }
                        (render_user_card(user, config, Some(prefs)))
                    }
 
@@ -231,13 +234,14 @@ pub fn render_follow_page(
 
    html! {
        div class="profile-tabs" {
+           @if !prefs.hide_banner {
+               div class="profile-banner" {
+                   (render_banner(user, config, prefs.proxy_media))
+               }
+           }
+
            div class=(profile_tab_class) {
                div class="profile-header" {
-                   @if !prefs.hide_banner {
-                       div class="profile-banner" {
-                           (render_banner(user, config, prefs.proxy_media))
-                       }
-                   }
                    (render_user_card(user, config, Some(prefs)))
                }
            }

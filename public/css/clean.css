@@ -668,8 +668,15 @@ main .container {
   padding: 0;
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, var(--feed-width));
-  gap: 16px;
+  gap: 0 16px;
   align-items: start;
+}
+/* The banner heads both columns. The card starts right under it, so the
+   avatar, 50px above the card, overlaps its lower edge. */
+.profile-tabs > .profile-banner { grid-column: 1 / -1; }
+/* No header image: a strip for the avatar, not a blank block that tall. */
+@media (min-width: 761px) {
+  .profile-tabs > .profile-banner a:not([href]) { padding-top: 96px; }
 }
 .profile-tab { min-width: 0; }
 .profile-tab.sticky {
@@ -678,6 +685,8 @@ main .container {
   max-height: none;
   overflow: visible;
 }
+/* The banner scrolls away. Keep the avatar above the card clear of the navbar. */
+.profile-banner ~ .profile-tab.sticky { top: 104px; }
 .profile-tabs > .profile-tab:has(.account-context-trigger[open]) { z-index: 100; }
 .profile-tabs > .profile-tab:not(.sticky):has(.account-context-trigger[open]) { position: relative; }
 .profile-banner { border: 1px solid var(--line); border-bottom: 0; border-radius: 0; overflow: hidden; }
