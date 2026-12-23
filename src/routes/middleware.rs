@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use axum::{
    extract::{
       ConnectInfo,
+      MatchedPath,
       Path,
       Request,
       State,
@@ -69,6 +70,16 @@ pub async fn snowflake_guard(
    next.run(request).await
 }
 
+/// The API key in a feed's own address. The route decides what is a feed, not
+/// how the path ends: `/hashtag/rss` is a search page.
+fn feed_url_key(request: &Request) -> Option<String> {
+   request
+      .extensions()
+      .get::<MatchedPath>()
+      .filter(|route| route.as_str().ends_with("/rss"))?;
+   crate::passes::feed_url_key(request.uri().query()?)
+}
+
 /// Bind the caller to the request so the API client can bill upstream calls to
 /// it and route paid search-pass requests to the dedicated pool without every
 /// route having to thread it through.
@@ -121,8 +132,11 @@ pub async fn client_middleware(
    let needs_ad_csp = !crate::ads::is_exempt_path(&path) && state.ads.has_external_ads(&host);
    let client = budget::client_from(peer.ip(), request.headers(), &state.trusted_proxies);
    let jar = CookieJar::from_headers(request.headers());
+   let url_key = feed_url_key(&request);
    let presented = crate::passes::presented_api_key(request.headers())
-      .and_then(|key| state.passes.accept_key_account(&key));
+      .as_ref()
+      .or(url_key.as_ref())
+      .and_then(|key| state.passes.accept_key_account(key));
    let mut response = crate::utils::host::scope(origin, async move {
       crate::ads::scope_page_context(ad_ctx, async move {
          budget::CLIENT
@@ -155,9 +169,14 @@ pub async fn client_middleware(
          .headers_mut()
          .insert(header::CONTENT_SECURITY_POLICY, policy);
    }
-   if guarded_search || (access.maintenance_cache_only && search_route.is_some()) {
+   if guarded_search
+      || url_key.is_some()
+      || (access.maintenance_cache_only && search_route.is_some())
+   {
       // The same URL can yield a challenge, a free limited page or a pass
       // holder's normal results. Only the internal page store can share data.
+      // An address with a key in it has one reader, and has to stop working
+      // when the key does.
       super::import::no_store(response.headers_mut());
    } else if !response
       .headers()
@@ -369,9 +388,61 @@ mod tests {
    use tower::ServiceExt as _;
 
    use super::{
+      feed_url_key,
       prefs_middleware,
       snowflake_guard,
    };
+
+   #[tokio::test]
+   async fn only_feeds_take_a_key_from_their_address() {
+      let mut app = Router::new();
+      for route in [
+         "/{username}",
+         "/{username}/rss",
+         "/{username}/search/rss",
+         "/{username}/status/{id}/rss",
+         "/search",
+         "/search/rss",
+         "/i/lists/{id}/rss",
+         "/hashtag/{tag}",
+         "/explore/{tab}",
+         "/api/users/{username}",
+      ] {
+         app = app.route(route, get(|| async { "" }));
+      }
+      let app = app.layer(middleware::from_fn(
+         |request: axum::extract::Request, _: middleware::Next| {
+            async move { feed_url_key(&request).unwrap_or_default() }
+         },
+      ));
+      let key = format!("tpk_{}", "ab".repeat(32));
+      for (path, feed) in [
+         ("/jack/rss", true),
+         ("/jack/search/rss", true),
+         ("/jack/status/20/rss", true),
+         ("/search/rss", true),
+         ("/i/lists/7/rss", true),
+         ("/jack", false),
+         ("/rss", false),
+         ("/search", false),
+         ("/hashtag/rss", false),
+         ("/explore/rss", false),
+         ("/api/users/rss", false),
+      ] {
+         let response = app
+            .clone()
+            .oneshot(
+               Request::builder()
+                  .uri(format!("{path}?q=x&key={key}"))
+                  .body(Body::empty())
+                  .unwrap(),
+            )
+            .await
+            .unwrap();
+         let found = response.into_body().collect().await.unwrap().to_bytes();
+         assert_eq!(found, if feed { key.as_str() } else { "" }, "{path}");
+      }
+   }
 
    async fn preference_value(jar: CookieJar) -> impl IntoResponse {
       jar.get("mp4Playback")

@@ -118,6 +118,7 @@ pub fn render_gate(page: &GatePage<'_>) -> Markup {
            p class="turnstile-pass" {
                "A " a href="/search-pass" { "search pass" } " (" (page.price) " a month) skips this check. "
                a href="/search-pass/login" { "Log in" } " if you have one. "
+               "In a feed reader, add " code { "?key=" } " and the pass's API key to the end of the feed's address. "
                "Donated before? " a href="/contact" { "Ask for a pass" } "."
            }
            script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer {}
@@ -193,6 +194,7 @@ mod tests {
       assert!(everyone.contains("Quick check"));
       assert!(everyone.contains("spike in traffic"));
       assert!(everyone.contains("/search-pass"));
+      assert!(everyone.contains("In a feed reader, add <code>?key=</code>"));
       assert!(!everyone.contains("To Tencent Cloud"));
    }
 

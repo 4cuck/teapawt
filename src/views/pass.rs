@@ -384,7 +384,10 @@ pub fn render_buy(page: &BuyPage<'_>) -> Markup {
            @if !search_maintenance {
                li {
                    strong { "Feed readers" }
-                   span { "Whitelist up to " (page.max_addresses) " IP addresses so search RSS works without cookies." }
+                   span {
+                       "Add your API key to a feed's address and it loads in any reader, with no cookies or checks. "
+                       "Or whitelist up to " (page.max_addresses) " IP addresses."
+                   }
                }
            }
            li {
@@ -975,6 +978,8 @@ fn api_keys(page: &AccountPage<'_>) -> Markup {
           code { "X-Api-Key" }
           " on HTTP requests or the "
           a href="/api#websocket" { "WebSocket handshake" }
+          ". In a feed reader, put it at the end of an RSS address: "
+          code { "/nasa/rss?key=tpk_…" }
           ". The key is shown once, and only its hash is kept."
       }),
       aside: Some(html! {
@@ -1155,10 +1160,10 @@ pub fn render_return(view: &Return<'_>) -> Markup {
 }
 
 /// The one page a new key is shown on. `origin` is this instance, for a call
-/// that can be pasted as it is.
+/// and a feed address that can be pasted as they are.
 ///
-/// The key is in the two boxes and nowhere in the sentence between them: a
-/// 68-character token cannot wrap, and three copies of it ran past the card.
+/// The key is in the boxes and nowhere in the sentences between them: a
+/// 68-character token cannot wrap there, and ran past the card.
 pub fn render_new_key(key: &str, origin: &str, search_restricted: bool) -> Markup {
    let example = if search_restricted {
       "/api/users/nasa"
@@ -1195,6 +1200,16 @@ pub fn render_new_key(key: &str, origin: &str, search_restricted: bool) -> Marku
            pre class="pass-copy" {
                "curl -H 'Authorization: Bearer " (key) "' '" (origin) (example) "'"
            }
+           p class="pass-hint" {
+               "For a feed reader, put it at the end of any RSS address after "
+               code { "?key=" }
+               ", or after "
+               code { "&key=" }
+               " if the address already has a "
+               code { "?" }
+               ". Keep that address as private as the key."
+           }
+           pre class="pass-copy" { (origin) "/nasa/rss?key=" (key) }
            a class="pass-link" href="/search-pass" { "Back to the pass →" }
        }
    })
@@ -1436,20 +1451,25 @@ mod tests {
       let html = render_new_key(&key, "https://xitter.cf", false).into_string();
       assert!(html.contains(&format!("<pre class=\"pass-copy\">{key}</pre>")));
       assert!(html.contains("https://xitter.cf/api/search?q=rust"));
-      // Once alone and once in the call to paste.
-      assert_eq!(html.matches(&key).count(), 2);
-      let hint = html
+      assert!(html.contains(&format!(
+         "<pre class=\"pass-copy\">https://xitter.cf/nasa/rss?key={key}</pre>"
+      )));
+      // Alone, in the call to paste and in the feed's address.
+      assert_eq!(html.matches(&key).count(), 3);
+      let hints: Vec<&str> = html
          .split("<p class=\"pass-hint\">")
-         .nth(1)
-         .and_then(|rest| rest.split("</p>").next())
-         .unwrap();
-      assert!(hint.contains("<code>Authorization: Bearer</code>"));
-      assert!(!hint.contains(&key));
+         .skip(1)
+         .filter_map(|rest| rest.split("</p>").next())
+         .collect();
+      assert_eq!(hints.len(), 2);
+      assert!(hints[0].contains("<code>Authorization: Bearer</code>"));
+      assert!(hints[1].contains("<code>?key=</code>"));
+      assert!(hints.iter().all(|hint| !hint.contains(&key)));
 
       // During search maintenance, the test curl uses a non-search endpoint.
       let maint = render_new_key(&key, "https://xitter.cf", true).into_string();
       assert!(maint.contains("https://xitter.cf/api/users/nasa"));
       assert!(!maint.contains("https://xitter.cf/api/search?q=rust"));
-      assert_eq!(maint.matches(&key).count(), 2);
+      assert_eq!(maint.matches(&key).count(), 3);
    }
 }

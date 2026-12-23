@@ -129,6 +129,14 @@ pub fn render_with_api_maintenance(
                }
            }
            p {
+               "A feed reader that cannot send headers can have the key at the end of an RSS address: "
+               code { (origin) "/nasa/rss?key=tpk_…" }
+               ", or "
+               code { "&key=" }
+               " after another parameter. Only RSS addresses take it there; the JSON API and WebSocket need the header. "
+               "Anyone with that address has the key, so keep it private."
+           }
+           p {
                "Responses are "
                code { "application/json" }
                " and "
@@ -151,7 +159,7 @@ pub fn render_with_api_maintenance(
            p {
                "Connect to " code { (socket_origin) "/api/ws" } ". Send "
                code { "Authorization: Bearer tpk_…" } " or " code { "X-Api-Key: tpk_…" }
-               " in the upgrade headers, or connect from a whitelisted IP. Cookies alone do not work. Never put keys in the URL or a message. Browser clients must be same-origin and use a whitelisted IP."
+               " in the upgrade headers, or connect from a whitelisted IP. Cookies alone do not work. Never put keys in the WebSocket URL or a message. Browser clients must be same-origin and use a whitelisted IP."
            }
            p {
                "Every Search Pass data endpoint works on this connection. Send one JSON object per text message (up to 16 KiB). Set "

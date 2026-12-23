@@ -101,7 +101,8 @@ fn search_feed_blocked(state: &AppState, mode: SearchGateMode) -> Response {
             StatusCode::PAYMENT_REQUIRED,
             format!(
                "Search and search RSS feeds require a paid Search Pass ({origin}/search-pass). \
-                Sign in, send an API key, or whitelist this reader's IP address on the pass page."
+                Sign in, add &key= and your API key to the end of this feed's address, or \
+                whitelist this reader's IP address on the pass page."
             ),
          )
             .into_response()

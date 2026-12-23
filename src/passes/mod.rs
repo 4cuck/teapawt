@@ -366,6 +366,18 @@ pub fn presented_api_key(headers: &HeaderMap) -> Option<String> {
       .find_map(secret::canonical_api_key)
 }
 
+/// The same key from `?key=` in a feed's address. A feed reader on a phone is
+/// given an address and can send nothing else: no header, no cookie.
+///
+/// Only the RSS routes ask for it. Anywhere else, a key in a URL would end up
+/// in browser histories and shared links with nothing gained.
+#[must_use]
+pub fn feed_url_key(query: &str) -> Option<String> {
+   form_urlencoded::parse(query.as_bytes())
+      .filter(|&(ref name, _)| name == "key")
+      .find_map(|(_, value)| secret::canonical_api_key(&value))
+}
+
 /// Long-lived connections retain only the key's lookup digest, never the
 /// token or a permanent grant. A new lookup sees revocations and expiry.
 #[derive(Clone)]
@@ -1287,8 +1299,9 @@ impl PassStore {
       let site = crate::utils::host::host_label(origin);
       let text = format!(
          "Your search pass for {site}:\n\nUsername: {}\nPassword: {}\n\nSign in at \
-          {origin}/search-pass/login\nThe pass runs until {}.\n\nSigned in, you can whitelist the \
-          IP address of your feed reader so search RSS works there without cookies.\n",
+          {origin}/search-pass/login\nThe pass runs until {}.\n\nSigned in, you can make an API \
+          key for your feed reader, or whitelist its IP address, so RSS works there without \
+          cookies.\n",
          login.username,
          login.password,
          date(login.paid_until),
@@ -2114,6 +2127,33 @@ mod tests {
          format!("Bearer {key}").parse().unwrap(),
       );
       assert_eq!(presented_api_key(&headers).as_deref(), Some(key.as_str()));
+   }
+
+   #[test]
+   fn a_feed_address_carries_an_api_key_in_its_key_parameter() {
+      let key = secret::api_key();
+      for query in [
+         format!("key={key}"),
+         format!("q=from%3Anasa&key={}", key.to_ascii_uppercase()),
+         // Pasted with a space after it, or behind one that was cut short.
+         format!("key={key}%20&cursor=abc"),
+         format!("key=tpk_abcd&key={key}"),
+      ] {
+         assert_eq!(
+            feed_url_key(&query).as_deref(),
+            Some(key.as_str()),
+            "{query}"
+         );
+      }
+      for query in [
+         String::new(),
+         "key=".to_owned(),
+         "key=tpk_abcd".to_owned(),
+         format!("q={key}"),
+         format!("apikey={key}"),
+      ] {
+         assert!(feed_url_key(&query).is_none(), "{query}");
+      }
    }
 
    #[tokio::test]

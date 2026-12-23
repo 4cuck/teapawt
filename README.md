@@ -183,7 +183,7 @@ The bounded rolling histories are per server process and start empty on restart;
 
 `GET /api/tweets/{id}` returns the focal post. `GET /api/tweets/{id}/replies` returns a `data` array of reply chains flattened in display order, including nested replies. It excludes the focal post, ancestors and the separate author continuation. Use `in_reply_to_status_id` to identify direct replies. The usual `tweet.fields` and `user.fields` apply. Omit `cursor` initially; then URL-encode `meta.cursor` for the next GET, keeping `ranking` (`relevance`, `recency` or `likes`) fixed. Stop when the cursor is absent.
 
-Connect to `wss://<instance>/api/ws` with `Authorization: Bearer <Search Pass key>` or `X-Api-Key: <Search Pass key>` in the upgrade request, or connect from a whitelisted IP. Do not put keys in URLs. Cookies alone are not accepted. A browser must use the same origin and a whitelisted IP.
+Connect to `wss://<instance>/api/ws` with `Authorization: Bearer <Search Pass key>` or `X-Api-Key: <Search Pass key>` in the upgrade request, or connect from a whitelisted IP. Do not put keys in the WebSocket URL. Cookies alone are not accepted. A browser must use the same origin and a whitelisted IP.
 
 Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the full table or `/api/openapi.json` for `x-websocket-op` on each GET and `x-websocket-operations` on `/api/ws`. Send one JSON object per text message. Use the same path and query parameter names as HTTP, all at the top level. IDs must be strings; `count` can also be an integer and `ids` can be a comma-separated string or an array of ID strings.
 
@@ -336,6 +336,19 @@ The share is taken over `floodWindowMinutes`, and 15 is X's rate-limit window. A
 - **Every setting** above is in force from the next request, the switch that turns the whole gate off included.
 - **Lift the check now** takes down a check that went up by itself, for a flood or for a surging country, and starts the readings over, so the same minutes cannot put it straight back.
 - **What is saved** is stored in PostgreSQL and stays in force across restarts, over the file. *Use the configuration file* forgets it.
+
+### Feed readers
+
+A Search Pass gets through the check on every page and every feed, by any of a signed-in browser, a whitelisted IP or an API key. A feed reader that can send neither cookies nor headers takes the key in the feed's address: `/{username}/rss?key=tpk_…`, or `&key=` after another parameter, as in `/search/rss?q=rust&key=tpk_…`. Only the RSS routes read a key there, and they answer such a request `no-store`.
+
+That address is as good as the key, so keep it out of the access log. For Nginx, put this once in `http {}` and log `$teapot_log_args` where the format has `$args`:
+
+```nginx
+map $args $teapot_log_args {
+    default $args;
+    ~*tpk_  "(search pass key)";
+}
+```
 
 ## Proxies
 
