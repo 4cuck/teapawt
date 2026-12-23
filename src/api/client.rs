@@ -50,7 +50,6 @@ use super::{
    cookies::Jar,
    endpoints,
    exit_limits,
-   guest::GuestTokens,
    http::{
       Egress,
       HttpClient,
@@ -1890,8 +1889,6 @@ pub struct ApiClient {
    /// The same exits as X's Android app reaches them, for the calls that go
    /// out as its.
    app:                            HttpClient,
-   /// The token each account sends with those calls.
-   guests:                         Arc<GuestTokens>,
    pub(crate) sessions:            SessionPool,
    proxies:                        Option<Arc<ProxyPool>>,
    tid:                            TidClient,
@@ -2032,7 +2029,6 @@ impl ApiClient {
 
       Ok(Self {
          app: client.for_app(),
-         guests: Arc::default(),
          client,
          sessions,
          proxies,
@@ -3779,9 +3775,9 @@ impl ApiClient {
       // The web client names no features for a query that has none. An
       // OAuth session is not the web client, and goes on as it did.
       let featureless = session.kind == SessionKind::Cookie && has_no_features(features);
-      let (url, body) = if let Some(query) = from_app {
-         let (url, body) = query.request(variables)?;
-         (url, Bytes::from(body))
+      let (url, body, polling) = if let Some(query) = from_app {
+         let built = query.request(variables)?;
+         (built.url, Bytes::from(built.body), built.polling)
       } else if use_post {
          (
             format!("{base_url}/{path}"),
@@ -3791,6 +3787,7 @@ impl ApiClient {
                (!featureless).then_some(features),
                field_toggles,
             )?,
+            false,
          )
       } else {
          (
@@ -3802,6 +3799,7 @@ impl ApiClient {
                field_toggles,
             ),
             Bytes::new(),
+            false,
          )
       };
       let is_search = endpoint.ends_with("/SearchTimeline");
@@ -3818,7 +3816,7 @@ impl ApiClient {
          } else {
             android::Form::Get
          };
-         self.android_headers(session, method, &url, "", form, &egress)
+         self.android_headers(session, method, &url, "", form, polling)
       } else {
          self
             .graphql_headers(
@@ -4724,28 +4722,11 @@ impl ApiClient {
          .sit_out(session.id, endpoint, android::REFUSED_REST);
    }
 
-   /// The guest token this account sends with a call as X's Android app that
-   /// leaves by `via`, if it has been given one. One that is due another is
-   /// asked for it meanwhile ([`super::guest`]).
-   fn guest_token(&self, credential: &str, via: &Egress) -> Option<Arc<str>> {
-      let (token, ask) = self.guests.turn(via, Instant::now());
-      if ask {
-         let (api, credential, via) = (self.clone(), credential.to_owned(), via.clone());
-         tokio::spawn(async move {
-            let given = api.ask_guest_token(&credential, &via).await;
-            if given.is_none() {
-               tracing::debug!(session_id = via.session, "X gave no guest token");
-            }
-            api.guests.answered(&via, given, Instant::now());
-         });
-      }
-      token
-   }
-
    /// Ask X for a guest token as the app does, with nothing of the account's.
+   #[cfg(test)]
    async fn ask_guest_token(&self, credential: &str, via: &Egress) -> Option<String> {
       let form = android::Form::Rest;
-      let mut headers = android::headers(via.session, credential, form, None).ok()?;
+      let mut headers = android::headers(via.session, credential, form, false, None).ok()?;
       headers.insert(
          header::AUTHORIZATION,
          header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
@@ -4768,7 +4749,7 @@ impl ApiClient {
    /// The app signs with the `OAuth` 1.0a token it was given at login, the
    /// `fields` of a form included. An account held as cookies has none, and
    /// they let it in as well, beside the app's bearer token, which asks for no
-   /// transaction id.
+   /// transaction id. Signed-in calls carry no `x-guest-token`.
    fn android_headers(
       &self,
       session: &SessionLease,
@@ -4776,7 +4757,7 @@ impl ApiClient {
       url: &str,
       fields: &str,
       form: android::Form,
-      via: &Egress,
+      polling: bool,
    ) -> Result<header::HeaderMap> {
       // An account the app's own way of signing in is known for, its `OAuth`
       // 1.0a token, signs with that as the app does. One held as cookies alone
@@ -4787,8 +4768,7 @@ impl ApiClient {
       } else {
          &session.auth_token
       };
-      let guest = self.guest_token(credential, via);
-      let mut headers = android::headers(session.id, credential, form, guest.as_deref())?;
+      let mut headers = android::headers(session.id, credential, form, polling, None)?;
       if has_oauth {
          let signed = android::sign(
             method,
@@ -4836,10 +4816,10 @@ impl ApiClient {
       };
       let form = android::Form::Rest;
       let Some(body) = body else {
-         let headers = self.android_headers(session, "GET", url, "", form, &via)?;
+         let headers = self.android_headers(session, "GET", url, "", form, false)?;
          return self.app.get_on(url, &headers, Some(&via)).await;
       };
-      let mut headers = self.android_headers(session, "POST", url, body.signed(), form, &via)?;
+      let mut headers = self.android_headers(session, "POST", url, body.signed(), form, false)?;
       headers.insert(
          header::CONTENT_TYPE,
          header::HeaderValue::from_static(body.content_type()),
@@ -5673,18 +5653,55 @@ mod tests {
       .await
       .unwrap();
       let url = "https://api.x.com/graphql/x/SearchTimelineQuery?variables=%7B%7D";
-      let via = Egress { session: 1, proxy: None };
-      let head = async |id: i64| {
+      let head = async |id: i64, polling: bool| {
          let lease = pool.probe_lease(id).await.unwrap();
-         api.android_headers(&lease, "GET", url, "", android::Form::Get, &via)
+         api.android_headers(&lease, "GET", url, "", android::Form::Get, polling)
             .unwrap()
       };
-      let signed = head(1).await;
-      assert!(signed[header::AUTHORIZATION].to_str().unwrap().starts_with("OAuth "));
+      let signed = head(1, true).await;
+      let signed_names: Vec<&str> = signed
+         .keys()
+         .map(axum::http::HeaderName::as_str)
+         .collect();
+      assert_eq!(signed_names, [
+         "apollo-require-preflight",
+         "accept",
+         "trusted-device-id",
+         "user-agent",
+         "x-client-uuid",
+         "x-twitter-api-version",
+         "x-twitter-client",
+         "x-twitter-client-deviceid",
+         "x-twitter-client-flavor",
+         "x-twitter-client-version",
+         "x-twitter-client-adid",
+         "accept-language",
+         "x-twitter-client-language",
+         "x-twitter-client-limit-ad-tracking",
+         "x-twitter-client-device-ad-id",
+         "x-twitter-polling",
+         "x-twitter-active-user",
+         "authorization",
+         "accept-encoding",
+      ]);
+      assert_eq!(signed["x-twitter-polling"], "true");
+      assert!(
+         signed[header::AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with(r#"OAuth realm="https://api.twitter.com/", oauth_version="1.0""#)
+      );
       assert!(!signed.contains_key("x-csrf-token"));
-      let held = head(2).await;
+      assert!(!signed.contains_key("x-guest-token"));
+
+      let paged = head(1, false).await;
+      assert!(!paged.contains_key("x-twitter-polling"));
+
+      let held = head(2, true).await;
       assert!(held[header::AUTHORIZATION].to_str().unwrap().starts_with("Bearer "));
       assert!(held.contains_key("x-csrf-token"));
+      assert_eq!(held["x-twitter-polling"], "true");
+      assert!(!held.contains_key("x-guest-token"));
    }
 
    /// An account imported with its access token, asked everything the app has a
@@ -6047,8 +6064,6 @@ mod tests {
       })
       .await;
       for id in [900_001, 900_002] {
-         let (token, _) = api.guests.turn(&api.egress_for_id(id), Instant::now());
-         assert!(token.is_some(), "{id} was given a guest token");
          let mut windows: Vec<_> = pool
             .account_state(id)
             .await

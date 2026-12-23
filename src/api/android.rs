@@ -14,11 +14,14 @@
 //! rule that holds for each one recorded, that a query is sent the flags its
 //! document names.
 //!
-//! What the app sends that is not sent here: the `OAuth` 1.0a token it is
-//! given at login, so an account's web cookies sign it in, and the
-//! `x-attest-token` it gets for proving to X that it runs on a real phone. X
-//! answered without them on that day, and may stop. Nothing X says to one of
-//! these calls is therefore taken for the end of an account: it is rested.
+//! What the app sends that is not sent here: the `x-attest-token` (and on
+//! `POST`, `x-attest-signature`) it gets for proving to X that it runs on a
+//! real phone, and for accounts held as cookies alone, the `OAuth` 1.0a token
+//! it is given at login. Signed-in calls carry no `x-guest-token`: the app
+//! only keeps one in memory for two hours after a logged-out start. X
+//! answered without attestation on that day, and may stop. Nothing X says to
+//! one of these calls is therefore taken for the end of an account: it is
+//! rested.
 //!
 //! X answers the app in another shape: a post's text is in `details`, its
 //! counts in `counts`, its media beside them. [`web_answer`] puts an answer in
@@ -29,7 +32,10 @@ use std::{
    fmt::Write as _,
    io::Write as _,
    sync::LazyLock,
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use axum::http::{
@@ -56,7 +62,14 @@ use percent_encoding::{
    percent_decode_str,
    utf8_percent_encode,
 };
-use ring::digest;
+use ring::{
+   digest,
+   hmac,
+   rand::{
+      SecureRandom as _,
+      SystemRandom,
+   },
+};
 use serde_json::{
    Map,
    Value,
@@ -98,6 +111,10 @@ pub struct Query {
    pub window:   i32,
    /// Sent as a `POST`, with the variables and features in its body.
    pub post:     bool,
+   /// A URT timeline query whose first page (`cursor: null`, `AUTO_REFRESH`)
+   /// goes out with `x-twitter-polling: true`; paged fetches (`OLDER_THAN`)
+   /// leave it out.
+   pub timeline: bool,
    pub features: &'static str,
    /// The app's variables for the call the web client's make.
    variables:    fn(&Value) -> Option<String>,
@@ -112,6 +129,7 @@ macro_rules! query {
       $app:literal,
       $window:literal,
       $post:literal,
+      $timeline:literal,
       $features:expr,
       $variables:expr,
       $answer:expr
@@ -121,6 +139,7 @@ macro_rules! query {
          path:      concat!($id, "/", $app),
          window:    $window,
          post:      $post,
+         timeline:  $timeline,
          features:  $features,
          variables: $variables,
          answer:    $answer,
@@ -133,22 +152,22 @@ macro_rules! query {
 /// another way, lists, communities, Explore, Spaces and broadcasts.
 #[rustfmt::skip]
 pub const QUERIES: &[Query] = &[
-   query!("SearchTimeline", "1DRdPlb_bWYvmbZ9F3Ahwg", "SearchTimelineQuery", 50, false, TIMELINE_FEATURES, search_variables, search_answer),
-   query!("UserResultByIdQuery", "XZSiLMsahOUNL_MlIuk9AA", "GetUserQuery", 50, false, USER_FEATURES, user_variables, user_answer),
-   query!("UserByScreenName", "Ny2nmiJcjzmScoLx8mRPTg", "GetUserByScreenNameQuery", 50, false, HANDLE_FEATURES, handle_variables, user_answer),
-   query!("ProfileSpotlightsQuery", "Ny2nmiJcjzmScoLx8mRPTg", "GetUserByScreenNameQuery", 50, false, HANDLE_FEATURES, handle_variables, handle_answer),
-   query!("UserOriginalsTimeline", "PoU6dbdqp-WU5XytZ8e5VQ", "UserProfileOriginalsTimelineQuery", 50, false, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
-   query!("UserWithProfileTweetsAndRepliesQueryV2", "I69EyVwZuwWf4pifSrd9fw", "UserProfileRepliesTimelineQuery", 50, false, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserRepliesTimeline", "JDcHwARqFX0Sn175ZYc7gg", "UserProfileNewRepliesTimelineQuery", 50, false, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserRepostsTimeline", "ojiVBnI4d6igTZ2GbtfOVQ", "UserProfileRepostsTimelineQuery", 50, false, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("MediaTimelineV2", "fjr9fmW0UKADzcJSh3YpVw", "UserProfileMediaTimelineQuery", 50, false, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserHighlightsTweets", "AzxRP8nJq_7BZ_ElTV0qrg", "UserProfileHighlightsTimelineQuery", 50, false, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
-   query!("UserArticlesTweets", "auqXuPpc1fCpNCpF4M__yw", "UserProfileArticlesTimelineQuery", 500, false, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserLiveTimeline", "jNhzJJkYh3q-lOGe1QRFhw", "UserProfileLiveTimelineQuery", 50, false, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("TweetDetail", "_b2N9_NJpu_rs96_R1EZKw", "ConversationTimeline", 187, true, TIMELINE_FEATURES, conversation_variables, conversation_answer),
-   query!("TweetResultsByRestIds", "9b7aMwuFqDwiVOB_Er1xwQ", "GetPostsByIds", 50, false, POSTS_FEATURES, posts_variables, posts_answer),
-   query!("Retweeters", "QwjapmS3Aw9seizz__a5pA", "RepostersTimelineQuery", 50, false, TIMELINE_FEATURES, reposters_variables, reposters_answer),
-   query!("TweetEditHistory", "DuBCJH_9lCy5unkCIa57Fw", "EditHistoryTimeline", 500, false, TIMELINE_FEATURES, history_variables, history_answer),
+   query!("SearchTimeline", "1DRdPlb_bWYvmbZ9F3Ahwg", "SearchTimelineQuery", 50, false, true, TIMELINE_FEATURES, search_variables, search_answer),
+   query!("UserResultByIdQuery", "XZSiLMsahOUNL_MlIuk9AA", "GetUserQuery", 50, false, false, USER_FEATURES, user_variables, user_answer),
+   query!("UserByScreenName", "Ny2nmiJcjzmScoLx8mRPTg", "GetUserByScreenNameQuery", 50, false, false, HANDLE_FEATURES, handle_variables, user_answer),
+   query!("ProfileSpotlightsQuery", "Ny2nmiJcjzmScoLx8mRPTg", "GetUserByScreenNameQuery", 50, false, false, HANDLE_FEATURES, handle_variables, handle_answer),
+   query!("UserOriginalsTimeline", "PoU6dbdqp-WU5XytZ8e5VQ", "UserProfileOriginalsTimelineQuery", 50, false, true, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
+   query!("UserWithProfileTweetsAndRepliesQueryV2", "I69EyVwZuwWf4pifSrd9fw", "UserProfileRepliesTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserRepliesTimeline", "JDcHwARqFX0Sn175ZYc7gg", "UserProfileNewRepliesTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserRepostsTimeline", "ojiVBnI4d6igTZ2GbtfOVQ", "UserProfileRepostsTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("MediaTimelineV2", "fjr9fmW0UKADzcJSh3YpVw", "UserProfileMediaTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserHighlightsTweets", "AzxRP8nJq_7BZ_ElTV0qrg", "UserProfileHighlightsTimelineQuery", 50, false, true, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
+   query!("UserArticlesTweets", "auqXuPpc1fCpNCpF4M__yw", "UserProfileArticlesTimelineQuery", 500, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserLiveTimeline", "jNhzJJkYh3q-lOGe1QRFhw", "UserProfileLiveTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("TweetDetail", "_b2N9_NJpu_rs96_R1EZKw", "ConversationTimeline", 187, true, true, TIMELINE_FEATURES, conversation_variables, conversation_answer),
+   query!("TweetResultsByRestIds", "9b7aMwuFqDwiVOB_Er1xwQ", "GetPostsByIds", 50, false, false, POSTS_FEATURES, posts_variables, posts_answer),
+   query!("Retweeters", "QwjapmS3Aw9seizz__a5pA", "RepostersTimelineQuery", 50, false, true, TIMELINE_FEATURES, reposters_variables, reposters_answer),
+   query!("TweetEditHistory", "DuBCJH_9lCy5unkCIa57Fw", "EditHistoryTimeline", 500, false, true, TIMELINE_FEATURES, history_variables, history_answer),
 ];
 
 /// The key of the app's search, the first of [`QUERIES`].
@@ -309,12 +328,16 @@ pub enum Form {
 /// adds the ones that sign the account in, and [`finish_headers`] the last.
 ///
 /// The app draws `trusted-device-id` itself: it is on its very first request,
-/// and no answer in the recording carries it. `guest_token` is the one it asks
-/// X for when it starts ([`GUEST_URL`]) and goes on sending once signed in.
+/// and no answer in the recording carries it. `polling` adds
+/// `x-twitter-polling: true` right before `x-twitter-active-user`, as the
+/// app's polling interceptor does on the first page of a timeline.
+/// `guest_token` is only carried while an in-memory pre-login token is still
+/// live; already-signed-in sessions send none.
 pub fn headers(
    session_id: i64,
    credential: &str,
    form: Form,
+   polling: bool,
    guest_token: Option<&str>,
 ) -> Result<HeaderMap> {
    let own = |value: &str| {
@@ -351,6 +374,9 @@ pub fn headers(
    set("x-twitter-client-language", is("en-US"));
    set("x-twitter-client-limit-ad-tracking", is("1"));
    set("x-twitter-client-device-ad-id", is(NO_AD_ID));
+   if polling {
+      set("x-twitter-polling", is("true"));
+   }
    set("x-twitter-active-user", is("yes"));
    if let Some(token) = guest_token {
       set("x-guest-token", own(token)?);
@@ -436,29 +462,84 @@ impl Body {
    }
 }
 
+/// Process clock seeded with a plausible phone uptime in nanoseconds, matching
+/// the `System.nanoTime()` prefix of the app's `oauth_nonce`.
+static MONOTONIC_BASE: LazyLock<(Instant, u128)> = LazyLock::new(|| {
+   const ONE_DAY_NS: u128 = 86_400_000_000_000;
+   let mut raw = [0_u8; 8];
+   let _ = SystemRandom::new().fill(&mut raw);
+   let seed = u64::from_le_bytes(raw);
+   let extra_days = u128::from(seed % 29);
+   let sub_day = u128::from(seed) % ONE_DAY_NS;
+   (Instant::now(), (1 + extra_days) * ONE_DAY_NS + sub_day)
+});
+
+/// An `oauth_nonce` as the app writes it (`System.nanoTime() + Math.abs(nextLong())`).
+fn oauth_nonce() -> String {
+   let (started, base) = *MONOTONIC_BASE;
+   let uptime = base.saturating_add(started.elapsed().as_nanos());
+   let mut raw = [0_u8; 8];
+   let _ = SystemRandom::new().fill(&mut raw);
+   let random = u64::from_le_bytes(raw) & (i64::MAX as u64);
+   format!("{uptime}{random}")
+}
+
 /// The `Authorization` of a call to `url` by an account that holds the `OAuth`
-/// 1.0a token the app is given at login.
+/// 1.0a token the app is given at login, in the app's exact parameter order
+/// and with its `realm`.
 ///
 /// What the URL asks is signed with it, and so are the `fields` of a form. A
 /// body of any other kind is not.
 pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) -> String {
    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-   let fields: Vec<(&str, String)> = [query, fields]
+   let nonce = oauth_nonce();
+   let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+   let encode = |text: &str| utf8_percent_encode(text, ESCAPED).to_string();
+
+   let mut params: Vec<(String, String)> = [query, fields]
       .iter()
       .flat_map(|part| part.split('&'))
       .filter_map(|field| field.split_once('='))
       .map(|(name, value)| {
-         (
-            name,
-            percent_decode_str(value).decode_utf8_lossy().into_owned(),
-         )
+         let decoded = percent_decode_str(value).decode_utf8_lossy();
+         (encode(name), encode(&decoded))
       })
       .collect();
-   let fields: Vec<(&str, &str)> = fields
-      .iter()
-      .map(|(name, value)| (*name, value.as_str()))
-      .collect();
-   super::oauth1_sign(method, base, &fields, token, secret)
+   for (name, value) in [
+      ("oauth_consumer_key", endpoints::CONSUMER_KEY),
+      ("oauth_nonce", &nonce),
+      ("oauth_signature_method", "HMAC-SHA1"),
+      ("oauth_timestamp", &timestamp),
+      ("oauth_token", token),
+      ("oauth_version", "1.0"),
+   ] {
+      params.push((encode(name), encode(value)));
+   }
+   params.sort();
+   let normalized = params
+      .into_iter()
+      .map(|(name, value)| format!("{name}={value}"))
+      .collect::<Vec<_>>()
+      .join("&");
+
+   let base_string = format!(
+      "{}&{}&{}",
+      method.to_ascii_uppercase(),
+      encode(base),
+      encode(&normalized)
+   );
+   let signing_key = format!("{}&{}", encode(endpoints::CONSUMER_SECRET), encode(secret));
+   let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, signing_key.as_bytes());
+   let signature = BASE64.encode(hmac::sign(&key, base_string.as_bytes()).as_ref());
+
+   format!(
+      "OAuth realm=\"https://api.twitter.com/\", oauth_version=\"1.0\", oauth_token=\"{}\", \
+       oauth_nonce=\"{nonce}\", oauth_timestamp=\"{timestamp}\", oauth_signature=\"{}\", \
+       oauth_consumer_key=\"{}\", oauth_signature_method=\"HMAC-SHA1\"",
+      encode(token),
+      encode(&signature),
+      encode(endpoints::CONSUMER_KEY),
+   )
 }
 
 /// How long an account X refused a call as the app sits that query out.
@@ -468,9 +549,11 @@ pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) ->
 pub const REFUSED_REST: Duration = Duration::from_hours(1);
 
 /// Where the app gets a guest token, with its bearer token alone.
+#[cfg(test)]
 pub const GUEST_URL: &str = "https://api.x.com/1.1/guest/activate.json";
 
 /// The token in X's answer to [`GUEST_URL`].
+#[cfg(test)]
 #[must_use]
 pub fn guest_token(body: &[u8]) -> Option<String> {
    let answer: Value = serde_json::from_slice(body).ok()?;
@@ -479,16 +562,29 @@ pub fn guest_token(body: &[u8]) -> Option<String> {
       .then(|| token.to_owned())
 }
 
+/// A built request of the app's: its URL, its body, and whether the app marks
+/// it with `x-twitter-polling: true`.
+pub struct Prepared {
+   pub url:     String,
+   pub body:    Vec<u8>,
+   pub polling: bool,
+}
+
 impl Query {
-   /// The URL and the body of this query for the call the web client's
-   /// `variables` make.
+   /// The URL, body, and polling flag of this query for the call the web
+   /// client's `variables` make.
    ///
    /// A call is named by the web client's variables until it is sent,
    /// whichever client sends it, so that what logs, coalesces and judges
    /// calls by them reads one kind.
-   pub fn request(&self, variables: &str) -> Result<(String, Vec<u8>)> {
+   pub fn request(&self, variables: &str) -> Result<Prepared> {
       let asked: Value = serde_json::from_str(variables)
          .map_err(|err| Error::Internal(format!("graphql variables: {err}")))?;
+      let polling = self.timeline
+         && asked
+            .get("cursor")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty);
       let variables = (self.variables)(&asked)
          .ok_or_else(|| Error::Internal(format!("graphql variables for {}: {asked}", self.path)))?;
       let mut url = format!("{}/{}", endpoints::API_URL, self.path);
@@ -498,7 +594,11 @@ impl Query {
             ("variables", variables.into()),
             ("features", self.features.into()),
          ]);
-         return Ok((url, gzip(body.as_bytes())?));
+         return Ok(Prepared {
+            url,
+            body: gzip(body.as_bytes())?,
+            polling,
+         });
       }
       let _ = write!(
          url,
@@ -506,7 +606,11 @@ impl Query {
          utf8_percent_encode(&variables, ESCAPED),
          encoded(self.features)
       );
-      Ok((url, Vec::new()))
+      Ok(Prepared {
+         url,
+         body: Vec::new(),
+         polling,
+      })
    }
 }
 

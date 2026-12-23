@@ -304,9 +304,25 @@ impl Jar {
    /// `ct0`) win: they are the ones the session is authenticated with.
    /// `cf_clearance` is added only where [`takes_clearance`] says.
    pub async fn merge_into(&self, session: i64, uri: &str, headers: &mut HeaderMap) {
-      let Some(existing) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+      self.merge_cookies(session, uri, headers, false);
+   }
+
+   /// Add this account's cookies to a request for `uri`, creating the `cookie`
+   /// header when the request carries none of its own.
+   ///
+   /// X's Android app signs in with an `OAuth` 1.0a header rather than cookies,
+   /// yet still replays the cookies X and Cloudflare set (`lang`, `__cf_bm`).
+   pub async fn attach_into(&self, session: i64, uri: &str, headers: &mut HeaderMap) {
+      self.merge_cookies(session, uri, headers, true);
+   }
+
+   fn merge_cookies(&self, session: i64, uri: &str, headers: &mut HeaderMap, create: bool) {
+      let existing = headers
+         .get(header::COOKIE)
+         .and_then(|value| value.to_str().ok());
+      if existing.is_none() && !create {
          return;
-      };
+      }
       let merged = {
          let bags = self
             .shard(session)
@@ -319,17 +335,18 @@ impl Jar {
             return;
          }
          // Each cookie as its name and, where it has one, its value.
-         let mut pairs: Vec<(&str, Option<&str>)> = existing
-            .split(';')
-            .map(str::trim)
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| {
-               match pair.split_once('=') {
-                  Some((name, value)) => (name.trim(), Some(value)),
-                  None => (pair, None),
-               }
-            })
-            .collect();
+         let mut pairs: Vec<(&str, Option<&str>)> = existing.map_or_else(Vec::new, |raw| {
+            raw.split(';')
+               .map(str::trim)
+               .filter(|pair| !pair.is_empty())
+               .map(|pair| {
+                  match pair.split_once('=') {
+                     Some((name, value)) => (name.trim(), Some(value)),
+                     None => (pair, None),
+                  }
+               })
+               .collect()
+         });
          let own = pairs.len();
          let clearance = takes_clearance(uri);
          for (name, value) in cookies {
@@ -643,6 +660,27 @@ mod tests {
       headers.insert(header::COOKIE, "auth_token=t".parse().unwrap());
       jar.merge_into(7, VIEW, &mut headers).await;
       assert_eq!(headers[header::COOKIE].to_str().unwrap(), "auth_token=t");
+   }
+
+   #[tokio::test]
+   async fn attach_into_creates_cookie_header_for_oauth_app_calls() {
+      let jar = Jar::new(HashMap::new());
+      jar.absorb(
+         7,
+         &header_map(&["__cf_bm=bm; Path=/", "lang=en; Path=/"]),
+      )
+      .await;
+      // Browser `merge_into` still skips requests that carry no Cookie header.
+      let mut web_headers = HeaderMap::new();
+      jar.merge_into(7, VIEW, &mut web_headers).await;
+      assert!(!web_headers.contains_key(header::COOKIE));
+      // App `attach_into` creates `cookie: lang=en; __cf_bm=bm` in order.
+      let mut app_headers = HeaderMap::new();
+      jar.attach_into(7, VIEW, &mut app_headers).await;
+      assert_eq!(
+         app_headers[header::COOKIE].to_str().unwrap(),
+         "lang=en; __cf_bm=bm"
+      );
    }
 
    #[test]

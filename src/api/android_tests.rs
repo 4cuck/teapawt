@@ -37,9 +37,10 @@ fn app(name: &str) -> &'static Query {
 
 fn url_for(query: &str, cursor: Option<&str>, product: &str) -> String {
    let asked = endpoints::search_vars(query, cursor, product);
-   let (url, body) = app("SearchTimeline").request(&asked).unwrap();
-   assert!(body.is_empty());
-   url
+   let built = app("SearchTimeline").request(&asked).unwrap();
+   assert!(built.body.is_empty());
+   assert_eq!(built.polling, cursor.is_none());
+   built.url
 }
 
 #[test]
@@ -94,9 +95,9 @@ fn every_query_is_asked_for_with_the_apps_variables() {
    ];
    for (endpoint, asked, sent) in calls {
       let query = app(operation_name(endpoint));
-      let (url, body) = query.request(&asked).unwrap();
-      assert!(body.is_empty() && !query.post);
-      let (head, tail) = url.split_once("?variables=").unwrap();
+      let built = query.request(&asked).unwrap();
+      assert!(built.body.is_empty() && !query.post && !built.polling);
+      let (head, tail) = built.url.split_once("?variables=").unwrap();
       assert_eq!(head, format!("https://api.x.com/graphql/{}", query.path));
       let (variables, features) = tail.split_once("&features=").unwrap();
       let read = |text: &str| percent_decode_str(text).decode_utf8().unwrap().into_owned();
@@ -168,7 +169,11 @@ fn every_query_is_asked_for_with_the_apps_variables() {
       ),
    ] {
       let asked: Value = serde_json::from_str(&asked).unwrap();
-      assert_eq!((app(name).variables)(&asked), Some(sent), "{name}");
+      let query = app(name);
+      assert_eq!((query.variables)(&asked), Some(sent), "{name}");
+      let built = query.request(&asked.to_string()).unwrap();
+      let expected_polling = query.timeline && asked["cursor"].is_null();
+      assert_eq!(built.polling, expected_polling, "{name}");
    }
    // One that says nothing of what is wanted is no call.
    for query in QUERIES {
@@ -186,17 +191,18 @@ fn a_post_page_is_the_body_the_app_posts() {
    let query = app("TweetDetail");
    assert!(query.post);
    assert_eq!(QUERIES.iter().filter(|query| query.post).count(), 1);
-   let (url, body) = query
+   let built = query
       .request(r#"{"focalTweetId":"20","rankingMode":"Relevance","withVoice":true}"#)
       .unwrap();
+   assert!(built.polling);
    assert_eq!(
-      url,
+      built.url,
       "https://api.x.com/graphql/_b2N9_NJpu_rs96_R1EZKw/ConversationTimeline"
    );
    // As Java writes the header: no time, no name, no system.
-   assert_eq!(body[..10], [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0]);
+   assert_eq!(built.body[..10], [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0]);
    let mut read = String::new();
-   flate2::read::GzDecoder::new(&body[..])
+   flate2::read::GzDecoder::new(&built.body[..])
       .read_to_string(&mut read)
       .unwrap();
    let features = TIMELINE_FEATURES.replace('"', r#"\""#);
@@ -305,15 +311,16 @@ fn an_account_keeps_its_phone() {
 
 #[test]
 fn the_headers_are_the_apps_in_its_order() {
-   let names = |form: Form, guest_token: Option<&str>| -> Vec<String> {
-      let mut sent = headers(7, "secret", form, guest_token).unwrap();
+   let names = |form: Form, polling: bool, guest_token: Option<&str>| -> Vec<String> {
+      let mut sent = headers(7, "secret", form, polling, guest_token).unwrap();
       sent.insert(header::AUTHORIZATION, HeaderValue::from_static("signed"));
       finish_headers(&mut sent, form);
       sent.keys().map(|name| name.as_str().to_owned()).collect()
    };
-   // As recorded, without the two X gives a real phone for proving that it is
-   // one, which stand after the authorization.
-   let own = [
+   // As recorded on 2026-12-22 (PCAPdroid_22_Dec_21_34_32.pcap), without
+   // `x-attest-token` (and `x-attest-signature` on POST), which stand after
+   // `authorization`.
+   let device = [
       "trusted-device-id",
       "user-agent",
       "x-client-uuid",
@@ -327,40 +334,83 @@ fn the_headers_are_the_apps_in_its_order() {
       "x-twitter-client-language",
       "x-twitter-client-limit-ad-tracking",
       "x-twitter-client-device-ad-id",
-      "x-twitter-active-user",
    ];
    let expect = |before: &[&str], after: &[&str]| -> Vec<String> {
-      [before, &own, after]
+      [before, &device, after]
          .concat()
          .into_iter()
          .map(str::to_owned)
          .collect()
    };
+   // First page of SearchTimelineQuery (cursor: null) in the recording.
    assert_eq!(
-      names(Form::Get, Some("1234")),
+      names(Form::Get, true, None),
       expect(&["apollo-require-preflight", "accept"], &[
-         "x-guest-token",
+         "x-twitter-polling",
+         "x-twitter-active-user",
          "authorization",
-         "accept-encoding"
+         "accept-encoding",
       ])
    );
    assert_eq!(
-      names(Form::Post, None),
+      headers(7, "secret", Form::Get, true, None).unwrap()["x-twitter-polling"],
+      "true"
+   );
+   // Paginated SearchTimelineQuery (cursor != null) or non-timeline GET.
+   assert_eq!(
+      names(Form::Get, false, None),
+      expect(&["apollo-require-preflight", "accept"], &[
+         "x-twitter-active-user",
+         "authorization",
+         "accept-encoding",
+      ])
+   );
+   // Optional guest token sits right before authorization if supplied.
+   assert_eq!(
+      names(Form::Get, true, Some("1234")),
+      expect(&["apollo-require-preflight", "accept"], &[
+         "x-twitter-polling",
+         "x-twitter-active-user",
+         "x-guest-token",
+         "authorization",
+         "accept-encoding",
+      ])
+   );
+   // First page of ConversationTimeline (POST, cursor: null).
+   assert_eq!(
+      names(Form::Post, true, None),
       expect(&["accept"], &[
+         "x-twitter-polling",
+         "x-twitter-active-user",
          "authorization",
          "content-encoding",
          "accept-encoding",
-         "content-type"
+         "content-type",
       ])
    );
    assert_eq!(
-      names(Form::Rest, None),
-      expect(&[], &["authorization", "accept-encoding"])
+      names(Form::Post, false, None),
+      expect(&["accept"], &[
+         "x-twitter-active-user",
+         "authorization",
+         "content-encoding",
+         "accept-encoding",
+         "content-type",
+      ])
+   );
+   assert_eq!(
+      names(Form::Rest, false, None),
+      expect(&[], &[
+         "x-twitter-active-user",
+         "authorization",
+         "accept-encoding",
+      ])
    );
 
    // An install's ids are its own, and stay what they are.
-   let id =
-      |credential: &str, name: &str| headers(7, credential, Form::Get, None).unwrap()[name].clone();
+   let id = |credential: &str, name: &str| {
+      headers(7, credential, Form::Get, false, None).unwrap()[name].clone()
+   };
    for (name, length) in [
       ("trusted-device-id", 36),
       ("x-client-uuid", 36),
@@ -402,8 +452,39 @@ fn a_guest_token_is_read_from_its_answer() {
 fn a_call_is_signed_as_its_url_reads() {
    let url = url_for("it's #1", None, "Top");
    let signed = sign("GET", &url, "", "7-token", "secret");
-   assert!(signed.starts_with("OAuth "), "{signed}");
-   assert!(signed.contains(r#"oauth_token="7-token""#), "{signed}");
+   assert!(
+      signed.starts_with(
+         r#"OAuth realm="https://api.twitter.com/", oauth_version="1.0", oauth_token="7-token", oauth_nonce=""#
+      ),
+      "{signed}"
+   );
+   let keys: Vec<&str> = signed
+      .strip_prefix("OAuth ")
+      .unwrap()
+      .split(", ")
+      .map(|field| field.split_once('=').unwrap().0)
+      .collect();
+   assert_eq!(keys, [
+      "realm",
+      "oauth_version",
+      "oauth_token",
+      "oauth_nonce",
+      "oauth_timestamp",
+      "oauth_signature",
+      "oauth_consumer_key",
+      "oauth_signature_method",
+   ]);
+   let nonce = signed
+      .split_once(r#"oauth_nonce=""#)
+      .unwrap()
+      .1
+      .split_once('"')
+      .unwrap()
+      .0;
+   assert!(
+      nonce.len() >= 20 && nonce.bytes().all(|byte| byte.is_ascii_digit()),
+      "{nonce}"
+   );
    assert!(
       signed.contains(r#"oauth_consumer_key="3nVuSoBZnx6U4vzUxf5w""#),
       "{signed}"

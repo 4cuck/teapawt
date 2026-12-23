@@ -1723,8 +1723,13 @@ impl HttpClient {
       let client = self.client_for(via)?;
       let mut headers = spec.extra_headers.clone();
       if let (Some(jar), Some(egress)) = (self.cookies.as_ref(), via) {
-         jar.merge_into(egress.session, spec.uri, &mut headers)
-            .await;
+         if self.purpose == Purpose::App {
+            jar.attach_into(egress.session, spec.uri, &mut headers)
+               .await;
+         } else {
+            jar.merge_into(egress.session, spec.uri, &mut headers)
+               .await;
+         }
       }
       let send = || {
          async {
@@ -1944,8 +1949,13 @@ impl HttpClient {
       let client = self.client_for(retry_via)?;
       let mut headers = spec.extra_headers.clone();
       if let (Some(jar), Some(egress)) = (self.cookies.as_ref(), retry_via) {
-         jar.merge_into(egress.session, spec.uri, &mut headers)
-            .await;
+         if self.purpose == Purpose::App {
+            jar.attach_into(egress.session, spec.uri, &mut headers)
+               .await;
+         } else {
+            jar.merge_into(egress.session, spec.uri, &mut headers)
+               .await;
+         }
       }
       let probe = ExitProbe::start(self, retry_via);
       match send_koon(&client, self.purpose, spec, &headers)
@@ -3339,10 +3349,9 @@ mod tests {
       };
 
       let mut cookies = Vec::new();
-      for form in [Form::Get, Form::Post] {
-         let mut headers = android::headers(7, "fake-auth", form, Some("1234")).unwrap();
+      for (form, polling) in [(Form::Get, true), (Form::Post, true)] {
+         let mut headers = android::headers(7, "fake-auth", form, polling, None).unwrap();
          headers.insert(header::AUTHORIZATION, HeaderValue::from_static("signed"));
-         install_csrf(&mut headers, "fake-auth", "fake-csrf").unwrap();
          android::finish_headers(&mut headers, form);
 
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3358,8 +3367,8 @@ mod tests {
             }
             socket
                .write_all(
-                  b"HTTP/1.1 200 OK\r\nSet-Cookie: __cf_bm=app; Path=/\r\nContent-Length: \
-                    0\r\nConnection: close\r\n\r\n",
+                  b"HTTP/1.1 200 OK\r\nSet-Cookie: __cf_bm=app; Path=/\r\nSet-Cookie: lang=en; \
+                    Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                )
                .await
                .unwrap();
@@ -3394,32 +3403,71 @@ mod tests {
             .filter(|name| !matches!(*name, "host" | "connection"))
             .collect();
          let length = (form == Form::Post).then_some("content-length");
+         // First request has no cookies yet; second replays `lang=en; __cf_bm=app`
+         // absorbed from the first answer, placed last as OkHttp does.
+         let cookie_slot = (form == Form::Post).then_some("cookie");
          let given: Vec<&str> = headers
             .keys()
             .map(axum::http::HeaderName::as_str)
             .filter(|name| *name != "cookie")
             .chain(length)
-            .chain(["cookie"])
+            .chain(cookie_slot)
             .collect();
          assert_eq!(names, given);
          let value = |name: &str| {
-            let (_, value) = fields.iter().find(|(held, _)| held == name).unwrap();
-            value.clone()
+            fields
+               .iter()
+               .find(|(held, _)| held == name)
+               .map(|(_, value)| value.clone())
          };
-         assert_eq!(value("user-agent"), android::user_agent(7));
-         assert_eq!(value("accept-encoding"), "br, gzip");
-         assert_eq!(value("x-guest-token"), "1234");
+         assert_eq!(value("user-agent").as_deref(), Some(android::user_agent(7).as_str()));
+         assert_eq!(value("x-twitter-polling").as_deref(), Some("true"));
+         assert_eq!(value("accept-encoding").as_deref(), Some("br, gzip"));
+         assert_eq!(value("x-guest-token"), None);
          if form == Form::Post {
-            assert_eq!(value("content-type"), "application/json");
-            assert_eq!(value("content-encoding"), "gzip");
-            assert_eq!(value("content-length"), "6");
+            assert_eq!(value("content-type").as_deref(), Some("application/json"));
+            assert_eq!(value("content-encoding").as_deref(), Some("gzip"));
+            assert_eq!(value("content-length").as_deref(), Some("6"));
          }
          cookies.push(value("cookie"));
       }
-      assert_eq!(cookies, [
-         "auth_token=fake-auth; ct0=fake-csrf",
-         "auth_token=fake-auth; ct0=fake-csrf; __cf_bm=app",
-      ]);
+      assert_eq!(cookies, [None, Some("lang=en; __cf_bm=app".to_owned())]);
+      // A cookie-only fallback still merges the app's cookies alongside its own.
+      let mut fallback = android::headers(7, "fake-auth", Form::Get, false, None).unwrap();
+      fallback.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+      install_csrf(&mut fallback, "fake-auth", "fake-csrf").unwrap();
+      android::finish_headers(&mut fallback, Form::Get);
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let uri = format!("http://{}/graphql/a/b", listener.local_addr().unwrap());
+      let server = tokio::spawn(async move {
+         let (mut socket, _) = listener.accept().await.unwrap();
+         let mut request = Vec::new();
+         let mut buf = [0; 1024];
+         while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let len = socket.read(&mut buf).await.unwrap();
+            assert_ne!(len, 0);
+            request.extend_from_slice(&buf[..len]);
+         }
+         socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+         String::from_utf8_lossy(&request).into_owned()
+      });
+      tokio::time::timeout(
+         Duration::from_secs(5),
+         app.get_once_on_with_deadline(&uri, &fallback, Some(&egress), None),
+      )
+      .await
+      .unwrap()
+      .unwrap();
+      let fallback_req = server.await.unwrap();
+      assert!(
+         fallback_req
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("cookie: auth_token=fake-auth; lang=en; ct0=fake-csrf; __cf_bm=app")),
+         "{fallback_req}"
+      );
       assert_eq!(jar.snapshot(7).await["__cf_bm"], "browser");
    }
 
