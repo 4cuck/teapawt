@@ -6842,14 +6842,15 @@ mod tests {
       // X's Play-Integrity path: the server UUID goes inside the attestation
       // object, and the Play Integrity token is bound to Base64(SHA256(that
       // object)). The bytes here must be identical to what the fetcher hashes
-      // and to what X receives, so this is the app's exact spacing: ", "
-      // between pairs, ":" within a pair (verified against the public
-      // reverse-engineering test vectors).
+      // and to what X receives, so this is the app's exact serialisation:
+      // compact, with no space after ':' or ',' (the same client_data form the
+      // production keybox path signs in `attestation::object`, confirmed
+      // against decrypted ExchangeClientData captures).
       let challenge = nonce().await;
       let attestation_object = format!(
-         "{{\"userId\":\"{x_user_id}\", \"nonce\":\"{challenge}\", \
-          \"versionNumber\":\"312541001\", \"osVersionNumber\":\"{model}/17.\", \
-          \"osPlatform\":\"TwitterAndroid\", \"deviceModel\":\"{model}\", \
+         "{{\"userId\":\"{x_user_id}\",\"nonce\":\"{challenge}\",\
+          \"versionNumber\":\"312541001\",\"osVersionNumber\":\"{model}/17.\",\
+          \"osPlatform\":\"TwitterAndroid\",\"deviceModel\":\"{model}\",\
           \"clientIdentifier\":\"{client_uuid}\"}}"
       );
 

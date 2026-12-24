@@ -479,12 +479,16 @@ impl Forged {
       client_uuid: &str,
       device: &Device,
    ) -> String {
-      // The app serialises client_data with Gson: spaces after ':' and ',',
-      // keys in this order. The bytes are what the key signs, so the spacing is
-      // load-bearing and reproduced exactly ([`spaced_object`]).
+      // The app serialises client_data compactly, with no space after ':' or
+      // ',', keys in this order. The bytes are what the key signs, so the exact
+      // form is load-bearing and matches the app byte for byte ([`object`]).
+      // Decrypted `ExchangeClientData` captures (12.54.1 and 12.54.2,
+      // 2026-12-24) show `{"userId":"…","nonce":"…",…}` with no whitespace; an
+      // earlier note that it was Gson-spaced mistook X's returned JWT (which is
+      // pretty-printed) for the app's own signed payload.
       let app = super::android::identity();
       let os_version = format!("{}/17.", device.model);
-      let client_data = spaced_object(&[
+      let client_data = object(&[
          ("userId", account),
          ("nonce", nonce),
          ("versionNumber", &app.version_code),
@@ -601,8 +605,9 @@ fn parse_asn1_time(tlv_bytes: &[u8]) -> Option<i64> {
    Some(datetime.assume_utc().unix_timestamp())
 }
 
-/// A JSON object with string values in the given order (the app writes its
-/// GraphQL variables as a compact string).
+/// A compact JSON object with string values in the given order: no space after
+/// `:` or `,`. The app writes both its GraphQL variables and the `client_data`
+/// it signs this way, so the bytes match it exactly.
 fn object(fields: &[(&str, &str)]) -> String {
    let mut out = String::from("{");
    for (place, (name, value)) in fields.iter().enumerate() {
@@ -612,24 +617,6 @@ fn object(fields: &[(&str, &str)]) -> String {
       out.push('"');
       out.push_str(name);
       out.push_str("\":\"");
-      out.push_str(value);
-      out.push('"');
-   }
-   out.push('}');
-   out
-}
-
-/// Like [`object`], but with a space after each `:` and `,` — the form Gson
-/// writes and X's `client_data` is signed over.
-fn spaced_object(fields: &[(&str, &str)]) -> String {
-   let mut out = String::from("{");
-   for (place, (name, value)) in fields.iter().enumerate() {
-      if place > 0 {
-         out.push_str(", ");
-      }
-      out.push('"');
-      out.push_str(name);
-      out.push_str("\": \"");
       out.push_str(value);
       out.push('"');
    }
@@ -824,10 +811,12 @@ mod tests {
          .next()
          .unwrap();
       let cd = String::from_utf8(BASE64.decode(cd_b64.as_bytes()).unwrap()).unwrap();
-      // client_data keeps the Gson spacing and the account/device, whatever
+      // client_data is compact (no whitespace), matching the decrypted app
+      // ExchangeClientData captures, and echoes the account/device whatever
       // app version is in force (that part is checked where it is set).
-      assert!(cd.starts_with(r#"{"userId": "2135", "nonce": "99999999-8888-4777-8666-555555555555", "versionNumber": ""#), "{cd}");
-      assert!(cd.contains(r#""osVersionNumber": "CPH2581/17.", "osPlatform": "TwitterAndroid", "deviceModel": "CPH2581", "clientIdentifier": "dev"}"#), "{cd}");
+      assert!(!cd.contains(' '), "client_data must carry no whitespace: {cd}");
+      assert!(cd.starts_with(r#"{"userId":"2135","nonce":"99999999-8888-4777-8666-555555555555","versionNumber":""#), "{cd}");
+      assert!(cd.contains(r#""osVersionNumber":"CPH2581/17.","osPlatform":"TwitterAndroid","deviceModel":"CPH2581","clientIdentifier":"dev"}"#), "{cd}");
       // The signature verifies against the fresh key over SHA-256(client_data).
       let sig_b64 = vars
          .split("signed_client_data_hash_base64\":\"")
