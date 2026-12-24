@@ -1,0 +1,29 @@
+[Unit]
+Description=Drop PostgreSQL pages that went bad in memory
+After=postgresql.service
+
+[Service]
+# DATA_DIR=LOG, or only DATA_DIR where PostgreSQL's logging collector is on.
+Environment="CLUSTERS=/mnt/data1/postgresql/18/cache=/var/log/postgresql/postgresql-18-cache.log /var/lib/postgresql/18/main"
+EnvironmentFile=-/etc/default/teapot-page-healer
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/teapot-page-healer $CLUSTERS
+Restart=always
+RestartSec=5
+StateDirectory=teapot-page-healer
+MemoryMax=256M
+UMask=0022
+# To find and retire bad RAM, and to read files of the postgres user.
+# ProtectKernelTunables is left out: it would make /sys read-only.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectKernelModules=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

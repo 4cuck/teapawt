@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,6 +25,9 @@ MIB = 1 << 20
 GIB = 1 << 30
 REPAIR_LOCK = 0x5445415052455041  # src/cache/repair/blocks.rs
 MAX_PAIRS = 8
+REREADS = 4
+REREAD_DELAY = 2
+UNREADABLE = "XX001"
 COMPACTED = "teapot: compacted profile snapshots v1"
 DAY_NAME = re.compile(r"(answers|first_pages)_([0-9]{8})(?:_h(00|04|08|12|16|20))?")
 KEYS = {
@@ -239,12 +243,28 @@ def check_once(cur, target):
         # errors. XX001 must refer to this exact physical index file.
         if index_path and exc.pgcode == "XX002" and f'"{target.key}"' in message:
             return exc.pgcode, message
-        if index_path and exc.pgcode == "XX001":
+        if index_path and exc.pgcode == UNREADABLE:
             match = re.fullmatch(r'invalid page in block ([0-9]+) of relation "([^"]+)"', message)
             if match and match[2] == index_path:
                 return exc.pgcode, message
         raise
     return None
+
+
+def rereading(job, *args):
+    """Run again after an unreadable page: its copy in memory may be bad while
+    the file is fine, and teapot-page-healer drops such a copy within a second.
+    A page that stays unreadable fails the job, as it would without this."""
+    for _ in range(REREADS):
+        try:
+            result = job(*args)
+        except psycopg2.errors.DataCorrupted:
+            result = (UNREADABLE,)
+        # check_once returns the fault of its own index instead of raising it.
+        if not isinstance(result, tuple) or result[0] != UNREADABLE:
+            return result
+        time.sleep(REREAD_DELAY)
+    return job(*args)
 
 
 def remnants(cur, target):
@@ -388,7 +408,7 @@ def check(cur, directory, args):
             stale = remnants(cur, target)
             if args.job == "clean" and not stale:
                 continue
-            damage = check_once(cur, target)
+            damage = rereading(check_once, cur, target)
             if not damage:
                 log(f"{target.key}: OK, {len(stale)} failed build(s)")
                 if args.apply and args.reindex_mb > 0:
@@ -558,8 +578,31 @@ def stage_profiles(cur, target, now, apply):
     return original, snapshot, kept, stage_oid, stage_key
 
 
+def discard_stage(cur, target):
+    """Drop the unattached copy of a failed compaction, if there is one.
+
+    Nothing else uses it, so wait for autovacuum to let go of it. Keep it if
+    the day it was made from is not attached: it could be the only copy."""
+    name = target.name + "_compact"
+    with transaction(cur, "30s"):
+        cur.execute("SET LOCAL lock_timeout='10s'")
+        if one(cur, "SELECT to_regclass(%s) IS NULL", ("public." + name,)):
+            return
+        cur.execute(sql.SQL("LOCK TABLE ONLY {} IN ACCESS EXCLUSIVE MODE").format(relation(name)))
+        unchanged(cur, target)
+        require(one(cur, """
+            SELECT EXISTS(SELECT FROM pg_class c JOIN pg_constraint k ON k.conrelid=c.oid
+              WHERE c.oid=%s::regclass AND c.relkind='r' AND c.relowner=current_user::regrole
+                AND NOT (c.relispartition OR c.relhassubclass) AND k.conname='compact_bounds')
+        """, ("public." + name,)), f"{name}: not a staging copy; manual review required")
+        cur.execute(sql.SQL("DROP TABLE {} RESTRICT").format(relation(name)))
+    log(f"{target.name}: removed the copy of an unfinished compaction")
+
+
 def compact_day(cur, target, now, apply):
     """Keep the newest profile for each user, including long-idle fallbacks."""
+    if apply:
+        discard_stage(cur, target)
     result = stage_profiles(cur, target, now, apply)
     if result is None:
         return False
@@ -590,16 +633,10 @@ def compact_day(cur, target, now, apply):
             """).format(old, stage)) == kept, "staged profile mismatch")
             late = swap_profiles(cur, target, original, snapshot, stage_oid, stage_key)
     except Exception:
-        # A timed-out swap rolls back. Clean only the unattached object we
-        # just created, and only while the original is still attached.
+        # A timed-out swap rolls back and leaves the copy. If this cannot drop
+        # it either, the next run does.
         if not cur.connection.closed:
-            with transaction(cur):
-                cur.execute(sql.SQL("LOCK TABLE ONLY {} IN ACCESS EXCLUSIVE MODE NOWAIT").format(stage))
-                unchanged(cur, target)
-                require(one(cur, "SELECT EXISTS(SELECT FROM pg_class WHERE oid=%s AND oid=%s::regclass "
-                                 "AND NOT relispartition AND NOT relhassubclass AND relkind='r')",
-                            (stage_oid, "public." + target.name + "_compact")), "staging identity changed")
-                cur.execute(sql.SQL("DROP TABLE {} RESTRICT").format(stage))
+            discard_stage(cur, target)
         raise
     finally:
         if not cur.connection.closed:
@@ -629,7 +666,11 @@ def swap_profiles(cur, target, original, snapshot, stage_oid, stage_key):
     late = cur.rowcount
     require(one(cur, sql.SQL("SELECT count(*) FROM ONLY {}").format(old)) == original + late,
             "concurrent eviction or update; rolling back")
-    cur.execute("SET LOCAL statement_timeout='250ms'; SET LOCAL lock_timeout='100ms'")
+    # The rows are compared. From here on readers wait, and the last catalog
+    # check takes three times this limit if it cannot use an index.
+    cur.execute("SET LOCAL statement_timeout='250ms'; SET LOCAL lock_timeout='100ms'; "
+                "SET LOCAL enable_indexscan=on; SET LOCAL enable_indexonlyscan=on; "
+                "SET LOCAL enable_bitmapscan=on")
     cur.execute(sql.SQL("ALTER TABLE public.first_pages DETACH PARTITION {}").format(old))
     cur.execute(sql.SQL("DROP TABLE {} RESTRICT").format(old))
     cur.execute(sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
@@ -657,8 +698,8 @@ def compact(cur, directory, args, now):
             continue
         if args.apply:
             space(cur, directory, size, args.max_gib)
-            require(not check_once(cur, target), f"{target.name}: repair key before compaction")
-        compact_day(cur, target, now, args.apply)
+            require(not rereading(check_once, cur, target), f"{target.name}: repair key before compaction")
+        rereading(compact_day, cur, target, now, args.apply)
         return
     log("No eligible closed profile day")
 

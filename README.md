@@ -503,6 +503,19 @@ PostgreSQL cannot delete a row from a page it cannot read. For specific `XX001` 
 
 Physical repairs use a separate connection and a database-wide advisory lock. Repeated reports have a five-minute cooldown per cache per process, with separate cooldowns for named indexes and file errors. Repairs need temporary disk and WAL space. Keep checksums enabled and investigate recurring faults even if the cache is serving again.
 
+### Pages that are bad only in memory
+
+PostgreSQL reads its files through the kernel's page cache. On a host with failing RAM, a cached page can fail its checksum while the file is fine. Every read of it then fails until the kernel drops the copy, often hours later. `teapot-page-healer.service` (`ops/heal_page_cache.py`) follows the server logs and compares each page PostgreSQL refuses with the disk:
+
+- **Only the copy is wrong.** It takes those 4 KB of RAM out of use until the next boot, drops the copy and lets PostgreSQL read the page again. It deletes no rows and never writes to a database file.
+- **The disk is wrong too.** It logs `also damaged on disk` and leaves the page to the repairs above.
+
+`/var/lib/teapot-page-healer/bad-ram.tsv` lists each wrong bit with its physical address. The service retires these pages again after a reboot. The list is also evidence for whoever owns the host. Delete it once the RAM has been replaced.
+
+The unit watches the cache and the main cluster. To change that, set `CLUSTERS` in `/etc/default/teapot-page-healer` to a space-separated list of `DATA_DIR=LOG`, or only `DATA_DIR` where PostgreSQL's logging collector is on. The service runs as root because finding and retiring RAM requires it.
+
+It cannot fix the RAM, or see a row that changed in PostgreSQL's own buffers, where no checksum applies. Replace the RAM, or keep the kernel away from the bad range: `memmap=4G%0x1380000000-1+2` in `/etc/default/grub.d/`, then `update-grub` and a reboot, reserves 4 GB from that address. This form has no `$` for GRUB to swallow. Choose the range from the list, with room on both sides.
+
 ### Scheduled cache maintenance
 
 `ops/maintain_page_store.py` is a separate operator job, not a web permission. The supplied systemd units target **only** the local PostgreSQL 18 `teapot_cache` database on port 5433, owned by the non-superuser `teapot` role. They require Python 3, psycopg2 2.9+, `amcheck` installed in `pg_catalog`, checksums, fsync, full-page writes and the default tablespace. The maintenance connection uses local peer authentication as `postgres` for preflight and `bt_index_check`; changes run as `teapot`. Do not grant the web process superuser access. The jobs share the application's repair lock. Timeout, permission, disk and identity failures stop work, not trigger a reset.
@@ -513,7 +526,9 @@ Physical repairs use a separate connection and a database-wide advisory lock. Re
 | `expire` | :06 and :36 each hour | Prepare three days ahead, converting only empty future leaves. Each UTC day contains six four-hour ranges. Drop a slice only after its upper bound is at least 24 hours plus five minutes old. Legacy days and the outer parents still expire via Teapot. |
 | `compact` | 03:12 plus jitter | Consider one unmarked profile day closed for at least 48 hours (up to 96 GiB). When at least 10% of rows have been superseded, stage the newest per account across days, verify the index and compare the retained bodies, copy late inserts and swap atomically. Don't remove a lone fallback because of age. |
 
-`check` and the manual `clean` job only remove invalid `_ccnew`/`_ccold` copies matching the primary key after checking dependencies, index definition and build locks. A confirmed ID rebuild blocked by duplicates gets one retry after reconciling **at most eight** pairs with identical, valid IDs, rechecked under lock. Conflicting IDs or larger sets require operator review. Rewrites do not include detached recovery copies. An interrupted compaction can leave an unattached `_compact` table: inspect it and the live leaf before removing anything. Never drop a quarantine copy on a timer.
+`check` and `compact` read an unreadable page again, up to four times two seconds apart, because its copy may be bad only in memory. A page that stays unreadable still fails the job.
+
+`check` and the manual `clean` job only remove invalid `_ccnew`/`_ccold` copies matching the primary key after checking dependencies, index definition and build locks. A confirmed ID rebuild blocked by duplicates gets one retry after reconciling **at most eight** pairs with identical, valid IDs, rechecked under lock. Conflicting IDs or larger sets require operator review. Rewrites do not include detached recovery copies. An interrupted compaction can leave an unattached `_compact` table. The next run removes it, but only while the day it was copied from is still attached. Never drop a quarantine copy on a timer.
 
 The web and systemd processes have separate environments. Set `TEAPOT_CACHE_MAX_GIB` in `/etc/default/teapot-cache-maintenance` to match `pageStore.maxGb` (unit default 1000). The scheduled reindex ceiling is 65536 MiB of heap + primary key, subject to free-space and database-size checks; override with `TEAPOT_CACHE_REINDEX_MAX_MB`. In the job environment, `TEAPOT_CACHE_REPAIR_MAX_MB=0` rejects `--apply`; `TEAPOT_CACHE_REINDEX_MAX_MB=0` rejects mutating index jobs. Without `--apply` the CLI is read-only. Even read-only verification generates I/O; schedule it away from peak load.
 
@@ -523,12 +538,30 @@ sudo make -C ops install
 sudo -u postgres /usr/bin/python3 -I /usr/local/libexec/teapot-cache-maintenance check
 sudo make -C ops enable
 systemctl list-timers 'teapot-cache-*'
-journalctl -u 'teapot-cache-maintenance@*' --since today
+journalctl -u 'teapot-cache-maintenance@*' -u teapot-page-healer --since today
 # To stop future jobs without interrupting an in-flight operation:
 sudo make -C ops disable
 ```
 
 Alert on failed units, increasing `pg_stat_database.checksum_failures` or persistent `.stalled` counters. `amcheck` is not a full scan of out-of-line bodies or a memory diagnostic. If the host lacks ECC, keep verified backups on another device, check NVMe health and current **and previous** kernel logs (`journalctl _TRANSPORT=kernel`), and schedule multiple offline memory-test passes. A short live memory test or clean SMART counters cannot rule out intermittent RAM, controller or kernel problems. Never run filesystem repair on a mounted database volume or disable page verification.
+
+### Daily backup
+
+`teapot-backup.timer` saves one file a day to `/var/backups/teapot` at 05:20 UTC and keeps 60 days. It holds the accounts, passes, orders and settings from the `teapot` database, plus `config/teapot.toml` and the other local files (listed in `ops/backup.sh`). Usage statistics, the username directory and the page cache are left out. Each file is read back from the disk and decoded before it counts. A failed run is retried after a minute and never deletes an older file.
+
+The files hold cookies, keys and password hashes. Only root can read them. Keep a copy on another machine, and keep that one private too.
+
+```sh
+systemctl start teapot-backup.service   # one more, now
+journalctl -u teapot-backup --since today
+# Restore next to the live database. Skip createuser if the role exists.
+mkdir -m 700 /root/restore && tar -xzf /var/backups/teapot/teapot-YYYY-MM-DD.tar.gz -C /root/restore
+sudo -u postgres createuser teapot
+sudo -u postgres createdb -O teapot teapot_restored
+sudo -u postgres pg_restore --exit-on-error -d teapot_restored < /root/restore/teapot.dump
+```
+
+To switch to it, stop Teapot, rename the two databases, put the local files back and start Teapot.
 
 ### Recovering a damaged page store
 

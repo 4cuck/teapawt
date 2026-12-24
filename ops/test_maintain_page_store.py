@@ -5,6 +5,7 @@ import pwd
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from types import SimpleNamespace
@@ -185,6 +186,31 @@ class Database(unittest.TestCase):
                 care.check_once(cur, target)
         self.assertEqual(care.inventory(cur)["user_ids"], target)
 
+    def test_a_page_bad_only_in_memory_is_read_again(self):
+        cur = self.cur
+        old = care.inventory(cur)
+        target = old["user_ids"]
+        files = [care.one(cur, "SELECT pg_relation_filepath(%s::oid)", (oid,)) for oid in (target.oid, target.index)]
+        verify = care.verify_index
+
+        def check_index(faults):
+            def check(cursor, oid):
+                if oid == target.index and faults:
+                    cursor.execute("""DO $$ BEGIN RAISE EXCEPTION USING ERRCODE='XX001',
+                                      MESSAGE=%s; END $$""", (f'invalid page in block 0 of relation "{faults.pop()}"',))
+                verify(cursor, oid)
+            return patch.object(care, "verify_index", side_effect=check)
+
+        with patch.object(care.time, "sleep") as sleep:
+            with check_index(list(files)):
+                care.check(cur, self.directory, self.args)
+            self.assertEqual(sleep.call_count, 2)
+            # A page that stays unreadable is still reported, never rebuilt.
+            with check_index([files[0]] * 100):
+                with self.assertRaisesRegex(RuntimeError, "need attention"):
+                    care.check(cur, self.directory, self.args)
+        self.assertEqual(care.inventory(cur), old)
+
     def test_duplicate_recovery_never_chooses_between_ids(self):
         cur = self.cur
         target = care.inventory(cur)["user_ids"]
@@ -330,6 +356,54 @@ class Database(unittest.TestCase):
                 care.compact_day(self.cur, old, 950000000, True)
         self.assertEqual(care.inventory(self.cur)[old.name], old)
         self.assertIsNone(care.one(self.cur, "SELECT to_regclass('public.first_pages_20000101_compact')"))
+
+    def test_the_last_check_of_a_swap_can_use_indexes(self):
+        old = self.profiles()
+        inventory, settings = care.inventory, []
+
+        def spy(cur):
+            settings.append((care.one(cur, "SHOW statement_timeout"), care.one(cur, "SHOW enable_indexscan")))
+            return inventory(cur)
+
+        with patch.object(care, "inventory", side_effect=spy):
+            care.compact_day(self.cur, old, 950000000, True)
+        self.assertEqual(settings[-1], ("250ms", "on"))
+
+    def leftover(self):
+        return care.one(self.cur, "SELECT to_regclass('public.first_pages_20000101_compact')::text")
+
+    def test_an_unfinished_compaction_does_not_block_the_next(self):
+        old = self.profiles()
+        care.stage_profiles(self.cur, old, 950000000, True)
+        self.cur.execute("DROP TABLE pg_temp.keep_keys")
+        self.assertIsNotNone(self.leftover())
+        care.compact_day(self.cur, old, 950000000, True)
+        self.assertNotEqual(care.inventory(self.cur)[old.name].oid, old.oid)
+        self.assertIsNone(self.leftover())
+
+    def test_a_copy_that_autovacuum_holds_is_waited_for(self):
+        old = self.profiles()
+        care.stage_profiles(self.cur, old, 950000000, True)
+        with closing(connect()) as db, db.cursor() as vacuum:
+            vacuum.execute("BEGIN; LOCK TABLE ONLY public.first_pages_20000101_compact "
+                           "IN SHARE UPDATE EXCLUSIVE MODE")
+            release = threading.Timer(0.6, vacuum.execute, ("ROLLBACK",))
+            release.start()
+            care.discard_stage(self.cur, old)
+            release.join()
+        self.assertIsNone(self.leftover())
+        self.assertEqual(care.inventory(self.cur)[old.name], old)
+
+    def test_only_a_staging_copy_is_discarded(self):
+        old = self.profiles()
+        self.cur.execute("CREATE TABLE public.first_pages_20000101_compact (do_not_drop int)")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "manual review"):
+                care.compact_day(self.cur, old, 950000000, True)
+            self.assertIsNotNone(self.leftover())
+            self.assertEqual(care.inventory(self.cur)[old.name], old)
+        finally:
+            self.cur.execute("DROP TABLE public.first_pages_20000101_compact")
 
 
 if __name__ == "__main__":

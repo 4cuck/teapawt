@@ -29,9 +29,14 @@
 !ops/test_rebuild_page_store.py
 !ops/maintain_page_store.py
 !ops/test_maintain_page_store.py
+!ops/heal_page_cache.py
+!ops/backup.sh
+!ops/test_heal_page_cache.py
 !ops/Makefile
 !ops/teapot-cache-maintenance@.service
 !ops/teapot-cache-*.timer
+!ops/teapot-page-healer.service
+!ops/teapot-backup.*
 !ops/teapot-cache-policy.conf
 !ops/teapot-websocket.conf
 !ops/teapot-websocket-ingress.yml

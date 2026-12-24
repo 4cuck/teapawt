@@ -1,0 +1,10 @@
+[Unit]
+Description=Save Teapot's data every day
+
+[Timer]
+OnCalendar=*-*-* 05:20:00 UTC
+RandomizedDelaySec=3min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
