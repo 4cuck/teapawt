@@ -312,7 +312,7 @@ fn an_account_keeps_its_phone() {
 #[test]
 fn the_headers_are_the_apps_in_its_order() {
    let names = |form: Form, polling: bool, guest_token: Option<&str>| -> Vec<String> {
-      let mut sent = headers(7, "secret", form, polling, guest_token).unwrap();
+      let mut sent = headers(7, "secret", form, polling, guest_token, None).unwrap();
       sent.insert(header::AUTHORIZATION, HeaderValue::from_static("signed"));
       finish_headers(&mut sent, form);
       sent.keys().map(|name| name.as_str().to_owned()).collect()
@@ -353,7 +353,7 @@ fn the_headers_are_the_apps_in_its_order() {
       ])
    );
    assert_eq!(
-      headers(7, "secret", Form::Get, true, None).unwrap()["x-twitter-polling"],
+      headers(7, "secret", Form::Get, true, None, None).unwrap()["x-twitter-polling"],
       "true"
    );
    // Paginated SearchTimelineQuery (cursor != null) or non-timeline GET.
@@ -409,7 +409,7 @@ fn the_headers_are_the_apps_in_its_order() {
 
    // An install's ids are its own, and stay what they are.
    let id = |credential: &str, name: &str| {
-      headers(7, credential, Form::Get, false, None).unwrap()[name].clone()
+      headers(7, credential, Form::Get, false, None, None).unwrap()[name].clone()
    };
    for (name, length) in [
       ("trusted-device-id", 36),

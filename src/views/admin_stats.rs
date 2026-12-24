@@ -18,6 +18,7 @@ mod autobuy;
 mod fingerprints;
 mod grok;
 mod investigation;
+mod keyboxes;
 mod limits;
 mod maintenance;
 mod out;
@@ -37,6 +38,7 @@ pub(crate) use autobuy::autobuy;
 pub(crate) use fingerprints::fingerprints;
 pub(crate) use grok::grok as grok_accounts;
 pub(crate) use investigation::restrictions;
+pub(crate) use keyboxes::keyboxes as keyboxes_page;
 pub(crate) use limits::{
    ACCOUNT_LIMITS_PATH,
    EventFilter,
@@ -404,6 +406,7 @@ pub(crate) fn frame(
    let nav_pacing = active == "pacing";
    let nav_proxies = active == "proxies";
    let nav_grok = active == "grok";
+   let nav_keyboxes = active == "keyboxes";
    let nav_out = active == "out";
    let nav_restrictions = active == "restrictions" || active == "account";
    let nav_fingerprints = active == "fingerprints";
@@ -416,7 +419,7 @@ pub(crate) fn frame(
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
             link rel="stylesheet" href="/css/admin-stats.css?v=27";
-            script src="/js/admin-stats.js?v=41" defer="" {}
+            script src="/js/admin-stats.js?v=42" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
@@ -439,6 +442,7 @@ pub(crate) fn frame(
                   a href="/admin/stats/pacing" aria-current=[nav_pacing.then_some("page")] { "Pacing" }
                   a href="/admin/stats/proxies" aria-current=[nav_proxies.then_some("page")] { "Residential proxies" }
                   a href="/admin/stats/grok" aria-current=[nav_grok.then_some("page")] { "Grok Plus accounts" }
+                  a href="/admin/stats/keyboxes" aria-current=[nav_keyboxes.then_some("page")] { "Android keyboxes" }
                   a href=(LIMITS_PATH) aria-current=[nav_limits.then_some("page")] { "Search limits" }
                   a href=(MAINTENANCE_PATH) aria-current=[nav_maintenance.then_some("page")] { "Search maintenance" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
@@ -2834,7 +2838,7 @@ mod tests {
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
       assert!(markup.contains("/css/admin-stats.css?v=27"));
-      assert!(markup.contains("/js/admin-stats.js?v=41"));
+      assert!(markup.contains("/js/admin-stats.js?v=42"));
       assert!(markup.contains("/admin/stats/search-limits#search-429s"));
       assert!(markup.contains("<a href=\"/admin/stats/search-limits\">Search limits</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));

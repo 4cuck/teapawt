@@ -209,6 +209,12 @@ pub enum Error {
    #[error("No transaction id is available yet")]
    NoTransactionId,
 
+   /// A keybox is in use, so calls as X's Android app must carry an
+   /// `x-attest-token`, and this account has none X takes. Another account can
+   /// still make the call.
+   #[error("This account has no device attestation")]
+   NotAttested,
+
    #[error("Not found: {0}")]
    NotFound(String),
 
@@ -385,7 +391,7 @@ impl Error {
          ),
          // Out of sessions is an operator problem, not an upstream quota one.
          // So is every account that was tried being one X refuses the call.
-         Self::NoSessions | Self::SessionRejected(_) | Self::AccountRefused => {
+         Self::NoSessions | Self::SessionRejected(_) | Self::AccountRefused | Self::NotAttested => {
             (
                StatusCode::SERVICE_UNAVAILABLE,
                "Unavailable",

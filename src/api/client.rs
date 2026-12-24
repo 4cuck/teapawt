@@ -292,6 +292,20 @@ const GRAPHQL_REPLACEMENTS: usize = 2;
 /// Per-account 429 (JSON / `x-rate-limit-*`). HTML 429s are the WAF and must
 /// not walk the pool — that used to zero every cookie for 15 minutes.
 const RATE_LIMIT_REPLACEMENTS: usize = 5;
+/// How long a call waits for its account's `x-attest-token` to be minted,
+/// which is five round trips to X.
+const ATTEST_PATIENCE: Duration = Duration::from_secs(8);
+/// A token this close to its end is sent while the next one is minted.
+const ATTEST_RENEW_SECS: i64 = 120;
+/// A token this close to its end is not sent: X may read it after it is over.
+const ATTEST_MARGIN_SECS: i64 = 15;
+/// How long an account that could not be attested sits a query out.
+const ATTEST_REST: Duration = Duration::from_secs(300);
+/// The app's three attestation calls, as version 12.53.0 names them.
+const ATTEST_NONCE: &str = "zzQeVYqY0YBwSsAob6OW0A/GenerateAttestationNonce";
+const ATTEST_ENROL: &str = "v6CsrFXQ7FPp4sYx_HoHoQ/VerifyAndroidAttestationKeysMutation";
+const ATTEST_EXCHANGE: &str =
+   "dEq8__uuPra7tYj1S8TVZQ/ExchangeClientDataForAttestationTokenMutation";
 /// Second copies of slow calls in flight at once. In a steady state about
 /// one call in ten is hedged; this cap keeps a sudden slowdown at X from
 /// doubling every call while the latency window catches up.
@@ -1503,6 +1517,22 @@ pub(super) fn ct0_cookie(value: &header::HeaderValue) -> Option<String> {
    (name.trim() == "ct0" && !cookie.trim().is_empty()).then(|| cookie.trim().to_owned())
 }
 
+/// Whether the app's own way of signing in is known for an account: its `OAuth`
+/// 1.0a token. One held as cookies alone has none.
+fn has_app_token(credentials: &crate::types::SessionCredentials) -> bool {
+   !credentials.oauth_token.is_empty() && !credentials.oauth_secret.is_empty()
+}
+
+/// What an account signs its app calls in with. The ids its phone goes by are
+/// drawn from it.
+fn app_credential(credentials: &crate::types::SessionCredentials) -> &str {
+   if has_app_token(credentials) {
+      &credentials.oauth_token
+   } else {
+      &credentials.auth_token
+   }
+}
+
 /// Put `auth_token` and, when this account has one, `ct0` on a cookie request.
 ///
 /// An account imported with only `auth_token` sends that cookie alone. X then
@@ -1882,6 +1912,29 @@ impl Drop for InflightGuard {
    }
 }
 
+/// The `x-attest-token` each account holds, and the lock its mint is made
+/// under, so that calls made at once wait for one mint.
+#[derive(Default)]
+struct AttestState {
+   tokens:  HashMap<i64, AttestCached>,
+   minting: HashMap<i64, Arc<tokio::sync::Mutex<()>>>,
+}
+
+struct AttestCached {
+   token:      Arc<str>,
+   expires_at: i64,
+   /// The phone X minted it for. It is not sent from another.
+   device:     super::attestation::Device,
+}
+
+/// Who makes an attestation call, and where from.
+struct AttestCaller<'a> {
+   credentials: &'a crate::types::SessionCredentials,
+   device:      &'a super::attestation::Device,
+   guest:       &'a str,
+   via:         &'a Egress,
+}
+
 /// Twitter/X API client.
 #[derive(Clone)]
 pub struct ApiClient {
@@ -1889,6 +1942,12 @@ pub struct ApiClient {
    /// The same exits as X's Android app reaches them, for the calls that go
    /// out as its.
    app:                            HttpClient,
+   /// Operator keyboxes, and the phone each account presents through them.
+   keyboxes:                       Arc<crate::keyboxes::KeyboxPool>,
+   /// Per-account `x-attest-token`, minted when a call first needs it and kept
+   /// for its hour. Empty while no keybox is usable: the header is then left
+   /// out.
+   attest:                         Arc<StdMutex<AttestState>>,
    pub(crate) sessions:            SessionPool,
    proxies:                        Option<Arc<ProxyPool>>,
    tid:                            TidClient,
@@ -2029,6 +2088,8 @@ impl ApiClient {
 
       Ok(Self {
          app: client.for_app(),
+         keyboxes: crate::keyboxes::KeyboxPool::open().await,
+         attest: Arc::default(),
          client,
          sessions,
          proxies,
@@ -3063,6 +3124,8 @@ impl ApiClient {
             // asked for. The account is off such calls now, so each try
             // lands on one that has not been refused yet.
             Err(Error::AccountRefused) => true,
+            // This account could not prove its phone. The next one may.
+            Err(Error::NotAttested) => true,
             Err(Error::RateLimited) => {
                self
                   .sessions
@@ -3379,6 +3442,11 @@ impl ApiClient {
       let result = self
          .graphql_request_inner(&session, endpoint, variables, features, field_toggles)
          .await;
+      // The query was not answered, so there is no answer to time and no exit
+      // to judge by it.
+      if matches!(result, Err(Error::NotAttested)) {
+         return (session, result);
+      }
       let elapsed = started.elapsed();
       if result.is_ok() {
          self
@@ -3816,7 +3884,9 @@ impl ApiClient {
          } else {
             android::Form::Get
          };
-         self.android_headers(session, method, &url, "", form, polling)
+         self
+            .android_headers(session, method, &url, "", form, polling)
+            .await
       } else {
          self
             .graphql_headers(
@@ -3837,6 +3907,11 @@ impl ApiClient {
             self.sessions.refund_if_metered(session, endpoint).await;
             self.sessions.rest_search_failure(session.id, endpoint, 60);
             return Err(Error::SearchRefused);
+         },
+         Err(Error::NotAttested) => {
+            self.sessions.refund_if_metered(session, endpoint).await;
+            self.sessions.sit_out(session.id, endpoint, ATTEST_REST);
+            return Err(Error::NotAttested);
          },
          Err(err) => return Err(err),
       };
@@ -4420,6 +4495,21 @@ impl ApiClient {
             self.sessions.disarm_meter(session);
             return Err(Error::ProtectedUser(format!("Status {status}: {shown}")));
          }
+         // X does not take this account's `x-attest-token`. The answer names no
+         // code, so it would pass for a refusal of what was asked and reach the
+         // visitor. The token is dropped, and another account makes the call.
+         if is_app_call(endpoint) && status.as_u16() == 403 && body.contains("invalid attestation")
+         {
+            tracing::warn!(
+               session_id = session.id,
+               endpoint,
+               "X refused this account's x-attest-token"
+            );
+            self.attest_state().tokens.remove(&session.id);
+            self.sessions.refund_if_metered(session, endpoint).await;
+            self.sessions.sit_out(session.id, endpoint, ATTEST_REST);
+            return Err(Error::NotAttested);
+         }
          // A call as X's Android app is signed in with a web client's cookies
          // ([`android`]), which X can stop taking from the app on any day and
          // from every account at once. What would be the end of the account
@@ -4722,11 +4812,257 @@ impl ApiClient {
          .sit_out(session.id, endpoint, android::REFUSED_REST);
    }
 
+   /// The shared keybox pool, also read and mutated by `/admin/stats/keyboxes`.
+   #[must_use]
+   pub fn keyboxes(&self) -> &Arc<crate::keyboxes::KeyboxPool> {
+      &self.keyboxes
+   }
+
+   fn attest_state(&self) -> std::sync::MutexGuard<'_, AttestState> {
+      self
+         .attest
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+   }
+
+   /// The token an account holds for `device`, with more than `left` seconds of
+   /// it to go.
+   fn held_attest_token(
+      &self,
+      id: i64,
+      device: &super::attestation::Device,
+      left: i64,
+   ) -> Option<Arc<str>> {
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      self
+         .attest_state()
+         .tokens
+         .get(&id)
+         .filter(|held| held.device == *device && held.expires_at > now + left)
+         .map(|held| Arc::clone(&held.token))
+   }
+
+   /// The `x-attest-token` an account's app calls carry while it presents
+   /// `device`. `None` without a device, which is without a usable keybox: the
+   /// one time the header is left out.
+   ///
+   /// With one it is required. A call whose account holds no token waits for
+   /// it to be minted, and is told [`Error::NotAttested`] when it was not, so
+   /// that another account makes it. A token near its end is still sent while
+   /// the next is minted. One past it never is: X refuses a token it does not
+   /// take, where it would have answered without.
+   async fn attest_token(
+      &self,
+      id: i64,
+      device: Option<&super::attestation::Device>,
+   ) -> Result<Option<Arc<str>>> {
+      let Some(device) = device else {
+         return Ok(None);
+      };
+      if let Some(token) = self.held_attest_token(id, device, ATTEST_RENEW_SECS) {
+         return Ok(Some(token));
+      }
+      let minting = self.spawn_attest_mint(id);
+      if let Some(token) = self.held_attest_token(id, device, ATTEST_MARGIN_SECS) {
+         return Ok(Some(token));
+      }
+      let _ = timeout(ATTEST_PATIENCE, minting).await;
+      if let Some(token) = self.held_attest_token(id, device, ATTEST_MARGIN_SECS) {
+         return Ok(Some(token));
+      }
+      // The last usable keybox may have gone while this waited.
+      if self.keyboxes.any_usable() {
+         Err(Error::NotAttested)
+      } else {
+         Ok(None)
+      }
+   }
+
+   /// Mint an account's token on a task of its own, so that a caller that gives
+   /// up does not waste it.
+   fn spawn_attest_mint(&self, id: i64) -> tokio::task::JoinHandle<()> {
+      let api = self.clone();
+      tokio::spawn(async move {
+         let turn = Arc::clone(api.attest_state().minting.entry(id).or_default());
+         let _turn = turn.lock().await;
+         // Whoever had the turn before this one may have minted it.
+         let Some(device) = api.keyboxes.device_for(id) else {
+            return;
+         };
+         if api
+            .held_attest_token(id, &device, ATTEST_RENEW_SECS)
+            .is_some()
+         {
+            return;
+         }
+         if let Some(minted) = api.mint_attest_token(id).await {
+            api.attest_state().tokens.insert(id, minted);
+         } else {
+            tracing::debug!(session_id = id, "could not mint an x-attest-token");
+         }
+      })
+   }
+
+   /// Find out the numeric id of an account that is not known by one, for its
+   /// next mint.
+   fn look_up_user_id(&self, id: i64) {
+      let api = self.clone();
+      tokio::spawn(async move {
+         if let Some(user_id) = api.session_user_id(id, true).await
+            && let Some(credentials) = api.sessions.credentials(id)
+         {
+            crate::cache::ids::remember(&credentials.username, &user_id);
+         }
+      });
+   }
+
+   /// Have X mint an account's `x-attest-token` through its keybox: fetch a
+   /// guest token, enrol a forged leaf that attests X's nonce, then exchange
+   /// signed client data for the token ([`docs/ANDROID_ATTESTATION.md`]).
+   ///
+   /// The account signs in for it as it does on its other app calls, with its
+   /// `OAuth` token or its cookies, and leaves through the exit those do: a
+   /// phone has one address.
+   async fn mint_attest_token(&self, id: i64) -> Option<AttestCached> {
+      let (keybox_id, keybox, device) = self.keyboxes.pick(id)?;
+      let credentials = self.sessions.credentials(id)?;
+      let Some(account) = self.known_user_id(id).await else {
+         self.look_up_user_id(id);
+         return None;
+      };
+      let credential = app_credential(&credentials);
+      let client_uuid = android::install_uuid("client uuid", credential);
+      let via = self
+         .sessions
+         .is_search_session(id)
+         .then(|| self.residential.proxy_for_account(id))
+         .flatten()
+         .map_or_else(
+            || self.egress_for_id(id),
+            |proxy| {
+               Egress {
+                  session: id,
+                  proxy:   Some(proxy),
+               }
+            },
+         );
+      let guest = self
+         .ask_guest_token(credential, &via, Some(&device))
+         .await?;
+      let caller = AttestCaller {
+         credentials: &credentials,
+         device:      &device,
+         guest:       &guest,
+         via:         &via,
+      };
+
+      let challenge = self.attest_nonce(&caller).await?;
+      let forged = keybox.forge(&account, &challenge, &client_uuid).ok()?;
+      let enrolled = self
+         .attest_call(&caller, ATTEST_ENROL, &forged.variables)
+         .await?;
+      let accepted = enrolled
+         .pointer("/data/verify_android_key_attestation")
+         .and_then(serde_json::Value::as_bool)
+         == Some(true);
+      self.keyboxes.note_enrolment(keybox_id, accepted);
+      if !accepted {
+         tracing::warn!(
+            session_id = id,
+            "X did not enrol this account's attestation key: {}",
+            log_upstream(&enrolled.to_string())
+         );
+         return None;
+      }
+
+      let nonce = self.attest_nonce(&caller).await?;
+      let signed = forged.exchange_variables(&account, &nonce, &client_uuid, &device);
+      let exchanged = self.attest_call(&caller, ATTEST_EXCHANGE, &signed).await?;
+      let data = exchanged.pointer("/data/exchange_android_attestation_for_token")?;
+      let token = data.get("token")?.as_str()?.into();
+      let lasts_ms = data
+         .get("expires_in")
+         .and_then(serde_json::Value::as_f64)
+         .unwrap_or(3_600_000.0);
+      Some(AttestCached {
+         token,
+         expires_at: time::OffsetDateTime::now_utc().unix_timestamp() + (lasts_ms as i64) / 1000,
+         device,
+      })
+   }
+
+   /// A fresh nonce of X's, for a key to attest or client data to carry.
+   async fn attest_nonce(&self, caller: &AttestCaller<'_>) -> Option<String> {
+      let answer = self.attest_call(caller, ATTEST_NONCE, "{}").await?;
+      let nonce = answer.pointer("/data/generate_attestation_nonce/nonce")?;
+      Some(nonce.as_str()?.to_owned())
+   }
+
+   /// Make one attestation call, and read X's answer to it.
+   ///
+   /// X answers an account whose `ct0` is missing or old with the one to use.
+   /// It is kept and the call made again: without a token the account makes no
+   /// other call that could learn it.
+   async fn attest_call(
+      &self,
+      caller: &AttestCaller<'_>,
+      path: &str,
+      variables: &str,
+   ) -> Option<serde_json::Value> {
+      let id = caller.credentials.id;
+      let form = android::Form::Post;
+      let url = format!("{}/{path}", endpoints::API_URL);
+      let body = serde_json::json!({ "variables": variables }).to_string();
+      let body = Bytes::from(android::gzip(body.as_bytes()).ok()?);
+      let mut renewed = false;
+      loop {
+         let mut headers = android::headers(
+            id,
+            app_credential(caller.credentials),
+            form,
+            false,
+            Some(caller.guest),
+            Some(caller.device),
+         )
+         .ok()?;
+         self
+            .sign_in_as_app(&mut headers, caller.credentials, "POST", &url, "", None)
+            .ok()?;
+         android::finish_headers(&mut headers, form);
+         let answer = self
+            .app
+            .post_on(&url, &headers, body.clone(), Some(caller.via))
+            .await
+            .ok()?;
+         let fresh_ct0 = answer
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find_map(ct0_cookie);
+         if !renewed
+            && answer.status().as_u16() == 403
+            && !has_app_token(caller.credentials)
+            && !self.sessions.is_ct0_dead(id)
+            && let Some(ct0) = fresh_ct0
+         {
+            self.sessions.hold_ct0(id, ct0);
+            renewed = true;
+            continue;
+         }
+         return serde_json::from_slice(&answer.bytes().await.ok()?).ok();
+      }
+   }
+
    /// Ask X for a guest token as the app does, with nothing of the account's.
-   #[cfg(test)]
-   async fn ask_guest_token(&self, credential: &str, via: &Egress) -> Option<String> {
+   async fn ask_guest_token(
+      &self,
+      credential: &str,
+      via: &Egress,
+      device: Option<&super::attestation::Device>,
+   ) -> Option<String> {
       let form = android::Form::Rest;
-      let mut headers = android::headers(via.session, credential, form, false, None).ok()?;
+      let mut headers =
+         android::headers(via.session, credential, form, false, None, device).ok()?;
       headers.insert(
          header::AUTHORIZATION,
          header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
@@ -4750,7 +5086,7 @@ impl ApiClient {
    /// `fields` of a form included. An account held as cookies has none, and
    /// they let it in as well, beside the app's bearer token, which asks for no
    /// transaction id. Signed-in calls carry no `x-guest-token`.
-   fn android_headers(
+   async fn android_headers(
       &self,
       session: &SessionLease,
       method: &str,
@@ -4759,43 +5095,69 @@ impl ApiClient {
       form: android::Form,
       polling: bool,
    ) -> Result<header::HeaderMap> {
-      // An account the app's own way of signing in is known for, its `OAuth`
-      // 1.0a token, signs with that as the app does. One held as cookies alone
-      // sends the app's bearer token and its cookies, which X takes too.
-      let has_oauth = !session.oauth_token.is_empty() && !session.oauth_secret.is_empty();
-      let credential = if has_oauth {
-         &session.oauth_token
-      } else {
-         &session.auth_token
-      };
-      let mut headers = android::headers(session.id, credential, form, polling, None)?;
-      if has_oauth {
-         let signed = android::sign(
+      // The phone is of the account's keybox's brand, and the token is for
+      // that phone.
+      let device = self.keyboxes.device_for(session.id);
+      let token = self.attest_token(session.id, device.as_ref()).await?;
+      let mut headers = android::headers(
+         session.id,
+         app_credential(session),
+         form,
+         polling,
+         None,
+         device.as_ref(),
+      )?;
+      self.sign_in_as_app(&mut headers, session, method, url, fields, token.as_deref())?;
+      android::finish_headers(&mut headers, form);
+      Ok(headers)
+   }
+
+   /// Sign an account in on a call of the app's, with `token` as its
+   /// `x-attest-token` where the app has it: right after `authorization`.
+   ///
+   /// An account the app's own way of signing in is known for, its `OAuth`
+   /// 1.0a token, signs with that as the app does. One held as cookies alone
+   /// sends the app's bearer token and its cookies, which X takes too.
+   fn sign_in_as_app(
+      &self,
+      headers: &mut header::HeaderMap,
+      credentials: &crate::types::SessionCredentials,
+      method: &str,
+      url: &str,
+      fields: &str,
+      token: Option<&str>,
+   ) -> Result<()> {
+      let by_token = has_app_token(credentials);
+      let authorization = if by_token {
+         android::sign(
             method,
             url,
             fields,
-            &session.oauth_token,
-            &session.oauth_secret,
-         );
-         headers.insert(
-            header::AUTHORIZATION,
-            signed
-               .parse()
-               .map_err(|_| Error::Internal("invalid OAuth header value".into()))?,
-         );
+            &credentials.oauth_token,
+            &credentials.oauth_secret,
+         )
+         .parse()
+         .map_err(|_| Error::Internal("invalid OAuth header value".into()))?
       } else {
+         header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID)
+      };
+      headers.insert(header::AUTHORIZATION, authorization);
+      if let Some(token) = token {
          headers.insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
+            "x-attest-token",
+            token
+               .parse()
+               .map_err(|_| Error::Internal("invalid attestation header value".into()))?,
          );
-         let ct0 = self
-            .sessions
-            .ct0(session.id)
-            .unwrap_or_else(|| session.ct0.clone());
-         install_csrf(&mut headers, &session.auth_token, &ct0)?;
       }
-      android::finish_headers(&mut headers, form);
-      Ok(headers)
+      if by_token {
+         return Ok(());
+      }
+      let ct0 = self
+         .sessions
+         .ct0(credentials.id)
+         .unwrap_or_else(|| credentials.ct0.clone());
+      install_csrf(headers, &credentials.auth_token, &ct0)
    }
 
    /// Make a call an account makes about itself as X's Android app: one that is
@@ -4816,10 +5178,14 @@ impl ApiClient {
       };
       let form = android::Form::Rest;
       let Some(body) = body else {
-         let headers = self.android_headers(session, "GET", url, "", form, false)?;
+         let headers = self
+            .android_headers(session, "GET", url, "", form, false)
+            .await?;
          return self.app.get_on(url, &headers, Some(&via)).await;
       };
-      let mut headers = self.android_headers(session, "POST", url, body.signed(), form, false)?;
+      let mut headers = self
+         .android_headers(session, "POST", url, body.signed(), form, false)
+         .await?;
       headers.insert(
          header::CONTENT_TYPE,
          header::HeaderValue::from_static(body.content_type()),
@@ -5656,6 +6022,7 @@ mod tests {
       let head = async |id: i64, polling: bool| {
          let lease = pool.probe_lease(id).await.unwrap();
          api.android_headers(&lease, "GET", url, "", android::Form::Get, polling)
+            .await
             .unwrap()
       };
       let signed = head(1, true).await;
@@ -5767,6 +6134,661 @@ mod tests {
          "OK as the app: @{} user/post/media/conversation/search all answered",
          parsed.username
       );
+   }
+
+   /// An account proves the phone of its keybox through the whole of teapot: X
+   /// mints its `x-attest-token`, takes a call that carries it, and refuses one
+   /// that carries it altered. Once signed in with the access token, and once
+   /// with the cookies alone, as nearly every account here is.
+   ///
+   /// `TEAPOT_OAUTH_LINE` is one export line and `TEAPOT_KEYBOX` the path of a
+   /// keybox. It is run in a directory with a `proxies.txt`, and nothing leaves
+   /// by this host's own address.
+   #[tokio::test]
+   #[ignore = "asks X as TEAPOT_OAUTH_LINE; requires a fresh isolated PostgreSQL cluster on a /tmp \
+               Unix socket"]
+   async fn an_account_proves_the_phone_of_its_keybox() {
+      use crate::api::{
+         attestation::Brand,
+         methods::SendAs,
+      };
+      let url = std::env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
+      assert!(url.contains("host=/tmp/"), "not an isolated cluster");
+      let line = std::env::var("TEAPOT_OAUTH_LINE").unwrap();
+      let parsed = crate::accounts::parse_import_for_tests(line.trim());
+      assert!(
+         !parsed.oauth_token.is_empty(),
+         "no access token on the line"
+      );
+      let xml = std::fs::read_to_string(std::env::var("TEAPOT_KEYBOX").unwrap()).unwrap();
+      let user_id = parsed.oauth_token.split('-').next().unwrap().to_owned();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+
+      for (id, by_token, asked, answer, altered) in [
+         (900_201, true, "nasa", "11348282", "github"),
+         (900_202, false, "jack", "12", "google"),
+      ] {
+         let store = AccountStore::connect().await.unwrap();
+         store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+         let pool = SessionPool::empty_for_pacing_tests();
+         let mut account = crate::types::Session {
+            id,
+            // As the importer names an account that came with a `twid`.
+            username: format!("x-{user_id}"),
+            pool: String::new(),
+            ..parsed.clone()
+         };
+         if !by_token {
+            account.oauth_token.clear();
+            account.oauth_secret.clear();
+         }
+         assert_eq!(pool.append_sessions(vec![account]).await, 1);
+         let exits = ProxyPool::load(&config).await.unwrap();
+         assert!(exits.is_some(), "no exits to send through");
+         let api = ApiClient::new(
+            &config,
+            pool.clone(),
+            exits,
+            Vec::new(),
+            store,
+            crate::residential_proxies::ResidentialProxies::for_tests(),
+         )
+         .await
+         .unwrap();
+         api.methods.set_send_as(SendAs::Android);
+
+         let head = async || {
+            let lease = pool.probe_lease(id).await.unwrap();
+            api.android_headers(
+               &lease,
+               "GET",
+               "https://api.x.com/x",
+               "",
+               android::Form::Get,
+               false,
+            )
+            .await
+            .unwrap()
+         };
+         // Without a keybox the header is left out. The keybox outlives the
+         // first round in the database, so only that one starts without.
+         if by_token {
+            assert!(!head().await.contains_key("x-attest-token"));
+            api.keyboxes().import(&xml, Brand::OnePlus).await.unwrap();
+         }
+
+         let started = Instant::now();
+         let first = head().await;
+         let took = started.elapsed();
+         let token = first["x-attest-token"].to_str().unwrap().to_owned();
+         let claims = data_encoding::BASE64URL_NOPAD
+            .decode(token.split('.').nth(1).unwrap().as_bytes())
+            .unwrap();
+         let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+         let device = api.keyboxes().device_for(id).unwrap();
+         assert_eq!(claims["accountId"], user_id.as_str());
+         assert_eq!(claims["deviceModel"], device.model);
+         assert_eq!(
+            claims["clientIdentifier"],
+            first["x-client-uuid"].to_str().unwrap()
+         );
+         assert_eq!(first["user-agent"].to_str().unwrap(), device.user_agent());
+         let names: Vec<&str> = first.keys().map(header::HeaderName::as_str).collect();
+         let at = names
+            .iter()
+            .position(|name| *name == "authorization")
+            .unwrap();
+         assert_eq!(names[at + 1], "x-attest-token");
+         assert_eq!(
+            head().await["x-attest-token"].to_str().unwrap(),
+            token,
+            "minted twice"
+         );
+
+         assert_eq!(api.get_user(asked).await.unwrap().id, answer);
+
+         // One X does not take is dropped, and is no word on the account.
+         {
+            let mut state = api.attest_state();
+            let held = state.tokens.get_mut(&id).unwrap();
+            held.token = format!("{}AAAA", &held.token[..held.token.len() - 4]).into();
+         }
+         let heard = api.get_user(altered).await;
+         assert!(heard.is_err(), "X took an altered token");
+         assert!(!api.attest_state().tokens.contains_key(&id));
+         let state = pool.account_state(id).await.unwrap();
+         assert!(!state.credentials_rejected && !state.suspended, "{state:?}");
+         eprintln!(
+            "by_token={by_token}: minted in {took:?} for {}, @{asked} answered, altered token: {}",
+            device.model,
+            heard.unwrap_err()
+         );
+      }
+   }
+
+   /// Feed a forged hardware-attestation chain (built from a keybox by
+   /// `/tmp/forge.py`) to X's real attestation mutations, as the app, and
+   /// print what X says. If X enrolls the key, exchange the signed client data
+   /// for an `x-attest-token` and print it.
+   ///
+   /// `TEAPOT_OAUTH_LINE` is one export line, `TEAPOT_LIVE_ID` the account id.
+   /// The payloads are read from `/tmp/kb/verify_payload.json` and
+   /// `/tmp/kb/step2_payload.json`. Run in a dir with `proxies.txt`.
+   #[tokio::test]
+   #[ignore = "sends a forged attestation chain to X as TEAPOT_OAUTH_LINE; requires a fresh \
+               isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn scratch_keybox_attestation() {
+      use crate::api::{
+         android,
+         android::Form,
+         methods::SendAs,
+      };
+
+      let line = std::env::var("TEAPOT_OAUTH_LINE").unwrap();
+      let id: i64 = std::env::var("TEAPOT_LIVE_ID").unwrap().parse().unwrap();
+      let parsed = crate::accounts::parse_import_for_tests(line.trim());
+      assert!(
+         !parsed.oauth_token.is_empty(),
+         "no access token on the line"
+      );
+      let (token, secret) = (parsed.oauth_token.clone(), parsed.oauth_secret.clone());
+      let store = AccountStore::connect().await.unwrap();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let account = crate::types::Session {
+         id,
+         pool: "search".to_owned(),
+         ..parsed
+      };
+      assert_eq!(pool.append_sessions(vec![account]).await, 1);
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config,
+         pool.clone(),
+         exits,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      api.methods.set_send_as(SendAs::Android);
+
+      let guest = {
+         let lease = pool.probe_lease(id).await.unwrap();
+         let via = api.egress_for_search(&lease);
+         api.ask_guest_token(&token, &via, None).await
+      };
+
+      let post = async |graph_id: &str, name: &str, body: String| -> (u16, String) {
+         let url = format!("https://api.x.com/graphql/{graph_id}/{name}");
+         let lease = pool.probe_lease(id).await.unwrap();
+         let via = api.egress_for_search(&lease);
+         let mut headers =
+            android::headers(id, &token, Form::Post, false, guest.as_deref(), None).unwrap();
+         headers.insert(
+            header::AUTHORIZATION,
+            android::sign("POST", &url, "", &token, &secret)
+               .parse()
+               .unwrap(),
+         );
+         headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+         );
+         headers.insert(
+            header::ACCEPT_ENCODING,
+            header::HeaderValue::from_static("br, gzip"),
+         );
+         let response = api
+            .app
+            .post_on(&url, &headers, bytes::Bytes::from(body), Some(&via))
+            .await
+            .unwrap();
+         let status = response.status().as_u16();
+         let text = String::from_utf8_lossy(&response.bytes().await.unwrap()).into_owned();
+         (status, text)
+      };
+
+      // The first hex run shaped like a UUID in a response body. X's
+      // GenerateAttestationNonce answers `{"data":{"...":"<uuid>"}}`, so this
+      // lifts the nonce out without pinning the field name.
+      fn first_uuid(text: &str) -> Option<String> {
+         let bytes = text.as_bytes();
+         let hex = |at: usize, len: usize| {
+            at + len <= bytes.len() && bytes[at..at + len].iter().all(u8::is_ascii_hexdigit)
+         };
+         let dash = |at: usize| bytes.get(at) == Some(&b'-');
+         (0..bytes.len())
+            .find(|&at| {
+               hex(at, 8)
+                  && dash(at + 8)
+                  && hex(at + 9, 4)
+                  && dash(at + 13)
+                  && hex(at + 14, 4)
+                  && dash(at + 18)
+                  && hex(at + 19, 4)
+                  && dash(at + 23)
+                  && hex(at + 24, 12)
+                  && !bytes.get(at + 36).is_some_and(u8::is_ascii_hexdigit)
+            })
+            .map(|at| text[at..at + 36].to_owned())
+      }
+
+      // A fresh server nonce. The app fetches one before enrolling the key (it
+      // becomes the certificate's attestation challenge) and a second,
+      // different one before the exchange (it becomes `client_data.nonce`).
+      // Reusing a self-made UUID is what X rejected with "Stale public key".
+      let nonce = async || -> String {
+         let (ns, nt) = post(
+            "zzQeVYqY0YBwSsAob6OW0A",
+            "GenerateAttestationNonce",
+            r#"{"variables":"{}"}"#.to_owned(),
+         )
+         .await;
+         let found = first_uuid(&nt);
+         eprintln!("\n== GenerateAttestationNonce -> {ns} {found:?}");
+         found.unwrap_or_else(|| panic!("no nonce in GenerateAttestationNonce reply: {nt}"))
+      };
+
+      // Rebuild the forged chain / signed client data for the live nonces.
+      let run_py = |script: &str, args: &[&str]| {
+         let out = std::process::Command::new("python3")
+            .arg(script)
+            .args(args)
+            .output()
+            .unwrap();
+         eprint!(
+            "   {script}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+         );
+         assert!(out.status.success(), "{script} failed");
+      };
+
+      let x_user_id = token.split('-').next().unwrap().to_owned();
+      // The clientIdentifier X binds the key to is exactly the x-client-uuid
+      // header this account sends, so the forge must stamp the same one.
+      let client_uuid = android::install_uuid("client uuid", &token);
+
+      // Enrol: nonce -> forge a chain that attests it -> verify the chain.
+      let challenge = nonce().await;
+      run_py("/tmp/forge.py", &[
+         x_user_id.as_str(),
+         challenge.as_str(),
+         client_uuid.as_str(),
+      ]);
+      let verify = std::fs::read_to_string("/tmp/kb/verify_payload.json").unwrap();
+      let (vs, vt) = post(
+         "v6CsrFXQ7FPp4sYx_HoHoQ",
+         "VerifyAndroidAttestationKeysMutation",
+         verify,
+      )
+      .await;
+      eprintln!("\n== VerifyAndroidAttestationKeysMutation -> {vs}\n{vt}");
+
+      if !vt.contains("\"verify_android_key_attestation\":true") {
+         eprintln!("\nX did not enrol the forged key; stopping before the exchange.");
+         return;
+      }
+      eprintln!("\nX ENROLLED THE FORGED KEY. Exchanging client data for a token...");
+
+      // Let the just-enrolled key propagate before the exchange reads it back.
+      // "Stale public key" is the classic write-then-read-too-soon failure:
+      // the real app's key was enrolled in an earlier session, so its read is
+      // already settled; we enrol a fresh key, so we may need to wait.
+      let settle: u64 = std::env::var("TEAPOT_KB_DELAY_SECS")
+         .ok()
+         .and_then(|value| value.parse().ok())
+         .unwrap_or(0);
+      if settle > 0 {
+         eprintln!("waiting {settle}s for the enrolled key to settle...");
+         sleep(Duration::from_secs(settle)).await;
+      }
+
+      // Exchange: a *second*, fresh nonce -> sign client_data -> get the token.
+      let exchange_nonce = nonce().await;
+      run_py("/tmp/step2.py", &[exchange_nonce.as_str()]);
+      let step2 = std::fs::read_to_string("/tmp/kb/step2_payload.json").unwrap();
+      let (es, et) = post(
+         "dEq8__uuPra7tYj1S8TVZQ",
+         "ExchangeClientDataForAttestationTokenMutation",
+         step2,
+      )
+      .await;
+      eprintln!("\n== ExchangeClientDataForAttestationTokenMutation -> {es}\n{et}");
+   }
+
+   /// Does X check `x-attest-signature` on a search, or only `x-attest-token`?
+   ///
+   /// Replays the app's exact `SearchTimelineQuery` (saved in
+   /// `/tmp/kb/search_path.txt`) as the account in `TEAPOT_OAUTH_LINE`, under
+   /// several attestation-header combinations, and prints each status:
+   ///   - no token (control; earlier tests saw 200),
+   ///   - a bad token (control; earlier tests saw 403),
+   ///   - the supplied `TEAPOT_ATTEST_TOKEN` with a dummy signature,
+   ///   - the supplied token with no signature.
+   /// If a valid token with a *dummy* signature is accepted but a bad token is
+   /// refused, then only the token is checked on search, and a genuine device
+   /// can mint tokens teapot replays for ~12h without per-request signing.
+   ///
+   /// `TEAPOT_LIVE_ID` is the account id. Run in a dir with `proxies.txt`.
+   #[tokio::test]
+   #[ignore = "searches X as TEAPOT_OAUTH_LINE with a supplied x-attest-token; requires a fresh \
+               isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn scratch_attest_search() {
+      use crate::api::{
+         android,
+         android::Form,
+         methods::SendAs,
+      };
+
+      let line = std::env::var("TEAPOT_OAUTH_LINE").unwrap();
+      let id: i64 = std::env::var("TEAPOT_LIVE_ID").unwrap().parse().unwrap();
+      let attest = std::env::var("TEAPOT_ATTEST_TOKEN").unwrap_or_default();
+      let parsed = crate::accounts::parse_import_for_tests(line.trim());
+      assert!(
+         !parsed.oauth_token.is_empty(),
+         "no access token on the line"
+      );
+      let (token, secret) = (parsed.oauth_token.clone(), parsed.oauth_secret.clone());
+      let store = AccountStore::connect().await.unwrap();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let account = crate::types::Session {
+         id,
+         pool: "search".to_owned(),
+         ..parsed
+      };
+      assert_eq!(pool.append_sessions(vec![account]).await, 1);
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config,
+         pool.clone(),
+         exits,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      api.methods.set_send_as(SendAs::Android);
+
+      let guest = {
+         let lease = pool.probe_lease(id).await.unwrap();
+         let via = api.egress_for_search(&lease);
+         api.ask_guest_token(&token, &via, None).await
+      };
+
+      let url = format!(
+         "https://api.x.com{}",
+         std::fs::read_to_string("/tmp/kb/search_path.txt")
+            .unwrap()
+            .trim()
+      );
+
+      // A real, well-formed `x-attest-signature` captured from another request
+      // (valid base64 / DER ECDSA) so a refusal can't be blamed on parsing: it
+      // is simply a signature X cannot verify for *this* request.
+      let dummy_sig =
+         "YzgwY2UyNGYtNmJiMC00ZWQyLTk0MzEtMDlkNGE3N2ZkZjMyLTIxMzUyODMxNDg5MzgxOTQ5NDQ=.\
+          MEUCIHnr20q7YWBeteENVYThv7GieJiQTWktBvTCLAj0ipDAAiEAyEvGoG/PLbaJqdmCnrENkKG/\
+          UZOvujdRgoAf24NqP+I=";
+
+      let search = async |label: &str, attest_token: Option<&str>, attest_sig: Option<&str>| {
+         let lease = pool.probe_lease(id).await.unwrap();
+         let via = api.egress_for_search(&lease);
+         let mut headers =
+            android::headers(id, &token, Form::Get, true, guest.as_deref(), None).unwrap();
+         headers.insert(
+            header::AUTHORIZATION,
+            android::sign("GET", &url, "", &token, &secret)
+               .parse()
+               .unwrap(),
+         );
+         // Present the device the token was minted on, so an x-client-uuid
+         // cross-check can't 403 us for the wrong reason.
+         if let Ok(client_uuid) = std::env::var("TEAPOT_ATTEST_CLIENT_UUID") {
+            if !client_uuid.is_empty() {
+               headers.insert(
+                  header::HeaderName::from_static("x-client-uuid"),
+                  client_uuid.parse().unwrap(),
+               );
+            }
+         }
+         if let Some(value) = attest_token {
+            headers.insert(
+               header::HeaderName::from_static("x-attest-token"),
+               value.parse().unwrap(),
+            );
+         }
+         if let Some(value) = attest_sig {
+            headers.insert(
+               header::HeaderName::from_static("x-attest-signature"),
+               value.parse().unwrap(),
+            );
+         }
+         android::finish_headers(&mut headers, Form::Get);
+         let response = api.app.get_on(&url, &headers, Some(&via)).await.unwrap();
+         let status = response.status().as_u16();
+         let text = String::from_utf8_lossy(&response.bytes().await.unwrap()).into_owned();
+         let brief: String = text.chars().take(200).collect();
+         eprintln!("\n== {label} -> {status}\n{brief}");
+      };
+
+      // Controls (no valid token needed): a valid search shape answers 200
+      // without a token, and a bad token is refused.
+      search("no x-attest-token (control, expect 200)", None, None).await;
+      search(
+         "bad x-attest-token (control, expect 403)",
+         Some("no_token"),
+         Some(dummy_sig),
+      )
+      .await;
+
+      if attest.is_empty() {
+         eprintln!("\nTEAPOT_ATTEST_TOKEN unset; ran controls only.");
+         return;
+      }
+      // The question: a *valid* token paired with a signature X cannot verify.
+      search(
+         "valid token + dummy signature",
+         Some(attest.as_str()),
+         Some(dummy_sig),
+      )
+      .await;
+      search("valid token + no signature", Some(attest.as_str()), None).await;
+   }
+
+   /// Can a bought Play Integrity token (safetytoken.pro, `application=tw`)
+   /// stand in for a real device at X's Play-Integrity attestation path?
+   ///
+   /// Gets a fresh `GenerateAttestationNonce`, buys an integrity token bound to
+   /// it (`/tmp/fetch_pi.sh`, needs `TEAPOT_PI_KEY`), and submits it through
+   /// `GenerateAttestationTokenV2` as `TEAPOT_OAUTH_LINE`, printing what X
+   /// says. If X mints an `x-attest-token`, teapot can buy the header per
+   /// account.
+   ///
+   /// `TEAPOT_LIVE_ID` is the account id. Run in a dir with `proxies.txt`.
+   #[tokio::test]
+   #[ignore = "buys a Play Integrity token and submits it to X as TEAPOT_OAUTH_LINE; requires a \
+               fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn scratch_play_integrity() {
+      use serde_json::json;
+
+      use crate::api::{
+         android,
+         android::Form,
+         methods::SendAs,
+      };
+
+      fn first_uuid(text: &str) -> Option<String> {
+         let bytes = text.as_bytes();
+         let hex = |at: usize, len: usize| {
+            at + len <= bytes.len() && bytes[at..at + len].iter().all(u8::is_ascii_hexdigit)
+         };
+         let dash = |at: usize| bytes.get(at) == Some(&b'-');
+         (0..bytes.len())
+            .find(|&at| {
+               hex(at, 8)
+                  && dash(at + 8)
+                  && hex(at + 9, 4)
+                  && dash(at + 13)
+                  && hex(at + 14, 4)
+                  && dash(at + 18)
+                  && hex(at + 19, 4)
+                  && dash(at + 23)
+                  && hex(at + 24, 12)
+                  && !bytes.get(at + 36).is_some_and(u8::is_ascii_hexdigit)
+            })
+            .map(|at| text[at..at + 36].to_owned())
+      }
+
+      let line = std::env::var("TEAPOT_OAUTH_LINE").unwrap();
+      let id: i64 = std::env::var("TEAPOT_LIVE_ID").unwrap().parse().unwrap();
+      let parsed = crate::accounts::parse_import_for_tests(line.trim());
+      assert!(
+         !parsed.oauth_token.is_empty(),
+         "no access token on the line"
+      );
+      let (token, secret) = (parsed.oauth_token.clone(), parsed.oauth_secret.clone());
+      let store = AccountStore::connect().await.unwrap();
+      let fixture = r#"{"id":1,"username":"seed","kind":"cookie","auth_token":"x","ct0":"y"}"#;
+      tokio::fs::write("fixture.jsonl", fixture).await.unwrap();
+      store.migrate_legacy("fixture.jsonl", "").await.unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let account = crate::types::Session {
+         id,
+         pool: "search".to_owned(),
+         ..parsed
+      };
+      assert_eq!(pool.append_sessions(vec![account]).await, 1);
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config,
+         pool.clone(),
+         exits,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      api.methods.set_send_as(SendAs::Android);
+
+      let guest = {
+         let lease = pool.probe_lease(id).await.unwrap();
+         let via = api.egress_for_search(&lease);
+         api.ask_guest_token(&token, &via, None).await
+      };
+
+      let post = async |graph_id: &str, name: &str, body: String| -> (u16, String) {
+         let url = format!("https://api.x.com/graphql/{graph_id}/{name}");
+         let lease = pool.probe_lease(id).await.unwrap();
+         let via = api.egress_for_search(&lease);
+         let mut headers =
+            android::headers(id, &token, Form::Post, false, guest.as_deref(), None).unwrap();
+         headers.insert(
+            header::AUTHORIZATION,
+            android::sign("POST", &url, "", &token, &secret)
+               .parse()
+               .unwrap(),
+         );
+         headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+         );
+         headers.insert(
+            header::ACCEPT_ENCODING,
+            header::HeaderValue::from_static("br, gzip"),
+         );
+         let response = api
+            .app
+            .post_on(&url, &headers, bytes::Bytes::from(body), Some(&via))
+            .await
+            .unwrap();
+         let status = response.status().as_u16();
+         let text = String::from_utf8_lossy(&response.bytes().await.unwrap()).into_owned();
+         (status, text)
+      };
+
+      let nonce = async || -> String {
+         let (ns, nt) = post(
+            "zzQeVYqY0YBwSsAob6OW0A",
+            "GenerateAttestationNonce",
+            r#"{"variables":"{}"}"#.to_owned(),
+         )
+         .await;
+         let found = first_uuid(&nt);
+         eprintln!("\n== GenerateAttestationNonce -> {ns} {found:?}");
+         found.unwrap_or_else(|| panic!("no nonce in reply: {nt}"))
+      };
+
+      let x_user_id = token.split('-').next().unwrap().to_owned();
+      let client_uuid = android::install_uuid("client uuid", &token);
+      let ua = android::user_agent(id);
+      let model = ua
+         .split(") ")
+         .nth(1)
+         .and_then(|rest| rest.split('/').next())
+         .unwrap_or("Pixel 8")
+         .replace('+', " ");
+
+      // X's Play-Integrity path: the server UUID goes inside the attestation
+      // object, and the Play Integrity token is bound to Base64(SHA256(that
+      // object)). The bytes here must be identical to what the fetcher hashes
+      // and to what X receives, so this is the app's exact spacing: ", "
+      // between pairs, ":" within a pair (verified against the public
+      // reverse-engineering test vectors).
+      let challenge = nonce().await;
+      let attestation_object = format!(
+         "{{\"userId\":\"{x_user_id}\", \"nonce\":\"{challenge}\", \
+          \"versionNumber\":\"312530001\", \"osVersionNumber\":\"{model}/17.\", \
+          \"osPlatform\":\"TwitterAndroid\", \"deviceModel\":\"{model}\", \
+          \"clientIdentifier\":\"{client_uuid}\"}}"
+      );
+
+      let out = std::process::Command::new("bash")
+         .arg("/tmp/fetch_pi.sh")
+         .arg(&attestation_object)
+         .output()
+         .unwrap();
+      eprint!("{}", String::from_utf8_lossy(&out.stderr));
+      let pi = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+      eprintln!("Play Integrity token length: {}", pi.len());
+      assert!(!pi.is_empty(), "safetytoken.pro returned no token");
+
+      let variables = json!({
+         "account_id": x_user_id,
+         "attestation_object": attestation_object,
+         "signed_attestation_object": pi,
+         "device_id": client_uuid,
+         "user_agent": ua,
+      })
+      .to_string();
+      let body = json!({ "variables": variables }).to_string();
+      let (status, text) = post("kIZuMiSO-bVnDaehC_cN7w", "GenerateAttestationTokenV2", body).await;
+      eprintln!("\n== GenerateAttestationTokenV2 -> {status}\n{text}");
    }
 
    /// Everything teapot asks that X's Android app has a query for, asked as

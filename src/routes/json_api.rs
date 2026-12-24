@@ -338,7 +338,8 @@ impl From<Error> for Refusal {
          | Error::SearchTimelineFailed
          | Error::NoSessions
          | Error::SessionRejected(_)
-         | Error::AccountRefused => "unavailable",
+         | Error::AccountRefused
+         | Error::NotAttested => "unavailable",
          _ => "error",
       };
       // The same lines the HTML error page writes, so a failing API call is

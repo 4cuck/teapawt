@@ -906,6 +906,7 @@ impl ApiClient {
             | Error::TransientUpstream
             | Error::NoSessions
             | Error::AccountRefused
+            | Error::NotAttested
             | Error::IpThrottled
       )
    }

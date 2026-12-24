@@ -91,6 +91,7 @@ pub enum SharedError {
    IpThrottled,
    NoSessions,
    AccountRefused,
+   NotAttested,
    UpstreamForbidden,
    TransientUpstream,
 }
@@ -105,6 +106,7 @@ impl SharedError {
          Error::IpThrottled => Some(Self::IpThrottled),
          Error::NoSessions => Some(Self::NoSessions),
          Error::AccountRefused => Some(Self::AccountRefused),
+         Error::NotAttested => Some(Self::NotAttested),
          Error::UpstreamForbidden => Some(Self::UpstreamForbidden),
          Error::TransientUpstream => Some(Self::TransientUpstream),
          _ => None,
@@ -118,6 +120,7 @@ impl SharedError {
          Self::IpThrottled => Error::IpThrottled,
          Self::NoSessions => Error::NoSessions,
          Self::AccountRefused => Error::AccountRefused,
+         Self::NotAttested => Error::NotAttested,
          Self::UpstreamForbidden => Error::UpstreamForbidden,
          Self::TransientUpstream => Error::TransientUpstream,
       }

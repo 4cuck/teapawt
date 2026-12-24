@@ -10,6 +10,7 @@ mod error;
 mod gate;
 mod graphql_methods;
 mod grok_pool;
+mod keyboxes;
 mod passes;
 mod paygate;
 mod paygate_ledger;
@@ -324,6 +325,8 @@ async fn main() -> eyre::Result<()> {
    api.spawn_filter_sync();
    api.spawn_search_check();
    api.spawn_latency_report();
+   // Mark any submitted keybox whose certificate Google has revoked.
+   api.keyboxes().spawn_revocation_worker();
 
    // Initialize GIF transcoder if local mode
    let mut http_client = HttpClient::new(

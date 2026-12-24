@@ -29,6 +29,10 @@ percent-encoding = "2.3.2"
 # Browser-impersonating client: each account presents a real browser's TLS,
 # HTTP/2, and HTTP/3 (QUIC) fingerprint, including HTTP/3 over SOCKS5 UDP ASSOCIATE.
 koon-core = { git = "https://github.com/4cuck/koon.git", branch = "master" }
+# Android key attestation: forge a keybox-signed leaf (ECDSA P-256) that attests
+# X's nonce, and sign the exchange client-data. See docs/ANDROID_ATTESTATION.md.
+p256 = { version = "0.13", features = [ "ecdsa", "pem" ] }
+rand_core = { version = "0.6", features = [ "getrandom" ] }
 regex = "1.13.1"
 reqwest = { version = "0.12.23", default-features = false, features = [ "json", "rustls-tls" ] }
 ring = "0.17.14"

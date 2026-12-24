@@ -249,9 +249,11 @@ pub fn profile() -> BrowserProfile {
 
 // ── The phone ───────────────────────────────────────────────────────────
 
-const VERSION: &str = "12.53.0-prod.01";
+pub(crate) const VERSION: &str = "12.53.0-prod.01";
 /// The version code and revision that go with [`VERSION`].
-const BUILD: &str = "312530001-r-01";
+pub(crate) const BUILD: &str = "312530001-r-01";
+/// The bare version code, as the attestation client-data's `versionNumber`.
+pub(crate) const VERSION_CODE: &str = "312530001";
 /// What a phone whose owner declined ad tracking gives for its advertising id.
 const NO_AD_ID: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -298,7 +300,7 @@ fn install_bytes(label: &str, credential: &str) -> [u8; 16] {
 }
 
 /// A random UUID the app draws once and keeps.
-fn install_uuid(label: &str, credential: &str) -> String {
+pub(crate) fn install_uuid(label: &str, credential: &str) -> String {
    let mut bytes = install_bytes(label, credential);
    bytes[6] = (bytes[6] & 0x0F) | 0x40;
    bytes[8] = (bytes[8] & 0x3F) | 0x80;
@@ -339,12 +341,19 @@ pub fn headers(
    form: Form,
    polling: bool,
    guest_token: Option<&str>,
+   device: Option<&super::attestation::Device>,
 ) -> Result<HeaderMap> {
    let own = |value: &str| {
       HeaderValue::from_str(value).map_err(|_| Error::Internal("invalid app header value".into()))
    };
    let is = HeaderValue::from_static;
    let device_id = HEXLOWER.encode(&install_bytes("device id", credential)[..8]);
+   // The phone the account presents: its keybox's brand ([`device`]), or the
+   // default Pixel when no keybox is attesting the account.
+   let user_agent = device.map_or_else(
+      || user_agent(session_id),
+      super::attestation::Device::user_agent,
+   );
    let mut headers = HeaderMap::with_capacity(24);
    let mut set = |name: &'static str, value: HeaderValue| {
       headers.insert(HeaderName::from_static(name), value);
@@ -359,7 +368,7 @@ pub fn headers(
       "trusted-device-id",
       own(&install_uuid("trusted device", credential))?,
    );
-   set("user-agent", own(&user_agent(session_id))?);
+   set("user-agent", own(&user_agent)?);
    set(
       "x-client-uuid",
       own(&install_uuid("client uuid", credential))?,
@@ -548,12 +557,11 @@ pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) ->
 /// refuses is likely to be refused again, and there are others to ask.
 pub const REFUSED_REST: Duration = Duration::from_hours(1);
 
-/// Where the app gets a guest token, with its bearer token alone.
-#[cfg(test)]
+/// Where the app gets a guest token, with its bearer token alone. The
+/// attestation flow sends it as `x-guest-token` to tie enrol to exchange.
 pub const GUEST_URL: &str = "https://api.x.com/1.1/guest/activate.json";
 
 /// The token in X's answer to [`GUEST_URL`].
-#[cfg(test)]
 #[must_use]
 pub fn guest_token(body: &[u8]) -> Option<String> {
    let answer: Value = serde_json::from_slice(body).ok()?;
@@ -616,7 +624,7 @@ impl Query {
 
 /// As the app's HTTP library compresses a body: Java's `Deflater`, and a
 /// header that names no time and no system.
-fn gzip(body: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn gzip(body: &[u8]) -> Result<Vec<u8>> {
    let mut packed = GzBuilder::new()
       .operating_system(0)
       .write(Vec::new(), Compression::default());

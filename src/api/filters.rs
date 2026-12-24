@@ -491,7 +491,7 @@ impl ApiClient {
             // Per-account TID unavailable (logged-out, locked, or transient
             // homepage failure): skip this account without aborting the rest of
             // the batch so newly imported accounts behind it still run.
-            Err(Error::NoTransactionId) => {
+            Err(Error::NoTransactionId | Error::NotAttested) => {
                outcome.unusable += 1;
             },
             // This account could not be used just now — rate-limited, resting,
@@ -710,21 +710,12 @@ impl ApiClient {
    /// `as_app` leaves that call out: it is the web client's. An account of the
    /// app's has its id in the token it signs with, and one held as cookies
    /// alone is looked up by its handle.
-   async fn session_user_id(&self, session_id: i64, as_app: bool) -> Option<String> {
+   pub(super) async fn session_user_id(&self, session_id: i64, as_app: bool) -> Option<String> {
+      if let Some(id) = self.known_user_id(session_id).await {
+         return Some(id);
+      }
       let credentials = self.sessions.credentials(session_id)?;
       let username = credentials.username.as_str();
-      if let Some(id) =
-         token_user_id(&credentials.oauth_token).or_else(|| imported_user_id(username))
-      {
-         return Some(id.to_owned());
-      }
-      if let Some(id) = crate::cache::ids::get(username) {
-         return Some(id);
-      }
-      if let Some(id) = twid_user_id(&self.cookies.snapshot(session_id).await) {
-         crate::cache::ids::remember(username, &id);
-         return Some(id);
-      }
       if !as_app && let Some(id) = self.own_user_id(session_id).await {
          crate::cache::ids::remember(username, &id);
          return Some(id);
@@ -740,6 +731,26 @@ impl ApiClient {
             None
          },
       }
+   }
+
+   /// An account's numeric id where teapot already holds it.
+   ///
+   /// X is asked nothing. An `x-attest-token` is minted for this id, and a
+   /// lookup as X's Android app would need such a token itself.
+   pub(super) async fn known_user_id(&self, session_id: i64) -> Option<String> {
+      let credentials = self.sessions.credentials(session_id)?;
+      let username = credentials.username.as_str();
+      if let Some(id) =
+         token_user_id(&credentials.oauth_token).or_else(|| imported_user_id(username))
+      {
+         return Some(id.to_owned());
+      }
+      if let Some(id) = crate::cache::ids::get(username) {
+         return Some(id);
+      }
+      let id = twid_user_id(&self.cookies.snapshot(session_id).await)?;
+      crate::cache::ids::remember(username, &id);
+      Some(id)
    }
 
    /// The signed-in account's own id, from the session's own credentials.

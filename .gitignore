@@ -83,3 +83,8 @@ web-bot-auth.pkcs8
 /chrome-net-export-log_*.json
 /*.har
 /*.ipa
+
+# Device attestation keyboxes (private keys) - never commit
+keybox.xml
+*.keybox
+keybox*.xml

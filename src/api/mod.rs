@@ -1,4 +1,5 @@
 mod android;
+pub mod attestation;
 pub mod auth;
 pub mod browser;
 pub mod budget;

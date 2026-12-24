@@ -34,6 +34,9 @@
   // Residential proxies: the same two for /admin/stats/proxies.
   let proxiesDirty = false;
   let proxiesBusy = false;
+  // Android keyboxes: the same two for /admin/stats/keyboxes.
+  let keyboxDirty = false;
+  let keyboxBusy = false;
   // Content locker ads: the same two for /admin/stats/ads.
   let adsDirty = false;
   let adsBusy = false;
@@ -83,7 +86,8 @@
       page === 'antiddos' ||
       page === 'pacing' ||
       page === 'proxies' ||
-      page === 'grok'
+      page === 'grok' ||
+      page === 'keyboxes'
     );
   }
 
@@ -143,6 +147,18 @@
     );
   }
 
+  // A refresh would empty a half-pasted keybox and put the brand back to its
+  // default, which would tag the next submission as the wrong phone.
+  function isKeyboxEditing() {
+    if (keyboxDirty || keyboxBusy) return true;
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof Element &&
+      active.matches('input, select, textarea') &&
+      active.closest('#keybox-submit')
+    );
+  }
+
   function isAdsEditing() {
     if (adsDirty || adsBusy) return true;
     const active = document.activeElement;
@@ -164,6 +180,7 @@
       isGateEditing() ||
       isPacingEditing() ||
       isProxiesEditing() ||
+      isKeyboxEditing() ||
       isAdsEditing()
     );
   }
@@ -1384,6 +1401,7 @@
       gateDirty = false;
       pacingDirty = false;
       proxiesDirty = false;
+      keyboxDirty = false;
       adsDirty = false;
 
       const outerStatus = document.getElementById('stats-status');
@@ -3325,6 +3343,80 @@
     }
   }
 
+  // ── Android keyboxes (/admin/stats/keyboxes) ─────────────────────────
+
+  function keyboxBanner() {
+    return document.getElementById('keyboxes-status') || document.getElementById('stats-status');
+  }
+
+  // One keybox action at a time. `keepDraft` carries a keybox still being
+  // pasted across the reload an action on another keybox causes.
+  async function runKeyboxAction(pending, path, body, fallback, keepDraft) {
+    if (keyboxBusy) return;
+    keyboxBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '[data-keybox-submit], [data-keybox-enable], [data-keybox-disable], [data-keybox-delete]'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(keyboxBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      const draft = keepDraft && keyboxDirty
+        ? {
+            brand: document.getElementById('keybox-brand')?.value,
+            xml: document.getElementById('keybox-xml')?.value
+          }
+        : null;
+      await refreshMain(window.location.href);
+      if (draft) {
+        const brand = document.getElementById('keybox-brand');
+        const xml = document.getElementById('keybox-xml');
+        if (brand && draft.brand) brand.value = draft.brand;
+        if (xml && draft.xml) xml.value = draft.xml;
+        keyboxDirty = true;
+      }
+      setStatusBanner(keyboxBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(keyboxBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      keyboxBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  function handleKeyboxSubmit() {
+    const brand = document.getElementById('keybox-brand')?.value || '';
+    const xml = document.getElementById('keybox-xml')?.value.trim() || '';
+    if (!brand) {
+      setStatusBanner(keyboxBanner(), 'Choose which phone brand this keybox belongs to.', 'error');
+      return;
+    }
+    if (!xml) {
+      setStatusBanner(keyboxBanner(), 'Paste an AndroidAttestation keybox XML first.', 'error');
+      return;
+    }
+    void runKeyboxAction(
+      'Checking and storing the keybox...',
+      '/admin/stats/keyboxes/submit',
+      { brand, xml },
+      'Keybox added.',
+      false
+    );
+  }
+
   function handleProxiesSave() {
     const root = document.getElementById('proxies-settings');
     if (!root) return;
@@ -3744,6 +3836,12 @@
     if (target.closest('#proxies-settings')) {
       if (!proxiesDirty) {
         proxiesDirty = true;
+        syncCountdownText();
+      }
+    }
+    if (target.closest('#keybox-submit')) {
+      if (!keyboxDirty) {
+        keyboxDirty = true;
         syncCountdownText();
       }
     }
@@ -4345,6 +4443,54 @@
         '/admin/stats/grok/remove',
         { id: Number(grokRemove.dataset.grokRemove) },
         'Grok account removed.'
+      );
+      return;
+    }
+
+    if (target.closest('[data-keybox-submit]')) {
+      event.preventDefault();
+      handleKeyboxSubmit();
+      return;
+    }
+
+    const keyboxEnable = target.closest('[data-keybox-enable]');
+    if (keyboxEnable) {
+      event.preventDefault();
+      void runKeyboxAction(
+        'Enabling keybox...',
+        '/admin/stats/keyboxes/enable',
+        { id: Number(keyboxEnable.dataset.keyboxEnable) },
+        'Keybox enabled.',
+        true
+      );
+      return;
+    }
+
+    const keyboxDisable = target.closest('[data-keybox-disable]');
+    if (keyboxDisable) {
+      event.preventDefault();
+      void runKeyboxAction(
+        'Disabling keybox...',
+        '/admin/stats/keyboxes/disable',
+        { id: Number(keyboxDisable.dataset.keyboxDisable) },
+        'Keybox disabled.',
+        true
+      );
+      return;
+    }
+
+    const keyboxDelete = target.closest('[data-keybox-delete]');
+    if (keyboxDelete) {
+      event.preventDefault();
+      if (!window.confirm('Delete this keybox and its private key? It cannot be recovered from here.')) {
+        return;
+      }
+      void runKeyboxAction(
+        'Deleting keybox...',
+        '/admin/stats/keyboxes/delete',
+        { id: Number(keyboxDelete.dataset.keyboxDelete) },
+        'Keybox deleted.',
+        true
       );
       return;
     }

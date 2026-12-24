@@ -1292,6 +1292,7 @@ fn x_did_not_answer(error: &Error) -> bool {
          | Error::AccountRefused
          | Error::NoSessions
          | Error::NoTransactionId
+         | Error::NotAttested
          | Error::Json(_)
          | Error::Io(_)
          | Error::Internal(_)

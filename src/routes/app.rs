@@ -29,6 +29,7 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::admin_pacing::router())
       .merge(super::admin_proxies::router())
       .merge(super::admin_grok::router())
+      .merge(super::admin_keyboxes::router())
       .merge(super::unsupported::router())
       .merge(super::debug::router())
       .merge(super::anti_ddos::router())
