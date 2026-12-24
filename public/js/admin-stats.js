@@ -3417,6 +3417,134 @@
     );
   }
 
+  // ── X Android app version (/admin/stats/version) ─────────────────────
+
+  let versionBusy = false;
+
+  function versionBanner() {
+    return document.getElementById('version-status') || document.getElementById('stats-status');
+  }
+
+  async function runVersionAction(pending, path, body, fallback) {
+    if (versionBusy) return;
+    versionBusy = true;
+    const buttons = Array.from(document.querySelectorAll(
+      '[data-version-save], [data-version-reset], [data-version-refresh], [data-version-apply-ids]'
+    ));
+    const wasDisabled = buttons.map((button) => button.disabled);
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    setStatusBanner(versionBanner(), pending, 'warn');
+    syncCountdownText();
+    try {
+      const result = await postJson(path, body);
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : fallback;
+      await refreshMain(window.location.href);
+      setStatusBanner(versionBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(versionBanner(), message, 'error');
+      buttons.forEach((button, index) => {
+        if (button.isConnected) {
+          button.disabled = wasDisabled[index];
+        }
+      });
+    } finally {
+      versionBusy = false;
+      syncCountdownText();
+    }
+  }
+
+  // ── Liveness (/admin/stats/liveness) ─────────────────────────────────
+
+  let livenessBusy = false;
+
+  function livenessBanner() {
+    return document.getElementById('liveness-status') || document.getElementById('stats-status');
+  }
+
+  async function handleLivenessSave() {
+    if (livenessBusy) return;
+    livenessBusy = true;
+    const enabled = document.getElementById('liveness-enabled')?.value === 'on';
+    const mode = document.getElementById('liveness-mode')?.value || 'light';
+    const button = document.querySelector('[data-liveness-save]');
+    if (button) button.disabled = true;
+    setStatusBanner(livenessBanner(), 'Saving...', 'warn');
+    try {
+      const result = await postJson('/admin/stats/liveness/save', { enabled, mode });
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : 'Saved.';
+      await refreshMain(window.location.href);
+      setStatusBanner(livenessBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(livenessBanner(), message, 'error');
+      if (button) button.disabled = false;
+    } finally {
+      livenessBusy = false;
+    }
+  }
+
+  // ── First-search experiment (/admin/stats/first-search) ──────────────
+
+  let firstSearchBusy = false;
+
+  function firstSearchBanner() {
+    return document.getElementById('first-search-status') || document.getElementById('stats-status');
+  }
+
+  async function handleFirstSearchSave() {
+    if (firstSearchBusy) return;
+    firstSearchBusy = true;
+    const enabled = document.getElementById('first-search-enabled')?.value === 'on';
+    const source = document.getElementById('first-search-source')?.value || '';
+    const button = document.querySelector('[data-first-search-save]');
+    if (button) button.disabled = true;
+    setStatusBanner(firstSearchBanner(), 'Saving...', 'warn');
+    try {
+      const result = await postJson('/admin/stats/first-search/save', { enabled, source });
+      const message = result && typeof result.message === 'string' && result.message
+        ? result.message
+        : 'Saved.';
+      await refreshMain(window.location.href);
+      setStatusBanner(firstSearchBanner(), message, 'ok');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The request failed.';
+      setStatusBanner(firstSearchBanner(), message, 'error');
+      if (button) button.disabled = false;
+    } finally {
+      firstSearchBusy = false;
+    }
+  }
+
+  function handleVersionSave() {
+    const read = (key) => (document.getElementById(`version-${key}`)?.value || '').trim();
+    const version = read('version');
+    const build = read('build');
+    const version_code = read('version_code');
+    if (!version || !build || !version_code) {
+      setStatusBanner(versionBanner(), 'Fill in the version, build and version code.', 'error');
+      return;
+    }
+    const query_ids = {};
+    document.querySelectorAll('[data-query-id]').forEach((input) => {
+      const operation = input.dataset.queryId;
+      const id = (input.value || '').trim();
+      if (operation && id) query_ids[operation] = id;
+    });
+    void runVersionAction(
+      'Saving the app version...',
+      '/admin/stats/version/save',
+      { version, build, version_code, query_ids },
+      'App version saved.'
+    );
+  }
+
   function handleProxiesSave() {
     const root = document.getElementById('proxies-settings');
     if (!root) return;
@@ -4491,6 +4619,63 @@
         { id: Number(keyboxDelete.dataset.keyboxDelete) },
         'Keybox deleted.',
         true
+      );
+      return;
+    }
+
+    if (target.closest('[data-liveness-save]')) {
+      event.preventDefault();
+      void handleLivenessSave();
+      return;
+    }
+
+    if (target.closest('[data-first-search-save]')) {
+      event.preventDefault();
+      void handleFirstSearchSave();
+      return;
+    }
+
+    if (target.closest('[data-version-save]')) {
+      event.preventDefault();
+      handleVersionSave();
+      return;
+    }
+
+    if (target.closest('[data-version-refresh]')) {
+      event.preventDefault();
+      void runVersionAction(
+        'Checking for a newer app. If there is one, reading it can take a few minutes...',
+        '/admin/stats/version/refresh',
+        undefined,
+        'Checked for query id updates.'
+      );
+      return;
+    }
+
+    if (target.closest('[data-version-apply-ids]')) {
+      event.preventDefault();
+      if (!window.confirm('Put the suggested query ids in force for every account now?')) {
+        return;
+      }
+      void runVersionAction(
+        'Applying the suggested query ids...',
+        '/admin/stats/version/apply-ids',
+        undefined,
+        'Suggested query ids applied.'
+      );
+      return;
+    }
+
+    if (target.closest('[data-version-reset]')) {
+      event.preventDefault();
+      if (!window.confirm('Forget the saved version and use the version compiled into this build?')) {
+        return;
+      }
+      void runVersionAction(
+        'Reverting to the compiled version...',
+        '/admin/stats/version/reset',
+        undefined,
+        'Reverted to the compiled version.'
       );
       return;
     }

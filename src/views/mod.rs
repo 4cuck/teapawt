@@ -15,6 +15,7 @@ pub mod profile;
 pub mod renderutils;
 pub mod rss;
 pub mod search;
+pub mod sections;
 pub mod space;
 pub mod timeline;
 pub mod tweet;

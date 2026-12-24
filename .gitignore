@@ -32,6 +32,8 @@
 !ops/heal_page_cache.py
 !ops/backup.sh
 !ops/test_heal_page_cache.py
+!ops/fetch_android_query_ids.py
+!ops/test_fetch_android_query_ids.py
 !ops/Makefile
 !ops/teapot-cache-maintenance@.service
 !ops/teapot-cache-*.timer

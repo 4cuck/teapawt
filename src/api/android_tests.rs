@@ -23,9 +23,10 @@ use crate::{
    },
 };
 
-/// The first page of the Top tab for `lol`, as the app sent it on 2026-12-22:
-/// the whole request URL.
-const APP_SEARCH_URL: &str = "https://api.x.com/graphql/1DRdPlb_bWYvmbZ9F3Ahwg/SearchTimelineQuery?variables=%7B%22query%22%3A%22lol%22%2C%22timeline_type%22%3A%22Top%22%2C%22query_source%22%3A%22typed_query%22%2C%22count%22%3A30%2C%22cursor%22%3Anull%2C%22autoplay_enabled%22%3Anull%2C%22context%22%3Anull%2C%22cards_platform%22%3Anull%2C%22include_cta%22%3Afalse%7D&features=%7B%22android_immersive_media_player_playlist_enabled%22%3Atrue%2C%22android_profile_dark_images_fetch_enabled%22%3Afalse%2C%22grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql%22%3Afalse%2C%22grok_translations_android_bio_auto_translation_is_enabled%22%3Afalse%2C%22grok_translations_community_note_auto_translation_is_enabled%22%3Atrue%2C%22grok_translations_community_note_translation_is_enabled%22%3Atrue%2C%22grok_translations_post_auto_translation_is_enabled%22%3Atrue%2C%22immersive_video_status_linkable_timestamps%22%3Atrue%2C%22media_upload_video_editor_v2_song_pill_enabled%22%3Afalse%2C%22subscriptions_feature_can_gift_premium%22%3Afalse%2C%22unified_cards_destination_url_params_enabled%22%3Atrue%2C%22x_android_conversation_quick_reply_bar_enabled%22%3Afalse%2C%22x_elections_post_context_enabled%22%3Atrue%2C%22x_lite_profile_work_experience_enabled%22%3Atrue%2C%22x_lite_quick_promote_analytics_banner_enabled%22%3Afalse%2C%22x_sports_post_context_enabled%22%3Atrue%7D";
+/// The first page of the Top tab for `lol`, as the app sent it on 2026-12-24
+/// (12.54.2): the whole request URL. The search query id and features are
+/// unchanged from 12.54.1.
+const APP_SEARCH_URL: &str = "https://api.x.com/graphql/XuhTl7dWex5MKl7SrEotnQ/SearchTimelineQuery?variables=%7B%22query%22%3A%22lol%22%2C%22timeline_type%22%3A%22Top%22%2C%22query_source%22%3A%22typed_query%22%2C%22count%22%3A30%2C%22cursor%22%3Anull%2C%22autoplay_enabled%22%3Anull%2C%22context%22%3Anull%2C%22cards_platform%22%3Anull%2C%22include_cta%22%3Afalse%7D&features=%7B%22android_immersive_media_player_playlist_enabled%22%3Atrue%2C%22android_profile_dark_images_fetch_enabled%22%3Afalse%2C%22grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql%22%3Afalse%2C%22grok_translations_android_bio_auto_translation_is_enabled%22%3Afalse%2C%22grok_translations_community_note_auto_translation_is_enabled%22%3Atrue%2C%22grok_translations_community_note_translation_is_enabled%22%3Atrue%2C%22grok_translations_post_auto_translation_is_enabled%22%3Atrue%2C%22immersive_video_status_linkable_timestamps%22%3Atrue%2C%22media_upload_video_editor_v2_song_pill_enabled%22%3Atrue%2C%22subscriptions_feature_can_gift_premium%22%3Afalse%2C%22unified_cards_destination_url_params_enabled%22%3Atrue%2C%22x_android_conversation_quick_reply_bar_enabled%22%3Afalse%2C%22x_android_jetfuel_supplementary_frame_enabled%22%3Afalse%2C%22x_elections_post_context_enabled%22%3Atrue%2C%22x_lite_profile_work_experience_enabled%22%3Atrue%2C%22x_lite_quick_promote_analytics_banner_enabled%22%3Afalse%2C%22x_sports_post_context_enabled%22%3Atrue%7D";
 
 /// The app's query for the web client's `name`.
 fn app(name: &str) -> &'static Query {
@@ -167,6 +168,18 @@ fn every_query_is_asked_for_with_the_apps_variables() {
          r#"{"postId":"20","cursor":"c","ranking_mode":"Likes","include_can_pay":true,"include_cta":false}"#
             .to_owned(),
       ),
+      (
+         "GenericTimelineById",
+         endpoints::generic_timeline_vars("VGltZQ==", first),
+         r#"{"timelineId":"VGltZQ==","count":null,"cursor":null,"context":null,"cards_platform":null,"sort_by_most_liked":null}"#
+            .to_owned(),
+      ),
+      (
+         "HomeTimeline",
+         endpoints::section_vars("1000000000000000005", next),
+         r#"{"count":30,"cursor":"c","request_context":null,"autoplay_enabled":true,"include_can_pay":true,"seen_tweet_ids":[],"topic_ids":null,"tag":"1000000000000000005"}"#
+            .to_owned(),
+      ),
    ] {
       let asked: Value = serde_json::from_str(&asked).unwrap();
       let query = app(name);
@@ -181,8 +194,8 @@ fn every_query_is_asked_for_with_the_apps_variables() {
    }
 }
 
-/// A post page is the one call the app posts: its variables and its features
-/// as text in one JSON body, compressed. This is the body the phone sent on
+/// A post page is posted, as a topic's timeline is: its variables and its
+/// features as text in one JSON body, compressed. This is the body the phone sent on
 /// 2026-12-22, for another post.
 #[test]
 fn a_post_page_is_the_body_the_app_posts() {
@@ -190,14 +203,14 @@ fn a_post_page_is_the_body_the_app_posts() {
 
    let query = app("TweetDetail");
    assert!(query.post);
-   assert_eq!(QUERIES.iter().filter(|query| query.post).count(), 1);
+   assert_eq!(QUERIES.iter().filter(|query| query.post).count(), 2);
    let built = query
       .request(r#"{"focalTweetId":"20","rankingMode":"Relevance","withVoice":true}"#)
       .unwrap();
    assert!(built.polling);
    assert_eq!(
       built.url,
-      "https://api.x.com/graphql/_b2N9_NJpu_rs96_R1EZKw/ConversationTimeline"
+      "https://api.x.com/graphql/n_i36wfmyYTDpaBb0V9dHA/ConversationTimeline"
    );
    // As Java writes the header: no time, no name, no system.
    assert_eq!(built.body[..10], [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0]);
@@ -293,17 +306,21 @@ async fn a_raw_search_is_the_web_clients_until_it_is_to_be_the_same() {
 
 #[test]
 fn an_account_keeps_its_phone() {
-   // In the form of the app's own on public lists.
-   assert_eq!(
-      user_agent(2),
-      "TwitterAndroid/12.53.0-prod.01 (312530001-r-01) Pixel+8a/17 \
-       (Google;Pixel+8a;google;akita;0;;1;2015)"
+   // In the form of the app's own on public lists. The phone part is fixed;
+   // the version prefix is whatever is in force ([`identity`]).
+   let agent = user_agent(2);
+   assert!(agent.starts_with("TwitterAndroid/"), "{agent}");
+   assert!(
+      agent.ends_with(") Pixel+8a/17 (Google;Pixel+8a;google;akita;0;;1;2015)"),
+      "{agent}"
    );
+   // The list's length decides every account's phone, so it stays as it was.
+   assert_eq!(PHONES.len(), 7);
    let mut seen = std::collections::BTreeSet::new();
    for id in -3..500 {
       let agent = user_agent(id);
       assert_eq!(agent, user_agent(id));
-      assert!(agent.contains("/17 (Google;Pixel+"), "{agent}");
+      assert!(agent.contains("/17 ("), "{agent}");
       seen.insert(agent);
    }
    assert_eq!(seen.len(), PHONES.len());
@@ -312,14 +329,15 @@ fn an_account_keeps_its_phone() {
 #[test]
 fn the_headers_are_the_apps_in_its_order() {
    let names = |form: Form, polling: bool, guest_token: Option<&str>| -> Vec<String> {
-      let mut sent = headers(7, "secret", form, polling, guest_token, None).unwrap();
+      let mut sent = headers(7, "secret", form, polling, guest_token, None, None).unwrap();
       sent.insert(header::AUTHORIZATION, HeaderValue::from_static("signed"));
       finish_headers(&mut sent, form);
       sent.keys().map(|name| name.as_str().to_owned()).collect()
    };
-   // As recorded on 2026-12-22 (PCAPdroid_22_Dec_21_34_32.pcap), without
-   // `x-attest-token` (and `x-attest-signature` on POST), which stand after
-   // `authorization`.
+   // The order the app sends, updated to 12.54.2: `x-twitter-active-user`
+   // before `x-twitter-polling`. Built here without `x-attest-token` (it is set
+   // right after `x-twitter-client-device-ad-id` when present) and without the
+   // `x-attest-signature` the app adds on POST.
    let device = [
       "trusted-device-id",
       "user-agent",
@@ -346,14 +364,14 @@ fn the_headers_are_the_apps_in_its_order() {
    assert_eq!(
       names(Form::Get, true, None),
       expect(&["apollo-require-preflight", "accept"], &[
-         "x-twitter-polling",
          "x-twitter-active-user",
+         "x-twitter-polling",
          "authorization",
          "accept-encoding",
       ])
    );
    assert_eq!(
-      headers(7, "secret", Form::Get, true, None, None).unwrap()["x-twitter-polling"],
+      headers(7, "secret", Form::Get, true, None, None, None).unwrap()["x-twitter-polling"],
       "true"
    );
    // Paginated SearchTimelineQuery (cursor != null) or non-timeline GET.
@@ -369,8 +387,8 @@ fn the_headers_are_the_apps_in_its_order() {
    assert_eq!(
       names(Form::Get, true, Some("1234")),
       expect(&["apollo-require-preflight", "accept"], &[
-         "x-twitter-polling",
          "x-twitter-active-user",
+         "x-twitter-polling",
          "x-guest-token",
          "authorization",
          "accept-encoding",
@@ -380,8 +398,8 @@ fn the_headers_are_the_apps_in_its_order() {
    assert_eq!(
       names(Form::Post, true, None),
       expect(&["accept"], &[
-         "x-twitter-polling",
          "x-twitter-active-user",
+         "x-twitter-polling",
          "authorization",
          "content-encoding",
          "accept-encoding",
@@ -409,7 +427,7 @@ fn the_headers_are_the_apps_in_its_order() {
 
    // An install's ids are its own, and stay what they are.
    let id = |credential: &str, name: &str| {
-      headers(7, credential, Form::Get, false, None, None).unwrap()[name].clone()
+      headers(7, credential, Form::Get, false, None, None, None).unwrap()[name].clone()
    };
    for (name, length) in [
       ("trusted-device-id", 36),
@@ -1218,6 +1236,95 @@ fn posts_by_id_reposters_and_edits_are_read() {
    assert_eq!((read.latest.id, read.latest.text.as_str()), (21, "after"));
    assert_eq!(read.history.len(), 1);
    assert_eq!(read.history[0].text, "before");
+}
+
+/// A topic's timeline is asked for by the app's own key, whichever client the
+/// rest goes out as, and is not marked as polling.
+#[test]
+fn a_section_is_the_apps_home_timeline_with_a_tag() {
+   let query = super::query(HOME_KEY).unwrap();
+   assert_eq!(query.path, "PlIRo2Nl0HWgoadQEW0hTQ/HomeTimeline");
+   let built = query.request(&endpoints::section_vars("7", None)).unwrap();
+   assert!(query.post && !built.polling && !built.body.is_empty());
+
+   let post = |id: &str| {
+      json!({
+         "entry_id": format!("tweet-{id}"), "sort_index": id,
+         "content": {"__typename": "TimelineTimelineItem", "content": {
+            "__typename": "TimelineTweet", "tweet_display_type": "Tweet",
+            "tweet_results": {"rest_id": id, "result": {
+               "__typename": "Tweet", "rest_id": id,
+               "details": {"full_text": "Kickoff", "created_at_ms": 1_798_106_344_000_i64},
+               "core": {"user_results": {"rest_id": "9", "result": {
+                  "__typename": "User", "rest_id": "9",
+                  "core": {"name": "Ada", "screen_name": "ada", "created_at_ms": 1_449_219_722_738_i64}
+               }}}
+            }}
+         }}
+      })
+   };
+   let answer = json!({"data": {"timeline_response": {"id": "x", "timeline": {
+      "id": "sports_custom_timeline",
+      "instructions": [
+         {"__typename": "TimelineShowAlert", "alertType": "NewTweets"},
+         {"__typename": "TimelineAddEntries", "entries": [
+            post("2136002606157955165"),
+            {"entry_id": "cursor-bottom-1", "sort_index": "1", "content": {
+               "__typename": "TimelineTimelineCursor", "cursor_type": "Bottom", "value": "DAAB"
+            }}
+         ]}
+      ]
+   }}}});
+   let read = web_answer(query, answer.to_string().as_bytes()).unwrap();
+   let page = parser::timeline_posts(&serde_json::from_slice(&read).unwrap());
+   assert_eq!(page.bottom.as_deref(), Some("DAAB"));
+   assert_eq!(page.tweets.len(), 1);
+   assert_eq!(page.tweets[0].id, 2_136_002_606_157_955_165);
+   assert_eq!(page.tweets[0].user.username, "ada");
+}
+
+/// The app's trends and stories link into the app. They read as the web's do.
+#[test]
+fn an_explore_tab_reads_the_same_from_the_app() {
+   use crate::types::ExploreItem;
+
+   let row = |entry: &str, content: Value| json!({"entry_id": entry, "item": {"content": content}});
+   let answer = json!({"data": {"timeline": {"id": "x", "timeline": {"id": "y", "instructions": [
+      {"__typename": "TimelineClearCache"},
+      {"__typename": "TimelineAddEntries", "entries": [{
+         "entry_id": "stories-1", "sort_index": "1",
+         "content": {
+            "__typename": "TimelineTimelineModule", "display_type": "Vertical",
+            "header": {"text": "Trending today"},
+            "items": [
+               row("stories-1-trend-2136027988185551168", json!({
+                  "__typename": "TimelineTrend", "is_ai_trend": true, "name": "A headline",
+                  "social_context": {"text": "News · 2K posts"},
+                  "thumbnail_image": {"original_img_url": "https://pbs.twimg.com/media/a.jpg"},
+                  "trend_metadata": {},
+                  "url": {"url": "twitter://trending/2136027988185551168", "url_type": "DeepLink"}
+               })),
+               row("trends-1-trend-Clint Eastwood", json!({
+                  "__typename": "TimelineTrend", "name": "Clint", "rank": "2",
+                  "trend_metadata": {"domain_context": "Trending", "meta_description": "744K posts"},
+                  "url": {"url": "twitter://search/?query=%22Clint+Eastwood%22&src=trend_click"}
+               }))
+            ]
+         }
+      }]}
+   ]}}}});
+   let read = web_answer(app("GenericTimelineById"), answer.to_string().as_bytes()).unwrap();
+   let feed = parser::parse_explore(&serde_json::from_slice(&read).unwrap());
+   let [ExploreItem::Header(title), ExploreItem::Trend(story), ExploreItem::Trend(trend)] =
+      &feed.items[..]
+   else {
+      panic!("{:?}", feed.items);
+   };
+   assert_eq!(title, "Trending today");
+   assert_eq!(story.story_id, "2136027988185551168");
+   assert_eq!((story.category.as_str(), story.detail.as_str()), ("News", "2K posts"));
+   assert_eq!(story.image, "https://pbs.twimg.com/media/a.jpg");
+   assert_eq!((trend.query.as_str(), trend.story_id.as_str()), ("\"Clint Eastwood\"", ""));
 }
 
 #[test]

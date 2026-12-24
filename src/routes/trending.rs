@@ -326,7 +326,7 @@ fn acceptable_timeline(timeline: &str) -> bool {
       && timeline.chars().any(|ch| ch.is_ascii_alphabetic())
 }
 
-fn acceptable_cursor(cursor: &str) -> bool {
+pub(super) fn acceptable_cursor(cursor: &str) -> bool {
    (1..=4096).contains(&cursor.len())
       && cursor
          .chars()

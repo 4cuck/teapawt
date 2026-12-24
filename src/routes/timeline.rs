@@ -323,6 +323,7 @@ const RESERVED_PATHS: &[&str] = &[
    "about",
    "api",
    "explore",
+   "timeline",
    "help",
    "oauth",
    "oauth2",

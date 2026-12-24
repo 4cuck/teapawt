@@ -195,6 +195,8 @@ Every Search Pass data GET has a WebSocket `op`. See `/api#websocket` for the fu
 | `/api/communities/search?q=rust` | `{"op":"community_search","q":"rust","f":"latest"}` | Limited post search across communities |
 | `/api/explore` | `{"op":"explore_tabs"}` | The tabs `explore` takes, as `tab` and `label` |
 | `/api/explore/{tab}` | `{"op":"explore","tab":"news"}` | Ordered `header`, `trend` and `tweet` rows in `data` |
+| `/api/timeline` | `{"op":"timeline_sections"}` | The sections `timeline` takes, as `section`, `label` and `group` |
+| `/api/timeline/{section}` | `{"op":"timeline","section":"nfl"}` | Posts of one section of `/timeline` in `data` |
 | `/api/trending/{id}` | `{"op":"trending","id":"1900000000000000011"}` | Story details and related topics in `story`, posts in `data` |
 
 Use `community_search` for the community-only source behind degraded search, even when the live search allowance is exhausted or search maintenance is active. It never runs or returns a full `SearchTimeline` search. It has no local pass, shared-IP or `clientBudget` charge. Authentication, global API maintenance, concurrency and upstream limits still apply. Use `f=latest` (default), `top` or `media` and the usual post filters, fields and cursor. Responses include `meta.notice`. People, lists and `format=raw` are not supported here. This opt-in does not depend on the public degraded-search switch or change `/api/search`.

@@ -16,9 +16,11 @@ mod ads;
 mod antiddos;
 mod autobuy;
 mod fingerprints;
+mod first_search;
 mod grok;
 mod investigation;
 mod keyboxes;
+mod liveness;
 mod limits;
 mod maintenance;
 mod out;
@@ -27,6 +29,7 @@ mod paygate;
 mod proxies;
 mod recent;
 mod refused;
+mod version;
 pub(crate) use account::account;
 pub(crate) use ads::{
    ADS_ADMIN_PATH,
@@ -39,6 +42,9 @@ pub(crate) use fingerprints::fingerprints;
 pub(crate) use grok::grok as grok_accounts;
 pub(crate) use investigation::restrictions;
 pub(crate) use keyboxes::keyboxes as keyboxes_page;
+pub(crate) use first_search::first_search as first_search_page;
+pub(crate) use liveness::liveness as liveness_page;
+pub(crate) use version::version as version_page;
 pub(crate) use limits::{
    ACCOUNT_LIMITS_PATH,
    EventFilter,
@@ -407,6 +413,9 @@ pub(crate) fn frame(
    let nav_proxies = active == "proxies";
    let nav_grok = active == "grok";
    let nav_keyboxes = active == "keyboxes";
+   let nav_version = active == "version";
+   let nav_liveness = active == "liveness";
+   let nav_first_search = active == "first-search";
    let nav_out = active == "out";
    let nav_restrictions = active == "restrictions" || active == "account";
    let nav_fingerprints = active == "fingerprints";
@@ -418,8 +427,8 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=27";
-            script src="/js/admin-stats.js?v=42" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=29";
+            script src="/js/admin-stats.js?v=46" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
@@ -443,6 +452,9 @@ pub(crate) fn frame(
                   a href="/admin/stats/proxies" aria-current=[nav_proxies.then_some("page")] { "Residential proxies" }
                   a href="/admin/stats/grok" aria-current=[nav_grok.then_some("page")] { "Grok Plus accounts" }
                   a href="/admin/stats/keyboxes" aria-current=[nav_keyboxes.then_some("page")] { "Android keyboxes" }
+                  a href="/admin/stats/version" aria-current=[nav_version.then_some("page")] { "App version" }
+                  a href="/admin/stats/liveness" aria-current=[nav_liveness.then_some("page")] { "Liveness" }
+                  a href="/admin/stats/first-search" aria-current=[nav_first_search.then_some("page")] { "First search" }
                   a href=(LIMITS_PATH) aria-current=[nav_limits.then_some("page")] { "Search limits" }
                   a href=(MAINTENANCE_PATH) aria-current=[nav_maintenance.then_some("page")] { "Search maintenance" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
@@ -2837,8 +2849,8 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=27"));
-      assert!(markup.contains("/js/admin-stats.js?v=42"));
+      assert!(markup.contains("/css/admin-stats.css?v=29"));
+      assert!(markup.contains("/js/admin-stats.js?v=46"));
       assert!(markup.contains("/admin/stats/search-limits#search-429s"));
       assert!(markup.contains("<a href=\"/admin/stats/search-limits\">Search limits</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));

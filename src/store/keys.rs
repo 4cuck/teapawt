@@ -88,6 +88,10 @@ pub fn explore(slug: &str, cursor: Option<&str>) -> String {
    format!("explore|{slug}|{}", cursor.unwrap_or(""))
 }
 
+pub fn section(slug: &str, cursor: Option<&str>) -> String {
+   format!("section|{slug}|{}", cursor.unwrap_or(""))
+}
+
 pub const fn explore_tabs() -> &'static str {
    "explore|tabs"
 }

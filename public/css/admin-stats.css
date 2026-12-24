@@ -2144,6 +2144,31 @@ td a:hover strong {
   color: var(--admin-ok-fg) !important;
 }
 
+.admin-pre {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--admin-border);
+  background: var(--admin-surface);
+  color: var(--admin-fg);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.admin-id-input {
+  width: 100%;
+  min-width: 18ch;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--admin-border);
+  background: var(--admin-surface);
+  color: var(--admin-fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+}
+
 .admin-notice--warn {
   background: var(--admin-warn-bg) !important;
   border-color: var(--admin-warn-border) !important;

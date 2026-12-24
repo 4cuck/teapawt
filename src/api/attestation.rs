@@ -244,10 +244,11 @@ impl Device {
    #[must_use]
    pub fn user_agent(&self) -> String {
       let model = self.model.replace(' ', "+");
+      let app = super::android::identity();
       format!(
          "TwitterAndroid/{} ({}) {model}/17 ({};{model};{};{};0;;1;2015)",
-         super::android::VERSION,
-         super::android::BUILD,
+         app.version,
+         app.build,
          self.manufacturer,
          self.brand_tag,
          self.product,
@@ -481,11 +482,12 @@ impl Forged {
       // The app serialises client_data with Gson: spaces after ':' and ',',
       // keys in this order. The bytes are what the key signs, so the spacing is
       // load-bearing and reproduced exactly ([`spaced_object`]).
+      let app = super::android::identity();
       let os_version = format!("{}/17.", device.model);
       let client_data = spaced_object(&[
          ("userId", account),
          ("nonce", nonce),
-         ("versionNumber", super::android::VERSION_CODE),
+         ("versionNumber", &app.version_code),
          ("osVersionNumber", &os_version),
          ("osPlatform", "TwitterAndroid"),
          ("deviceModel", device.model),
@@ -822,10 +824,10 @@ mod tests {
          .next()
          .unwrap();
       let cd = String::from_utf8(BASE64.decode(cd_b64.as_bytes()).unwrap()).unwrap();
-      assert_eq!(
-         cd,
-         r#"{"userId": "2135", "nonce": "99999999-8888-4777-8666-555555555555", "versionNumber": "312530001", "osVersionNumber": "CPH2581/17.", "osPlatform": "TwitterAndroid", "deviceModel": "CPH2581", "clientIdentifier": "dev"}"#
-      );
+      // client_data keeps the Gson spacing and the account/device, whatever
+      // app version is in force (that part is checked where it is set).
+      assert!(cd.starts_with(r#"{"userId": "2135", "nonce": "99999999-8888-4777-8666-555555555555", "versionNumber": ""#), "{cd}");
+      assert!(cd.contains(r#""osVersionNumber": "CPH2581/17.", "osPlatform": "TwitterAndroid", "deviceModel": "CPH2581", "clientIdentifier": "dev"}"#), "{cd}");
       // The signature verifies against the fresh key over SHA-256(client_data).
       let sig_b64 = vars
          .split("signed_client_data_hash_base64\":\"")
@@ -850,13 +852,9 @@ mod tests {
       let device = Device::of(Brand::OnePlus, 0);
       assert_eq!(device.brand, Brand::OnePlus);
       let ua = device.user_agent();
-      assert!(ua.contains("OnePlus"), "{ua}");
-      assert!(
-         ua.starts_with(
-            "TwitterAndroid/12.53.0-prod.01 (312530001-r-01) CPH2581/17 (OnePlus;CPH2581;OnePlus;"
-         ),
-         "{ua}"
-      );
+      // The phone part is the brand's, whatever app version is in force.
+      assert!(ua.starts_with("TwitterAndroid/"), "{ua}");
+      assert!(ua.contains(" CPH2581/17 (OnePlus;CPH2581;OnePlus;OP594DL1;0;;1;2015)"), "{ua}");
       // Every brand yields a stable, parseable device.
       for brand in Brand::ALL {
          assert_eq!(Brand::parse(brand.as_str()), Some(brand));

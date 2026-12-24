@@ -290,13 +290,16 @@ impl Call {
          template.replace("{username}", if name == "id" { "@id" } else { name })
       } else if template.contains("{tab}") {
          template.replace("{tab}", &super::topics::tab(self.string("tab")?)?)
+      } else if template.contains("{section}") {
+         let section = super::topics::section(self.string("section")?)?;
+         template.replace("{section}", section.slug)
       } else {
          template.to_owned()
       };
       let mut query = form_urlencoded::Serializer::new(String::new());
       for (name, value) in &self.params {
          match (name.as_str(), value) {
-            ("op" | "id" | "username" | "tab", Value::String(_)) => continue,
+            ("op" | "id" | "username" | "tab" | "section", Value::String(_)) => continue,
             (_, Value::String(text)) => query.append_pair(name, text),
             ("count", Value::Number(count)) if count.is_u64() => {
                query.append_pair(name, &count.to_string())

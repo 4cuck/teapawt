@@ -1977,6 +1977,34 @@ impl ApiClient {
          .await
    }
 
+   /// One page of a topic's timeline, by the tag X's Android app has for it
+   /// ([`crate::types::SECTIONS`]). The web client has no such query, so this
+   /// goes out as the app whatever is chosen for the rest.
+   ///
+   /// A home timeline is made for the account that asks. Posts of a protected
+   /// account it may see are not everyone's to read, and are left out.
+   pub async fn section_timeline(&self, tag: &str, cursor: Option<&str>) -> Result<Timeline> {
+      let data = self
+         .graphql_request::<serde_json::Value>(
+            android::HOME_KEY,
+            &endpoints::section_vars(tag, cursor),
+            "",
+            None,
+         )
+         .await?;
+      let page = parser::timeline_posts(&data);
+      Ok(Timeline {
+         content: page
+            .tweets
+            .into_iter()
+            .filter(|tweet| !tweet.user.protected)
+            .map(|tweet| vec![tweet])
+            .collect(),
+         bottom: page.bottom.filter(|bottom| Some(bottom.as_str()) != cursor),
+         ..Timeline::default()
+      })
+   }
+
    /// The writeup and posts for one trending story.
    pub async fn ai_trend(&self, trend_id: &str) -> Result<serde_json::Value> {
       self

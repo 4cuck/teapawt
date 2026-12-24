@@ -19,26 +19,36 @@ use super::{
    json_ok,
    numeric_id,
    post,
+   posts_body,
 };
 use crate::{
    AppState,
    routes::{
       explore as feeds,
       helpers,
+      sections,
       trending as stories,
    },
    types::{
       ExploreFeed,
       ExploreItem,
       ExploreTab,
+      SECTIONS,
+      Section,
       Trend,
       TrendStory,
       normalize_slug,
+      section_named,
    },
 };
 
 pub(super) fn tab(raw: &str) -> Checked<String> {
    normalize_slug(raw).ok_or_else(|| Refusal::invalid("Invalid explore tab."))
+}
+
+pub(super) fn section(raw: &str) -> Checked<&'static Section> {
+   section_named(raw)
+      .ok_or_else(|| Refusal::invalid("Unknown section. GET /api/timeline lists every one."))
 }
 
 fn story_id(raw: &str) -> Checked<&str> {
@@ -83,6 +93,46 @@ pub(super) async fn trending(
    let story = stories::load_story_page(&state, id, after).await?;
    helpers::remember_tweets(&state, &story.tweets);
    Ok(json_ok(&story_page(&story, after, &fields)))
+}
+
+/// The sections of `/timeline`, each named the way [`timeline`] takes it.
+pub(super) async fn timeline_sections(_: Pass) -> Reply {
+   Ok(json_ok(&Page::new(
+      SECTIONS.iter().map(SectionRow::from).collect(),
+      None,
+      None,
+   )))
+}
+
+pub(super) async fn timeline(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(raw): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let section = section(&raw)?;
+   let after = params.cursor()?;
+   let (tweets, users) = params.post_fields()?;
+   let page = sections::load(&state, section, after).await?;
+   Ok(posts_body(&state, page, &tweets, &users, after))
+}
+
+#[derive(Serialize)]
+struct SectionRow {
+   /// What the path and the socket call `section`.
+   section: &'static str,
+   label:   &'static str,
+   group:   &'static str,
+}
+
+impl From<&Section> for SectionRow {
+   fn from(section: &Section) -> Self {
+      Self {
+         section: section.slug,
+         label:   section.label,
+         group:   section.group,
+      }
+   }
 }
 
 #[derive(Serialize)]

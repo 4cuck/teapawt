@@ -1,6 +1,7 @@
 mod account_repair;
 mod accounts;
 mod ads;
+mod android_version;
 mod api;
 mod autobuy;
 mod cache;
@@ -150,6 +151,12 @@ pub struct AppState {
    /// linked to a healthy X search account to raise its limits and lower its
    /// suspension rate.
    pub grok_pool:           grok_pool::GrokPool,
+   /// The X Android app version accounts present, live-editable at
+   /// `/admin/stats/version`. Applied to [`api::android`] as it is read.
+   pub android_version:     Arc<android_version::AppVersion>,
+   /// The `query_source` experiment on app searches, live-editable at
+   /// `/admin/stats/first-search`. Applied to [`api::android`] as it is read.
+   pub first_search:        Arc<api::first_search::FirstSearch>,
    /// Temporary, non-intrusive ad settings, live-editable at
    /// `/admin/stats/ads`.
    pub ads:                 ads::AdsStore,
@@ -325,6 +332,9 @@ async fn main() -> eyre::Result<()> {
    api.spawn_filter_sync();
    api.spawn_search_check();
    api.spawn_latency_report();
+   // Give search accounts the app's idle traffic (badge polls, home refreshes,
+   // telemetry) so they do not look like bare scrapers.
+   api.spawn_liveness();
    // Mark any submitted keybox whose certificate Google has revoked.
    api.keyboxes().spawn_revocation_worker();
 
@@ -396,6 +406,17 @@ async fn main() -> eyre::Result<()> {
    let graphql_methods =
       graphql_methods::GraphqlMethods::open(&config.graphql_methods, api.request_methods().clone())
          .await;
+   // The X Android app version accounts present, laid over the compiled
+   // default. Read before the first call so every one presents the right
+   // version; the compiled default stands until then.
+   let android_version = android_version::AppVersion::open().await;
+   // Alert on /admin/stats/version when a newer app is on the Play Store.
+   android_version.spawn_version_watch();
+   // Read the newest app's GraphQL query ids from its APK and suggest (or, under
+   // TEAPOT_ANDROID_AUTO_APPLY_IDS, apply) the ones that changed, so a release's
+   // retired ids are refreshed on /admin/stats/version without a device capture.
+   android_version.spawn_id_watch();
+   let first_search = api::first_search::FirstSearch::open().await;
    // How long an account X keeps refusing rests, and whether it is moved to
    // the other pool. Until this is read the pool rests as it always did and
    // moves nothing.
@@ -446,6 +467,8 @@ async fn main() -> eyre::Result<()> {
       refused_accounts,
       residential_proxies,
       grok_pool,
+      android_version,
+      first_search,
       ads,
       store,
    };

@@ -168,6 +168,12 @@ const READS: &[ReadRoute] = &[
    ("explore_tabs", "/api/explore", || get(topics::explore_tabs)),
    ("explore", "/api/explore/{tab}", || get(topics::explore)),
    ("trending", "/api/trending/{id}", || get(topics::trending)),
+   ("timeline_sections", "/api/timeline", || {
+      get(topics::timeline_sections)
+   }),
+   ("timeline", "/api/timeline/{section}", || {
+      get(topics::timeline)
+   }),
 ];
 
 pub(crate) fn api_read_paths() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -208,10 +214,10 @@ pub(super) fn owns(path: &str) -> bool {
    let segments: Vec<&str> = rest.split('/').collect();
    matches!(
       segments.as_slice(),
-      ["openapi.json" | "search" | "tweets" | "explore" | "ws"]
+      ["openapi.json" | "search" | "tweets" | "explore" | "timeline" | "ws"]
          | ["lists" | "communities", _, "tweets"]
          | ["communities", "search"]
-         | ["explore" | "trending" | "users", _]
+         | ["explore" | "timeline" | "trending" | "users", _]
          | ["users", "id", _]
          | [
             "users",
@@ -3178,6 +3184,8 @@ mod tests {
          "/api/communities/search",
          "/api/explore",
          "/api/explore/for-you",
+         "/api/timeline",
+         "/api/timeline/nfl",
          "/api/trending/1900000000000000011",
          "/api/users/id/12",
          "/api/users/jack",

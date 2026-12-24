@@ -138,6 +138,31 @@ pub fn document(origin: &str) -> Value {
                "Explore rows in display order.",
             )
          },
+         "/api/timeline": {
+            "get": operation(
+               "timelineSections",
+               "List the timeline sections",
+               "Every section /api/timeline/{section} takes, in the order the Timelines page shows them.",
+               vec![],
+               &["TimelineSectionPage"],
+               "The sections.",
+            )
+         },
+         "/api/timeline/{section}": {
+            "get": operation(
+               "timeline",
+               "Posts of one section",
+               "Posts X puts in a topic's timeline, such as news, nfl, ai or music. Only continue when meta.cursor is present. A first page is reused for up to 5 minutes. No search quota is used.",
+               with_page(vec![json!({
+                  "name": "section", "in": "path", "required": true,
+                  "schema": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,40}$" },
+                  "description": "A section from /api/timeline.",
+                  "example": "nfl"
+               })]),
+               &["PostPage"],
+               "The section's posts.",
+            )
+         },
          "/api/trending/{id}": {
             "get": operation(
                "trending",
@@ -574,6 +599,19 @@ fn components() -> Value {
       }),
    );
    schemas.insert("ExploreTabPage".into(), page_schema("ExploreTab"));
+   schemas.insert(
+      "TimelineSection".into(),
+      json!({
+         "type": "object",
+         "required": ["section", "label", "group"],
+         "properties": {
+            "section": { "type": "string", "description": "Send it as section to /api/timeline/{section}." },
+            "label": { "type": "string", "description": "The name to show for it." },
+            "group": { "type": "string", "description": "The heading it is listed under." }
+         }
+      }),
+   );
+   schemas.insert("TimelineSectionPage".into(), page_schema("TimelineSection"));
    schemas.insert("ExploreRow".into(), json!({
       "oneOf": [
          {
@@ -1019,7 +1057,7 @@ mod tests {
          json!([{ "bearerAuth": [] }, { "apiKey": [] }])
       );
       let operations = ws["x-websocket-operations"].as_object().unwrap();
-      assert_eq!(operations.len(), 22);
+      assert_eq!(operations.len(), 24);
       assert_eq!(paths.len(), operations.len() + 1);
       assert!(ws.get("x-websocket-op").is_none());
       for (op, path) in operations {
@@ -1065,6 +1103,7 @@ mod tests {
       for (op, path, key, schema) in [
          ("explore", "/api/explore/{tab}", "tab", "ExplorePage"),
          ("trending", "/api/trending/{id}", "id", "StoryPage"),
+         ("timeline", "/api/timeline/{section}", "section", "PostPage"),
       ] {
          assert_eq!(operations[op], path);
          let read = &paths[path]["get"];

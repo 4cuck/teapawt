@@ -183,6 +183,8 @@ pub fn render_with_api_maintenance(
                r#"{"op":"explore_tabs","request_id":"e0"}"# "\n"
                r#"{"op":"explore","request_id":"e1","tab":"news"}"# "\n"
                r#"{"op":"trending","request_id":"e2","id":"1900000000000000011"}"# "\n"
+               r#"{"op":"timeline_sections","request_id":"s0"}"# "\n"
+               r#"{"op":"timeline","request_id":"s2","section":"nfl"}"# "\n"
                r#"{"op":"followers","request_id":"f1","username":"nasa","count":50,"user.fields":"verified"}"#
            } }
            table {
@@ -393,6 +395,15 @@ pub fn render_with_api_maintenance(
            }
 
            (raw_section(origin, raw))
+
+           h2 id="timelines" { "Timelines by section" }
+           p {
+               code { "GET /api/timeline/{section}" } " or WebSocket " code { "timeline" } " reads the posts of one section of the "
+               a href="/timeline" { "Timelines page" } ", such as " code { "news" } ", " code { "nfl" } ", " code { "ai" }
+               " or " code { "music" } ". " code { "GET /api/timeline" } " or WebSocket " code { "timeline_sections" }
+               " lists every one. A first page is reused for up to 5 minutes. Send " code { "meta.cursor" }
+               " as " code { "cursor" } " for the next. None of this uses search quota."
+           }
 
            h2 id="trending" { "Trending topics, news and stories" }
            p {

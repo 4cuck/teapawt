@@ -271,6 +271,8 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
            p class="landing-hub-more" {
                a href="/explore" { "Explore" }
                " · "
+               a href="/timeline" { "Timelines" }
+               " · "
                a href="/api" { "API docs" }
                " · "
                a href="/about" { "About" }

@@ -6,7 +6,7 @@ UNITS := teapot-cache-maintenance@.service teapot-backup.service $(HEALER) $(TIM
 
 test:
 	bash -n backup.sh
-	/usr/bin/python3 -B -m unittest test_rebuild_page_store test_maintain_page_store test_heal_page_cache
+	/usr/bin/python3 -B -m unittest test_rebuild_page_store test_maintain_page_store test_heal_page_cache test_fetch_android_query_ids
 	/usr/bin/python3 -B test_maintain_page_store.py --isolated
 	systemd-analyze verify $(UNITS)
 

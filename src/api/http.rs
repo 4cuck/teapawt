@@ -3350,7 +3350,7 @@ mod tests {
 
       let mut cookies = Vec::new();
       for (form, polling) in [(Form::Get, true), (Form::Post, true)] {
-         let mut headers = android::headers(7, "fake-auth", form, polling, None, None).unwrap();
+         let mut headers = android::headers(7, "fake-auth", form, polling, None, None, None).unwrap();
          headers.insert(header::AUTHORIZATION, HeaderValue::from_static("signed"));
          android::finish_headers(&mut headers, form);
 
@@ -3433,7 +3433,7 @@ mod tests {
       }
       assert_eq!(cookies, [None, Some("lang=en; __cf_bm=app".to_owned())]);
       // A cookie-only fallback still merges the app's cookies alongside its own.
-      let mut fallback = android::headers(7, "fake-auth", Form::Get, false, None, None).unwrap();
+      let mut fallback = android::headers(7, "fake-auth", Form::Get, false, None, None, None).unwrap();
       fallback.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
       install_csrf(&mut fallback, "fake-auth", "fake-csrf").unwrap();
       android::finish_headers(&mut fallback, Form::Get);

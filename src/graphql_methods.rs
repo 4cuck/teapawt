@@ -242,7 +242,7 @@ pub const fn describe_client(send_as: SendAs) -> &'static str {
       },
       SendAs::Android => {
          "Searches, profiles, posts and reposters go out as X's Android app. What it is not asked \
-          here goes out as the web client: follower lists, lists, communities, Explore, articles, \
+          here goes out as the web client: follower lists, lists, communities, Explore's first page, articles, \
           Spaces and broadcasts."
       },
    }

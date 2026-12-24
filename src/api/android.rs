@@ -7,17 +7,22 @@
 //! app's in full: its query, variables, features and headers, over its TLS and
 //! HTTP/2 ([`profile`]).
 //!
-//! All of it is read from the app, version 12.53.0 on Android 17. Searches,
-//! post pages and every header are as a phone sent them in a recording of
-//! 2026-12-22. The other queries are not in that recording: their documents,
-//! ids and variables are read from the app's code, and their features by the
-//! rule that holds for each one recorded, that a query is sent the flags its
-//! document names.
+//! All of it is read from the app on Android 17; the version strings it
+//! presents are live-set, updated on `/admin/stats/version` without a rebuild
+//! ([`Identity`], [`crate::android_version`]). Searches, post pages, profile
+//! timelines and every header are as a phone (a Samsung Galaxy S24 Ultra)
+//! sent them in recordings of 2026-12-22, -23 and -24 (12.54.2-prod.01). The
+//! other queries are not in those recordings: their documents, ids and
+//! variables are read from the app's code, and their features by the rule that
+//! holds for each one recorded, that a query is sent the flags its document
+//! names.
 //!
-//! What the app sends that is not sent here: the `x-attest-token` (and on
-//! `POST`, `x-attest-signature`) it gets for proving to X that it runs on a
-//! real phone, and for accounts held as cookies alone, the `OAuth` 1.0a token
-//! it is given at login. Signed-in calls carry no `x-guest-token`: the app
+//! The `x-attest-token` that proves to X the app runs on a real phone is
+//! attached by [`super::client`] after these headers, from an operator keybox
+//! ([`crate::api::attestation`]); the `x-attest-signature` the app adds on a
+//! `POST` is not sent. What is signed in here is, for accounts held as cookies
+//! alone, the `OAuth` 1.0a token the app is given at login. Signed-in calls
+//! carry no `x-guest-token`: the app
 //! only keeps one in memory for two hours after a logged-out start. X
 //! answered without attestation on that day, and may stop. Nothing X says to
 //! one of these calls is therefore taken for the end of an account: it is
@@ -29,9 +34,17 @@
 //! kind.
 
 use std::{
+   borrow::Cow,
+   collections::BTreeMap,
    fmt::Write as _,
    io::Write as _,
-   sync::LazyLock,
+   sync::{
+      Arc,
+      LazyLock,
+      OnceLock,
+      PoisonError,
+      RwLock,
+   },
    time::{
       Duration,
       Instant,
@@ -149,33 +162,53 @@ macro_rules! query {
 
 /// Every call that can go out as the app's. What is not here goes out as the
 /// web client's whatever is chosen: follower lists, which the app pages
-/// another way, lists, communities, Explore, Spaces and broadcasts.
+/// another way, lists, communities, Explore's first page, Spaces and
+/// broadcasts.
 #[rustfmt::skip]
 pub const QUERIES: &[Query] = &[
-   query!("SearchTimeline", "1DRdPlb_bWYvmbZ9F3Ahwg", "SearchTimelineQuery", 50, false, true, TIMELINE_FEATURES, search_variables, search_answer),
+   query!("SearchTimeline", "XuhTl7dWex5MKl7SrEotnQ", "SearchTimelineQuery", 50, false, true, SEARCH_FEATURES, search_variables, search_answer),
    query!("UserResultByIdQuery", "XZSiLMsahOUNL_MlIuk9AA", "GetUserQuery", 50, false, false, USER_FEATURES, user_variables, user_answer),
    query!("UserByScreenName", "Ny2nmiJcjzmScoLx8mRPTg", "GetUserByScreenNameQuery", 50, false, false, HANDLE_FEATURES, handle_variables, user_answer),
    query!("ProfileSpotlightsQuery", "Ny2nmiJcjzmScoLx8mRPTg", "GetUserByScreenNameQuery", 50, false, false, HANDLE_FEATURES, handle_variables, handle_answer),
-   query!("UserOriginalsTimeline", "PoU6dbdqp-WU5XytZ8e5VQ", "UserProfileOriginalsTimelineQuery", 50, false, true, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
-   query!("UserWithProfileTweetsAndRepliesQueryV2", "I69EyVwZuwWf4pifSrd9fw", "UserProfileRepliesTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserRepliesTimeline", "JDcHwARqFX0Sn175ZYc7gg", "UserProfileNewRepliesTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserRepostsTimeline", "ojiVBnI4d6igTZ2GbtfOVQ", "UserProfileRepostsTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("MediaTimelineV2", "fjr9fmW0UKADzcJSh3YpVw", "UserProfileMediaTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserHighlightsTweets", "AzxRP8nJq_7BZ_ElTV0qrg", "UserProfileHighlightsTimelineQuery", 50, false, true, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
-   query!("UserArticlesTweets", "auqXuPpc1fCpNCpF4M__yw", "UserProfileArticlesTimelineQuery", 500, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("UserLiveTimeline", "jNhzJJkYh3q-lOGe1QRFhw", "UserProfileLiveTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
-   query!("TweetDetail", "_b2N9_NJpu_rs96_R1EZKw", "ConversationTimeline", 187, true, true, TIMELINE_FEATURES, conversation_variables, conversation_answer),
+   query!("UserOriginalsTimeline", "TiQFbAFYscygfJjoUzEzYw", "UserProfileOriginalsTimelineQuery", 50, false, true, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
+   query!("UserWithProfileTweetsAndRepliesQueryV2", "X-23GAtDDZKN1jIrkukjXA", "UserProfileRepliesTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserRepliesTimeline", "knBAF0zwT-o6zHPUBvYhmA", "UserProfileNewRepliesTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserRepostsTimeline", "7U8hvAiZetNXFr4fB4HB-w", "UserProfileRepostsTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("MediaTimelineV2", "z7YW-ZbJ-lQIOIVCvhImbw", "UserProfileMediaTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserHighlightsTweets", "U5cbUsgugBsutyhsKIPzdA", "UserProfileHighlightsTimelineQuery", 50, false, true, TIMELINE_FEATURES, sorted_tab_variables, tab_answer),
+   query!("UserArticlesTweets", "DgXRldIwdeqs-UXjD4T_tQ", "UserProfileArticlesTimelineQuery", 500, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("UserLiveTimeline", "OnjXDGy7liNM0VkT3RQDNg", "UserProfileLiveTimelineQuery", 50, false, true, TIMELINE_FEATURES, tab_variables, tab_answer),
+   query!("TweetDetail", "n_i36wfmyYTDpaBb0V9dHA", "ConversationTimeline", 187, true, true, TIMELINE_FEATURES, conversation_variables, conversation_answer),
    query!("TweetResultsByRestIds", "9b7aMwuFqDwiVOB_Er1xwQ", "GetPostsByIds", 50, false, false, POSTS_FEATURES, posts_variables, posts_answer),
-   query!("Retweeters", "QwjapmS3Aw9seizz__a5pA", "RepostersTimelineQuery", 50, false, true, TIMELINE_FEATURES, reposters_variables, reposters_answer),
-   query!("TweetEditHistory", "DuBCJH_9lCy5unkCIa57Fw", "EditHistoryTimeline", 500, false, true, TIMELINE_FEATURES, history_variables, history_answer),
+   query!("Retweeters", "xC0oThkwZyKXHL1b7ZeWUw", "RepostersTimelineQuery", 50, false, true, TIMELINE_FEATURES, reposters_variables, reposters_answer),
+   query!("TweetEditHistory", "0KyBenyIFjl1yIqe_Iogag", "EditHistoryTimeline", 500, false, true, TIMELINE_FEATURES, history_variables, history_answer),
+   query!("GenericTimelineById", "BnGNMnsVtA6J1BAt1dJhxQ", "TimelineByIdQuery", 500, false, true, TIMELINE_FEATURES, by_id_variables, by_id_answer),
+   query!("HomeTimeline", "PlIRo2Nl0HWgoadQEW0hTQ", "HomeTimeline", 500, true, false, TIMELINE_FEATURES, section_variables, section_answer),
 ];
+
+/// The key of the app's `HomeTimeline`, the last of [`QUERIES`]. Teapot makes
+/// no such call as the web client, so it is asked for by this key.
+///
+/// It is not marked as polling: the phone sent none of these with
+/// `x-twitter-polling`, first pages among them.
+pub const HOME_KEY: &str = QUERIES[QUERIES.len() - 1].key;
 
 /// The key of the app's search, the first of [`QUERIES`].
 pub const SEARCH_KEY: &str = QUERIES[0].key;
 
-/// The flags of a query for posts in a timeline, as the app sent them with all
-/// 55 searches recorded.
-const TIMELINE_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":false,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
+/// The flags `SearchTimelineQuery` carries on 12.54.2, read from the app on
+/// 2026-12-24. Kept apart from [`TIMELINE_FEATURES`] so search — the policed
+/// endpoint X retires query ids and gates fastest — can be matched to a capture
+/// without touching the profile timelines.
+const SEARCH_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
+
+/// The flags of a query for posts in a timeline, as the phone sent them on
+/// 2026-12-24 (12.54.2). On this release the profile timelines carry the same
+/// set as search — `media_upload_video_editor_v2_song_pill_enabled` is now
+/// `true` and `x_android_jetfuel_supplementary_frame_enabled` is present — so
+/// this equals [`SEARCH_FEATURES`]; the two are kept apart for the next release
+/// where they may diverge again.
+const TIMELINE_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
 const POSTS_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":false,"subscriptions_feature_can_gift_premium":false,"x_android_conversation_quick_reply_bar_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
 const USER_FEATURES: &str = r#"{"android_profile_dark_images_fetch_enabled":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"immersive_video_status_linkable_timestamps":true,"subscriptions_feature_can_gift_premium":false,"x_lite_profile_work_experience_enabled":true}"#;
 /// Those of [`USER_FEATURES`] and one the recording does not have, left off.
@@ -249,40 +282,194 @@ pub fn profile() -> BrowserProfile {
 
 // ── The phone ───────────────────────────────────────────────────────────
 
-pub(crate) const VERSION: &str = "12.53.0-prod.01";
-/// The version code and revision that go with [`VERSION`].
-pub(crate) const BUILD: &str = "312530001-r-01";
-/// The bare version code, as the attestation client-data's `versionNumber`.
-pub(crate) const VERSION_CODE: &str = "312530001";
+/// The app marketing version compiled in, used until an operator override is
+/// loaded. Read from the app on 2026-12-24.
+const DEFAULT_VERSION: &str = "12.54.2-prod.01";
+/// The `(versionCode-revision)` build that goes with [`DEFAULT_VERSION`].
+const DEFAULT_BUILD: &str = "312542001-r-01";
+/// The bare version code, the attestation client-data's `versionNumber`.
+const DEFAULT_VERSION_CODE: &str = "312542001";
+
+/// The X Android app version accounts present: the marketing version in the
+/// user agent, its `(versionCode-revision)` build, and the bare version code
+/// the attestation client-data carries. X ties these together, so they are
+/// updated as a set when the app ships a release — on `/admin/stats/version`,
+/// without a rebuild ([`crate::android_version`]).
+#[derive(Clone, Debug)]
+pub struct Identity {
+   pub version:      Arc<str>,
+   pub build:        Arc<str>,
+   pub version_code: Arc<str>,
+}
+
+impl Identity {
+   /// The versions compiled in, the fallback before any override loads.
+   #[must_use]
+   pub fn compiled() -> Self {
+      Self {
+         version:      DEFAULT_VERSION.into(),
+         build:        DEFAULT_BUILD.into(),
+         version_code: DEFAULT_VERSION_CODE.into(),
+      }
+   }
+}
+
+static IDENTITY: OnceLock<RwLock<Arc<Identity>>> = OnceLock::new();
+
+fn identity_cell() -> &'static RwLock<Arc<Identity>> {
+   IDENTITY.get_or_init(|| RwLock::new(Arc::new(Identity::compiled())))
+}
+
+/// The app version strings in force right now.
+#[must_use]
+pub(crate) fn identity() -> Arc<Identity> {
+   identity_cell().read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Present `identity` on every app call from the next one on. The admin
+/// version panel calls this once it has saved a new release.
+pub(crate) fn set_identity(identity: Identity) {
+   *identity_cell().write().unwrap_or_else(PoisonError::into_inner) = Arc::new(identity);
+}
+
+/// Operator overrides of an app query's id, by its operation name (e.g.
+/// `SearchTimeline`). X retires an app's GraphQL query ids when it ships a new
+/// release, so a stale id is answered as a bad request — on search, X's most
+/// policed read, that reads as the account being refused. Rather than wait for
+/// a rebuild, an operator pastes the current ids from a capture on
+/// `/admin/stats/version` and [`set_query_ids`] applies them live
+/// ([`crate::android_version`]).
+static QUERY_IDS: OnceLock<RwLock<Arc<BTreeMap<String, String>>>> = OnceLock::new();
+
+fn query_ids_cell() -> &'static RwLock<Arc<BTreeMap<String, String>>> {
+   QUERY_IDS.get_or_init(|| RwLock::new(Arc::new(BTreeMap::new())))
+}
+
+/// The id overrides in force, by operation name.
+#[must_use]
+pub(crate) fn query_ids() -> Arc<BTreeMap<String, String>> {
+   query_ids_cell().read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Replace the id overrides. Keys are operation names; an unknown name is
+/// harmless (no query is sent under it).
+pub(crate) fn set_query_ids(ids: BTreeMap<String, String>) {
+   *query_ids_cell().write().unwrap_or_else(PoisonError::into_inner) = Arc::new(ids);
+}
+
+/// An operator experiment: the `query_source` every app search goes out with,
+/// in place of the one the web client passes.
+///
+/// The app names where a search came from: `typed_query`, `typeahead_click` and
+/// so on. teapot sends `typed_query`. Forcing another on every search is the
+/// experiment, switched on `/admin/stats/first-search`
+/// ([`crate::api::first_search`]). `None` leaves each search its own source.
+static FIRST_SEARCH: OnceLock<RwLock<Option<Arc<str>>>> = OnceLock::new();
+
+fn first_search_cell() -> &'static RwLock<Option<Arc<str>>> {
+   FIRST_SEARCH.get_or_init(|| RwLock::new(None))
+}
+
+/// The `query_source` forced on every app search, if the experiment is on.
+#[must_use]
+pub(crate) fn first_search_source() -> Option<Arc<str>> {
+   first_search_cell().read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Turn the experiment on with `source`, or off with `None`.
+pub(crate) fn set_first_search_source(source: Option<String>) {
+   *first_search_cell().write().unwrap_or_else(PoisonError::into_inner) =
+      source.map(Arc::from);
+}
+
+/// One row of the app query registry for the admin panel: the operation name
+/// calls are keyed by, the app's query name, the id compiled in, and the id in
+/// force (the operator override or the compiled one).
+pub(crate) struct CatalogEntry {
+   pub operation:    &'static str,
+   pub app_query:    &'static str,
+   pub compiled_id:  &'static str,
+   pub effective_id: String,
+}
+
+/// Every app query, with its compiled and in-force id, for the admin panel.
+#[must_use]
+pub(crate) fn query_catalog() -> Vec<CatalogEntry> {
+   let overrides = query_ids();
+   QUERIES
+      .iter()
+      .map(|query| {
+         let operation = operation_name(query.key);
+         let (compiled_id, app_query) = query.path.split_once('/').unwrap_or((query.path, ""));
+         CatalogEntry {
+            operation,
+            app_query,
+            compiled_id,
+            effective_id: overrides.get(operation).map_or_else(|| compiled_id.to_owned(), Clone::clone),
+         }
+      })
+      .collect()
+}
 /// What a phone whose owner declined ad tracking gives for its advertising id.
 const NO_AD_ID: &str = "00000000-0000-0000-0000-000000000000";
 
-/// The phones accounts call from, as `Build.MODEL` and `Build.PRODUCT`.
+/// A phone an account can present when no keybox attests it.
+///
+/// `model` is `Build.MODEL`, `product` is `Build.PRODUCT`, and `manufacturer`
+/// and `brand` are `Build.MANUFACTURER` and `Build.BRAND`, in the places the
+/// app writes them in its user agent ([`user_agent`], and the attesting form in
+/// [`super::attestation::Device::user_agent`]).
+struct Phone {
+   model:        &'static str,
+   product:      &'static str,
+   manufacturer: &'static str,
+   brand:        &'static str,
+}
+
+const fn phone(model: &'static str, product: &'static str, manufacturer: &'static str, brand: &'static str) -> Phone {
+   Phone {
+      model,
+      product,
+      manufacturer,
+      brand,
+   }
+}
+
+/// The phones accounts call from.
 ///
 /// Every one runs Android 17, whose TLS library is the one [`profile`] was
-/// recorded with. The app's user agent from the 8 and the 8a is on public
-/// lists, in the form [`user_agent`] writes.
-const PHONES: [(&str, &str); 7] = [
-   ("Pixel 8", "shiba"),
-   ("Pixel 8 Pro", "husky"),
-   ("Pixel 8a", "akita"),
-   ("Pixel 9", "tokay"),
-   ("Pixel 9 Pro", "caiman"),
-   ("Pixel 9 Pro XL", "komodo"),
-   ("Pixel 9a", "tegu"),
+/// recorded with. The Pixels' user agents are on public lists, in the form
+/// [`user_agent`] writes.
+///
+/// An account's phone is its id modulo the length of this list, so adding or
+/// removing one moves nearly every account to another phone under the device id
+/// it already has. The Samsung the 2026-12-24 captures came from is presented by
+/// accounts on a Samsung keybox ([`super::attestation::Device`]).
+const PHONES: [Phone; 7] = [
+   phone("Pixel 8", "shiba", "Google", "google"),
+   phone("Pixel 8 Pro", "husky", "Google", "google"),
+   phone("Pixel 8a", "akita", "Google", "google"),
+   phone("Pixel 9", "tokay", "Google", "google"),
+   phone("Pixel 9 Pro", "caiman", "Google", "google"),
+   phone("Pixel 9 Pro XL", "komodo", "Google", "google"),
+   phone("Pixel 9a", "tegu", "Google", "google"),
 ];
 
 /// The app's user agent on the phone this account calls from.
 ///
 /// The phone goes by the session id, as the account's browser does
-/// ([`super::browser::identity_for`]), so it is the same on every start.
+/// ([`super::browser::identity_for`]), so it is the same on every start. The
+/// `(manufacturer;model;brand;product;…)` tail is the exact shape the app
+/// writes, verified against the Samsung and Pixel captures.
 #[must_use]
 pub fn user_agent(session_id: i64) -> String {
    let turn = session_id.unsigned_abs() % PHONES.len() as u64;
-   let (model, product) = PHONES[usize::try_from(turn).unwrap_or_default()];
-   let model = model.replace(' ', "+");
+   let phone = &PHONES[usize::try_from(turn).unwrap_or_default()];
+   let model = phone.model.replace(' ', "+");
+   let app = identity();
    format!(
-      "TwitterAndroid/{VERSION} ({BUILD}) {model}/17 (Google;{model};google;{product};0;;1;2015)"
+      "TwitterAndroid/{} ({}) {model}/17 ({};{model};{};{};0;;1;2015)",
+      app.version, app.build, phone.manufacturer, phone.brand, phone.product,
    )
 }
 
@@ -331,10 +518,13 @@ pub enum Form {
 ///
 /// The app draws `trusted-device-id` itself: it is on its very first request,
 /// and no answer in the recording carries it. `polling` adds
-/// `x-twitter-polling: true` right before `x-twitter-active-user`, as the
-/// app's polling interceptor does on the first page of a timeline.
+/// `x-twitter-polling: true` right after `x-twitter-active-user`, as the app's
+/// polling interceptor does on the first page of a timeline. `attest` is the
+/// `x-attest-token`, set after `x-twitter-client-device-ad-id` where the app
+/// puts it.
 /// `guest_token` is only carried while an in-memory pre-login token is still
 /// live; already-signed-in sessions send none.
+#[expect(clippy::too_many_arguments, reason = "every header input the app sets is given here")]
 pub fn headers(
    session_id: i64,
    credential: &str,
@@ -342,6 +532,7 @@ pub fn headers(
    polling: bool,
    guest_token: Option<&str>,
    device: Option<&super::attestation::Device>,
+   attest: Option<&str>,
 ) -> Result<HeaderMap> {
    let own = |value: &str| {
       HeaderValue::from_str(value).map_err(|_| Error::Internal("invalid app header value".into()))
@@ -377,16 +568,22 @@ pub fn headers(
    set("x-twitter-client", is("TwitterAndroid"));
    set("x-twitter-client-deviceid", own(&device_id)?);
    set("x-twitter-client-flavor", is("beta"));
-   set("x-twitter-client-version", is(VERSION));
+   set("x-twitter-client-version", own(&identity().version)?);
    set("x-twitter-client-adid", is(NO_AD_ID));
    set("accept-language", is("en-US"));
    set("x-twitter-client-language", is("en-US"));
    set("x-twitter-client-limit-ad-tracking", is("1"));
    set("x-twitter-client-device-ad-id", is(NO_AD_ID));
+   // 12.54.2 order: the attestation token right after the ad id, then the
+   // active-user flag, then polling, then any guest token, with the caller's
+   // `authorization` appended after all of them.
+   if let Some(token) = attest {
+      set("x-attest-token", own(token)?);
+   }
+   set("x-twitter-active-user", is("yes"));
    if polling {
       set("x-twitter-polling", is("true"));
    }
-   set("x-twitter-active-user", is("yes"));
    if let Some(token) = guest_token {
       set("x-guest-token", own(token)?);
    }
@@ -579,6 +776,23 @@ pub struct Prepared {
 }
 
 impl Query {
+   /// `<id>/<AppQuery>` to send: the operator's override of the id where there
+   /// is one ([`query_ids`]), or the compiled one. The operation is keyed by
+   /// its stable name, so an override changes only the URL X sees, not the
+   /// rate-limit bucket or [`is_app_call`] key.
+   #[must_use]
+   pub fn resolved_path(&self) -> Cow<'static, str> {
+      let overrides = query_ids();
+      let operation = operation_name(self.key);
+      match overrides.get(operation) {
+         Some(id) => {
+            let app = self.path.split_once('/').map_or(self.path, |(_, app)| app);
+            Cow::Owned(format!("{id}/{app}"))
+         },
+         None => Cow::Borrowed(self.path),
+      }
+   }
+
    /// The URL, body, and polling flag of this query for the call the web
    /// client's `variables` make.
    ///
@@ -595,7 +809,7 @@ impl Query {
             .is_none_or(str::is_empty);
       let variables = (self.variables)(&asked)
          .ok_or_else(|| Error::Internal(format!("graphql variables for {}: {asked}", self.path)))?;
-      let mut url = format!("{}/{}", endpoints::API_URL, self.path);
+      let mut url = format!("{}/{}", endpoints::API_URL, self.resolved_path());
       if self.post {
          // Both go in the body as text.
          let body = object(&[
@@ -686,10 +900,16 @@ fn given(asked: &Value, name: &str) -> Option<Value> {
 /// The tabs have the same names in both: `Top`, `Latest`, `People`, `Media`
 /// and `Lists`.
 fn search_variables(asked: &Value) -> Option<String> {
+   // The first-search experiment forces one `query_source` on every search; off,
+   // each keeps the one the web client chose (`typed_query`, a tab click, …).
+   let query_source = match first_search_source() {
+      Some(source) => Value::String(source.to_string()),
+      None => given(asked, "querySource")?,
+   };
    Some(object(&[
       ("query", given(asked, "rawQuery")?),
       ("timeline_type", given(asked, "product")?),
-      ("query_source", given(asked, "querySource")?),
+      ("query_source", query_source),
       ("count", 30.into()),
       ("cursor", asked["cursor"].clone()),
       ("autoplay_enabled", Value::Null),
@@ -754,6 +974,32 @@ fn reposters_variables(asked: &Value) -> Option<String> {
 
 fn history_variables(asked: &Value) -> Option<String> {
    Some(object(&page("rest_id", given(asked, "tweetId")?, asked)))
+}
+
+/// An Explore tab, or the posts of a story.
+fn by_id_variables(asked: &Value) -> Option<String> {
+   Some(object(&[
+      ("timelineId", given(asked, "timelineId")?),
+      ("count", Value::Null),
+      ("cursor", asked["cursor"].clone()),
+      ("context", Value::Null),
+      ("cards_platform", Value::Null),
+      ("sort_by_most_liked", Value::Null),
+   ]))
+}
+
+/// A topic's tab on the app's home screen, as it asks when one is opened.
+fn section_variables(asked: &Value) -> Option<String> {
+   Some(object(&[
+      ("count", 30.into()),
+      ("cursor", asked["cursor"].clone()),
+      ("request_context", Value::Null),
+      ("autoplay_enabled", true.into()),
+      ("include_can_pay", true.into()),
+      ("seen_tweet_ids", json!([])),
+      ("topic_ids", Value::Null),
+      ("tag", given(asked, "tag")?),
+   ]))
 }
 
 // ── The answer ──────────────────────────────────────────────────────────
@@ -930,6 +1176,18 @@ fn history_answer(data: &mut Object) {
    });
 }
 
+fn by_id_answer(data: &mut Object) {
+   if let Some(response) = object_in(data, "timeline") {
+      web_timeline(response);
+   }
+}
+
+fn section_answer(data: &mut Object) {
+   if let Some(response) = object_in(data, "timeline_response") {
+      web_timeline(response);
+   }
+}
+
 /// Whatever holds a `timeline`.
 fn web_timeline(holder: &mut Object) {
    if let Some(timeline) = object_in(holder, "timeline") {
@@ -1017,6 +1275,26 @@ fn web_item(it: &mut Object) {
    result_in(content, "user_results", web_user);
    if let Some(list) = content.get_mut("list") {
       web_list(list);
+   }
+   if content.get("__typename").is_some_and(|name| name == "TimelineTrend") {
+      web_trend(content);
+   }
+}
+
+/// A trend or a story. The app is given links into itself.
+fn web_trend(trend: &mut Object) {
+   rename(trend, &[("url", "trend_url")]);
+   if let Some(Value::String(url)) = object_in(trend, "trend_url").and_then(|link| link.get_mut("url"))
+   {
+      if let Some(story) = url.strip_prefix("twitter://trending/") {
+         *url = format!("https://x.com/i/trending/{story}");
+      } else if let Some(query) = url.strip_prefix("twitter://search/?query=") {
+         // The app writes a space as `+`, and a plus as `%2B`.
+         *url = format!("https://x.com/search?q={}", query.replace('+', "%20"));
+      }
+   }
+   if let Some(image) = object_in(trend, "thumbnail_image") {
+      rename(image, &[("original_img_url", "url")]);
    }
 }
 

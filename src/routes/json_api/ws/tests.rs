@@ -308,6 +308,8 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
       ("explore_tabs", "/api/explore"),
       ("explore", "/api/explore/for-you"),
       ("trending", "/api/trending/1900000000000000011"),
+      ("timeline_sections", "/api/timeline"),
+      ("timeline", "/api/timeline/nfl"),
       ("tweets", "/api/tweets"),
    ] {
       let mut frame = json!({"op":op,"request_id":op});
@@ -317,11 +319,13 @@ async fn all_other_reads_route_to_their_get_during_search_maintenance() {
          frame["q"] = json!("rust");
       } else if op == "explore" {
          frame["tab"] = json!("For_You");
+      } else if op == "timeline" {
+         frame["section"] = json!("NFL");
       } else if op == "trending" {
          frame["id"] = json!("1900000000000000011");
       } else if op == "tweets" {
          frame["ids"] = json!(["20", "9007199254740993"]);
-      } else if op != "explore_tabs" {
+      } else if !matches!(op, "explore_tabs" | "timeline_sections") {
          frame["id"] = json!("20");
       }
       let answer = ask(&mut client, frame).await;
@@ -462,6 +466,9 @@ async fn reads_share_parameters_and_revocation_takes_effect_on_an_open_socket() 
       json!({"op":"explore","tab":"../search"}),
       json!({"op":"explore","tab":"%2Fsearch"}),
       json!({"op":"explore","tab":12}),
+      json!({"op":"timeline"}),
+      json!({"op":"timeline","section":"../search"}),
+      json!({"op":"timeline","section":"no-such-section"}),
       json!({"op":"followers","username":"jack","count":-1}),
       json!({"op":"friends","username":"jack","count":"abc"}),
       json!({"op":"tweets","ids":[20]}),

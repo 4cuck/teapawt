@@ -1,4 +1,4 @@
-mod android;
+pub(crate) mod android;
 pub mod attestation;
 pub mod auth;
 pub mod browser;
@@ -9,9 +9,11 @@ mod cookies;
 mod endpoints;
 pub mod exit_limits;
 mod filters;
+pub mod first_search;
 mod grok_link;
 pub mod http;
 mod latency;
+pub mod liveness;
 mod limits_db;
 mod log_events;
 pub mod methods;

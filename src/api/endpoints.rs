@@ -656,6 +656,11 @@ pub fn generic_timeline_vars(timeline_id: &str, cursor: Option<&str>) -> String 
    }))
 }
 
+/// A page of a topic's timeline ([`super::android::HOME_KEY`]).
+pub fn section_vars(tag: &str, cursor: Option<&str>) -> String {
+   vars(json!({ "tag": tag, "cursor": cursor }))
+}
+
 /// Base64 timeline id for an Explore tab name (`trending`, `highlights`,
 /// `for_you`). The shape is the one Chrome sent for each `/explore/tabs/` page.
 pub fn explore_timeline_id(name: &str) -> Option<String> {

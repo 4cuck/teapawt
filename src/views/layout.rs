@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt13";
-pub const CLEAN_CSS: &str = "/css/clean.css?teapawt63";
+pub const CLEAN_CSS: &str = "/css/clean.css?teapawt64";
 pub const FONTELLO_CSS: &str = "/css/fontello.css?teapawt1";
 pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=13";
 
@@ -355,6 +355,9 @@ pub fn render_navbar_full(config: &Config, rss: &str, canonical: &str, referer: 
                    }
                    a class=(if referer == "/explore" || referer.starts_with("/explore/") || referer.starts_with("/explore?") { "nav-icon active" } else { "nav-icon" }) title="Explore" aria-label="Explore" href="/explore" {
                        (PreEscaped(r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/></svg>"#))
+                   }
+                   a class=(if referer == "/timeline" || referer.starts_with("/timeline/") { "nav-icon active" } else { "nav-icon" }) title="Timelines" aria-label="Timelines" href="/timeline" {
+                       (PreEscaped(r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1"/><rect x="4" y="14" width="16" height="6" rx="1"/></svg>"#))
                    }
                    @if config.config.enable_rss && !rss.is_empty() {
                        a class="nav-icon" title="RSS Feed" href=(rss) {

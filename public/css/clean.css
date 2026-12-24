@@ -1460,6 +1460,25 @@ nav.explore-tabbar {
   font-size: 14px;
 }
 .explore-section { text-align: left; padding: 12px 14px 8px; }
+.section-group {
+  padding: 12px 14px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  text-align: left;
+}
+.section-group h2 { margin: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 700; }
+.section-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.section-list a {
+  display: block;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  text-decoration: none;
+}
+.section-list a:hover { background: var(--bg_hover); }
 .game-scoreboard {
   display: grid;
   grid-template-columns: 1fr auto 1fr;

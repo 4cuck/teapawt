@@ -568,6 +568,7 @@ async fn sitemap_static(State(state): State<AppState>, headers: HeaderMap) -> Re
       ("/api", "weekly", "0.5"),
       ("/contact", "monthly", "0.5"),
       ("/explore", "hourly", "0.7"),
+      ("/timeline", "weekly", "0.7"),
       ("/help", "weekly", "0.4"),
       ("/robots.txt", "daily", "0.2"),
       ("/sitemap.xml", "hourly", "0.2"),

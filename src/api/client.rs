@@ -1948,6 +1948,9 @@ pub struct ApiClient {
    /// for its hour. Empty while no keybox is usable: the header is then left
    /// out.
    attest:                         Arc<StdMutex<AttestState>>,
+   /// Cover traffic that makes a search account look like a live app, not a
+   /// bare scraper ([`super::liveness`]).
+   liveness:                       Arc<super::liveness::Liveness>,
    pub(crate) sessions:            SessionPool,
    proxies:                        Option<Arc<ProxyPool>>,
    tid:                            TidClient,
@@ -2090,6 +2093,7 @@ impl ApiClient {
          app: client.for_app(),
          keyboxes: crate::keyboxes::KeyboxPool::open().await,
          attest: Arc::default(),
+         liveness: super::liveness::Liveness::open().await,
          client,
          sessions,
          proxies,
@@ -4818,6 +4822,12 @@ impl ApiClient {
       &self.keyboxes
    }
 
+   /// The liveness setting and schedule, read by its worker and the admin panel.
+   #[must_use]
+   pub fn liveness(&self) -> &Arc<super::liveness::Liveness> {
+      &self.liveness
+   }
+
    fn attest_state(&self) -> std::sync::MutexGuard<'_, AttestState> {
       self
          .attest
@@ -5023,10 +5033,11 @@ impl ApiClient {
             false,
             Some(caller.guest),
             Some(caller.device),
+            None,
          )
          .ok()?;
          self
-            .sign_in_as_app(&mut headers, caller.credentials, "POST", &url, "", None)
+            .sign_in_as_app(&mut headers, caller.credentials, "POST", &url, "")
             .ok()?;
          android::finish_headers(&mut headers, form);
          let answer = self
@@ -5062,7 +5073,7 @@ impl ApiClient {
    ) -> Option<String> {
       let form = android::Form::Rest;
       let mut headers =
-         android::headers(via.session, credential, form, false, None, device).ok()?;
+         android::headers(via.session, credential, form, false, None, device, None).ok()?;
       headers.insert(
          header::AUTHORIZATION,
          header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
@@ -5106,14 +5117,16 @@ impl ApiClient {
          polling,
          None,
          device.as_ref(),
+         token.as_deref(),
       )?;
-      self.sign_in_as_app(&mut headers, session, method, url, fields, token.as_deref())?;
+      self.sign_in_as_app(&mut headers, session, method, url, fields)?;
       android::finish_headers(&mut headers, form);
       Ok(headers)
    }
 
-   /// Sign an account in on a call of the app's, with `token` as its
-   /// `x-attest-token` where the app has it: right after `authorization`.
+   /// Sign an account in on a call of the app's: its `authorization`, after the
+   /// headers the app sets before it (including `x-attest-token`, placed in
+   /// [`android::headers`]).
    ///
    /// An account the app's own way of signing in is known for, its `OAuth`
    /// 1.0a token, signs with that as the app does. One held as cookies alone
@@ -5125,7 +5138,6 @@ impl ApiClient {
       method: &str,
       url: &str,
       fields: &str,
-      token: Option<&str>,
    ) -> Result<()> {
       let by_token = has_app_token(credentials);
       let authorization = if by_token {
@@ -5142,14 +5154,6 @@ impl ApiClient {
          header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID)
       };
       headers.insert(header::AUTHORIZATION, authorization);
-      if let Some(token) = token {
-         headers.insert(
-            "x-attest-token",
-            token
-               .parse()
-               .map_err(|_| Error::Internal("invalid attestation header value".into()))?,
-         );
-      }
       if by_token {
          return Ok(());
       }
@@ -5193,6 +5197,48 @@ impl ApiClient {
       let text = bytes::Bytes::from_static(body.text().as_bytes());
       self.app.post_on(url, &headers, text, Some(&via)).await
    }
+
+   /// Make an app telemetry `POST` (the `/1.1/jot` client-event log) the way the
+   /// app does: the app's **bearer** token rather than the account's own auth —
+   /// the endpoint answers an authenticated session (`auth_token`/`ct0`/csrf)
+   /// `404` — a gzipped form body, and the account's device and search exit so
+   /// the telemetry shares its searches' address. No csrf is installed, so the
+   /// jar attaches only the replayable cookies (`twid`, `guest_id`, `lang`).
+   pub(super) async fn send_app_telemetry(
+      &self,
+      session: &SessionLease,
+      url: &str,
+      body: &str,
+   ) -> Result<super::http::Response> {
+      let via = if self.sessions.is_search_session(session.id) {
+         self.egress_for_search(session)
+      } else {
+         self.egress_for(session)
+      };
+      let device = self.keyboxes.device_for(session.id);
+      let mut headers = android::headers(
+         session.id,
+         app_credential(session),
+         android::Form::Rest,
+         false,
+         None,
+         device.as_ref(),
+         None,
+      )?;
+      headers.insert(
+         header::AUTHORIZATION,
+         header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
+      );
+      headers.insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
+      headers.insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("br, gzip"));
+      headers.insert(
+         header::CONTENT_TYPE,
+         header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+      );
+      let gzipped = android::gzip(body.as_bytes())?;
+      self.app.post_on(url, &headers, Bytes::from(gzipped), Some(&via)).await
+   }
+
 
    async fn graphql_headers(
       &self,
@@ -6046,8 +6092,8 @@ mod tests {
          "x-twitter-client-language",
          "x-twitter-client-limit-ad-tracking",
          "x-twitter-client-device-ad-id",
-         "x-twitter-polling",
          "x-twitter-active-user",
+         "x-twitter-polling",
          "authorization",
          "accept-encoding",
       ]);
@@ -6238,11 +6284,14 @@ mod tests {
          );
          assert_eq!(first["user-agent"].to_str().unwrap(), device.user_agent());
          let names: Vec<&str> = first.keys().map(header::HeaderName::as_str).collect();
+         // 12.54.1 puts the token right after the ad id, before the active-user
+         // flag, with authorization appended after.
          let at = names
             .iter()
-            .position(|name| *name == "authorization")
+            .position(|name| *name == "x-twitter-client-device-ad-id")
             .unwrap();
          assert_eq!(names[at + 1], "x-attest-token");
+         assert_eq!(names[at + 2], "x-twitter-active-user");
          assert_eq!(
             head().await["x-attest-token"].to_str().unwrap(),
             token,
@@ -6335,7 +6384,7 @@ mod tests {
          let lease = pool.probe_lease(id).await.unwrap();
          let via = api.egress_for_search(&lease);
          let mut headers =
-            android::headers(id, &token, Form::Post, false, guest.as_deref(), None).unwrap();
+            android::headers(id, &token, Form::Post, false, guest.as_deref(), None, None).unwrap();
          headers.insert(
             header::AUTHORIZATION,
             android::sign("POST", &url, "", &token, &secret)
@@ -6555,7 +6604,7 @@ mod tests {
          let lease = pool.probe_lease(id).await.unwrap();
          let via = api.egress_for_search(&lease);
          let mut headers =
-            android::headers(id, &token, Form::Get, true, guest.as_deref(), None).unwrap();
+            android::headers(id, &token, Form::Get, true, guest.as_deref(), None, None).unwrap();
          headers.insert(
             header::AUTHORIZATION,
             android::sign("GET", &url, "", &token, &secret)
@@ -6707,7 +6756,7 @@ mod tests {
          let lease = pool.probe_lease(id).await.unwrap();
          let via = api.egress_for_search(&lease);
          let mut headers =
-            android::headers(id, &token, Form::Post, false, guest.as_deref(), None).unwrap();
+            android::headers(id, &token, Form::Post, false, guest.as_deref(), None, None).unwrap();
          headers.insert(
             header::AUTHORIZATION,
             android::sign("POST", &url, "", &token, &secret)
@@ -6763,7 +6812,7 @@ mod tests {
       let challenge = nonce().await;
       let attestation_object = format!(
          "{{\"userId\":\"{x_user_id}\", \"nonce\":\"{challenge}\", \
-          \"versionNumber\":\"312530001\", \"osVersionNumber\":\"{model}/17.\", \
+          \"versionNumber\":\"312541001\", \"osVersionNumber\":\"{model}/17.\", \
           \"osPlatform\":\"TwitterAndroid\", \"deviceModel\":\"{model}\", \
           \"clientIdentifier\":\"{client_uuid}\"}}"
       );
