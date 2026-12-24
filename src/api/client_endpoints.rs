@@ -657,11 +657,7 @@ impl ApiClient {
    /// including read-only suspended accounts). Never depends on
    /// `UserByScreenName`, which X blocks for suspended accounts.
    pub async fn get_user(&self, screen_name: &str) -> Result<User> {
-      let known_id = match crate::cache::ids::get(screen_name) {
-         Some(id) => Some(id),
-         None => crate::cache::ids::from_table(screen_name).await,
-      };
-      if let Some(known_id) = known_id {
+      if let Some(known_id) = crate::cache::ids::find(screen_name).await {
          match self.get_user_by_id(&known_id).await {
             Ok(user) if user.username.eq_ignore_ascii_case(screen_name) => return Ok(user),
             Err(err @ (Error::UserSuspended(_) | Error::UpstreamForbidden)) => return Err(err),
@@ -1347,7 +1343,7 @@ impl ApiClient {
       user_id: &str,
       cursor: Option<&str>,
    ) -> Result<(Timeline, bool)> {
-      let (data, bytes) = self
+      let (data, body) = self
          .graphql_answer::<UserTimelineData>(
             endpoints::GRAPH_USER_REPOSTS,
             &endpoints::user_reposts_vars(user_id, cursor),
@@ -1358,7 +1354,7 @@ impl ApiClient {
       let timeline = parser::parse_timeline(&data)?;
       let empty = cursor.is_none()
          && timeline.content.is_empty()
-         && parser::confirmed_empty_reposts(&bytes, user_id);
+         && parser::confirmed_empty_reposts(&body.text(), user_id);
       Ok((timeline, empty))
    }
 
@@ -1885,6 +1881,7 @@ impl ApiClient {
       let (_, body) = self
          .graphql_answer::<serde::de::IgnoredAny>(endpoint, &vars, features, None)
          .await?;
+      let body = body.text();
       Ok(RawSearch {
          empty: search_answer_is_empty(&body),
          body,

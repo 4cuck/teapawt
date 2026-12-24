@@ -158,26 +158,15 @@ pub fn numeric_owner(id: &str) -> Option<i64> {
    id.parse::<i64>().ok()
 }
 
-/// Stub carrying `id` from the Postgres `user_ids` directory so tweets can
-/// start in the same wave as `UserByScreenName`.
-pub fn user_hint(username: &str) -> Option<User> {
-   ids::get(username).map(|id| {
-      User {
-         id,
-         username: username.to_owned(),
-         ..User::default()
-      }
-   })
+/// The account `username` names, as far as the id directory knows it.
+pub async fn known_owner(username: &str) -> Option<i64> {
+   ids::find(username).await.and_then(|id| numeric_owner(&id))
 }
 
-/// [`user_hint`], or the id from its own Postgres row while the id directory
-/// is still loading after a restart. Without it every profile opened in
-/// those 40 seconds waited for `UserByScreenName` before asking for posts.
-pub async fn user_hint_resolved(username: &str) -> Option<User> {
-   if let Some(user) = user_hint(username) {
-      return Some(user);
-   }
-   let id = ids::from_table(username).await?;
+/// Stub carrying `id` from the Postgres `user_ids` directory so tweets can
+/// start in the same wave as `UserByScreenName`.
+pub async fn user_hint(username: &str) -> Option<User> {
+   let id = ids::find(username).await?;
    Some(User {
       id,
       username: username.to_owned(),
@@ -616,7 +605,7 @@ pub async fn get_cached_user_by_id(state: &AppState, id: &str) -> Result<User> {
 /// Numeric user id, from the id directory when known or `UserByScreenName` on a
 /// first visit. Used by scroll fragments that do not render the profile header.
 pub async fn user_id(state: &AppState, username: &str) -> Result<String> {
-   if let Some(id) = user_hint_resolved(username)
+   if let Some(id) = user_hint(username)
       .await
       .map(|user| user.id)
       .filter(|id| !id.is_empty())
@@ -634,7 +623,7 @@ where
    F: Fn(String) -> Fut,
    Fut: Future<Output = T>,
 {
-   let known = user_hint_resolved(username)
+   let known = user_hint(username)
       .await
       .map(|user| user.id)
       .filter(|id| !id.is_empty());

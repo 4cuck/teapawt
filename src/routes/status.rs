@@ -43,7 +43,6 @@ use super::{
 };
 use crate::{
    AppState,
-   cache::ids,
    config::Config,
    error::{
       Error,
@@ -273,9 +272,10 @@ async fn fetch_conversation(
    username: Option<&str>,
    view: ThreadView,
 ) -> Result<(Conversation, bool)> {
-   let owner = username
-      .and_then(ids::get)
-      .and_then(|uid| helpers::numeric_owner(&uid));
+   let owner = match username {
+      Some(name) => helpers::known_owner(name).await,
+      None => None,
+   };
    let mut requests = Vec::with_capacity(2);
    if cursor.is_some() {
       requests.push((
@@ -936,7 +936,7 @@ async fn retweets(
    } else {
       None
    };
-   let owner = ids::get(&username).and_then(|uid| helpers::numeric_owner(&uid));
+   let owner = helpers::known_owner(&username).await;
    let result = if let Some(served) = nobody {
       if let Some(audit) = served.audit {
          audit_reposters(&state, audit, &id);
@@ -1139,7 +1139,7 @@ async fn edit_history(
    let edit_key = store_keys::edit_history(&id);
    let edit_good =
       helpers::numeric_owner(&id).map_or(GoodFor::Seconds(FIRST_PAGE_FOR), GoodFor::Post);
-   let edit_owner = ids::get(&username).and_then(|uid| helpers::numeric_owner(&uid));
+   let edit_owner = helpers::known_owner(&username).await;
 
    if let Ok(edits) = state
       .store

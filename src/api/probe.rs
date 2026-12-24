@@ -105,7 +105,7 @@ impl ApiClient {
             None,
          )
          .await
-         .map(|(_, bytes)| !super::client::search_answer_is_empty(&bytes))
+         .map(|(_, body)| !super::client::search_answer_is_empty(&body.text()))
    }
 
    /// Ask X about one account using the requested [`ProbeMode`].

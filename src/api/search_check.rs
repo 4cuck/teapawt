@@ -175,6 +175,6 @@ impl ApiClient {
             None,
          )
          .await
-         .map(|(_, bytes)| !search_answer_is_empty(&bytes))
+         .map(|(_, body)| !search_answer_is_empty(&body.text()))
    }
 }

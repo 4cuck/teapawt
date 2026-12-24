@@ -38,6 +38,7 @@ use std::{
       IpAddr,
       SocketAddr,
    },
+   ops::Deref,
    sync::Arc,
    time::Duration,
 };
@@ -103,8 +104,23 @@ use crate::{
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Application state shared across all routes.
+///
+/// Each layer and each handler takes a clone of its own for every request, so
+/// a clone has to be one counter and not the hundred or so that all of
+/// [`Shared`] comes to.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<Shared>);
+
+impl Deref for AppState {
+   type Target = Shared;
+
+   #[inline]
+   fn deref(&self) -> &Shared {
+      &self.0
+   }
+}
+
+pub struct Shared {
    pub config:              Arc<Config>,
    pub api:                 ApiClient,
    pub accounts:            AccountStore,
@@ -281,7 +297,7 @@ async fn main() -> eyre::Result<()> {
    let ids_database = env::var("TEAPOT_IDS_DATABASE_URL")
       .ok()
       .or_else(|| config.page_store.enabled.then(store::database_url));
-   tokio::spawn(cache::ids::load(ids_database));
+   tokio::spawn(cache::ids::open(ids_database));
 
    let proxies = ProxyPool::load(&config).await?;
 
@@ -443,7 +459,7 @@ async fn main() -> eyre::Result<()> {
    let store = store::PageStore::open(&config.page_store);
 
    // Create application state
-   let state = AppState {
+   let state = AppState(Arc::new(Shared {
       config: Arc::clone(&config),
       api,
       accounts,
@@ -471,7 +487,7 @@ async fn main() -> eyre::Result<()> {
       first_search,
       ads,
       store,
-   };
+   }));
 
    // Build the router with specific routes before static files
    let static_dir = config.server.static_dir.clone();

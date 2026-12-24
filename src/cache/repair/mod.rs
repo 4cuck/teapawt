@@ -9,7 +9,6 @@ mod worker;
 pub use blocks::{
    Cache,
    Probe,
-   id_block,
 };
 #[cfg(test)] pub use tests::damaged_body;
 pub use worker::{

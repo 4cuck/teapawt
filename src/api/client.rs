@@ -1766,12 +1766,38 @@ fn auxiliary_endpoints_use_settings_suspension_probe() {
    assert!(!is_settings_probe_endpoint(endpoints::GRAPH_USER_TWEETS));
 }
 
+/// The body an answer was read from.
+#[derive(Clone)]
+pub(super) enum AnswerBody {
+   /// The text of it.
+   Text(Bytes),
+   /// X's Android app's, in the web client's shape ([`android::web_answer`]).
+   /// Hardly anything asks for the text of one, so it has none until then.
+   Tree(Arc<serde_json::Value>),
+}
+
+impl AnswerBody {
+   fn envelope<T: DeserializeOwned>(&self) -> serde_json::Result<GqlResponse<T>> {
+      match self {
+         Self::Text(bytes) => serde_json::from_slice(bytes),
+         Self::Tree(tree) => GqlResponse::deserialize(&**tree),
+      }
+   }
+
+   pub(super) fn text(&self) -> Bytes {
+      match self {
+         Self::Text(bytes) => bytes.clone(),
+         Self::Tree(tree) => Bytes::from(tree.to_string()),
+      }
+   }
+}
+
 const INFLIGHT_SHARDS: usize = 64;
 
 #[derive(Clone)]
 pub(super) enum InflightAnswer {
    Pending,
-   Body(Bytes),
+   Body(AnswerBody),
    Forbidden,
 }
 
@@ -1857,13 +1883,13 @@ impl InflightTicket {
    /// answer. A denial is an answer and must not poll the follower's request.
    async fn resolve<T: DeserializeOwned>(
       self,
-      request: impl Future<Output = Result<(T, Bytes)>>,
-   ) -> Result<(T, Bytes)> {
+      request: impl Future<Output = Result<(T, AnswerBody)>>,
+   ) -> Result<(T, AnswerBody)> {
       match self {
          Self::Leader(guard) => {
             let result = request.await;
             match &result {
-               Ok((_, bytes)) => guard.complete(InflightAnswer::Body(bytes.clone())),
+               Ok((_, body)) => guard.complete(InflightAnswer::Body(body.clone())),
                Err(Error::UpstreamForbidden) => guard.complete(InflightAnswer::Forbidden),
                Err(_) => {},
             }
@@ -1874,9 +1900,9 @@ impl InflightTicket {
                let answer = rx.borrow_and_update().clone();
                match answer {
                   InflightAnswer::Forbidden => return Err(Error::UpstreamForbidden),
-                  InflightAnswer::Body(bytes) => {
-                     if let Ok(parsed) = ApiClient::parse_coalesced(&bytes) {
-                        return Ok((parsed, bytes));
+                  InflightAnswer::Body(body) => {
+                     if let Ok(parsed) = ApiClient::parse_coalesced(&body) {
+                        return Ok((parsed, body));
                      }
                   },
                   InflightAnswer::Pending => {},
@@ -2640,11 +2666,12 @@ impl ApiClient {
       self.inflight.join_or_lead(key)
    }
 
-   pub(super) fn parse_coalesced<T>(bytes: &[u8]) -> Result<T>
+   fn parse_coalesced<T>(body: &AnswerBody) -> Result<T>
    where
       T: DeserializeOwned,
    {
-      let resp = serde_json::from_slice::<GqlResponse<T>>(bytes)
+      let resp = body
+         .envelope::<T>()
          .map_err(|err| Error::Internal(format!("Response parse error: {err}")))?;
       resp
          .data
@@ -2844,7 +2871,7 @@ impl ApiClient {
       variables: &str,
       features: &str,
       field_toggles: Option<&str>,
-   ) -> Result<(T, bytes::Bytes)>
+   ) -> Result<(T, AnswerBody)>
    where
       T: DeserializeOwned,
    {
@@ -2888,7 +2915,7 @@ impl ApiClient {
       variables: &str,
       features: &str,
       field_toggles: Option<&str>,
-   ) -> Result<(T, Bytes)> {
+   ) -> Result<(T, AnswerBody)> {
       let is_search = endpoint.ends_with("/SearchTimeline");
       // The key the call is made under, and the one to go on to: the search
       // query's from its request mode, any other query's from its verb.
@@ -2993,7 +3020,7 @@ impl ApiClient {
       features: &str,
       field_toggles: Option<&str>,
       retry_kind: Option<SessionKind>,
-   ) -> Result<(T, bytes::Bytes)>
+   ) -> Result<(T, AnswerBody)>
    where
       T: DeserializeOwned,
    {
@@ -3024,7 +3051,7 @@ impl ApiClient {
       field_toggles: Option<&str>,
       retry_kind: Option<SessionKind>,
       tried_ids: &mut Vec<i64>,
-   ) -> Result<(T, bytes::Bytes)>
+   ) -> Result<(T, AnswerBody)>
    where
       T: DeserializeOwned,
    {
@@ -3290,11 +3317,11 @@ impl ApiClient {
       }
 
       if let Some(ref current) = session
-         && let Ok((_, ref bytes)) = last
+         && let Ok((_, ref body)) = last
       {
          if is_search {
             if is_tweet_search {
-               let non_empty = !search_answer_is_empty(bytes);
+               let non_empty = !search_answer_is_empty(&body.text());
                self.sessions.record_tweet_search_ok(current.id, non_empty);
                if non_empty {
                   self.sessions.mark_verified(current.id, endpoint).await;
@@ -3358,7 +3385,7 @@ impl ApiClient {
       features: &str,
       field_toggles: Option<&str>,
       retry_kind: Option<SessionKind>,
-   ) -> (SessionLease, Result<(T, bytes::Bytes)>)
+   ) -> (SessionLease, Result<(T, AnswerBody)>)
    where
       T: DeserializeOwned,
    {
@@ -3438,7 +3465,7 @@ impl ApiClient {
       variables: &str,
       features: &str,
       field_toggles: Option<&str>,
-   ) -> (SessionLease, Result<(T, bytes::Bytes)>)
+   ) -> (SessionLease, Result<(T, AnswerBody)>)
    where
       T: DeserializeOwned,
    {
@@ -3663,7 +3690,7 @@ impl ApiClient {
       variables: &str,
       features: &str,
       field_toggles: Option<&str>,
-   ) -> Result<(T, bytes::Bytes)>
+   ) -> Result<(T, AnswerBody)>
    where
       T: DeserializeOwned,
    {
@@ -3828,7 +3855,7 @@ impl ApiClient {
       variables: &str,
       field_toggles: Option<&str>,
       with_tid: bool,
-   ) -> Result<(T, bytes::Bytes)>
+   ) -> Result<(T, AnswerBody)>
    where
       T: DeserializeOwned,
    {
@@ -3968,12 +3995,18 @@ impl ApiClient {
          .await?;
       // From here on an answer is read, kept and shared in one shape,
       // whichever way it was sent.
-      let bytes = match from_app {
-         Some(query) => android::web_answer(query, &bytes).map_or(bytes, Bytes::from),
-         None => bytes,
+      let body = match from_app.and_then(|query| android::web_answer(query, &bytes)) {
+         // What a search came back as is told from the text of it, more than
+         // once, and a raw search is answered with that.
+         Some(tree) if is_search => AnswerBody::Text(tree.to_string().into()),
+         Some(tree) => AnswerBody::Tree(Arc::new(tree)),
+         None => AnswerBody::Text(bytes),
       };
 
-      if endpoint.ends_with("/SearchTimeline") && bytes.iter().all(u8::is_ascii_whitespace) {
+      if let AnswerBody::Text(bytes) = &body
+         && is_search
+         && bytes.iter().all(u8::is_ascii_whitespace)
+      {
          tracing::warn!(
             session_id = session.id,
             operation_id = path.rsplit_once('/').map_or("", |(id, _)| id),
@@ -3987,10 +4020,10 @@ impl ApiClient {
       // carries `errors` beside `data`, so the error check no longer costs a
       // second full tokenisation. If X's error document does not fit the
       // envelope, the cheap error-only parse still names the failure.
-      let resp = match serde_json::from_slice::<GqlResponse<T>>(&bytes) {
+      let resp = match body.envelope::<T>() {
          Ok(resp) => resp,
          Err(err) => {
-            if let Err(api_err) = Self::check_api_errors(&bytes) {
+            if let Err(api_err) = Self::check_api_errors(&body.text()) {
                if let Error::SessionRejected(said) = api_err {
                   return Err(self.credentials_refused(session, endpoint, said).await);
                } else if matches!(api_err, Error::RateLimited) {
@@ -4035,7 +4068,7 @@ impl ApiClient {
       // retry on the same account or degrade the failure into a false empty
       // page; corroboration and canary checks decide whether to demote it.
       if endpoint.ends_with("/SearchTimeline")
-         && let Some(message) = search_timeline_failure(&bytes, &resp.errors)
+         && let Some(message) = search_timeline_failure(&body.text(), &resp.errors)
       {
          // X refused the search itself, and would from any account. The
          // account is not rested and no other is tried: the caller is told
@@ -4146,7 +4179,7 @@ impl ApiClient {
          .data
          .ok_or_else(|| Error::Internal("Response parse error: missing data".into()))?;
       if endpoint.ends_with("/SearchTimeline") {
-         let empty_search = search_answer_is_empty(&bytes);
+         let empty_search = search_answer_is_empty(&body.text());
          if empty_search && response_limits.header_exhausted {
             // The account reached its rate limit (`x-rate-limit-remaining: 0`)
             // and X answered with an empty timeline. Switch to another account
@@ -4214,7 +4247,7 @@ impl ApiClient {
       // search that comes back empty with nothing left in its window is a
       // 200 too, and is one more refusal.
       self.sessions.note_answered(session.id, endpoint);
-      Ok((data, bytes))
+      Ok((data, body))
    }
 
    /// Every authenticated call to X goes through here, or its 429s and refused
@@ -5617,19 +5650,22 @@ mod tests {
          let body = format!(
             r#"{{"data":{{"search":{{"rest_id":"lol","timeline_response":{{"id":"VGltZWxpbmU6"}}}}}},"errors":[{{"extensions":{{"kind":"Validation","name":"InvalidArgument","source":"Client"}},"kind":"Validation","locations":[{{"column":3,"line":2632}}],"message":"InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline ({tab}TabSrpDenySuspendedUsers)","name":"InvalidArgument","path":["search","timeline_response","timeline"],"source":"Client"}}]}}"#
          );
-         let web = android::web_answer(app, body.as_bytes()).unwrap();
-         let envelope: GqlResponse<SearchTimelineData> = serde_json::from_slice(&web).unwrap();
-         let message = search_timeline_failure(&web, &envelope.errors).unwrap();
+         let web = android::web_answer(app, body.as_bytes())
+            .unwrap()
+            .to_string();
+         let web = web.as_bytes();
+         let envelope: GqlResponse<SearchTimelineData> = serde_json::from_slice(web).unwrap();
+         let message = search_timeline_failure(web, &envelope.errors).unwrap();
          assert!(is_suspended_search_gate(message), "{message}");
          assert_eq!(search_request_refusal(message), None);
-         assert!(search_answer_is_empty(&web));
+         assert!(search_answer_is_empty(web));
       }
       let found = android::web_answer(
          app,
          br#"{"data":{"search":{"timeline_response":{"timeline":{"instructions":[{"__typename":"TimelineAddEntries","entries":[{"entry_id":"tweet-1","content":{"content":{"tweet_results":{"result":{"rest_id":"1"}}}}}]}]}}}}}"#,
       )
       .unwrap();
-      assert!(!search_answer_is_empty(&found));
+      assert!(!search_answer_is_empty(found.to_string().as_bytes()));
    }
 
    #[test]
@@ -7633,7 +7669,7 @@ mod tests {
 
       let payload = Bytes::from_static(br#"{"data":{"ok":true}}"#);
       leader
-         .resolve(async { Ok(((), payload.clone())) })
+         .resolve(async { Ok(((), AnswerBody::Text(payload.clone()))) })
          .await
          .unwrap();
       assert!(
@@ -7645,8 +7681,35 @@ mod tests {
          .resolve::<serde_json::Value>(async { panic!("replayed a successful request") })
          .await
          .unwrap();
-      assert_eq!(body, payload);
+      assert_eq!(body.text(), payload);
       assert_eq!(parsed["ok"], true);
+   }
+
+   #[tokio::test]
+   async fn a_tree_is_shared_as_it_is_and_reads_as_its_text_does() {
+      let coalescer = Arc::new(InflightCoalescer::new());
+      let key = ApiClient::inflight_key("x/TweetDetail", "{}", None);
+      let leader = coalescer.join_or_lead(key.clone());
+      let follower = coalescer.join_or_lead(key);
+      let tree = Arc::new(serde_json::json!({"data": {"ok": true}, "errors": []}));
+      let shared = AnswerBody::Tree(Arc::clone(&tree));
+      leader.resolve(async { Ok(((), shared)) }).await.unwrap();
+
+      let (parsed, body) = follower
+         .resolve::<serde_json::Value>(async { panic!("replayed a successful request") })
+         .await
+         .unwrap();
+      assert_eq!(parsed["ok"], true);
+      assert!(matches!(&body, AnswerBody::Tree(held) if Arc::ptr_eq(held, &tree)));
+      let text = AnswerBody::Text(body.text());
+      assert_eq!(
+         ApiClient::parse_coalesced::<serde_json::Value>(&text).unwrap(),
+         parsed
+      );
+
+      // Neither is an answer without its `data`.
+      let empty = AnswerBody::Tree(Arc::new(serde_json::json!({"data": null})));
+      assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(&empty).is_err());
    }
 
    #[tokio::test]
@@ -7678,20 +7741,21 @@ mod tests {
 
    #[test]
    fn a_body_read_past_still_needs_its_data_and_keeps_its_errors() {
+      let text = |body: &'static [u8]| AnswerBody::Text(Bytes::from_static(body));
       // A raw search reads the envelope and nothing under `data`, whatever
       // shape X gave it.
       let page = br#"{"data":{"search_by_raw_query":{"new_field":[1,{"x":null}]}},"errors":[{"message":"m","path":["a"]}]}"#;
       let envelope: GqlResponse<serde::de::IgnoredAny> = serde_json::from_slice(page).unwrap();
       assert!(envelope.data.is_some());
       assert_eq!(envelope.errors.len(), 1);
-      assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(page).is_ok());
+      assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(&text(page)).is_ok());
 
       // A body with no `data` is not an answer, read or not.
       for missing in [&br#"{"data":null}"#[..], &br#"{"errors":[]}"#[..]] {
          let envelope: GqlResponse<serde::de::IgnoredAny> =
             serde_json::from_slice(missing).unwrap();
          assert!(envelope.data.is_none());
-         assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(missing).is_err());
+         assert!(ApiClient::parse_coalesced::<serde::de::IgnoredAny>(&text(missing)).is_err());
       }
       assert!(serde_json::from_slice::<GqlResponse<serde::de::IgnoredAny>>(b"not json").is_err());
    }
@@ -7705,7 +7769,8 @@ mod tests {
       let first = br#"{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"entryId":"cursor-top-9","content":{"cursorType":"Top","value":"TOP"}},{"entryId":"cursor-bottom-0","content":{"cursorType":"Bottom","value":"NEXT"}}]}]}}}}}"#;
       let later = br#"{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[]},{"type":"TimelineReplaceEntry","entry_id_to_replace":"cursor-top-9","entry":{"entryId":"cursor-top-9","content":{"cursorType":"Top","value":"TOP"}}},{"type":"TimelineReplaceEntry","entry_id_to_replace":"cursor-bottom-0","entry":{"entryId":"cursor-bottom-0","content":{"cursorType":"Bottom","value":"AFTER"}}}]}}}}}"#;
       for (body, cursor) in [(&first[..], "NEXT"), (&later[..], "AFTER")] {
-         let page: SearchTimelineData = ApiClient::parse_coalesced(body).unwrap();
+         let page: SearchTimelineData =
+            ApiClient::parse_coalesced(&AnswerBody::Text(Bytes::copy_from_slice(body))).unwrap();
          assert_eq!(
             parser::parse_search_timeline(&page).bottom.as_deref(),
             Some(cursor)

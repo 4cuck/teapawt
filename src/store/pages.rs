@@ -60,6 +60,7 @@ use bytes::Bytes;
 use time::OffsetDateTime;
 use tokio::{
    sync::{
+      Notify,
       OwnedSemaphorePermit,
       Semaphore,
       mpsc,
@@ -142,8 +143,15 @@ use crate::{
 pub const DEFAULT_URL: &str = "host=/var/run/postgresql port=5433 user=teapot dbname=teapot_cache";
 
 /// Connections that only look rows up. One connection answers its lookups
-/// in turn, and a lookup is a fraction of a millisecond.
-const READERS: usize = 12;
+/// in turn, and a lookup is a fraction of a millisecond, or a few where the
+/// row has to come from the disk.
+const READERS: usize = 20;
+/// How long a lookup waits for one of them to come free. All are taken for a
+/// moment many times a minute. With twelve, and no wait at all, that sent
+/// 8,600 lookups a minute to X, each for some 200 ms, in place of a
+/// millisecond here. Readers that are stuck are not waited for: see
+/// [`Stalled`].
+const READER_PATIENCE: Duration = Duration::from_millis(50);
 /// Pages read from X being looked at for keeping at once. One arriving
 /// beyond that is not looked at: keeping must never be what a busy minute
 /// waits on.
@@ -269,6 +277,8 @@ struct Inner {
    repairs:     Repairs,
    /// Which reader the next lookup goes to.
    turn:        AtomicUsize,
+   /// Told each time a reader comes free.
+   freed:       Arc<Notify>,
    stalled:     Stalled,
    rows:        mpsc::Sender<NewRow>,
    tally:       Tally,
@@ -312,6 +322,9 @@ struct Session {
    answer_batch: Statement,
 }
 
+/// Why there is no reader when every open one is on another lookup.
+const BUSY: &str = "busy";
+
 /// Readers still stuck after both the server and caller deadlines. A single
 /// answer and a batch walk the same indexes, but a profile does not.
 #[derive(Default)]
@@ -326,13 +339,21 @@ struct Reader<'a> {
    session:  Arc<Session>,
    cache:    Cache,
    stalled:  &'a Arc<AtomicUsize>,
+   freed:    &'a Arc<Notify>,
    finished: bool,
+}
+
+impl Session {
+   fn release(&self, freed: &Notify) {
+      self.busy.store(false, Ordering::Release);
+      freed.notify_one();
+   }
 }
 
 impl Drop for Reader<'_> {
    fn drop(&mut self) {
       if self.finished {
-         self.session.busy.store(false, Ordering::Release);
+         self.session.release(self.freed);
          return;
       }
 
@@ -341,6 +362,7 @@ impl Drop for Reader<'_> {
       // this backend really is free. Never retry the lookup on another one.
       let session = Arc::clone(&self.session);
       let stalled = Arc::clone(self.stalled);
+      let freed = Arc::clone(self.freed);
       let cache = self.cache;
       tokio::spawn(async move {
          let ready = session.client.check_connection();
@@ -360,7 +382,7 @@ impl Drop for Reader<'_> {
                tracing::info!(?cache, "resuming cache lookups");
             }
          }
-         session.busy.store(false, Ordering::Release);
+         session.release(&freed);
       });
    }
 }
@@ -642,6 +664,7 @@ impl PageStore {
          writer,
          repairs,
          turn: AtomicUsize::new(0),
+         freed: Arc::default(),
          stalled: Stalled::default(),
          rows,
          tally: Tally::default(),
@@ -1240,14 +1263,8 @@ pub fn database_url() -> String {
 
 /// The account a handle names, from the id directory. Nothing is asked of X
 /// for it: a request answered from the store asks X nothing either.
-///
-/// For most of a minute after a start the directory is still being read,
-/// and a name it does not have yet is read from its own row.
 async fn account(handle: &str) -> Option<i64> {
-   match ids::get(handle) {
-      Some(id) => id.parse().ok(),
-      None => ids::from_table(handle).await?.parse().ok(),
-   }
+   ids::find(handle).await?.parse().ok()
 }
 
 /// What X's account record said of a stored page, as it is remembered.
@@ -1588,20 +1605,38 @@ impl Inner {
       self.keep_async(user_id, counts, live, now).await;
    }
 
+   /// A reader for one lookup, as soon as there is one.
+   async fn reader(&self, cache: Cache) -> Result<Reader<'_>, ReadFailure> {
+      let free = async {
+         loop {
+            // Listening before looking, so that a reader that comes free in
+            // between is not missed.
+            let freed = self.freed.notified();
+            match self.free_reader(cache) {
+               Err(BUSY) => freed.await,
+               found => return found,
+            }
+         }
+      };
+      timeout(READER_PATIENCE, free)
+         .await
+         .unwrap_or(Err(BUSY))
+         .map_err(|reason| {
+            self.tally.sorted(name::LOOKUP_FAILED, reason);
+            ReadFailure::Unavailable
+         })
+   }
+
    /// Skip disconnected and occupied readers. Never pipeline more requests
    /// behind one whose server-side progress is unknown.
-   fn reader(&self, cache: Cache) -> Result<Reader<'_>, ReadFailure> {
-      let failed = |reason| {
-         self.tally.sorted(name::LOOKUP_FAILED, reason);
-         ReadFailure::Unavailable
-      };
+   fn free_reader(&self, cache: Cache) -> Result<Reader<'_>, &'static str> {
       let stalled = match cache {
          Cache::Pages => &self.stalled.pages,
          Cache::Answers => &self.stalled.answers,
          Cache::Ids => unreachable!("the ID directory uses its own connection"),
       };
       if stalled.load(Ordering::Acquire) != 0 {
-         return Err(failed("stalled"));
+         return Err("stalled");
       }
       let turn = self.turn.fetch_add(1, Ordering::Relaxed) % self.readers.len();
       let mut reason = "offline";
@@ -1616,12 +1651,13 @@ impl Inner {
                session,
                cache,
                stalled,
+               freed: &self.freed,
                finished: false,
             });
          }
-         reason = "busy";
+         reason = BUSY;
       }
-      Err(failed(reason))
+      Err(reason)
    }
 
    /// One timeout budget per lookup, even for a whole batch of keys.
@@ -1630,7 +1666,7 @@ impl Inner {
       probe: Probe,
       query: impl AsyncFnOnce(&Session) -> Result<T, tokio_postgres::Error>,
    ) -> Result<T, ReadFailure> {
-      let mut reader = self.reader(probe.cache())?;
+      let mut reader = self.reader(probe.cache()).await?;
       let result = timeout(LOOKUP_PATIENCE, query(&reader.session)).await;
       reader.finished = result.is_ok();
       drop(reader);
@@ -2159,6 +2195,7 @@ async fn run_upkeep(store: Weak<Inner>) {
 mod tests {
    use std::collections::BTreeMap;
 
+   use futures_util::future::join_all;
    use tokio::sync::Mutex;
 
    use super::*;
@@ -4075,6 +4112,45 @@ mod tests {
 
    #[tokio::test]
    #[ignore = "requires TEAPOT_STORE_TEST_DATABASE_URL, a Postgres database that may be emptied"]
+   async fn a_lookup_waits_for_a_taken_reader_but_not_for_long() {
+      let Some(url) = scratch() else {
+         return;
+      };
+      let _turn = TURN.lock().await;
+      emptied(&url).await;
+      let store = opened_answers(&url, HOUR).await;
+      let inner = store.0.as_deref().unwrap();
+      let mut taken = Vec::new();
+      while let Ok(reader) = inner.free_reader(Cache::Pages) {
+         taken.push(reader);
+      }
+      assert_eq!(taken.len(), READERS);
+
+      // None comes free: the request goes on to X, and is told why.
+      assert!(matches!(
+         inner.lookup(5, now_unix()).await,
+         Err(ReadFailure::Unavailable)
+      ));
+      assert_eq!(inner.tally.take()["store.lookup_failed.busy"], 1);
+
+      // Many more wait than there are readers, and one reader answers all.
+      let waiting = (0..50).map(|id| inner.lookup(id, now_unix()));
+      let give_back = |mut reader: Reader<'_>| {
+         reader.finished = true;
+         drop(reader);
+      };
+      let free_one = async {
+         sleep(READER_PATIENCE / 10).await;
+         give_back(taken.pop().unwrap());
+      };
+      let (found, ()) = tokio::join!(join_all(waiting), free_one);
+      assert!(found.iter().all(Result::is_ok));
+      assert!(!inner.tally.take().contains_key(name::LOOKUP_FAILED));
+      taken.into_iter().for_each(give_back);
+   }
+
+   #[tokio::test]
+   #[ignore = "requires TEAPOT_STORE_TEST_DATABASE_URL, a Postgres database that may be emptied"]
    async fn a_failed_batch_still_shares_one_flight_and_its_negative_result() {
       let Some(url) = scratch() else {
          return;
@@ -4201,7 +4277,7 @@ mod tests {
       store.keep_answer(key, None, &list);
       counted(&store, &[name::ANSWERS_WRITTEN]).await;
 
-      // A single disconnected reader must not turn every twelfth hit into a miss.
+      // A single disconnected reader must not turn its share of hits into misses.
       inner.readers[0].set(None);
       inner.turn.store(0, Ordering::Relaxed);
       assert!(matches!(

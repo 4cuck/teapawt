@@ -161,7 +161,6 @@ async fn a_dangling_pointer_rebuilds_an_oversized_id_index_and_retries_only_miss
       .await
       .unwrap_err();
    let fault = Damage::from_error(&err).unwrap();
-   assert_eq!(blocks::id_block(&client, &err).await, None);
    for limits in [
       Limits {
          rewrite_mb: 0,

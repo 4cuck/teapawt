@@ -1009,14 +1009,17 @@ type Object = Map<String, Value>;
 /// The app's answer to `query`, as X would have answered the web client.
 ///
 /// `None` for a body that is not a JSON object, which is left as it came.
+///
+/// It is not written out as text: teapot's types are read from it as it is,
+/// and reading them from the text of it again was a tenth of all CPU time.
 #[must_use]
-pub fn web_answer(query: &Query, body: &[u8]) -> Option<Vec<u8>> {
+pub fn web_answer(query: &Query, body: &[u8]) -> Option<Value> {
    let mut answer: Object = serde_json::from_slice(body).ok()?;
    each(answer.get_mut("errors"), web_error);
    if let Some(data) = object_in(&mut answer, "data") {
       (query.answer)(data);
    }
-   serde_json::to_vec(&answer).ok()
+   Some(answer.into())
 }
 
 /// An error names the field it is about by its path, and what an account is

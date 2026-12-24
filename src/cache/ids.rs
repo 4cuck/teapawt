@@ -3,21 +3,17 @@
 //! `UserTweets` needs that id. Without it, the profile waits for
 //! `UserByScreenName` to finish and only then asks for the posts. The id does
 //! not change when the account posts, so the row is not a copy of the page.
-//! The maps are the working copy of the table. There is no size cap: Postgres
-//! is what remembers them across a restart.
 //!
-//! The table runs to tens of millions of rows. Reading it takes about 40
-//! seconds, and the server answers meanwhile. A name asked for in that time
-//! is read from its own row instead of waiting for the whole table: left to
-//! the slower path, every profile opened after a restart took one
-//! `UserByScreenName` longer, about 95 ms, until the last row was in. Each map
-//! is split into shards behind their own locks: one map that size stops every
-//! reader for seconds whenever it doubles.
+//! The table is the directory, and a name is read from its own row when it is
+//! asked for: about 0.2 ms by primary key. Only the names used last are held
+//! in memory as well. The whole table used to be. At 191 million rows that
+//! was 19 GB of this process, and three and a half minutes of reading at
+//! every start, to save a read that costs a thousandth of the call to X it
+//! goes before. Most names are asked for once a day.
 
 use std::{
    collections::HashMap,
    env,
-   future::poll_fn,
    hash::{
       BuildHasher as _,
       Hasher as _,
@@ -25,21 +21,30 @@ use std::{
    },
    iter,
    mem::take,
-   pin::pin,
+   num::NonZeroUsize,
+   slice,
    sync::{
       Arc,
+      Mutex,
+      MutexGuard,
       OnceLock,
+      PoisonError,
       RwLock,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
    },
-   time::{
-      Duration,
-      Instant,
-   },
+   time::Duration,
 };
 
-use futures_core::Stream as _;
+use lru::LruCache;
 use tokio::{
-   sync::mpsc,
+   sync::{
+      Semaphore,
+      mpsc,
+   },
+   task::JoinHandle,
    time::{
       sleep,
       timeout,
@@ -55,7 +60,6 @@ use super::repair::{
    Probe,
    Repairs,
    describe,
-   id_block,
 };
 
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
@@ -73,15 +77,19 @@ fn url() -> String {
    })
 }
 
-/// Blocks of the table a load may step over before it gives up. One damaged
-/// block costs the hundred or so names on it. Without stepping over it, it
-/// cost every name after it: ten million of them, the day one bit of one
-/// cached block was wrong.
-const DAMAGED_BLOCKS_STEPPED_OVER: usize = 64;
-
+/// A name is learned again each time it drops out of memory and is seen, and
+/// nearly always its row says the same already. That row is left as it is:
+/// `DO UPDATE` alone would write a new version of it every time.
 const UPSERT: &str = "\
-INSERT INTO user_ids (username, id) VALUES ($1, $2) ON CONFLICT (username) DO UPDATE SET id = \
-                      EXCLUDED.id";
+INSERT INTO user_ids (username, id)
+SELECT new.username, new.id FROM unnest($1::text[], $2::text[]) AS new (username, id)
+WHERE NOT EXISTS (
+   SELECT FROM user_ids AS held WHERE held.username = new.username AND held.id = new.id
+)
+ON CONFLICT (username) DO UPDATE SET id = EXCLUDED.id";
+/// Names in one such statement. A page of followers alone brings dozens, and
+/// one at a time they could come faster than they are stored.
+const NAMES_AT_ONCE: usize = 256;
 
 const SELECT_ONE: &str = "SELECT id FROM user_ids WHERE username = $1";
 
@@ -95,27 +103,52 @@ const REOPEN_WAIT_MAX: Duration = Duration::from_secs(5);
 
 /// A read by primary key answers in a fraction of a millisecond. One that
 /// has not answered by now is given up on, and the profile takes the path it
-/// would have taken without the row.
-const ROW_PATIENCE: Duration = Duration::from_millis(25);
+/// would have taken without the row. That path costs one `UserByScreenName`,
+/// about 95 ms, so giving up much sooner than that would gain nothing.
+const ROW_PATIENCE: Duration = Duration::from_millis(100);
+/// Where the server gives up on such a read itself, so that one stuck on the
+/// disk does not hold up those queued behind it.
+const ROW_TIMEOUT_MS: u32 = 200;
+/// Connections that read single rows.
+const ROW_READERS: usize = 4;
+/// Reads under way at once over all of them, some 15 ms of work. Past that
+/// the disk is stuck, and a name is not read at all: a request looks up to
+/// three names, and must not wait out [`ROW_PATIENCE`] for each. A read given
+/// up on still counts until the server has answered it.
+const ROWS_AT_ONCE: usize = 256;
 
-/// A shard resizes alone, holding up only the names that hash to it.
+/// A lock for each, so that names seldom wait for one another.
 const SHARDS: usize = 64;
 const SHARDS_U64: u64 = SHARDS as u64;
+/// Names held in memory, about 100 bytes each.
+const NAMES_HELD: usize = 1 << 20;
+/// Ids held for the way back, which only links by id ask for.
+const IDS_HELD: usize = 1 << 17;
 
-type Names = HashMap<Box<str>, u64>;
-type Ids = HashMap<u64, Box<str>>;
+type Names = LruCache<Box<str>, u64>;
+type Ids = LruCache<u64, Box<str>>;
 
+/// The names used last. One that is not here may still be in the table.
 struct Directory {
-   by_name: Vec<RwLock<Names>>,
-   by_id:   Vec<RwLock<Ids>>,
+   by_name: Vec<Mutex<Names>>,
+   by_id:   Vec<Mutex<Ids>>,
+}
+
+/// One shard's part of `held`.
+const fn share(held: usize) -> NonZeroUsize {
+   NonZeroUsize::new(held / SHARDS).expect("every shard holds something")
 }
 
 fn directory() -> &'static Directory {
    static IDS: OnceLock<Directory> = OnceLock::new();
    IDS.get_or_init(|| {
       Directory {
-         by_name: iter::repeat_with(RwLock::default).take(SHARDS).collect(),
-         by_id:   iter::repeat_with(RwLock::default).take(SHARDS).collect(),
+         by_name: iter::repeat_with(|| Mutex::new(Names::new(share(NAMES_HELD))))
+            .take(SHARDS)
+            .collect(),
+         by_id:   iter::repeat_with(|| Mutex::new(Ids::new(share(IDS_HELD))))
+            .take(SHARDS)
+            .collect(),
       }
    })
 }
@@ -125,19 +158,43 @@ fn sender() -> &'static OnceLock<mpsc::UnboundedSender<(String, String)>> {
    &TX
 }
 
-/// A connection of its own for single rows. The one reading the table is
-/// busy with that until the last row.
+/// A connection single rows are read on, and the read prepared on it.
 struct RowReader {
    client:  Client,
    select:  Statement,
    repairs: Repairs,
 }
 
-/// Set only while the table is being read. Once the maps hold every row, a
-/// name they do not have is not in the table either.
-fn row_reader() -> &'static RwLock<Option<Arc<RowReader>>> {
-   static READER: RwLock<Option<Arc<RowReader>>> = RwLock::new(None);
-   &READER
+struct RowReaders {
+   /// Empty while its connection is closed.
+   links: [RwLock<Option<Arc<RowReader>>>; ROW_READERS],
+   /// Which connection the next read goes to.
+   turn:  AtomicUsize,
+   room:  Arc<Semaphore>,
+}
+
+impl RowReaders {
+   fn next(&self) -> Option<Arc<RowReader>> {
+      let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+      (0..ROW_READERS).find_map(|step| {
+         self.links[(turn + step) % ROW_READERS]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|reader| !reader.client.is_closed())
+      })
+   }
+}
+
+fn row_readers() -> &'static RowReaders {
+   static READERS: OnceLock<RowReaders> = OnceLock::new();
+   READERS.get_or_init(|| {
+      RowReaders {
+         links: Default::default(),
+         turn:  AtomicUsize::new(0),
+         room:  Arc::new(Semaphore::new(ROWS_AT_ONCE)),
+      }
+   })
 }
 
 fn name_shard(name: &str) -> usize {
@@ -153,36 +210,64 @@ fn id_shard(id: u64) -> usize {
    usize::try_from((id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) % SHARDS_U64).unwrap_or_default()
 }
 
+fn names(name: &str) -> MutexGuard<'static, Names> {
+   directory().by_name[name_shard(name)]
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn ids(id: u64) -> MutexGuard<'static, Ids> {
+   directory().by_id[id_shard(id)]
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The id of `username` if it is in memory. `None` says nothing about the
+/// table: see [`find`].
 pub fn get(username: &str) -> Option<String> {
    let key = username.to_lowercase();
-   let names = directory().by_name[name_shard(&key)].read().ok()?;
-   names.get(key.as_str()).map(u64::to_string)
+   names(&key).get(&*key).map(u64::to_string)
 }
 
+/// The name last seen with `id`, if it is in memory. The table has no index
+/// that way round, and the few who ask can ask X.
 pub fn username_for(id: &str) -> Option<String> {
    let id = id.parse::<u64>().ok()?;
-   let ids = directory().by_id[id_shard(id)].read().ok()?;
-   ids.get(&id).map(ToString::to_string)
+   ids(id).get(&id).map(ToString::to_string)
 }
 
-/// The id stored for `username`, read from its own row while the table is
-/// still loading. `None` once it has loaded: [`get`] is the whole answer then.
-pub async fn from_table(username: &str) -> Option<String> {
-   let reader = row_reader().read().ok()?.clone()?;
+/// The id of `username`, from memory or from its row. `None` when it is not
+/// stored, or when the database does not say in time.
+pub async fn find(username: &str) -> Option<String> {
+   if let Some(id) = get(username) {
+      return Some(id);
+   }
    let key = username.to_lowercase();
-   let row = timeout(
-      ROW_PATIENCE,
-      reader.client.query_opt(&reader.select, &[&key]),
-   )
-   .await
-   .ok()?
-   .inspect_err(|err| {
-      reader.repairs.read_error(Probe::Ids, err);
-   })
-   .ok()??;
-   let id = cached_id(&key, row.try_get(0).ok()?, &reader.repairs)?;
+   let id = timeout(ROW_PATIENCE, read_row(&key)).await.ok()??;
    file_row(&key, id);
    Some(id.to_string())
+}
+
+async fn read_row(key: &str) -> Option<u64> {
+   let readers = row_readers();
+   let reader = readers.next()?;
+   let room = Arc::clone(&readers.room).try_acquire_owned().ok()?;
+   let name = key.to_owned();
+   // On a task of its own: a read whose caller has gone holds its room until
+   // the server is done with it.
+   tokio::spawn(async move {
+      let row = reader
+         .client
+         .query_opt(&reader.select, &[&name])
+         .await
+         .inspect_err(|err| {
+            reader.repairs.read_error(Probe::Ids, err);
+         });
+      drop(room);
+      cached_id(&name, row.ok()??.try_get(0).ok()?, &reader.repairs)
+   })
+   .await
+   .ok()?
 }
 
 /// Only a readable, malformed mapping is grounds for eviction. A timeout
@@ -197,20 +282,19 @@ fn cached_id(name: &str, id: &str, repairs: &Repairs) -> Option<u64> {
    None
 }
 
-/// Keep a row read ahead of the table. A name learned from X since the start
-/// is newer than its row and stays, as it does when the table is adopted.
+/// Hold a row that was read. A name learned from X while it was being read is
+/// newer than the row and stays.
 fn file_row(key: &str, id: u64) {
-   let directory = directory();
-   let Ok(mut names) = directory.by_name[name_shard(key)].write() else {
-      return;
-   };
-   if names.contains_key(key) {
-      return;
+   {
+      let mut names = names(key);
+      if names.contains(key) {
+         return;
+      }
+      names.put(key.into(), id);
    }
-   names.insert(key.into(), id);
-   drop(names);
-   if let Ok(mut ids) = directory.by_id[id_shard(id)].write() {
-      ids.entry(id).or_insert_with(|| key.into());
+   let mut ids = ids(id);
+   if !ids.contains(&id) {
+      ids.put(id, key.into());
    }
 }
 
@@ -222,114 +306,96 @@ pub fn remember(username: &str, id: &str) {
       return;
    }
    let key = username.to_lowercase();
-   let shard = &directory().by_name[name_shard(&key)];
-   if shard
-      .read()
-      .ok()
-      .is_some_and(|names| names.get(key.as_str()) == Some(&numeric))
-   {
-      return;
-   }
    let previous = {
-      let Ok(mut names) = shard.write() else {
+      let mut names = names(&key);
+      if names.get(&*key) == Some(&numeric) {
          return;
-      };
-      match names.insert(key.as_str().into(), numeric) {
-         Some(stored) if stored == numeric => return,
-         previous => previous,
       }
+      names.put(key.as_str().into(), numeric)
    };
    // The name moved to another account; its old id no longer leads here.
-   if let Some(old) = previous
-      && let Ok(mut ids) = directory().by_id[id_shard(old)].write()
-      && ids.get(&old).is_some_and(|name| **name == *key)
-   {
-      ids.remove(&old);
+   if let Some(old) = previous {
+      let mut ids = ids(old);
+      if ids.peek(&old).is_some_and(|name| **name == *key) {
+         ids.pop(&old);
+      }
    }
-   if let Ok(mut ids) = directory().by_id[id_shard(numeric)].write() {
-      ids.insert(numeric, key.as_str().into());
-   }
+   ids(numeric).put(numeric, key.as_str().into());
    if let Some(tx) = sender().get() {
       let _ = tx.send((key, id.to_owned()));
    }
 }
 
-/// Read every id already stored, then keep new ones as they show up. Runs
-/// beside the server; names remembered meanwhile are kept over the rows.
+/// Open the directory: connections to read names on, and one to write new
+/// ones on. Runs beside the server. A name asked for before it is done is
+/// taken for one that is not stored.
 ///
 /// `database` is where the table is, when it is not in the accounts'
 /// database.
-pub async fn load(database: Option<String>) {
+pub async fn open(database: Option<String>) {
    if let Some(database) = database {
       let _ = URL.set(database);
    }
    let Some(client) = connect().await else {
       return;
    };
-
-   // Queued from here on, so a name learned while the table is read is
-   // written once the writer starts.
    let (tx, rx) = mpsc::unbounded_channel();
    let _ = sender().set(tx);
    let (repairs, worker) = Repairs::queue(url());
-
-   // Single rows are answered beside the table read, until the maps hold
-   // them all.
-   let reader = open_row_reader(repairs.clone()).await;
-   if let Ok(mut slot) = row_reader().write() {
-      *slot = reader;
+   for link in &row_readers().links {
+      tokio::spawn(keep_row_reader(link, repairs.clone()));
    }
-
-   let started = Instant::now();
-   let (names, ids, count) = read_table(&client, &repairs).await;
-   adopt(names, ids);
-   if let Ok(mut slot) = row_reader().write() {
-      *slot = None;
-   }
-   tracing::info!(
-      count,
-      secs = started.elapsed().as_secs_f32(),
-      "loaded user ids from postgres"
-   );
    tokio::spawn(worker);
    tokio::spawn(write_new_ids(client, rx, repairs));
 }
 
-/// The connection single rows are read on while the table loads. Without one
-/// a name waits for the table as before.
-async fn open_row_reader(repairs: Repairs) -> Option<Arc<RowReader>> {
-   let url = url();
-   let (client, connection) = match tokio_postgres::connect(&url, NoTls).await {
-      Ok(connected) => connected,
-      Err(err) => {
-         tracing::warn!(
-            "user ids wait for the whole table, no second connection: {}",
-            describe(&err)
-         );
-         return None;
-      },
-   };
-   tokio::spawn(async move {
-      if let Err(err) = connection.await {
-         tracing::warn!("postgres user-id row connection closed: {err}");
+/// Open `link`'s connection, and open it again each time Postgres closes it.
+async fn keep_row_reader(link: &'static RwLock<Option<Arc<RowReader>>>, repairs: Repairs) -> ! {
+   let hold = |reader| *link.write().unwrap_or_else(PoisonError::into_inner) = reader;
+   let mut wait = REOPEN_WAIT;
+   loop {
+      match open_row_reader(repairs.clone()).await {
+         Ok((reader, driver)) => {
+            hold(Some(Arc::new(reader)));
+            wait = REOPEN_WAIT;
+            let _ = driver.await;
+            hold(None);
+            tracing::warn!("postgres user-id row connection closed; opening another");
+         },
+         // Once for each time the server goes away, not at every try.
+         Err(err) if wait == REOPEN_WAIT => {
+            tracing::warn!("postgres user-id row connection not opened: {err}");
+         },
+         Err(_) => {},
       }
-   });
-   match client.prepare(SELECT_ONE).await {
-      Ok(select) => {
-         Some(Arc::new(RowReader {
+      sleep(wait).await;
+      wait = (wait * 2).min(REOPEN_WAIT_MAX);
+   }
+}
+
+async fn open_row_reader(repairs: Repairs) -> Result<(RowReader, JoinHandle<()>), String> {
+   timeout(REOPEN_PATIENCE, async {
+      let (client, connection) = tokio_postgres::connect(&url(), NoTls).await?;
+      // A connection answers nothing until it is driven.
+      let driver = tokio::spawn(async move {
+         let _ = connection.await;
+      });
+      client
+         .batch_execute(&format!("SET statement_timeout = {ROW_TIMEOUT_MS}"))
+         .await?;
+      let select = client.prepare(SELECT_ONE).await?;
+      Ok::<_, tokio_postgres::Error>((
+         RowReader {
             client,
             select,
             repairs,
-         }))
-      },
-      Err(err) => {
-         tracing::warn!(
-            "user ids wait for the whole table, row read not prepared: {}",
-            describe(&err)
-         );
-         None
-      },
-   }
+         },
+         driver,
+      ))
+   })
+   .await
+   .map_err(|_| "no answer".to_owned())?
+   .map_err(|err| describe(&err))
 }
 
 /// The table's connection, with the table created if it was not there.
@@ -360,128 +426,6 @@ async fn connect() -> Option<tokio_postgres::Client> {
       return None;
    }
    Some(client)
-}
-
-/// Every stored row, sharded the way the directory is.
-async fn read_table(client: &Client, repairs: &Repairs) -> (Vec<Names>, Vec<Ids>, usize) {
-   let mut table = Table::sized(row_estimate(client).await);
-   read_in_order(client).await;
-   let mut resume_at: Option<u64> = None;
-   // Read on from the block after a damaged one. A block before the point
-   // already reached would mean the server did not read in order.
-   while let Err(err) = table.read(client, resume_at, repairs).await {
-      tracing::warn!(
-         count = table.count,
-         "user ids were not all read: {}",
-         describe(&err)
-      );
-      repairs.read_error(Probe::Ids, &err);
-      let Some(block) = id_block(client, &err).await else {
-         break;
-      };
-      if resume_at.is_some_and(|from| block < from) || !table.step_over(block) {
-         break;
-      }
-      resume_at = Some(block + 1);
-   }
-   (table.names, table.ids, table.count)
-}
-
-/// One process reading from the first block to the last, so that when a
-/// block cannot be read, every block before it has been.
-async fn read_in_order(client: &tokio_postgres::Client) {
-   if let Err(err) = client
-      .batch_execute("SET max_parallel_workers_per_gather = 0; SET synchronize_seqscans = off")
-      .await
-   {
-      tracing::warn!("user ids are read in whatever order the server chooses: {err}");
-   }
-}
-
-/// The rows read so far.
-struct Table {
-   names:        Vec<Names>,
-   ids:          Vec<Ids>,
-   count:        usize,
-   /// Damaged blocks stepped over.
-   stepped_over: usize,
-}
-
-impl Table {
-   /// Empty, with room for `rows`, so the shards do not double over and
-   /// over while filling.
-   fn sized(rows: usize) -> Self {
-      let per_shard = rows / SHARDS + rows / SHARDS / 8;
-      Self {
-         names:        iter::repeat_with(|| Names::with_capacity(per_shard))
-            .take(SHARDS)
-            .collect(),
-         ids:          iter::repeat_with(|| Ids::with_capacity(per_shard))
-            .take(SHARDS)
-            .collect(),
-         count:        0,
-         stepped_over: 0,
-      }
-   }
-
-   /// Whether the read may go on past damaged block `block`: it may, until
-   /// [`DAMAGED_BLOCKS_STEPPED_OVER`] have been.
-   fn step_over(&mut self, block: u64) -> bool {
-      if self.stepped_over == DAMAGED_BLOCKS_STEPPED_OVER {
-         tracing::warn!(
-            stepped_over = self.stepped_over,
-            "user ids: too many damaged blocks, stopping there"
-         );
-         return false;
-      }
-      self.stepped_over += 1;
-      tracing::warn!(
-         block,
-         "user ids: stepping over a block the server could not read"
-      );
-      true
-   }
-
-   /// Read the table from block `from` to its end, or from its start.
-   async fn read(
-      &mut self,
-      client: &Client,
-      from: Option<u64>,
-      repairs: &Repairs,
-   ) -> Result<(), tokio_postgres::Error> {
-      let query = from.map_or_else(
-         || "SELECT username, id FROM user_ids".to_owned(),
-         |block| format!("SELECT username, id FROM user_ids WHERE ctid >= '({block},0)'::tid"),
-      );
-      let rows = client.query_raw(&query, iter::empty::<&str>()).await?;
-      let mut rows = pin!(rows);
-      while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-         let row = row?;
-         let (Ok(username), Ok(id)) = (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) else {
-            continue;
-         };
-         let Some(id) = cached_id(username, id, repairs) else {
-            continue;
-         };
-         self.names[name_shard(username)].insert(username.into(), id);
-         self.ids[id_shard(id)].insert(id, username.into());
-         self.count += 1;
-      }
-      Ok(())
-   }
-}
-
-/// Postgres's own count from its last analyze, which costs no table scan.
-async fn row_estimate(client: &tokio_postgres::Client) -> usize {
-   client
-      .query_one(
-         "SELECT reltuples::bigint FROM pg_class WHERE oid = 'user_ids'::regclass",
-         &[],
-      )
-      .await
-      .ok()
-      .and_then(|row| usize::try_from(row.get::<_, i64>(0)).ok())
-      .unwrap_or(0)
 }
 
 /// The connection new ids are written on, and the upsert prepared on it. A
@@ -531,19 +475,43 @@ impl IdWriter {
    }
 
    /// Store every pending name. `false` when the connection closed first: the
-   /// name it was on, and the names not sent yet, stay pending. A name the
-   /// server refused because of physical damage goes to the repair worker.
-   /// Other refusals are dropped, or the same error would repeat forever.
+   /// names it was on, and the names not sent yet, stay pending.
    async fn store(&self, pending: &mut HashMap<String, String>, repairs: &Repairs) -> bool {
       let mut names = take(pending).into_iter();
-      while let Some((username, id)) = names.next() {
-         if let Err(err) = self.client.execute(&self.upsert, &[&username, &id]).await {
+      loop {
+         let batch = names.by_ref().take(NAMES_AT_ONCE).collect::<Vec<_>>();
+         if batch.is_empty() {
+            return true;
+         }
+         // One name the server refuses fails the whole statement. The others
+         // are not to be lost with it.
+         if self.upsert(&batch).await.is_err() && !self.store_each(&batch, repairs).await {
+            pending.extend(batch);
+            pending.extend(names);
+            return false;
+         }
+      }
+   }
+
+   async fn upsert(&self, names: &[(String, String)]) -> Result<u64, tokio_postgres::Error> {
+      let (usernames, ids): (Vec<&str>, Vec<&str>) = names
+         .iter()
+         .map(|(username, id)| (username.as_str(), id.as_str()))
+         .unzip();
+      self.client.execute(&self.upsert, &[&usernames, &ids]).await
+   }
+
+   /// Store `names` one by one. `false` when the connection has closed. A name
+   /// the server refused because of physical damage goes to the repair worker.
+   /// Other refusals are dropped, or the same error would repeat forever.
+   async fn store_each(&self, names: &[(String, String)], repairs: &Repairs) -> bool {
+      for name in names {
+         if let Err(err) = self.upsert(slice::from_ref(name)).await {
             if self.client.is_closed() {
-               pending.insert(username, id);
-               pending.extend(names);
                return false;
             }
-            if !repairs.retry_id(&err, &username, &id) {
+            let (username, id) = name;
+            if !repairs.retry_id(&err, username, id) {
                tracing::warn!(username, "user id was not stored: {}", describe(&err));
             }
          }
@@ -614,32 +582,14 @@ async fn write_new_ids(
    }
 }
 
-/// Swap the maps read from the table in, one shard at a time. Anything the
-/// live shard learned while the table was read is newer and is kept.
-fn adopt(names: Vec<Names>, ids: Vec<Ids>) {
-   let directory = directory();
-   for (live, mut loaded) in directory.by_name.iter().zip(names) {
-      let Ok(mut live) = live.write() else {
-         continue;
-      };
-      loaded.extend(live.drain());
-      *live = loaded;
-   }
-   for (live, mut loaded) in directory.by_id.iter().zip(ids) {
-      let Ok(mut live) = live.write() else {
-         continue;
-      };
-      loaded.extend(live.drain());
-      *live = loaded;
-   }
-}
-
 #[cfg(test)]
 mod tests {
    use std::{
       collections::HashMap,
-      iter,
-      time::Duration,
+      time::{
+         Duration,
+         Instant,
+      },
    };
 
    use tokio::{
@@ -656,19 +606,19 @@ mod tests {
 
    use super::{
       IdWriter,
-      Ids,
-      Names,
+      NAMES_AT_ONCE,
+      ROW_PATIENCE,
+      ROWS_AT_ONCE,
       Repairs,
       SHARDS,
-      adopt,
       connect,
       file_row,
-      from_table,
+      find,
       get,
       id_shard,
-      name_shard,
-      read_table,
+      keep_row_reader,
       remember,
+      row_readers,
       username_for,
       write_new_ids,
    };
@@ -678,62 +628,129 @@ mod tests {
       isolated_url,
    };
 
+   /// Open the connections single rows are read on, on this test's runtime.
+   async fn reading(repairs: &Repairs) {
+      let links = &row_readers().links;
+      for link in links {
+         tokio::spawn(keep_row_reader(link, repairs.clone()));
+      }
+      let open = || {
+         links.iter().all(|link| {
+            let reader = link.read().unwrap();
+            reader.as_ref().is_some_and(|open| !open.client.is_closed())
+         })
+      };
+      for _ in 0..400 {
+         if open() {
+            return;
+         }
+         sleep(Duration::from_millis(25)).await;
+      }
+      assert!(open(), "the row connections did not open");
+   }
+
    #[tokio::test]
-   #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket, entered as its \
-               superuser"]
-   async fn a_block_the_server_cannot_read_costs_only_the_names_on_it() {
+   #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn a_name_is_read_from_its_own_row_and_then_held() {
       let _turn = TURN.lock().await;
-      let url = isolated_url();
-      let (setup, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
-      tokio::spawn(connection);
-      setup
-         .batch_execute(
-            "DROP TABLE IF EXISTS user_ids;
-             CREATE TABLE user_ids (username text PRIMARY KEY, id text NOT NULL);
-             INSERT INTO user_ids SELECT 'damagetest' || n, n::text FROM generate_series(1, 20000) \
-             AS n;",
-         )
+      let client = connect().await.unwrap();
+      client
+         .batch_execute("TRUNCATE user_ids; INSERT INTO user_ids VALUES ('rowread', '7101')")
          .await
          .unwrap();
-      // Counted before anything is damaged. Reading the rows also sets their
-      // hint bits, which is the last change the server has to write out.
-      let on_the_block: i64 = setup
+      let (repairs, worker) = Repairs::queue(isolated_url());
+      tokio::spawn(worker);
+      reading(&repairs).await;
+
+      assert_eq!(get("RowRead"), None);
+      assert_eq!(find("RowRead").await.as_deref(), Some("7101"));
+      assert_eq!(username_for("7101").as_deref(), Some("rowread"));
+      assert_eq!(find("NotInTheTable").await, None);
+
+      // With as many reads under way as there may be, one more is not made
+      // and not waited for.
+      let room = u32::try_from(ROWS_AT_ONCE).unwrap();
+      let stuck = row_readers().room.acquire_many(room).await.unwrap();
+      client
+         .batch_execute("INSERT INTO user_ids VALUES ('laterrow', '7102')")
+         .await
+         .unwrap();
+      let asked = Instant::now();
+      assert_eq!(find("LaterRow").await, None);
+      assert!(asked.elapsed() < ROW_PATIENCE / 2);
+      drop(stuck);
+      assert_eq!(find("LaterRow").await.as_deref(), Some("7102"));
+
+      // Held: the row is not read again.
+      client.batch_execute("TRUNCATE user_ids").await.unwrap();
+      assert_eq!(find("rowread").await.as_deref(), Some("7101"));
+   }
+
+   #[tokio::test]
+   #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn a_name_learned_again_does_not_rewrite_its_row() {
+      let _turn = TURN.lock().await;
+      let client = connect().await.unwrap();
+      client
+         .batch_execute("TRUNCATE user_ids; INSERT INTO user_ids VALUES ('again', '1')")
+         .await
+         .unwrap();
+      let row = async || {
+         let row = client
+            .query_one(
+               "SELECT id, xmin::text, xmax::text FROM user_ids WHERE username = 'again'",
+               &[],
+            )
+            .await
+            .unwrap();
+         [0, 1, 2].map(|column| row.get::<_, String>(column))
+      };
+      let writer = IdWriter::prepare(connect().await.unwrap()).await.unwrap();
+      let (repairs, _worker) = Repairs::queue(isolated_url());
+      let learn = async |id: &str| {
+         let mut pending = HashMap::from([("again".to_owned(), id.to_owned())]);
+         assert!(writer.store(&mut pending, &repairs).await);
+      };
+
+      let before = row().await;
+      learn("1").await;
+      assert_eq!(row().await, before, "neither written nor locked");
+      learn("2").await;
+      assert_eq!(row().await[0], "2", "a handle another account has taken");
+   }
+
+   #[tokio::test]
+   #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn many_names_are_stored_at_once_and_one_refused_costs_only_itself() {
+      let _turn = TURN.lock().await;
+      let client = connect().await.unwrap();
+      client
+         .batch_execute("TRUNCATE user_ids; INSERT INTO user_ids VALUES ('many7', 'old')")
+         .await
+         .unwrap();
+      let writer = IdWriter::prepare(connect().await.unwrap()).await.unwrap();
+      let (repairs, _worker) = Repairs::queue(isolated_url());
+      let last = NAMES_AT_ONCE * 2 + 3;
+      let mut pending = (1..=last)
+         .map(|n| (format!("many{n}"), n.to_string()))
+         .collect::<HashMap<_, _>>();
+      // Text the server does not take, in a batch with names it does.
+      pending.insert("refused\0".to_owned(), "1".to_owned());
+      assert!(writer.store(&mut pending, &repairs).await);
+      assert!(pending.is_empty());
+
+      let row = client
          .query_one(
-            "SELECT count(*) FILTER (WHERE ctid >= '(5,0)' AND ctid < '(6,0)') FROM user_ids",
+            "SELECT count(*), count(*) FILTER (WHERE username = 'many' || id) FROM user_ids",
             &[],
          )
          .await
-         .unwrap()
-         .get(0);
-      assert!(on_the_block > 0);
-      damage(&setup, "user_ids", 5).await;
-      assert!(
-         setup
-            .query_one("SELECT count(*) FROM user_ids", &[])
-            .await
-            .is_err(),
-         "the block was not damaged"
+         .unwrap();
+      let stored = i64::try_from(last).unwrap();
+      assert_eq!(
+         (row.get::<_, i64>(0), row.get::<_, i64>(1)),
+         (stored, stored)
       );
-
-      let client = connect().await.unwrap();
-      let (repairs, worker) = Repairs::queue(url);
-      let (names, _, count) = read_table(&client, &repairs).await;
-
-      assert_eq!(i64::try_from(count).unwrap(), 20_000 - on_the_block);
-      // The first name and the last are on blocks either side of it.
-      for kept in ["damagetest1", "damagetest20000"] {
-         assert!(names[name_shard(kept)].contains_key(kept), "{kept}");
-      }
-
-      drop(repairs);
-      worker.await;
-      // A fresh, ordinary full scan can now read through the old fault.
-      let restored: i64 = setup
-         .query_one("SELECT count(*) FROM user_ids", &[])
-         .await
-         .unwrap()
-         .get(0);
-      assert_eq!(restored, 20_000 - on_the_block);
    }
 
    #[tokio::test]
@@ -773,33 +790,41 @@ mod tests {
    #[ignore = "requires an isolated PostgreSQL cluster on a /tmp Unix socket"]
    async fn malformed_ids_are_evicted_unless_already_replaced() {
       let _turn = TURN.lock().await;
-      let url = isolated_url();
       let client = connect().await.unwrap();
       client
          .batch_execute(
             "TRUNCATE user_ids;
-             INSERT INTO user_ids VALUES ('broken', 'no'), ('fresh', 'bad'), ('', '10'), ('ok', \
-             '42')",
+             INSERT INTO user_ids VALUES ('broken', 'no'), ('fresh', 'bad'), ('sound', '42')",
          )
          .await
          .unwrap();
-      let (repairs, worker) = Repairs::queue(url);
-      let (names, _, count) = read_table(&client, &repairs).await;
-      assert_eq!(count, 1);
-      assert_eq!(names[name_shard("ok")]["ok"], 42);
+      let (repairs, worker) = Repairs::queue(isolated_url());
+      reading(&repairs).await;
+      assert_eq!(find("broken").await, None);
+      assert_eq!(find("fresh").await, None);
+      assert_eq!(find("sound").await.as_deref(), Some("42"));
       client
          .execute("UPDATE user_ids SET id = '43' WHERE username = 'fresh'", &[
          ])
          .await
          .unwrap();
-      drop(repairs);
-      worker.await;
-      let rows = client
-         .query("SELECT id FROM user_ids ORDER BY id", &[])
-         .await
-         .unwrap();
-      let ids: Vec<&str> = rows.iter().map(|row| row.get(0)).collect();
-      assert_eq!(ids, ["42", "43"]);
+      tokio::spawn(worker);
+
+      let mut left = Vec::new();
+      for _ in 0..200 {
+         left = client
+            .query("SELECT id FROM user_ids ORDER BY id", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+         if left.len() == 2 {
+            break;
+         }
+         sleep(Duration::from_millis(25)).await;
+      }
+      assert_eq!(left, ["42", "43"]);
    }
 
    #[test]
@@ -821,24 +846,7 @@ mod tests {
    }
 
    #[test]
-   fn rows_read_from_the_table_do_not_undo_a_name_learned_meanwhile() {
-      remember("MovedHandle", "5001");
-      let mut names = iter::repeat_with(Names::new)
-         .take(SHARDS)
-         .collect::<Vec<_>>();
-      let mut ids = iter::repeat_with(Ids::new).take(SHARDS).collect::<Vec<_>>();
-      for (name, id) in [("movedhandle", 4000_u64), ("tableonly", 4001)] {
-         names[name_shard(name)].insert(name.into(), id);
-         ids[id_shard(id)].insert(id, name.into());
-      }
-      adopt(names, ids);
-      assert_eq!(get("MovedHandle").as_deref(), Some("5001"));
-      assert_eq!(get("tableonly").as_deref(), Some("4001"));
-      assert_eq!(username_for("4001").as_deref(), Some("tableonly"));
-   }
-
-   #[test]
-   fn a_row_read_ahead_of_the_table_is_kept_and_does_not_undo_a_newer_name() {
+   fn a_row_is_held_and_does_not_undo_a_newer_name() {
       file_row("rowahead", 6001);
       assert_eq!(get("RowAhead").as_deref(), Some("6001"));
       assert_eq!(username_for("6001").as_deref(), Some("rowahead"));
@@ -851,10 +859,8 @@ mod tests {
    }
 
    #[tokio::test]
-   async fn no_row_is_read_once_the_table_is_in() {
-      // The reader is only set while the table loads; without it a miss in
-      // the maps is the answer and nothing is asked of Postgres.
-      assert_eq!(from_table("NeverStoredAnywhere").await, None);
+   async fn a_name_is_not_found_while_no_connection_is_open() {
+      assert_eq!(find("NeverStoredAnywhere").await, None);
    }
 
    #[tokio::test]

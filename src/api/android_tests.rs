@@ -1,3 +1,8 @@
+use serde::{
+   Deserialize as _,
+   de::DeserializeOwned,
+};
+
 use super::*;
 use crate::{
    api::{
@@ -9,6 +14,7 @@ use crate::{
       parser,
       schema::{
          ConversationData,
+         GqlResponse,
          ProfileSpotlightsData,
          SearchTimelineData,
          TweetResultsByRestIdsData,
@@ -599,14 +605,26 @@ fn the_settings_that_hide_posts_are_written_where_the_app_writes_them() {
 
 // ── Answers ─────────────────────────────────────────────────────────────
 
-/// An answer of the app's with these instructions, read as every search is.
-fn read(instructions: &Value) -> SearchTimelineData {
+/// `data` of an answer, read from the tree of it, as every page but a search
+/// is.
+fn data<T: DeserializeOwned>(web: &Value) -> T {
+   let envelope = GqlResponse::<T>::deserialize(web).unwrap();
+   envelope.data.unwrap()
+}
+
+/// An answer of the app's to a search, with these instructions.
+fn found(instructions: &Value) -> Value {
    let answer = json!({"data": {"search": {"rest_id": "q", "timeline_response": {
       "id": "x", "timeline": {"id": "y", "instructions": instructions}
    }}}});
-   let web = web_answer(app("SearchTimeline"), &serde_json::to_vec(&answer).unwrap()).unwrap();
-   let mut web: Value = serde_json::from_slice(&web).unwrap();
-   serde_json::from_value(web["data"].take()).unwrap()
+   web_answer(app("SearchTimeline"), &serde_json::to_vec(&answer).unwrap()).unwrap()
+}
+
+/// [`found`], read from the text of it, as every search is.
+fn read(instructions: &Value) -> SearchTimelineData {
+   let text = found(instructions).to_string();
+   let envelope = serde_json::from_str::<GqlResponse<_>>(&text).unwrap();
+   envelope.data.unwrap()
 }
 
 fn entry(id: &str, content: Value) -> Value {
@@ -671,11 +689,18 @@ fn post(id: &str, text: &str) -> Value {
    })
 }
 
+/// The posts are the same whether they are read from the tree of an answer or
+/// from the text of it. A type that took the two differently would lose posts
+/// on one kind of page and not on the other.
 fn page(entries: &[Value]) -> Timeline {
-   parser::parse_search_timeline(&read(&json!([
+   let instructions = json!([
       {"__typename": "TimelineClearCache"},
       {"__typename": "TimelineAddEntries", "entries": entries},
-   ])))
+   ]);
+   let text = parser::parse_search_timeline(&read(&instructions));
+   let tree = parser::parse_search_timeline(&data(&found(&instructions)));
+   assert_eq!(format!("{tree:?}"), format!("{text:?}"));
+   text
 }
 
 fn only(result: Value) -> Tweet {
@@ -1046,12 +1071,11 @@ fn people_and_lists_are_read() {
    assert_eq!(list.cover, "https://pbs.twimg.com/b.jpg");
 }
 
-/// `data` as the app's `name` answers it, read as teapot reads the web
+/// `answer` as the app's `name` answers it, read as teapot reads the web
 /// client's.
-fn answered<T: serde::de::DeserializeOwned>(name: &str, data: &Value) -> T {
-   let body = serde_json::to_vec(&json!({ "data": data })).unwrap();
-   let mut web: Value = serde_json::from_slice(&web_answer(app(name), &body).unwrap()).unwrap();
-   serde_json::from_value(web["data"].take()).unwrap()
+fn answered<T: DeserializeOwned>(name: &str, answer: &Value) -> T {
+   let body = serde_json::to_vec(&json!({ "data": answer })).unwrap();
+   data(&web_answer(app(name), &body).unwrap())
 }
 
 fn entries(entries: &[Value]) -> Value {
@@ -1276,7 +1300,7 @@ fn a_section_is_the_apps_home_timeline_with_a_tag() {
       ]
    }}}});
    let read = web_answer(query, answer.to_string().as_bytes()).unwrap();
-   let page = parser::timeline_posts(&serde_json::from_slice(&read).unwrap());
+   let page = parser::timeline_posts(&read);
    assert_eq!(page.bottom.as_deref(), Some("DAAB"));
    assert_eq!(page.tweets.len(), 1);
    assert_eq!(page.tweets[0].id, 2_136_002_606_157_955_165);
@@ -1314,7 +1338,7 @@ fn an_explore_tab_reads_the_same_from_the_app() {
       }]}
    ]}}}});
    let read = web_answer(app("GenericTimelineById"), answer.to_string().as_bytes()).unwrap();
-   let feed = parser::parse_explore(&serde_json::from_slice(&read).unwrap());
+   let feed = parser::parse_explore(&read);
    let [ExploreItem::Header(title), ExploreItem::Trend(story), ExploreItem::Trend(trend)] =
       &feed.items[..]
    else {
@@ -1337,7 +1361,7 @@ fn a_body_that_is_no_answer_is_left_alone() {
    // An error with no data, and data in a shape not known, stay readable.
    let refused = br#"{"errors":[{"code":88,"message":"Rate limit exceeded","path":null}]}"#;
    for query in QUERIES {
-      let kept: Value = serde_json::from_slice(&web_answer(query, refused).unwrap()).unwrap();
+      let kept = web_answer(query, refused).unwrap();
       assert_eq!(kept["errors"][0]["code"], 88, "{}", query.path);
    }
    for odd in [

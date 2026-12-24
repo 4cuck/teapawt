@@ -154,23 +154,6 @@ fn digits(text: &str) -> bool {
    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Even the read-only startup skip must not mistake an index or TOAST
-/// block number for a position in the ID heap.
-pub async fn id_block(client: &Client, err: &Error) -> Option<u64> {
-   let Damage::Page { block, path } = Damage::from_error(err)? else {
-      return None;
-   };
-   let row = client
-      .query_one(
-         "SELECT pg_relation_filepath('user_ids') = $1 AND
-                 pg_relation_size('user_ids') / current_setting('block_size')::int > $2",
-         &[&path, &i64::from(block)],
-      )
-      .await
-      .ok()?;
-   row.try_get::<_, bool>(0).ok()?.then_some(u64::from(block))
-}
-
 // Names in errors are never SQL identifiers. Match the physical file against
 // the owner's actual cache table or an attached leaf, its primary key and
 // its TOAST relation. The optional four-hour answer slices must match both

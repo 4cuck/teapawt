@@ -745,7 +745,7 @@ impl ApiClient {
       {
          return Some(id.to_owned());
       }
-      if let Some(id) = crate::cache::ids::get(username) {
+      if let Some(id) = crate::cache::ids::find(username).await {
          return Some(id);
       }
       let id = twid_user_id(&self.cookies.snapshot(session_id).await)?;

@@ -253,7 +253,7 @@ async fn fetch_profile(
       .store
       .coalesce(&flight_key, || {
          async {
-            let hint = helpers::user_hint_resolved(username).await;
+            let hint = helpers::user_hint(username).await;
             let rail = skip_rail.then(Vec::new);
             let open = Box::pin(
                state
