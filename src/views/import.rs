@@ -210,7 +210,13 @@ pub(crate) fn admin(
                   "Paste a colon-, pipe-, or dash-delimited account export, a Netscape cookie file, "
                   "a JSON cookie export, or one Cookie header per line. Records missing "
                   code { "auth_token" } " are skipped. A record with no "
-                  code { "ct0" } " is kept; the settings write collects one from X. For the "
+                  code { "ct0" } " is kept; the settings write collects one from X. Lines of the "
+                  "register tool's " code { "sessions.jsonl" } " are taken as they are: each account "
+                  "keeps the phone and device ids it was created with, and its guest token until that "
+                  "is two hours old. One missing its "
+                  code { "oauth_secret" } ", " code { "device" } " or " code { "guest_token" }
+                  " is skipped. The proxy, ISP and the rest of the record are kept too, and a line "
+                  "pasted again fills in what its account lacks. For the "
                   strong { "Grok" }
                   " pool, paste a Grok cookie export (the "
                   code { "grok.json" }
@@ -228,6 +234,7 @@ pub(crate) fn admin(
       nav class="import-nav-row" aria-label="Import navigation" {
          a href=(PUBLIC_PATH) { "← Public inventory" }
          a href="/admin/stats/recent" { "Recently imported →" }
+         a href="/admin/stats/signups" { "Registered accounts →" }
          a href="/admin/stats" { "Admin stats →" }
       }
    })

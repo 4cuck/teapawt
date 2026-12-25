@@ -333,6 +333,10 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
          }
       }
 
+      @if let Some(signup) = data.and_then(|item| item.signup.as_ref()) {
+         (super::signups::how_it_was_created(signup))
+      }
+
       @if let Some(item) = data {
          section class="admin-stats-panel" {
             h2 { "Search response telemetry (PostgreSQL)" }
@@ -555,6 +559,7 @@ mod tests {
          events:     Vec::new(),
          search_24h: None,
          search_7d:  None,
+         signup:     Some(crate::signups::tests::row(77, "evomi", 3, true)),
       };
       let markup = account("dark", 77, Some(&data)).into_string();
       assert!(!markup.contains("style=\""));
@@ -566,6 +571,8 @@ mod tests {
       assert!(markup.contains("Resurrect CT0"));
       assert!(markup.contains("Copy Cookie-Editor JSON"));
       assert!(markup.contains("href=\"/admin/stats/out\""));
+      assert!(markup.contains("How this account was created"));
+      assert!(markup.contains("/admin/stats/signups?by=provider&amp;is=evomi"));
    }
 
    #[test]

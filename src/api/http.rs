@@ -2069,11 +2069,38 @@ const API_REFERER: &str = "https://x.com/";
 /// browser sends that pair: a page the user opened themselves has no referer.
 fn request_headers(purpose: Purpose, headers: &HeaderMap) -> Vec<(String, String)> {
    let mut pairs = header_map_to_pairs(headers);
+   if let Some(lead) = headers.get(LEAD) {
+      pairs.retain(|(name, _)| name != LEAD);
+      let lead: &[(&str, &str)] = match lead.as_bytes() {
+         b"badge" => &[
+            ("x-twitter-polling", "true"),
+            ("accept", "*/*"),
+            ("user-agent", "ktor-client"),
+         ],
+         _ => &[
+            ("accept-language", "en-US"),
+            ("cache-control", "no-store"),
+            ("x-twitter-polling", "true"),
+         ],
+      };
+      pairs.splice(
+         0..0,
+         lead
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+      );
+   }
    if purpose == Purpose::Api && !headers.contains_key(header::REFERER) && !is_navigation(headers) {
       pairs.push((header::REFERER.as_str().to_owned(), API_REFERER.to_owned()));
    }
    pairs
 }
+
+/// Marks a call the app makes with headers of its own ahead of the ones every
+/// call of its has: `badge` for its badge poll, `log` for its event log. Some
+/// are names that come again further on, the badge's `user-agent` among them,
+/// so a map cannot hold them in their places. The mark itself is not sent.
+pub(super) const LEAD: &str = "x-teapot-lead";
 
 /// Whether the caller marked this request as a page load.
 fn is_navigation(headers: &HeaderMap) -> bool {

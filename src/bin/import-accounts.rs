@@ -11,6 +11,8 @@ use std::{
 #[allow(dead_code)]
 #[path = "../accounts.rs"]
 mod accounts;
+#[path = "../attest_key.rs"]
+mod attest_key;
 #[allow(dead_code)]
 #[path = "../types/session.rs"]
 mod types;
@@ -132,7 +134,9 @@ async fn run(command: Command) -> Result<()> {
             .await
             .map_err(|_| Error::Internal("could not read the UTF-8 import file".to_owned()))?;
          let store = AccountStore::connect().await?;
-         let summary = store.import_text_with_source(&text, pool, "cli").await?;
+         let summary = store
+            .import_text_with_source(&text, pool, "cli")
+            .await?;
          println!(
             "imported={} duplicates={} invalid={}",
             summary.imported, summary.duplicates, summary.invalid

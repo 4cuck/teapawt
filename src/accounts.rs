@@ -48,14 +48,20 @@ use tokio_postgres::{
 };
 
 use crate::{
+   attest_key::{
+      self,
+      TokenFacts,
+   },
    error::{
       Error,
       Result,
    },
    types::{
       AccountPool,
+      Attestation,
       Session,
       SessionKind,
+      Signup,
    },
 };
 
@@ -94,6 +100,12 @@ const SCHEMA: &str = "\
       value text NOT NULL,
       PRIMARY KEY (account_id, name)
    );
+   CREATE TABLE IF NOT EXISTS account_attestations (
+      account_id bigint PRIMARY KEY REFERENCES account_sessions(id) ON DELETE CASCADE,
+      private_key text NOT NULL,
+      token text NOT NULL,
+      expires_at bigint NOT NULL
+   );
    CREATE TABLE IF NOT EXISTS account_migrations (name text PRIMARY KEY);
    CREATE TABLE IF NOT EXISTS account_import_batches (
       id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -107,6 +119,22 @@ const SCHEMA: &str = "\
 const INSERT_ACCOUNT: &str = "INSERT INTO account_sessions (id, body) VALUES ($1, $2)";
 const INSERT_IMPORTED_ACCOUNT: &str = "\
    INSERT INTO account_sessions (id, body, imported_at, import_source) VALUES ($1, $2, $3, $4)";
+const FILL_IN_SIGNUP: &str = "\
+   UPDATE account_sessions
+   SET body = jsonb_set(body, '{signup}', coalesce(body->'signup', '{}'::jsonb) || $2::jsonb)
+   WHERE body->>'oauth_token' = $1";
+const SAVE_ATTESTATION: &str = "\
+   INSERT INTO account_attestations (account_id, private_key, token, expires_at)
+   VALUES ($1, $2, $3, $4)
+   ON CONFLICT (account_id) DO UPDATE
+   SET private_key = excluded.private_key, token = excluded.token, expires_at = excluded.expires_at";
+/// Which of two keys the phone has now is told by which got its token last.
+const IMPORT_ATTESTATION: &str = "\
+   INSERT INTO account_attestations AS held (account_id, private_key, token, expires_at)
+   VALUES ($1, $2, $3, $4)
+   ON CONFLICT (account_id) DO UPDATE
+   SET private_key = excluded.private_key, token = excluded.token, expires_at = excluded.expires_at
+   WHERE held.expires_at < excluded.expires_at";
 const INSERT_COOKIE: &str =
    "INSERT INTO account_cookies (account_id, name, value) VALUES ($1, $2, $3)";
 
@@ -263,6 +291,18 @@ async fn lock(tx: &Transaction<'_>) -> Result<()> {
       .await
       .map_err(db_error)?;
    Ok(())
+}
+
+async fn import_attestation(tx: &Transaction<'_>, id: i64, held: &Attestation) -> Result<()> {
+   tx.execute(IMPORT_ATTESTATION, &[
+      &id,
+      &Secret(&held.private_key),
+      &Secret(&held.token),
+      &held.expires_at,
+   ])
+   .await
+   .map(drop)
+   .map_err(db_error)
 }
 
 async fn migrated(client: &impl tokio_postgres::GenericClient) -> Result<bool> {
@@ -429,6 +469,51 @@ impl AccountStore {
       tx.commit().await.map_err(db_error)
    }
 
+   /// The key an account's phone enrolled, and the last token it was given.
+   pub async fn attestation(&self, id: i64) -> Result<Option<Attestation>> {
+      let row = self
+         .client
+         .lock()
+         .await
+         .query_opt(
+            "SELECT private_key, token, expires_at FROM account_attestations WHERE account_id = $1",
+            &[&id],
+         )
+         .await
+         .map_err(db_error)?;
+      row.map(|row| {
+         Ok(Attestation {
+            private_key: row.try_get(0).map_err(db_error)?,
+            token:       row.try_get(1).map_err(db_error)?,
+            expires_at:  row.try_get(2).map_err(db_error)?,
+         })
+      })
+      .transpose()
+   }
+
+   /// Keep the key and token an account's phone has now, or that it has none.
+   pub async fn save_attestation(&self, id: i64, held: Option<&Attestation>) -> Result<()> {
+      let client = self.client.lock().await;
+      let saved = match held {
+         Some(held) => {
+            client
+               .execute(SAVE_ATTESTATION, &[
+                  &id,
+                  &Secret(&held.private_key),
+                  &Secret(&held.token),
+                  &held.expires_at,
+               ])
+               .await
+         },
+         None => {
+            client
+               .execute("DELETE FROM account_attestations WHERE account_id = $1", &[&id])
+               .await
+         },
+      };
+      saved.map(drop).map_err(db_error)
+   }
+
    pub async fn demote(&self, id: i64) -> Result<()> {
       let client = self.client.lock().await;
       require_migration(&*client).await?;
@@ -576,16 +661,44 @@ impl AccountStore {
             )
             .await
             .map_err(db_error)?;
+         // An account created as the app has no `auth_token` to be told by.
+         let exists_by_oauth = tx
+            .prepare(
+               "SELECT id FROM account_sessions WHERE body->>'oauth_token' <> '' AND \
+                body->>'oauth_token' = $1 LIMIT 1",
+            )
+            .await
+            .map_err(db_error)?;
          let insert_account = tx.prepare(INSERT_IMPORTED_ACCOUNT).await.map_err(db_error)?;
          let insert_cookie = tx.prepare(INSERT_COOKIE).await.map_err(db_error)?;
          let pool_name = pool.stored();
          for (mut session, jar) in accounts {
-            if tx
-               .query_opt(&exists, &[&Secret(&session.auth_token)])
+            let (known, credential) = if session.auth_token.is_empty() {
+               (&exists_by_oauth, &session.oauth_token)
+            } else {
+               (&exists, &session.auth_token)
+            };
+            if let Some(stored) = tx
+               .query_opt(known, &[&Secret(credential)])
                .await
                .map_err(db_error)?
-               .is_some()
             {
+               // What a record says of the signup that the stored one does
+               // not, as when the account was imported before it was kept.
+               if let Some(signup) = &session.signup {
+                  let details = serde_json::to_value(signup)
+                     .map_err(|_| store_error("could not encode a signup"))?;
+                  tx.execute(FILL_IN_SIGNUP, &[
+                     &Secret(&session.oauth_token),
+                     &Secret(details),
+                  ])
+                  .await
+                  .map_err(db_error)?;
+                  if let Some(held) = &session.attestation {
+                     let id: i64 = stored.try_get(0).map_err(db_error)?;
+                     import_attestation(&tx, id, held).await?;
+                  }
+               }
                summary.duplicates += 1;
                continue;
             }
@@ -605,6 +718,9 @@ impl AccountStore {
             ])
             .await
             .map_err(db_error)?;
+            if let Some(held) = &session.attestation {
+               import_attestation(&tx, session.id, held).await?;
+            }
             for (name, value) in jar {
                tx.execute(&insert_cookie, &[&session.id, &name, &Secret(value)])
                   .await
@@ -1378,8 +1494,106 @@ fn parse_json_import(value: &Value, record: &mut impl FnMut(Option<(Session, Coo
             parse_json_import(item, record);
          }
       },
+      _ if value.get("oauth_token").is_some()
+         && value.get("device").is_some_and(Value::is_object) =>
+      {
+         record(parse_signup(value));
+      },
       _ => record(parse_json_jar(value)),
    }
+}
+
+/// An account as the register tool saves it: the `OAuth` token X gave the
+/// Android app at signup, with the phone and guest token it signed up with.
+///
+/// Every field its calls present has to be there. A record without its
+/// `oauth_secret` cannot sign a call, and one without its phone would go out as
+/// another, so neither is taken.
+fn parse_signup(value: &Value) -> Option<(Session, CookieJar)> {
+   let text = |name: &str| value.get(name).and_then(Value::as_str);
+   let username = text("username")?;
+   let (token, secret) = (text("oauth_token")?, text("oauth_secret")?);
+   if username.is_empty()
+      || username.chars().any(char::is_control)
+      || !is_oauth_token(token)
+      || !is_oauth_secret(secret)
+   {
+      return None;
+   }
+   // All of the record is kept but the credentials, which are the session's.
+   let mut record = value.clone();
+   for name in ["username", "password", "kind", "oauth_token", "oauth_secret", "attestation"] {
+      record.as_object_mut()?.remove(name);
+   }
+   let signup = serde_json::from_value::<Signup>(record).ok()?;
+   let device = &signup.device;
+   let presented = [
+      &device.user_agent,
+      &device.client_uuid,
+      &device.trusted_device_id,
+      &device.device_id,
+      &device.model,
+      &device.os_version_number,
+      &device.app.version,
+      &device.app.version_code,
+      &device.app.flavor,
+      &device.app.api_version,
+   ];
+   if !presented.into_iter().all(|field| is_presentable(field))
+      || signup.guest_token.is_empty()
+      || !signup.guest_token.bytes().all(|byte| byte.is_ascii_digit())
+   {
+      return None;
+   }
+   let attestation = value.get("attestation").filter(|held| !held.is_null()).and_then(|held| {
+      let read = parse_attestation(held, token, &device.client_uuid);
+      if read.is_none() {
+         tracing::warn!(
+            username,
+            "the attestation of an imported account is not of its own phone and is left out; it \
+             will enrol a new key"
+         );
+      }
+      read.map(Box::new)
+   });
+   let session = Session {
+      username: username.to_owned(),
+      kind: SessionKind::OAuth,
+      oauth_token: token.to_owned(),
+      oauth_secret: secret.to_owned(),
+      signup: Some(Box::new(signup)),
+      attestation,
+      ..Session::default()
+   };
+   Some((session, CookieJar::new()))
+}
+
+/// The key a phone enrolled at signup and the `x-attest-token` it was given.
+///
+/// X takes a token from the account, phone and key it was minted for alone. One
+/// of another account, such as the one a signup itself is made under, is
+/// refused here.
+fn parse_attestation(held: &Value, oauth_token: &str, client_uuid: &str) -> Option<Attestation> {
+   let text = |name: &str| held.get(name).and_then(Value::as_str).map(str::trim);
+   let token = text("token")?;
+   let facts = TokenFacts::read(token)?;
+   let account = oauth_token.split('-').next()?;
+   let key = attest_key::read(text("private_key")?)?;
+   (facts.account == account && facts.client_uuid == client_uuid && facts.names(&key))
+      .then_some(())?;
+   Some(Attestation {
+      private_key: attest_key::write(&key)?,
+      token:       token.to_owned(),
+      expires_at:  facts.expires_at,
+   })
+}
+
+/// Text that can go out as it is, in a header and in the JSON a key signs.
+fn is_presentable(field: &str) -> bool {
+   !field.trim().is_empty()
+      && field
+         .bytes()
+         .all(|byte| (b' '..=b'~').contains(&byte) && byte != b'"' && byte != b'\\')
 }
 
 fn parse_json_jar(value: &Value) -> Option<(Session, CookieJar)> {
@@ -1734,6 +1948,136 @@ mod tests {
       assert_eq!(accounts[3].0.ct0, "fake-f");
       assert_eq!(accounts[4].0.auth_token, "fake-g");
       assert!(accounts[4].0.ct0.is_empty());
+   }
+
+   /// A line of the register tool's `sessions.jsonl`, with made-up credentials.
+   fn signup_record() -> Value {
+      serde_json::json!({
+         "username": "briskmeadow1",
+         "password": "not-kept",
+         "created_at": 1_798_203_443,
+         "method": "android",
+         "kind": "oauth",
+         "oauth_token": "1234567890123456789-abcDEF0123456789abcDEF01234567",
+         "oauth_secret": "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABCDE",
+         "user_id": "1234567890123456789",
+         "device": {
+            "brand": "google",
+            "model": "Pixel 10 Pro XL",
+            "sdkInt": 36,
+            "clientUuid": "11111111-2222-4333-8444-555555555555",
+            "trustedDeviceId": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+            "deviceId": "0123456789abcdef",
+            "userAgent": "TwitterAndroid/12.54.2-prod.01 (312542001-r-01) Pixel+10+Pro+XL/16 (Google;Pixel 10 Pro XL;google;mustang;0;;1;2015)",
+            "osVersionNumber": "Pixel+10+Pro+XL/16.",
+            "app": {
+               "version": "12.54.2-prod.01",
+               "build": "312542001-r-01",
+               "versionCode": "312542001",
+               "flavor": "beta",
+               "apiVersion": "5"
+            },
+            "props": { "ro.product.model": "Pixel 10 Pro XL" }
+         },
+         "contact": { "kind": "email", "value": "someone@example.com" },
+         "proxy": { "provider": "evomi", "protocol": "socks5", "ip": "203.0.113.10", "asn": 7018 },
+         "keybox_brand": "oneplus",
+         "prelude_dispatch_id": "00000000-1111-7222-8333-444444444444",
+         "guest_token": "2136446000000000000"
+      })
+   }
+
+   #[test]
+   fn a_registered_account_is_imported_with_its_phone() {
+      let record = signup_record();
+      let (accounts, summary) = parse_import(&format!("{record}\n{record}\n"));
+      assert_eq!((accounts.len(), summary.invalid), (2, 0));
+      let (session, jar) = &accounts[0];
+      assert!(jar.is_empty() && session.auth_token.is_empty() && session.ct0.is_empty());
+      assert_eq!(session.kind, SessionKind::OAuth);
+      assert_eq!(session.username, "briskmeadow1");
+      assert_eq!(session.oauth_token, record["oauth_token"].as_str().unwrap());
+      assert_eq!(session.oauth_secret, record["oauth_secret"].as_str().unwrap());
+
+      // The phone is what was written down, to the last field, and still is
+      // once it has been through the store.
+      let stored = session_body(session).unwrap();
+      let loaded: Session = serde_json::from_value(stored.clone()).unwrap();
+      assert_eq!(loaded.signup, session.signup);
+      assert_eq!(stored["signup"]["device"], record["device"]);
+      assert_eq!(stored["signup"]["guest_token"], record["guest_token"]);
+      assert_eq!(stored["signup"]["keybox_brand"], "oneplus");
+      // So is all else that was written down of the signup, but no credential.
+      for name in ["proxy", "contact", "created_at", "method", "user_id", "prelude_dispatch_id"] {
+         assert_eq!(stored["signup"][name], record[name], "{name}");
+      }
+      for name in ["username", "password", "kind", "oauth_token", "oauth_secret"] {
+         assert!(stored["signup"].get(name).is_none(), "{name}");
+      }
+      assert!(!stored.to_string().contains("not-kept"));
+
+      // One line alone is read the same way.
+      assert_eq!(parse_import(&record.to_string()).0.len(), 1);
+   }
+
+   #[test]
+   fn a_registered_account_missing_what_it_presents_is_skipped() {
+      for name in ["oauth_token", "oauth_secret", "guest_token", "username"] {
+         let mut record = signup_record();
+         record[name] = "".into();
+         let (accounts, summary) = parse_import(&record.to_string());
+         assert_eq!((accounts.len(), summary.invalid), (0, 1), "{name}");
+      }
+      for name in ["userAgent", "clientUuid", "trustedDeviceId", "deviceId", "model", "osVersionNumber"] {
+         let mut record = signup_record();
+         record["device"].as_object_mut().unwrap().remove(name);
+         assert_eq!(parse_import(&record.to_string()).1.invalid, 1, "{name}");
+      }
+      // A header cannot carry a line break, nor the signed JSON a quote.
+      for value in ["a\nb", "a\"b"] {
+         let mut record = signup_record();
+         record["device"]["model"] = value.into();
+         assert_eq!(parse_import(&record.to_string()).1.invalid, 1, "{value:?}");
+      }
+      // A record from before the phone was saved would go out as another one.
+      let mut record = signup_record();
+      record.as_object_mut().unwrap().remove("device");
+      assert_eq!(parse_import(&record.to_string()).1.invalid, 1);
+   }
+
+   #[test]
+   fn a_phone_brings_the_key_it_enrolled() {
+      const ACCOUNT: &str = "1234567890123456789";
+      const UUID: &str = "11111111-2222-4333-8444-555555555555";
+      let key = p256::SecretKey::random(&mut rand_core::OsRng);
+      let private_key = attest_key::write(&key).unwrap();
+      let import = |token: String, private_key: &str| {
+         let mut record = signup_record();
+         record["attestation"] = serde_json::json!({ "token": token, "private_key": private_key });
+         let (mut accounts, summary) = parse_import(&record.to_string());
+         assert_eq!((accounts.len(), summary.invalid), (1, 0));
+         accounts.remove(0).0
+      };
+      let token = attest_key::token_for(&key, ACCOUNT, UUID, 1_798_240_000);
+      let session = import(token.clone(), &private_key);
+      let held = session.attestation.as_deref().unwrap();
+      assert_eq!((&held.token, &held.private_key), (&token, &private_key));
+      assert_eq!(held.expires_at, 1_798_240_000);
+      // It is a credential, and no part of what is kept of the signup.
+      let stored = session_body(&session).unwrap().to_string();
+      assert!(!stored.contains(&token) && !stored.contains(&private_key));
+      assert!(!format!("{session:?}").contains(&private_key));
+
+      // One of another account, phone or key is left out, and the account is not.
+      let other = p256::SecretKey::random(&mut rand_core::OsRng);
+      for token in [
+         attest_key::token_for(&key, "99", UUID, 1_798_240_000),
+         attest_key::token_for(&key, ACCOUNT, "another-phone", 1_798_240_000),
+         attest_key::token_for(&other, ACCOUNT, UUID, 1_798_240_000),
+         "not a token".to_owned(),
+      ] {
+         assert!(import(token, &private_key).attestation.is_none());
+      }
    }
 
    #[test]

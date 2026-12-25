@@ -251,6 +251,8 @@ pub(crate) struct AccountData {
    pub(crate) events:     Vec<AccountEvent>,
    pub(crate) search_24h: Option<SearchAccountSummary>,
    pub(crate) search_7d:  Option<SearchAccountSummary>,
+   /// How it was created, where it was imported with that.
+   pub(crate) signup:     Option<crate::signups::SignupRow>,
 }
 
 /// What a manual health or search probe found, and whether it changed the
@@ -1073,10 +1075,11 @@ async fn account_data(state: &AppState, id: i64) -> Option<AccountData> {
       return None;
    }
    let store = state.stats.as_ref()?;
-   let (events, search_24h, search_7d) = tokio::join!(
+   let (events, search_24h, search_7d, signup) = tokio::join!(
       store.account_timeline(id),
       store.account_search_summary(id, 24 * 60),
       store.account_search_summary(id, 7 * 24 * 60),
+      state.signups.load(Some(id)),
    );
    Some(AccountData {
       account,
@@ -1084,6 +1087,7 @@ async fn account_data(state: &AppState, id: i64) -> Option<AccountData> {
       events: events.unwrap_or_default(),
       search_24h: search_24h.ok().flatten(),
       search_7d: search_7d.ok().flatten(),
+      signup: signup.unwrap_or_default().pop(),
    })
 }
 

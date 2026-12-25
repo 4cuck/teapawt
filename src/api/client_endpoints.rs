@@ -2270,6 +2270,7 @@ impl ApiClient {
       session: &SessionLease,
       tweet_id: &str,
    ) -> Result<Translation> {
+      super::browser_account(session)?;
       let url = endpoints::translate_url(tweet_id);
       let api_path = format!(
          "/i/api/1.1/strato/column/None/tweetId={tweet_id},destinationLanguage=None,\

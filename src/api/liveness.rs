@@ -348,7 +348,7 @@ impl super::ApiClient {
 
    /// The ~30s badge poll, a plain app GET.
    async fn liveness_badge(&self, session: &SessionLease) {
-      let _ = self.send_own_as_app(session, BADGE_URL, None).await;
+      self.poll_badge(session, BADGE_URL).await;
    }
 
    /// A home-timeline refresh, the app's `POST` with a believable body.
@@ -357,7 +357,8 @@ impl super::ApiClient {
          return;
       };
       let url = format!("{}/{}", endpoints::API_URL, home.resolved_path());
-      let _ = self.send_own_as_app(session, &url, Some(android::Body::Json(HOME_BODY))).await;
+      let body = home_body(session.signup.as_deref());
+      self.refresh_home(session, &url, &body).await;
    }
 
    /// A `client_event` telemetry log, the app's biggest footprint, with a fresh
@@ -365,6 +366,34 @@ impl super::ApiClient {
    async fn liveness_jot(&self, session: &SessionLease) {
       let _ = self.send_app_telemetry(session, JOT_URL, &jot_body(session.id)).await;
    }
+}
+
+/// [`HOME_BODY`] with the screen and battery of the phone an account was
+/// created on, where that is known.
+fn home_body(signup: Option<&crate::types::Signup>) -> String {
+   let Some(signup) = signup else {
+      return HOME_BODY.to_owned();
+   };
+   let number = |name: &str| signup.device.rest.get(name).and_then(serde_json::Value::as_f64);
+   let mut body = HOME_BODY.to_owned();
+   if let (Some(width), Some(height), Some(density)) =
+      (number("width"), number("height"), number("density"))
+   {
+      body = body.replace(
+         r#"\"dpi\":560,\"height\":3120,\"width\":1440"#,
+         &format!(
+            r#"\"dpi\":{:.0},\"height\":{height:.0},\"width\":{width:.0}"#,
+            density * 160.0
+         ),
+      );
+   }
+   if let Some(battery) = number("batteryLevel") {
+      body = body.replace(
+         r#"\"battery_level\":0.62"#,
+         &format!(r#"\"battery_level\":{battery:.2}"#),
+      );
+   }
+   body
 }
 
 /// A plausible `client_event` payload for `id`, with a fresh timestamp and the
@@ -375,7 +404,7 @@ fn jot_body(id: i64) -> String {
    let log = format!(
       r#"[{{"_category_":"client_event","ts":{now_ms},"event_name":"android:app::::become_active","session_id":"{session}","client_event_sequence_number":1,"client_event_sequence_start_timestamp":{now_ms},"format_version":2,"mobile_details":{{"orientation":1}}}}]"#
    );
-   format!("log={}", urlencode(&log))
+   format!("log={}&client_sent_at_ms={now_ms}&mode=embedded", urlencode(&log))
 }
 
 /// Percent-encode everything that is not an unreserved character, as a form
@@ -407,8 +436,10 @@ mod tests {
    };
 
    use super::{
+      HOME_BODY,
       MAX_PER_TICK,
       Mode,
+      home_body,
       jot_body,
       longest_idle,
       urlencode,
@@ -440,6 +471,24 @@ mod tests {
          .split_once("session_id%22%3A%22")
          .expect("a session_id field");
       after.split_once("%22").expect("a closing quote").0
+   }
+
+   #[test]
+   fn a_home_refresh_names_the_screen_of_the_account_s_own_phone() {
+      let signup: crate::types::Signup = serde_json::from_str(
+         r#"{"device":{"width":1080,"height":2400,"density":3,"batteryLevel":0.69}}"#,
+      )
+      .unwrap();
+      let body = home_body(Some(&signup));
+      assert!(
+         body.contains(r#"\"display_size\":{\"dpi\":480,\"height\":2400,\"width\":1080}"#),
+         "{body}"
+      );
+      assert!(body.contains(r#"\"battery_level\":0.69,"#), "{body}");
+      let read: serde_json::Value = serde_json::from_str(&body).unwrap();
+      let variables = read["variables"].as_str().unwrap();
+      assert!(serde_json::from_str::<serde_json::Value>(variables).is_ok());
+      assert_eq!(home_body(None), HOME_BODY);
    }
 
    #[test]

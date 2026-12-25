@@ -2031,6 +2031,54 @@ td a:hover strong {
   font-weight: 650;
 }
 
+/* How an account was created: short facts in lists, not one card each. */
+.signup-facts-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.signup-facts-head h2 { margin: 0; }
+
+.signup-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px 32px;
+  margin-bottom: 14px;
+}
+
+.signup-facts h3 {
+  margin: 0 0 4px;
+  color: var(--admin-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.signup-facts dl { margin: 0; }
+
+.signup-facts dl > div {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 12px;
+  padding: 4px 0;
+  border-top: 1px solid var(--admin-border);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.signup-facts dt { color: var(--admin-muted); }
+
+.signup-facts dd {
+  margin: 0;
+  color: var(--admin-fg-strong);
+  overflow-wrap: anywhere;
+}
+
+.signup-facts code { font-size: 12px; }
+
 .admin-flags,
 .admin-state-list {
   display: flex;

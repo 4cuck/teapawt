@@ -96,11 +96,12 @@ impl ApiClient {
    /// read with non-empty results.
    pub(super) async fn probe_search_capable(&self, session_id: i64) -> Result<bool> {
       let session = self.sessions.probe_lease(session_id).await?;
+      let (words, tab) = self.check_search(session_id);
       self
          .graphql_request_inner::<super::schema::SearchTimelineData>(
             &session,
             self.search_probe_endpoint(),
-            &endpoints::search_vars("news", None, "Latest"),
+            &endpoints::search_vars(words, None, tab),
             endpoints::SEARCH_FEATURES,
             None,
          )
@@ -114,8 +115,15 @@ impl ApiClient {
       session_id: i64,
       mode: ProbeMode,
    ) -> Result<ProbeReport> {
+      // The health probe asks as the web client, with cookies an account
+      // created as the Android app does not have. Its search says as much.
+      let from_app = self
+         .sessions
+         .credentials(session_id)
+         .is_some_and(|credentials| credentials.signup.is_some());
       match mode {
-         ProbeMode::Health => self.probe_health(session_id).await,
+         ProbeMode::Health if !from_app => self.probe_health(session_id).await,
+         ProbeMode::Health => self.probe_search(session_id).await,
          ProbeMode::Search => self.probe_search(session_id).await,
       }
    }

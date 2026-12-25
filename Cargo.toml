@@ -109,6 +109,11 @@ xitter-txid = { path = "vendor/xitter-txid" }
 # tracking for Chromium's google_initial_rtt (0x3127) transport parameter.
 koon-core = { path = "vendor/koon-core" }
 
+[patch."https://github.com/scrape-hub/http2.git"]
+# Local patch that sends a request's headers as listed (`frame::FieldList`): the
+# X app names a header twice in one request, and a `HeaderMap` groups the two.
+http2 = { path = "vendor/http2" }
+
 [profile.dev]
 opt-level = 1
 

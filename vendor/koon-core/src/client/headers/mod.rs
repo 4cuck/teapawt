@@ -19,7 +19,7 @@ pub(crate) use fetch_metadata::{cookie_context, cookie_rules, redirect_referrer}
 pub use order::host_header;
 use order::{finalize_http1, finalize_multiplexed, order_headers, sonoma_order, sort_into};
 pub use util::header_value;
-use util::{content_length, cookie_header, merge_caller_headers, remove};
+use util::{content_length, cookie_header, list_caller_headers, merge_caller_headers, remove};
 pub use websocket::{build_websocket, build_websocket_h2};
 
 impl Family {
@@ -68,7 +68,11 @@ pub struct HeaderInput<'a> {
 
 pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<HeaderDict>) {
     let family = Family::of(input.profile);
-    let caller = merge_caller_headers(input.client_headers, input.request_headers);
+    let caller = if family == Family::OkHttp {
+        list_caller_headers(input.client_headers, input.request_headers)
+    } else {
+        merge_caller_headers(input.client_headers, input.request_headers)
+    };
     let caller_value = |name: &str| header_value(&caller, name);
 
     let mut headers: Vec<(String, String)> = input
@@ -140,6 +144,12 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
         );
     }
 
+    if family == Family::OkHttp {
+        // The caller's stand where the caller has them.
+        headers.retain(|(name, _)| {
+            matches!(name.as_str(), "cookie" | "content-length") || caller_value(name).is_none()
+        });
+    }
     let mut custom_casing: Vec<(String, String)> = Vec::new();
     for (name, value) in caller.iter().cloned() {
         let lower = name.to_ascii_lowercase();
@@ -147,15 +157,8 @@ pub(crate) fn build(input: &HeaderInput) -> (Vec<(String, String)>, Option<Heade
             continue;
         }
         match headers.iter().position(|(k, _)| *k == lower) {
-            Some(i) if family == Family::OkHttp => {
-                headers.remove(i);
-                headers.push((lower.clone(), value));
-                if name != lower {
-                    custom_casing.push((lower, name));
-                }
-            }
-            Some(i) => headers[i].1 = value,
-            None => {
+            Some(i) if family != Family::OkHttp => headers[i].1 = value,
+            _ => {
                 headers.push((lower.clone(), value));
                 if name != lower {
                     custom_casing.push((lower, name));

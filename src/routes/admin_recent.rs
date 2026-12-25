@@ -452,6 +452,8 @@ pub(crate) struct RecentAccountRow {
    pub search_remaining:          Option<i32>,
    pub search_limit:              Option<i32>,
    pub latest_event:              Option<AccountEvent>,
+   /// How a registered account was created, in a line.
+   pub made_with:                 Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -622,6 +624,7 @@ fn build_row(
          search_remaining,
          search_limit,
          latest_event: None,
+         made_with: None,
       }
    } else {
       let pool = stored_pool_label(&record.stored_pool);
@@ -664,6 +667,7 @@ fn build_row(
          search_remaining: None,
          search_limit: None,
          latest_event: None,
+         made_with: None,
       }
    }
 }
@@ -958,8 +962,21 @@ async fn build_snapshot(state: &AppState, query: &RecentAccountsQuery) -> Recent
    } else {
       HashMap::new()
    };
+   let mut made_with: HashMap<i64, String> = if page_ids.is_empty() {
+      HashMap::new()
+   } else {
+      state
+         .signups
+         .load(None)
+         .await
+         .unwrap_or_default()
+         .into_iter()
+         .map(|signup| (signup.id, signup.summary()))
+         .collect()
+   };
    for row in &mut page_rows {
       row.latest_event = latest_events.remove(&row.id);
+      row.made_with = made_with.remove(&row.id);
    }
 
    RecentAccountsPageData {

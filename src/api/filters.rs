@@ -622,7 +622,8 @@ impl ApiClient {
          endpoints::ACCOUNT_SETTINGS
       };
       let session = self.sessions.acquire_id(session_id, key).await?;
-      if session.kind != SessionKind::Cookie {
+      // An account created as the app writes its settings as the app alone.
+      if session.kind != SessionKind::Cookie && !(as_app && session.signup.is_some()) {
          return Ok(user_id.is_some());
       }
 
@@ -1098,6 +1099,7 @@ impl ApiClient {
       api_path: &str,
       content_type: &'static str,
    ) -> Result<header::HeaderMap> {
+      super::client::browser_account(session)?;
       let strict_tid = self.sessions.is_search_session(session.id);
       let (bearer, tid) = self
          .bearer_and_tid_for(session.id, strict_tid, method, api_path)

@@ -299,8 +299,18 @@ const ATTEST_PATIENCE: Duration = Duration::from_secs(8);
 const ATTEST_RENEW_SECS: i64 = 120;
 /// A token this close to its end is not sent: X may read it after it is over.
 const ATTEST_MARGIN_SECS: i64 = 15;
+/// A token X refuses this soon after it was minted is refused for its key.
+const ATTEST_TRIED_SECS: i64 = 600;
+/// X's codes for what is wrong with a call or an account and not with a key: a
+/// timeout, the sign-in, a suspension, the rate, X itself, the guest token, a
+/// lock.
+const NOT_THE_KEY: [i64; 10] = [29, 32, 63, 64, 88, 89, 130, 131, BAD_GUEST_TOKEN, 326];
 /// How long an account that could not be attested sits a query out.
 const ATTEST_REST: Duration = Duration::from_secs(300);
+/// How long an account X gave no guest token goes without before it asks again.
+const GUEST_RETRY_MS: i64 = 60_000;
+/// X's code for a guest token it does not take.
+const BAD_GUEST_TOKEN: i64 = 239;
 /// The app's three attestation calls, as version 12.53.0 names them.
 const ATTEST_NONCE: &str = "zzQeVYqY0YBwSsAob6OW0A/GenerateAttestationNonce";
 const ATTEST_ENROL: &str = "v6CsrFXQ7FPp4sYx_HoHoQ/VerifyAndroidAttestationKeysMutation";
@@ -1533,6 +1543,54 @@ fn app_credential(credentials: &crate::types::SessionCredentials) -> &str {
    }
 }
 
+/// Let an account through to a call made as a browser.
+///
+/// One created on a phone goes out as the app or not at all. It is handed no
+/// such call to begin with ([`crate::types::SessionCredentials::makes`]); this
+/// is where the headers of every one of them are made.
+pub(super) fn browser_account(credentials: &crate::types::SessionCredentials) -> Result<()> {
+   if credentials.signup.is_none() {
+      return Ok(());
+   }
+   tracing::warn!(session_id = credentials.id, "a phone's account was kept off a browser call");
+   Err(Error::NotAttested)
+}
+
+/// The brand of keybox an account signed up through, where that is known.
+fn made_with(
+   credentials: &crate::types::SessionCredentials,
+) -> Option<super::attestation::Brand> {
+   super::attestation::Brand::parse(&credentials.signup.as_ref()?.keybox_brand)
+}
+
+/// The app's headers on a call an account makes, before the ones that sign it
+/// in ([`android::headers`]).
+///
+/// An account imported with the phone it was created on presents that phone,
+/// whatever its keybox or credential would have made of it.
+fn app_headers(
+   credentials: &crate::types::SessionCredentials,
+   form: android::Form,
+   polling: bool,
+   guest: Option<&str>,
+   device: Option<&super::attestation::Device>,
+   attest: Option<&str>,
+) -> Result<header::HeaderMap> {
+   let mut headers = android::headers(
+      credentials.id,
+      app_credential(credentials),
+      form,
+      polling,
+      guest,
+      device,
+      attest,
+   )?;
+   if let Some(signup) = credentials.signup.as_deref() {
+      android::present(&mut headers, &signup.device)?;
+   }
+   Ok(headers)
+}
+
 /// Put `auth_token` and, when this account has one, `ct0` on a cookie request.
 ///
 /// An account imported with only `auth_token` sends that cookie alone. X then
@@ -1944,13 +2002,90 @@ impl Drop for InflightGuard {
 struct AttestState {
    tokens:  HashMap<i64, AttestCached>,
    minting: HashMap<i64, Arc<tokio::sync::Mutex<()>>>,
+   /// What accounts carry now in place of the guest token they signed up
+   /// under, and the lock each asks X for the next one under.
+   guests:  HashMap<i64, HeldGuest>,
+   asking:  HashMap<i64, Arc<tokio::sync::Mutex<()>>>,
 }
 
+/// A guest token asked for in place of the one an account signed up under.
+struct HeldGuest {
+   /// `None` when X gave none, or refused the last one.
+   token:       Option<Arc<str>>,
+   /// While there is none, X is not asked before this, in unix milliseconds.
+   retry_at_ms: i64,
+}
+
+/// What an account does for a guest token on its next call.
+#[derive(Debug, PartialEq, Eq)]
+enum Guest {
+   Carry(Arc<str>),
+   /// X gave none a moment ago. The app sends none either once it has been
+   /// restarted signed in, and X answers its searches.
+   Without,
+   Ask,
+}
+
+impl Guest {
+   /// `held` takes the place of `own`, the one the account signed up under.
+   fn next(own: &str, held: Option<&HeldGuest>, now_ms: i64) -> Self {
+      let token = match held {
+         None => Some(Arc::from(own)),
+         Some(held) if held.token.is_none() && now_ms < held.retry_at_ms => return Self::Without,
+         Some(held) => held.token.clone(),
+      };
+      token
+         .filter(|token| android::guest_is_live(token, now_ms))
+         .map_or(Self::Ask, Self::Carry)
+   }
+}
+
+/// What an answer with no token in it says of the key it was asked by.
+fn unminted(said: &serde_json::Value) -> Unminted {
+   let code = said
+      .pointer("/errors/0/code")
+      .and_then(serde_json::Value::as_i64);
+   if code.is_some_and(|code| NOT_THE_KEY.contains(&code)) {
+      Unminted::Unanswered
+   } else {
+      Unminted::Refused
+   }
+}
+
+fn now_ms() -> i64 {
+   (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+#[derive(Clone)]
 struct AttestCached {
    token:      Arc<str>,
+   /// 0 once X has refused the token.
    expires_at: i64,
+   /// 0 for one that was minted before this start, or came with the account.
+   minted_at:  i64,
    /// The phone X minted it for. It is not sent from another.
    device:     super::attestation::Device,
+   /// The key X enrolled for it, which signs what the phone posts and has the
+   /// next token minted.
+   key:        Arc<super::attestation::Forged>,
+}
+
+impl AttestCached {
+   /// As it is kept for the next start.
+   fn kept(&self) -> Option<crate::types::Attestation> {
+      Some(crate::types::Attestation {
+         private_key: self.key.private_key()?,
+         token:       self.token.to_string(),
+         expires_at:  self.expires_at,
+      })
+   }
+}
+
+/// Why X minted no token by a key.
+enum Unminted {
+   /// It said nothing of the key: no answer, or one about something else.
+   Unanswered,
+   Refused,
 }
 
 /// Who makes an attestation call, and where from.
@@ -1959,6 +2094,8 @@ struct AttestCaller<'a> {
    device:      &'a super::attestation::Device,
    guest:       &'a str,
    via:         &'a Egress,
+   /// The token a phone still holds and its key, when it is renewing it.
+   held:        Option<(Arc<str>, Arc<super::attestation::Forged>)>,
 }
 
 /// Twitter/X API client.
@@ -1978,6 +2115,8 @@ pub struct ApiClient {
    /// bare scraper ([`super::liveness`]).
    liveness:                       Arc<super::liveness::Liveness>,
    pub(crate) sessions:            SessionPool,
+   /// Where the keys of imported phones are kept from one start to the next.
+   accounts:                       AccountStore,
    proxies:                        Option<Arc<ProxyPool>>,
    tid:                            TidClient,
    operations:                     Operations,
@@ -2105,7 +2244,7 @@ impl ApiClient {
          .set_exits(proxies.as_ref().map_or(1, |pool| pool.ports().len()));
       Self::assign_exits(&sessions, proxies.as_deref());
       Self::spawn_account_reconcile(
-         accounts,
+         accounts.clone(),
          sessions.clone(),
          Arc::clone(&cookies),
          Arc::clone(&filter_wakeup),
@@ -2116,6 +2255,7 @@ impl ApiClient {
       );
 
       Ok(Self {
+         accounts,
          app: client.for_app(),
          keyboxes: crate::keyboxes::KeyboxPool::open().await,
          attest: Arc::default(),
@@ -3874,8 +4014,10 @@ impl ApiClient {
       // The web client names no features for a query that has none. An
       // OAuth session is not the web client, and goes on as it did.
       let featureless = session.kind == SessionKind::Cookie && has_no_features(features);
+      let mut plain = Vec::new();
       let (url, body, polling) = if let Some(query) = from_app {
          let built = query.request(variables)?;
+         plain = built.plain;
          (built.url, Bytes::from(built.body), built.polling)
       } else if use_post {
          (
@@ -3918,6 +4060,13 @@ impl ApiClient {
          self
             .android_headers(session, method, &url, "", form, polling)
             .await
+            .map(|headers| {
+               if use_post {
+                  self.attest_body(session, headers, &plain)
+               } else {
+                  headers
+               }
+            })
       } else {
          self
             .graphql_headers(
@@ -4542,9 +4691,24 @@ impl ApiClient {
                endpoint,
                "X refused this account's x-attest-token"
             );
-            self.attest_state().tokens.remove(&session.id);
+            self.refuse_attest_token(session);
             self.sessions.refund_if_metered(session, endpoint).await;
             self.sessions.sit_out(session.id, endpoint, ATTEST_REST);
+            return Err(Error::NotAttested);
+         }
+         // X does not take the guest token beside the account's own sign-in.
+         // That is no word on the account, whose next call asks for another.
+         if is_app_call(endpoint)
+            && session.signup.is_some()
+            && twitter_error_code(&body) == Some(BAD_GUEST_TOKEN)
+         {
+            tracing::debug!(
+               session_id = session.id,
+               endpoint,
+               "X refused this account's guest token"
+            );
+            self.drop_signup_guest(session);
+            self.sessions.refund_if_metered(session, endpoint).await;
             return Err(Error::NotAttested);
          }
          // A call as X's Android app is signed in with a web client's cookies
@@ -4929,7 +5093,10 @@ impl ApiClient {
          let turn = Arc::clone(api.attest_state().minting.entry(id).or_default());
          let _turn = turn.lock().await;
          // Whoever had the turn before this one may have minted it.
-         let Some(device) = api.keyboxes.device_for(id) else {
+         let Some(credentials) = api.sessions.credentials(id) else {
+            return;
+         };
+         let Some(device) = api.phone_of(&credentials) else {
             return;
          };
          if api
@@ -4939,11 +5106,96 @@ impl ApiClient {
             return;
          }
          if let Some(minted) = api.mint_attest_token(id).await {
+            let kept = credentials.signup.is_some().then(|| minted.kept()).flatten();
             api.attest_state().tokens.insert(id, minted);
+            if kept.is_some() {
+               api.keep_attestation(id, kept).await;
+            }
          } else {
             tracing::debug!(session_id = id, "could not mint an x-attest-token");
          }
       })
+   }
+
+   /// The phone an account's token is for. One created on a phone stays that
+   /// phone whatever keyboxes there are, or whether there is any.
+   fn phone_of(
+      &self,
+      credentials: &crate::types::SessionCredentials,
+   ) -> Option<super::attestation::Device> {
+      made_with(credentials).map_or_else(
+         || self.keyboxes.device_for(credentials.id, None),
+         |brand| Some(super::attestation::Device::of(brand, credentials.id)),
+      )
+   }
+
+   /// Keep the key and token an account's phone has now for the next start.
+   async fn keep_attestation(&self, id: i64, held: Option<crate::types::Attestation>) {
+      if let Err(err) = self.accounts.save_attestation(id, held.as_ref()).await {
+         tracing::warn!(session_id = id, "could not keep an account's attestation key: {err}");
+      }
+   }
+
+   /// X does not take the token an account sent.
+   ///
+   /// A phone keeps its key, and has the next token minted by it. Where that
+   /// one is refused as soon as it is minted, the key goes as well.
+   fn refuse_attest_token(&self, credentials: &crate::types::SessionCredentials) {
+      let id = credentials.id;
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let kept = {
+         let mut state = self.attest_state();
+         match state.tokens.get_mut(&id) {
+            Some(held) if credentials.signup.is_some() && held.expires_at == 0 => return,
+            Some(held)
+               if credentials.signup.is_some() && now - held.minted_at > ATTEST_TRIED_SECS =>
+            {
+               held.expires_at = 0;
+               held.kept()
+            },
+            _ => {
+               state.tokens.remove(&id);
+               None
+            },
+         }
+      };
+      if credentials.signup.is_some() {
+         let api = self.clone();
+         tokio::spawn(async move { api.keep_attestation(id, kept).await });
+      }
+   }
+
+   /// The key an account's phone enrolled and the last token it was given: the
+   /// ones it holds, or else the ones it was imported or last ran with.
+   async fn enrolled_before(
+      &self,
+      id: i64,
+      device: &super::attestation::Device,
+      client_uuid: &str,
+      account: &str,
+   ) -> Result<Option<AttestCached>> {
+      let held = self.attest_state().tokens.get(&id).cloned();
+      if let Some(held) = held {
+         return Ok(Some(AttestCached {
+            device: device.clone(),
+            ..held
+         }));
+      }
+      let Some(kept) = self.accounts.attestation(id).await? else {
+         return Ok(None);
+      };
+      let key_id = super::attestation::Forged::key_id(client_uuid, account);
+      Ok(
+         super::attestation::Forged::hold(&kept.private_key, key_id).map(|key| {
+            AttestCached {
+               token:      kept.token.into(),
+               expires_at: kept.expires_at,
+               minted_at:  0,
+               device:     device.clone(),
+               key:        Arc::new(key),
+            }
+         }),
+      )
    }
 
    /// Find out the numeric id of an account that is not known by one, for its
@@ -4967,38 +5219,97 @@ impl ApiClient {
    /// `OAuth` token or its cookies, and leaves through the exit those do: a
    /// phone has one address.
    async fn mint_attest_token(&self, id: i64) -> Option<AttestCached> {
-      let (keybox_id, keybox, device) = self.keyboxes.pick(id)?;
       let credentials = self.sessions.credentials(id)?;
+      let device = self.phone_of(&credentials)?;
       let Some(account) = self.known_user_id(id).await else {
          self.look_up_user_id(id);
          return None;
       };
       let credential = app_credential(&credentials);
-      let client_uuid = android::install_uuid("client uuid", credential);
-      let via = self
-         .sessions
-         .is_search_session(id)
-         .then(|| self.residential.proxy_for_account(id))
-         .flatten()
-         .map_or_else(
-            || self.egress_for_id(id),
-            |proxy| {
-               Egress {
-                  session: id,
-                  proxy:   Some(proxy),
-               }
-            },
-         );
-      let guest = self
-         .ask_guest_token(credential, &via, Some(&device))
-         .await?;
-      let caller = AttestCaller {
+      // The phone the token is for: the one the account was created on, where
+      // that is known, as its headers present it ([`app_headers`]).
+      let signup = credentials.signup.as_deref();
+      let client_uuid = signup.map_or_else(
+         || android::install_uuid("client uuid", credential),
+         |signup| signup.device.client_uuid.clone(),
+      );
+      let presented = signup.map_or_else(
+         || device.presented(),
+         |signup| {
+            super::attestation::Presented {
+               model:        signup.device.model.clone(),
+               os_version:   signup.device.os_version_number.clone(),
+               version_code: signup.device.app.version_code.clone(),
+            }
+         },
+      );
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let before = if signup.is_some() {
+         // Not knowing whether there is a key is no reason to enrol another.
+         let before = self.enrolled_before(id, &device, &client_uuid, &account).await;
+         before
+            .inspect_err(|err| {
+               tracing::warn!(session_id = id, "could not read an account's attestation key: {err}");
+            })
+            .ok()?
+      } else {
+         None
+      };
+      if before
+         .as_ref()
+         .is_some_and(|before| before.expires_at > now + ATTEST_RENEW_SECS)
+      {
+         return before;
+      }
+      if before.is_none() && !self.keyboxes.any_usable() {
+         return None;
+      }
+      let via = self.app_exit(id);
+      let guest: Arc<str> = if signup.is_some() {
+         self.signup_guest(&credentials, Some(&device)).await?
+      } else {
+         self
+            .ask_guest_token(&credentials, &via, Some(&device))
+            .await?
+            .into()
+      };
+      let mut caller = AttestCaller {
          credentials: &credentials,
          device:      &device,
          guest:       &guest,
          via:         &via,
+         held:        None,
       };
 
+      // A phone enrols its key once. From then on it has each token minted by
+      // the key it has, and signs for it with the last one while that lasts.
+      if let Some(before) = before {
+         let last = (before.expires_at > now + ATTEST_MARGIN_SECS)
+            .then(|| Some((Arc::clone(&before.token), Arc::clone(&before.key))));
+         for held in last.into_iter().chain([None]) {
+            caller.held = held;
+            match self
+               .attest_exchange(&caller, &before.key, &account, &client_uuid, &presented)
+               .await
+            {
+               Ok((token, expires_at)) => {
+                  return Some(AttestCached {
+                     token,
+                     expires_at,
+                     minted_at: now,
+                     device: device.clone(),
+                     key: before.key,
+                  });
+               },
+               // The key may be as good as ever. It is asked by again later.
+               Err(Unminted::Unanswered) => return None,
+               Err(Unminted::Refused) => {},
+            }
+         }
+         tracing::warn!(session_id = id, "X no longer takes this account's key; it enrols another");
+      }
+
+      let (keybox_id, keybox, _) = self.keyboxes.pick(id, made_with(&credentials))?;
       let challenge = self.attest_nonce(&caller).await?;
       let forged = keybox.forge(&account, &challenge, &client_uuid).ok()?;
       let enrolled = self
@@ -5018,20 +5329,49 @@ impl ApiClient {
          return None;
       }
 
-      let nonce = self.attest_nonce(&caller).await?;
-      let signed = forged.exchange_variables(&account, &nonce, &client_uuid, &device);
-      let exchanged = self.attest_call(&caller, ATTEST_EXCHANGE, &signed).await?;
-      let data = exchanged.pointer("/data/exchange_android_attestation_for_token")?;
-      let token = data.get("token")?.as_str()?.into();
+      let (token, expires_at) = self
+         .attest_exchange(&caller, &forged, &account, &client_uuid, &presented)
+         .await
+         .ok()?;
+      Some(AttestCached {
+         token,
+         expires_at,
+         minted_at: now,
+         device: device.clone(),
+         key: Arc::new(forged),
+      })
+   }
+
+   /// Have X mint a token for client data signed with the enrolled `key`, and
+   /// say when it runs out.
+   async fn attest_exchange(
+      &self,
+      caller: &AttestCaller<'_>,
+      key: &super::attestation::Forged,
+      account: &str,
+      client_uuid: &str,
+      presented: &super::attestation::Presented,
+   ) -> std::result::Result<(Arc<str>, i64), Unminted> {
+      let asked = |answer: Option<serde_json::Value>| answer.ok_or(Unminted::Unanswered);
+      let given = asked(self.attest_call(caller, ATTEST_NONCE, "{}").await)?;
+      let nonce = given
+         .pointer("/data/generate_attestation_nonce/nonce")
+         .and_then(serde_json::Value::as_str)
+         .ok_or_else(|| unminted(&given))?;
+      let signed = key.exchange_variables(account, nonce, client_uuid, presented);
+      let exchanged = asked(self.attest_call(caller, ATTEST_EXCHANGE, &signed).await)?;
+      let data = exchanged.pointer("/data/exchange_android_attestation_for_token");
+      let token = data
+         .and_then(|data| data.get("token")?.as_str())
+         .ok_or_else(|| unminted(&exchanged))?
+         .into();
       let lasts_ms = data
+         .unwrap_or_default()
          .get("expires_in")
          .and_then(serde_json::Value::as_f64)
          .unwrap_or(3_600_000.0);
-      Some(AttestCached {
-         token,
-         expires_at: time::OffsetDateTime::now_utc().unix_timestamp() + (lasts_ms as i64) / 1000,
-         device,
-      })
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      Ok((token, now + (lasts_ms as i64) / 1000))
    }
 
    /// A fresh nonce of X's, for a key to attest or client data to carry.
@@ -5053,29 +5393,13 @@ impl ApiClient {
       variables: &str,
    ) -> Option<serde_json::Value> {
       let id = caller.credentials.id;
-      let form = android::Form::Post;
       let url = format!("{}/{path}", endpoints::API_URL);
-      let body = serde_json::json!({ "variables": variables }).to_string();
-      let body = Bytes::from(android::gzip(body.as_bytes()).ok()?);
       let mut renewed = false;
       loop {
-         let mut headers = android::headers(
-            id,
-            app_credential(caller.credentials),
-            form,
-            false,
-            Some(caller.guest),
-            Some(caller.device),
-            None,
-         )
-         .ok()?;
-         self
-            .sign_in_as_app(&mut headers, caller.credentials, "POST", &url, "")
-            .ok()?;
-         android::finish_headers(&mut headers, form);
+         let (headers, body) = self.attest_request(caller, &url, variables)?;
          let answer = self
             .app
-            .post_on(&url, &headers, body.clone(), Some(caller.via))
+            .post_on(&url, &headers, body, Some(caller.via))
             .await
             .ok()?;
          let fresh_ct0 = answer
@@ -5093,20 +5417,139 @@ impl ApiClient {
             renewed = true;
             continue;
          }
-         return serde_json::from_slice(&answer.bytes().await.ok()?).ok();
+         let said: serde_json::Value =
+            serde_json::from_slice(&answer.bytes().await.ok()?).ok()?;
+         if said
+            .pointer("/errors/0/code")
+            .and_then(serde_json::Value::as_i64)
+            == Some(BAD_GUEST_TOKEN)
+         {
+            self.drop_signup_guest(caller.credentials);
+         }
+         return Some(said);
       }
    }
 
-   /// Ask X for a guest token as the app does, with nothing of the account's.
+   /// The headers and the body of an attestation call to `url`.
+   ///
+   /// A phone compresses what is long alone, and one that still holds a token
+   /// sends it and signs the call with its key.
+   fn attest_request(
+      &self,
+      caller: &AttestCaller<'_>,
+      url: &str,
+      variables: &str,
+   ) -> Option<(header::HeaderMap, Bytes)> {
+      let form = android::Form::Post;
+      let plain = serde_json::json!({ "variables": variables }).to_string();
+      let short = caller.credentials.signup.is_some() && plain.len() <= android::PLAIN_MAX;
+      let mut headers = app_headers(
+         caller.credentials,
+         form,
+         false,
+         Some(caller.guest),
+         Some(caller.device),
+         caller.held.as_ref().map(|(token, _)| &**token),
+      )
+      .ok()?;
+      self
+         .sign_in_as_app(&mut headers, caller.credentials, "POST", url, "")
+         .ok()?;
+      if short {
+         android::finish_plain_headers(&mut headers);
+      } else {
+         android::finish_headers(&mut headers, form);
+      }
+      if let Some((_, key)) = &caller.held {
+         let signature = key.signature_of(plain.as_bytes()).parse().ok()?;
+         headers = android::attested(&headers, signature);
+      }
+      let body = if short {
+         Bytes::from(plain)
+      } else {
+         Bytes::from(android::gzip(plain.as_bytes()).ok()?)
+      };
+      Some((headers, body))
+   }
+
+   /// The exit an account's app calls leave through: a phone has one address.
+   fn app_exit(&self, id: i64) -> Egress {
+      self
+         .sessions
+         .is_search_session(id)
+         .then(|| self.residential.proxy_for_account(id))
+         .flatten()
+         .map_or_else(
+            || self.egress_for_id(id),
+            |proxy| {
+               Egress {
+                  session: id,
+                  proxy:   Some(proxy),
+               }
+            },
+         )
+   }
+
+   /// The guest token the app calls of an account imported with its signup
+   /// carry: the one it signed up under for as long as the app keeps one, and
+   /// from then on one its phone asks X for. `None` for any other account, and
+   /// while X gives none.
+   async fn signup_guest(
+      &self,
+      credentials: &crate::types::SessionCredentials,
+      device: Option<&super::attestation::Device>,
+   ) -> Option<Arc<str>> {
+      let own = credentials.signup.as_deref()?.guest_token.as_str();
+      let id = credentials.id;
+      let next = || Guest::next(own, self.attest_state().guests.get(&id), now_ms());
+      match next() {
+         Guest::Carry(token) => return Some(token),
+         Guest::Without => return None,
+         Guest::Ask => {},
+      }
+      let turn = Arc::clone(self.attest_state().asking.entry(id).or_default());
+      let _turn = turn.lock().await;
+      // Whoever had the turn before this one may have been given it.
+      match next() {
+         Guest::Carry(token) => return Some(token),
+         Guest::Without => return None,
+         Guest::Ask => {},
+      }
+      let token: Option<Arc<str>> = self
+         .ask_guest_token(credentials, &self.app_exit(id), device)
+         .await
+         .map(Into::into);
+      if token.is_none() {
+         tracing::debug!(session_id = id, "X gave this account's phone no guest token");
+      }
+      self.attest_state().guests.insert(id, HeldGuest {
+         token:       token.clone(),
+         retry_at_ms: now_ms() + GUEST_RETRY_MS,
+      });
+      token
+   }
+
+   /// X does not take the guest token an account carries: its next call asks
+   /// for another.
+   fn drop_signup_guest(&self, credentials: &crate::types::SessionCredentials) {
+      if credentials.signup.is_some() {
+         self.attest_state().guests.insert(credentials.id, HeldGuest {
+            token:       None,
+            retry_at_ms: 0,
+         });
+      }
+   }
+
+   /// Ask X for a guest token as the app does, with nothing of the account's
+   /// but its phone.
    async fn ask_guest_token(
       &self,
-      credential: &str,
+      credentials: &crate::types::SessionCredentials,
       via: &Egress,
       device: Option<&super::attestation::Device>,
    ) -> Option<String> {
       let form = android::Form::Rest;
-      let mut headers =
-         android::headers(via.session, credential, form, false, None, device, None).ok()?;
+      let mut headers = app_headers(credentials, form, false, None, device, None).ok()?;
       headers.insert(
          header::AUTHORIZATION,
          header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
@@ -5129,7 +5572,8 @@ impl ApiClient {
    /// The app signs with the `OAuth` 1.0a token it was given at login, the
    /// `fields` of a form included. An account held as cookies has none, and
    /// they let it in as well, beside the app's bearer token, which asks for no
-   /// transaction id. Signed-in calls carry no `x-guest-token`.
+   /// transaction id. Signed-in calls carry no `x-guest-token`, but for those
+   /// of an account imported with its signup's ([`Self::signup_guest`]).
    async fn android_headers(
       &self,
       session: &SessionLease,
@@ -5141,20 +5585,83 @@ impl ApiClient {
    ) -> Result<header::HeaderMap> {
       // The phone is of the account's keybox's brand, and the token is for
       // that phone.
-      let device = self.keyboxes.device_for(session.id);
+      let device = self.phone_of(session);
+      let guest = self.signup_guest(session, device.as_ref()).await;
       let token = self.attest_token(session.id, device.as_ref()).await?;
-      let mut headers = android::headers(
-         session.id,
-         app_credential(session),
+      let mut headers = app_headers(
+         session,
          form,
          polling,
-         None,
+         guest.as_deref(),
          device.as_ref(),
          token.as_deref(),
       )?;
       self.sign_in_as_app(&mut headers, session, method, url, fields)?;
       android::finish_headers(&mut headers, form);
       Ok(headers)
+   }
+
+   /// `headers` with the signature the app puts on a `POST` of `plain`, for an
+   /// account created on a phone. It is by the key of the token they carry.
+   fn attest_body(
+      &self,
+      credentials: &crate::types::SessionCredentials,
+      headers: header::HeaderMap,
+      plain: &[u8],
+   ) -> header::HeaderMap {
+      let Some(token) = headers.get("x-attest-token") else {
+         return headers;
+      };
+      if credentials.signup.is_none() {
+         return headers;
+      }
+      let key = self
+         .attest_state()
+         .tokens
+         .get(&credentials.id)
+         .filter(|held| held.token.as_bytes() == token.as_bytes())
+         .map(|held| Arc::clone(&held.key));
+      match key.and_then(|key| key.signature_of(plain).parse().ok()) {
+         Some(signature) => android::attested(&headers, signature),
+         None => headers,
+      }
+   }
+
+   /// Refresh an account's home timeline as the app does: the `POST` of a query
+   /// of its own, with `body` compressed.
+   pub(super) async fn refresh_home(&self, session: &SessionLease, url: &str, body: &str) {
+      let form = android::Form::Post;
+      let Ok(headers) = self
+         .android_headers(session, "POST", url, "", form, false)
+         .await
+      else {
+         return;
+      };
+      let headers = self.attest_body(session, headers, body.as_bytes());
+      if let Ok(packed) = android::gzip(body.as_bytes()) {
+         let via = self.app_exit(session.id);
+         let _ = self
+            .app
+            .post_on(url, &headers, Bytes::from(packed), Some(&via))
+            .await;
+      }
+   }
+
+   /// Ask how many notifications an account has, as the app's badge does. That
+   /// is by another client within the app, which names itself first and takes
+   /// no `br`.
+   pub(super) async fn poll_badge(&self, session: &SessionLease, url: &str) {
+      let form = android::Form::Rest;
+      let Ok(mut headers) = self
+         .android_headers(session, "GET", url, "", form, false)
+         .await
+      else {
+         return;
+      };
+      headers.insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("gzip"));
+      headers.insert(super::http::LEAD, header::HeaderValue::from_static("badge"));
+      let via = self.app_exit(session.id);
+      let _ = self.app.get_on(url, &headers, Some(&via)).await;
    }
 
    /// Sign an account in on a call of the app's: its `authorization`, after the
@@ -5248,26 +5755,40 @@ impl ApiClient {
       } else {
          self.egress_for(session)
       };
-      let device = self.keyboxes.device_for(session.id);
-      let mut headers = android::headers(
-         session.id,
-         app_credential(session),
+      let device = self.phone_of(session);
+      let guest = self.signup_guest(session, device.as_ref()).await;
+      // A phone signs its log in with the account's own token, the form's
+      // fields included, and with its key.
+      let phone = session.signup.is_some();
+      let token = if phone {
+         self.attest_token(session.id, device.as_ref()).await?
+      } else {
+         None
+      };
+      let mut headers = app_headers(
+         session,
          android::Form::Rest,
          false,
-         None,
+         guest.as_deref(),
          device.as_ref(),
-         None,
+         token.as_deref(),
       )?;
-      headers.insert(
-         header::AUTHORIZATION,
-         header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
-      );
+      if phone {
+         self.sign_in_as_app(&mut headers, session, "POST", url, body)?;
+         headers = self.attest_body(session, headers, body.as_bytes());
+      } else {
+         headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static(endpoints::BEARER_TOKEN_NO_TID),
+         );
+      }
       headers.insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
       headers.insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("br, gzip"));
       headers.insert(
          header::CONTENT_TYPE,
          header::HeaderValue::from_static("application/x-www-form-urlencoded"),
       );
+      headers.insert(super::http::LEAD, header::HeaderValue::from_static("log"));
       let gzipped = android::gzip(body.as_bytes())?;
       self.app.post_on(url, &headers, Bytes::from(gzipped), Some(&via)).await
    }
@@ -5284,6 +5805,7 @@ impl ApiClient {
       field_toggles: Option<&str>,
       with_tid: bool,
    ) -> Result<header::HeaderMap> {
+      browser_account(session)?;
       let mut headers = header::HeaderMap::new();
 
       let transaction_id = match session.kind {
@@ -5406,6 +5928,7 @@ impl ApiClient {
       let session = self
          .charged_session(session_key, Some(SessionKind::Cookie))
          .await?;
+      browser_account(&session)?;
 
       let (bearer, tid) = self.bearer_and_tid(session.id, false, api_path).await;
       let mut headers = header::HeaderMap::new();
@@ -6065,6 +6588,116 @@ mod tests {
       }
    }
 
+   /// The guest token an account signed up under is carried for two hours, and
+   /// then the one its phone was given in its place.
+   #[test]
+   fn a_signup_s_guest_token_is_renewed_when_it_runs_out() {
+      let hour = 3_600_000;
+      let issued = |at_ms: i64| ((at_ms - 1_288_834_974_657) << 22).to_string();
+      let now = 1_798_200_000_000;
+      let (own, renewed) = (issued(now), issued(now + 3 * hour));
+      let carry = |token: &str| Guest::Carry(token.into());
+
+      assert_eq!(Guest::next(&own, None, now + hour), carry(&own));
+      assert_eq!(Guest::next(&own, None, now + 3 * hour), Guest::Ask);
+
+      let held = HeldGuest {
+         token:       Some(renewed.as_str().into()),
+         retry_at_ms: 0,
+      };
+      assert_eq!(Guest::next(&own, Some(&held), now + 4 * hour), carry(&renewed));
+      assert_eq!(Guest::next(&own, Some(&held), now + 6 * hour), Guest::Ask);
+
+      // X gave none: the account goes without, and asks again in a while. One
+      // X refused is not gone back to, however new it is.
+      let none = |retry_at_ms: i64| {
+         HeldGuest {
+            token: None,
+            retry_at_ms,
+         }
+      };
+      assert_eq!(Guest::next(&own, Some(&none(now + 60_000)), now), Guest::Without);
+      assert_eq!(Guest::next(&own, Some(&none(now + 60_000)), now + 60_000), Guest::Ask);
+      assert_eq!(Guest::next(&own, Some(&none(0)), now), Guest::Ask);
+   }
+
+   /// An account imported with the phone it was created on presents that phone
+   /// and its guest token, in the places the app has them, whatever its keybox
+   /// would have presented.
+   #[test]
+   fn an_account_presents_the_phone_it_was_created_on() {
+      use crate::api::attestation::{
+         Brand,
+         Device,
+      };
+
+      let agent = "TwitterAndroid/12.54.2-prod.01 (312542001-r-01) Pixel+10+Pro+XL/16 \
+                   (Google;Pixel 10 Pro XL;google;mustang;0;;1;2015)";
+      let signup: crate::types::Signup = serde_json::from_value(serde_json::json!({
+         "device": {
+            "userAgent": agent,
+            "clientUuid": "11111111-2222-4333-8444-555555555555",
+            "trustedDeviceId": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+            "deviceId": "0123456789abcdef",
+            "model": "Pixel 10 Pro XL",
+            "osVersionNumber": "Pixel+10+Pro+XL/16.",
+            "app": {
+               "version": "12.50.0-prod.07",
+               "versionCode": "312500007",
+               "flavor": "beta",
+               "apiVersion": "5"
+            }
+         },
+         "guest_token": "2136446000000000000",
+         "keybox_brand": "oneplus"
+      }))
+      .unwrap();
+      let account = |signup: Option<crate::types::Signup>| {
+         crate::types::Session {
+            id: 7,
+            kind: SessionKind::OAuth,
+            oauth_token: "1234567890123456789-abcDEF0123456789abcDEF01234567".to_owned(),
+            oauth_secret: "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABCDE".to_owned(),
+            signup: signup.map(Box::new),
+            ..crate::types::Session::default()
+         }
+         .into_credentials_and_limits()
+         .0
+      };
+      let created = account(Some(signup));
+      let other = account(None);
+      assert_eq!(made_with(&created), Some(Brand::OnePlus));
+      assert_eq!(made_with(&other), None);
+      assert!(created.search_checked() && !other.search_checked());
+
+      let xiaomi = Device::of(Brand::Xiaomi, 7);
+      for form in [android::Form::Get, android::Form::Post, android::Form::Rest] {
+         for device in [None, Some(&xiaomi)] {
+            let sent =
+               app_headers(&created, form, true, Some("998"), device, Some("attested")).unwrap();
+            for (name, value) in [
+               ("user-agent", agent),
+               ("x-client-uuid", "11111111-2222-4333-8444-555555555555"),
+               ("trusted-device-id", "66666666-7777-4888-8999-aaaaaaaaaaaa"),
+               ("x-twitter-client-deviceid", "0123456789abcdef"),
+               ("x-twitter-client-version", "12.50.0-prod.07"),
+               ("x-guest-token", "998"),
+               ("x-attest-token", "attested"),
+            ] {
+               assert_eq!(sent[name], value, "{name} {form:?}");
+            }
+            // The same headers in the same order as any other account's.
+            let plain =
+               app_headers(&other, form, true, Some("999"), device, Some("attested")).unwrap();
+            assert!(sent.keys().eq(plain.keys()), "{form:?}");
+            assert_eq!(plain["x-guest-token"], "999");
+            assert_ne!(plain["user-agent"], agent);
+         }
+      }
+      let plain = app_headers(&other, android::Form::Get, true, None, None, None).unwrap();
+      assert!(!plain.contains_key("x-guest-token"));
+   }
+
    /// An account the app's way of signing in is known for signs its app calls
    /// with its `OAuth` token, as the app does, and carries no web cookie or csrf
    /// header. One held as cookies alone sends the app's bearer and its cookies.
@@ -6151,6 +6784,392 @@ mod tests {
       assert!(held.contains_key("x-csrf-token"));
       assert_eq!(held["x-twitter-polling"], "true");
       assert!(!held.contains_key("x-guest-token"));
+   }
+
+   /// Every kind of call an account created on a phone makes, against the
+   /// headers the phone sent with it in the recordings of 12.54.2: the same
+   /// ones, in the same order, as they are on the wire.
+   #[tokio::test]
+   #[ignore = "requires a fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn every_call_of_a_phone_s_account_is_the_app_s() {
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      use crate::api::attestation::{
+         Brand,
+         Keybox,
+         sample_keybox_xml,
+      };
+
+      const PHONE: &str = "trusted-device-id user-agent x-client-uuid x-twitter-api-version \
+                           x-twitter-client x-twitter-client-deviceid x-twitter-client-flavor \
+                           x-twitter-client-version x-twitter-client-adid accept-language \
+                           x-twitter-client-language x-twitter-client-limit-ad-tracking \
+                           x-twitter-client-device-ad-id";
+      const AGENT: &str = "TwitterAndroid/12.54.2-prod.01 (312542001-r-01) 2611FPNFAG/17 \
+                           (Xiaomi;2611FPNFAG;Xiaomi;madrid_eea;0;;1;2015)";
+      const UUID: &str = "12121212-3434-4565-8787-909090909090";
+      let recorded = |order: &str| -> Vec<String> {
+         order
+            .replace("<PHONE>", PHONE)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+      };
+      let names = |headers: &header::HeaderMap| -> Vec<String> {
+         headers.keys().map(|name| name.as_str().to_owned()).collect()
+      };
+
+      let url = std::env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
+      assert!(url.starts_with("host=/tmp/teapot-runtime-test-"));
+      let store = AccountStore::connect().await.unwrap();
+      let none = std::env::temp_dir().join(format!("teapot-parity-{}.jsonl", std::process::id()));
+      std::fs::write(&none, "").unwrap();
+      store.migrate_legacy(none.to_str().unwrap(), "").await.unwrap();
+      std::fs::remove_file(&none).unwrap();
+      let pool = SessionPool::empty_for_pacing_tests();
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let guest = ((now * 1_000 - 1_288_834_974_657) << 22).to_string();
+      let signup: crate::types::Signup = serde_json::from_value(serde_json::json!({
+         "device": {
+            "userAgent": AGENT,
+            "clientUuid": UUID,
+            "trustedDeviceId": "abababab-cdcd-4efe-8f0f-121212121212",
+            "deviceId": "fedcba9876543210",
+            "model": "2611FPNFAG",
+            "osVersionNumber": "2611FPNFAG/17.",
+            "width": 1080, "height": 2400, "density": 3,
+            "app": {
+               "version": "12.54.2-prod.01", "versionCode": "312542001",
+               "flavor": "beta", "apiVersion": "5"
+            }
+         },
+         "guest_token": guest,
+         "keybox_brand": "oneplus"
+      }))
+      .unwrap();
+      let account = crate::types::Session {
+         id: 7,
+         username: "made".to_owned(),
+         kind: SessionKind::OAuth,
+         oauth_token: "1234567890123456789-abcDEF0123456789abcDEF01234567".to_owned(),
+         oauth_secret: "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABCDE".to_owned(),
+         pool: "search".to_owned(),
+         signup: Some(Box::new(signup)),
+         ..crate::types::Session::default()
+      };
+      assert_eq!(pool.append_sessions(vec![account]).await, 1);
+      let api = ApiClient::new(
+         &Config::for_tests(),
+         pool.clone(),
+         None,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      let xml = sample_keybox_xml();
+      api.keyboxes().import(&xml, Brand::OnePlus).await.unwrap();
+      let device = api.keyboxes().device_for(7, Some(Brand::OnePlus)).unwrap();
+      let key = Arc::new(
+         Keybox::parse(&xml)
+            .unwrap()
+            .forge("1234567890123456789", UUID, UUID)
+            .unwrap(),
+      );
+      let token: Arc<str> = "held.attest.token".into();
+      api.attest_state().tokens.insert(7, AttestCached {
+         token: Arc::clone(&token),
+         expires_at: now + 40_000,
+         minted_at: now,
+         device: device.clone(),
+         key: Arc::clone(&key),
+      });
+      let lease = pool.probe_lease(7).await.unwrap();
+
+      // What it asks X for, by a query of the app's.
+      let search = api
+         .android_headers(&lease, "GET", "https://api.x.com/x?a=b", "", android::Form::Get, true)
+         .await
+         .unwrap();
+      assert_eq!(names(&search), recorded(
+         "apollo-require-preflight accept <PHONE> x-attest-token x-twitter-active-user \
+          x-twitter-polling x-guest-token authorization accept-encoding"
+      ));
+      let post = api
+         .android_headers(&lease, "POST", "https://api.x.com/x", "", android::Form::Post, true)
+         .await
+         .unwrap();
+      let post = api.attest_body(&lease, post, b"{}");
+      assert_eq!(names(&post), recorded(
+         "accept <PHONE> x-attest-token x-twitter-active-user x-twitter-polling \
+          x-attest-signature x-guest-token authorization content-encoding accept-encoding \
+          content-type"
+      ));
+
+      // What it asks to be attested: with the token it holds, and with none.
+      let via = api.app_exit(7);
+      let mut caller = AttestCaller {
+         credentials: &lease,
+         device:      &device,
+         guest:       &guest,
+         via:         &via,
+         held:        Some((Arc::clone(&token), Arc::clone(&key))),
+      };
+      let (renewing, body) = api.attest_request(&caller, "https://api.x.com/x", "{}").unwrap();
+      assert_eq!(&body[..], br#"{"variables":"{}"}"#);
+      assert_eq!(names(&renewing), recorded(
+         "accept <PHONE> x-attest-token x-twitter-active-user x-attest-signature x-guest-token \
+          authorization accept-encoding content-type"
+      ));
+      caller.held = None;
+      let (first, _) = api.attest_request(&caller, "https://api.x.com/x", "{}").unwrap();
+      assert_eq!(names(&first), recorded(
+         "accept <PHONE> x-twitter-active-user x-guest-token authorization accept-encoding \
+          content-type"
+      ));
+      let (enrol, _) = api
+         .attest_request(&caller, "https://api.x.com/x", &key.variables)
+         .unwrap();
+      assert_eq!(names(&enrol), recorded(
+         "accept <PHONE> x-twitter-active-user x-guest-token authorization content-encoding \
+          accept-encoding content-type"
+      ));
+
+      // What it does on its own, as a server sees it.
+      for (call, order) in [
+         (
+            "badge",
+            "x-twitter-polling accept user-agent <PHONE> x-attest-token x-twitter-active-user \
+             x-guest-token authorization accept-encoding",
+         ),
+         (
+            "home",
+            "accept <PHONE> x-attest-token x-twitter-active-user x-attest-signature \
+             x-guest-token authorization content-encoding accept-encoding content-type",
+         ),
+         (
+            "log",
+            "accept-language cache-control x-twitter-polling <PHONE> x-attest-token \
+             x-twitter-active-user x-attest-signature x-guest-token authorization \
+             content-encoding accept-encoding content-type",
+         ),
+         (
+            "settings",
+            "<PHONE> x-attest-token x-twitter-active-user x-guest-token authorization \
+             accept-encoding content-type",
+         ),
+      ] {
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let url = format!("http://{}/x", listener.local_addr().unwrap());
+         let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+               let len = socket.read(&mut buf).await.unwrap();
+               assert_ne!(len, 0);
+               request.extend_from_slice(&buf[..len]);
+            }
+            socket
+               .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+               .await
+               .unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+         });
+         match call {
+            "badge" => api.poll_badge(&lease, &url).await,
+            "home" => api.refresh_home(&lease, &url, "{}").await,
+            "log" => drop(api.send_app_telemetry(&lease, &url, "log=x").await.unwrap()),
+            _ => {
+               let body = android::Body::Fields("display_sensitive_media=true");
+               drop(api.send_own_as_app(&lease, &url, Some(body)).await.unwrap());
+            },
+         }
+         let request = server.await.unwrap();
+         let (head, _) = request.split_once("\r\n\r\n").unwrap();
+         let sent: Vec<(String, &str)> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(": "))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            // The connection's own, and what goes with a body.
+            .filter(|(name, _)| !matches!(name.as_str(), "host" | "connection" | "content-length"))
+            .collect();
+         let order_sent: Vec<String> = sent.iter().map(|(name, _)| name.clone()).collect();
+         assert_eq!(order_sent, recorded(order), "{call}");
+         let all = |name: &str| -> Vec<&str> {
+            sent
+               .iter()
+               .filter(|(held, _)| held == name)
+               .map(|(_, value)| *value)
+               .collect()
+         };
+         assert!(all("authorization")[0].starts_with("OAuth realm="), "{call}");
+         assert_eq!(all("x-guest-token"), [guest.as_str()], "{call}");
+         assert_eq!(all("x-attest-token"), [&*token], "{call}");
+         assert_eq!(all("x-client-uuid"), [UUID], "{call}");
+         if call == "badge" {
+            assert_eq!(all("user-agent"), ["ktor-client", AGENT]);
+            assert_eq!(all("accept-encoding"), ["gzip"]);
+         } else {
+            assert_eq!(all("user-agent"), [AGENT], "{call}");
+            assert_eq!(all("accept-encoding"), ["br, gzip"], "{call}");
+         }
+      }
+   }
+
+   /// An account imported with the key its phone enrolled goes on with it, and
+   /// so it does after a restart, with no word to X and no keybox.
+   #[tokio::test]
+   #[ignore = "requires a fresh isolated PostgreSQL cluster on a /tmp Unix socket"]
+   async fn an_imported_phone_keeps_its_key() {
+      const ACCOUNT: &str = "1234567890123456789";
+      const UUID: &str = "11111111-2222-4333-8444-555555555555";
+      let url = std::env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap();
+      assert!(url.starts_with("host=/tmp/teapot-runtime-test-"));
+      let store = AccountStore::connect().await.unwrap();
+      let none = std::env::temp_dir().join(format!("teapot-key-{}.jsonl", std::process::id()));
+      std::fs::write(&none, "").unwrap();
+      store.migrate_legacy(none.to_str().unwrap(), "").await.unwrap();
+      std::fs::remove_file(&none).unwrap();
+
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      let key = p256::SecretKey::random(&mut rand_core::OsRng);
+      let token = crate::attest_key::token_for(&key, ACCOUNT, UUID, now + 40_000);
+      let line = serde_json::json!({
+         "username": "made",
+         "oauth_token": format!("{ACCOUNT}-abcDEF0123456789abcDEF01234567"),
+         "oauth_secret": "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABCDE",
+         "device": {
+            "userAgent": "TwitterAndroid/12.54.2-prod.01 (312542001-r-01) Pixel+10/16 (Google;Pixel 10;google;frankel;0;;1;2015)",
+            "clientUuid": UUID,
+            "trustedDeviceId": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+            "deviceId": "0123456789abcdef",
+            "model": "Pixel 10",
+            "osVersionNumber": "Pixel+10/16.",
+            "app": {
+               "version": "12.54.2-prod.01", "versionCode": "312542001",
+               "flavor": "beta", "apiVersion": "5"
+            }
+         },
+         "guest_token": ((now * 1_000 - 1_288_834_974_657) << 22).to_string(),
+         "keybox_brand": "oneplus",
+         "attestation": {
+            "token": token,
+            "private_key": crate::attest_key::write(&key).unwrap()
+         }
+      });
+      let summary = store
+         .import_text(&line.to_string(), crate::types::AccountPool::from_stored("search"))
+         .await
+         .unwrap();
+      assert_eq!((summary.imported, summary.invalid), (1, 0));
+
+      let start = async || {
+         let pool = SessionPool::from_store(store.clone(), 1).await.unwrap();
+         let api = ApiClient::new(
+            &Config::for_tests(),
+            pool.clone(),
+            None,
+            Vec::new(),
+            store.clone(),
+            crate::residential_proxies::ResidentialProxies::for_tests(),
+         )
+         .await
+         .unwrap();
+         let id = pool.session_ids()[0];
+         (api, pool, id)
+      };
+      for round in 0..2 {
+         let (api, pool, id) = start().await;
+         let lease = pool.probe_lease(id).await.unwrap();
+         let headers = api
+            .android_headers(&lease, "POST", "https://api.x.com/x", "", android::Form::Post, false)
+            .await
+            .unwrap();
+         assert_eq!(headers["x-attest-token"], *token, "start {round}");
+         let headers = api.attest_body(&lease, headers, b"{}");
+         let signature = headers["x-attest-signature"].to_str().unwrap();
+         let (name, signature) = signature.split_once('.').unwrap();
+         let name = data_encoding::BASE64.decode(name.as_bytes()).unwrap();
+         assert_eq!(name, format!("{UUID}-{ACCOUNT}").as_bytes());
+         let signature = data_encoding::BASE64.decode(signature.as_bytes()).unwrap();
+         let digest = ring::digest::digest(&ring::digest::SHA256, b"{}");
+         p256::ecdsa::signature::Verifier::verify(
+            &p256::ecdsa::VerifyingKey::from(key.public_key()),
+            digest.as_ref(),
+            &p256::ecdsa::Signature::from_der(&signature).unwrap(),
+         )
+         .unwrap();
+         // It is a phone's: nothing makes a browser's headers of it.
+         let browser = api
+            .settings_headers(&lease, "POST", "/1.1/account/settings.json", "text/plain")
+            .await;
+         assert!(matches!(browser, Err(Error::NotAttested)));
+         let browser = api
+            .graphql_headers(&lease, "GET", "https://x.com", "id/Name", "{}", "{}", None, false)
+            .await;
+         assert!(matches!(browser, Err(Error::NotAttested)));
+      }
+
+      // A token X refuses is given up, and the key that has the next one minted
+      // is not. Refused again at once, the key goes too.
+      let (api, pool, id) = start().await;
+      let lease = pool.probe_lease(id).await.unwrap();
+      let device = api.phone_of(&lease);
+      assert!(api.attest_token(id, device.as_ref()).await.unwrap().is_some());
+      let settled = async |expected: Option<i64>| {
+         for _ in 0..100 {
+            let held = store.attestation(id).await.unwrap();
+            if held.map(|held| held.expires_at) == expected {
+               return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+         }
+         panic!("the store never held {expected:?}");
+      };
+      api.refuse_attest_token(&lease);
+      settled(Some(0)).await;
+      let kept = store.attestation(id).await.unwrap().unwrap();
+      assert!(crate::attest_key::read(&kept.private_key).unwrap() == key);
+      api.attest_state().tokens.get_mut(&id).unwrap().expires_at = now + 40_000;
+      api.attest_state().tokens.get_mut(&id).unwrap().minted_at = now;
+      api.refuse_attest_token(&lease);
+      settled(None).await;
+      assert!(!api.attest_state().tokens.contains_key(&id));
+
+      // The same line again brings the key back, and an older token does not
+      // take the place of a newer one.
+      store
+         .import_text(&line.to_string(), crate::types::AccountPool::from_stored("search"))
+         .await
+         .unwrap();
+      settled(Some(now + 40_000)).await;
+      let mut older = line.clone();
+      older["attestation"]["token"] =
+         crate::attest_key::token_for(&key, ACCOUNT, UUID, now + 10).into();
+      store
+         .import_text(&older.to_string(), crate::types::AccountPool::from_stored("search"))
+         .await
+         .unwrap();
+      settled(Some(now + 40_000)).await;
+
+      // What X says of the account or the call is no word on its key.
+      for (said, refused) in [
+         (serde_json::json!({ "errors": [{ "code": 64 }] }), false),
+         (serde_json::json!({ "errors": [{ "code": 239 }] }), false),
+         (serde_json::json!({ "errors": [{ "code": 214 }] }), true),
+         (serde_json::json!({ "data": {} }), true),
+      ] {
+         assert_eq!(matches!(unminted(&said), Unminted::Refused), refused, "{said}");
+      }
    }
 
    /// An account imported with its access token, asked everything the app has a
@@ -6311,7 +7330,7 @@ mod tests {
             .decode(token.split('.').nth(1).unwrap().as_bytes())
             .unwrap();
          let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
-         let device = api.keyboxes().device_for(id).unwrap();
+         let device = api.keyboxes().device_for(id, None).unwrap();
          assert_eq!(claims["accountId"], user_id.as_str());
          assert_eq!(claims["deviceModel"], device.model);
          assert_eq!(
@@ -6412,7 +7431,7 @@ mod tests {
       let guest = {
          let lease = pool.probe_lease(id).await.unwrap();
          let via = api.egress_for_search(&lease);
-         api.ask_guest_token(&token, &via, None).await
+         api.ask_guest_token(&lease, &via, None).await
       };
 
       let post = async |graph_id: &str, name: &str, body: String| -> (u16, String) {
@@ -6618,7 +7637,7 @@ mod tests {
       let guest = {
          let lease = pool.probe_lease(id).await.unwrap();
          let via = api.egress_for_search(&lease);
-         api.ask_guest_token(&token, &via, None).await
+         api.ask_guest_token(&lease, &via, None).await
       };
 
       let url = format!(
@@ -6784,7 +7803,7 @@ mod tests {
       let guest = {
          let lease = pool.probe_lease(id).await.unwrap();
          let via = api.egress_for_search(&lease);
-         api.ask_guest_token(&token, &via, None).await
+         api.ask_guest_token(&lease, &via, None).await
       };
 
       let post = async |graph_id: &str, name: &str, body: String| -> (u16, String) {

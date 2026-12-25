@@ -33,9 +33,12 @@ use p256::{
 use ring::digest;
 use time::OffsetDateTime;
 
-use crate::error::{
-   Error,
-   Result,
+use crate::{
+   attest_key,
+   error::{
+      Error,
+      Result,
+   },
 };
 
 /// A captured real attestation leaf whose `KeyDescription` (with
@@ -254,6 +257,25 @@ impl Device {
          self.product,
       )
    }
+
+   /// What this device's client data says of it.
+   #[must_use]
+   pub fn presented(&self) -> Presented {
+      Presented {
+         model:        self.model.to_owned(),
+         os_version:   format!("{}/17.", self.model),
+         version_code: super::android::identity().version_code.to_string(),
+      }
+   }
+}
+
+/// The phone and app version the exchange's client data names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Presented {
+   pub model:        String,
+   /// As the app writes it, `<model>/<release>.`.
+   pub os_version:   String,
+   pub version_code: String,
 }
 
 // ── minimal DER ─────────────────────────────────────────────────────────────
@@ -444,7 +466,7 @@ impl Keybox {
          .map(|der| BASE64.encode(&der))
          .collect::<Vec<_>>()
          .join(",");
-      let key_id = format!("{client_uuid}-{account}");
+      let key_id = Forged::key_id(client_uuid, account);
       let variables = object(&[
          ("certificate_chain_base64", &chain),
          ("attestation_public_key_base64", &BASE64.encode(&spki)),
@@ -464,20 +486,57 @@ pub struct Forged {
    fresh:         SecretKey,
    pub key_id:    String,
    /// The JSON string for `VerifyAndroidAttestationKeysMutation`'s `variables`.
+   /// Empty for a key that was enrolled before and is held again.
    pub variables: String,
 }
 
 impl Forged {
+   /// The name X knows an account's key by.
+   #[must_use]
+   pub fn key_id(client_uuid: &str, account: &str) -> String {
+      format!("{client_uuid}-{account}")
+   }
+
+   /// A key X enrolled before, from its PKCS#8 as base64 or PEM.
+   #[must_use]
+   pub fn hold(private_key: &str, key_id: String) -> Option<Self> {
+      Some(Self {
+         fresh: attest_key::read(private_key)?,
+         key_id,
+         variables: String::new(),
+      })
+   }
+
+   /// The key as [`Self::hold`] takes it.
+   #[must_use]
+   pub fn private_key(&self) -> Option<String> {
+      attest_key::write(&self.fresh)
+   }
+
+   /// The `x-attest-signature` of a `POST` of `body`: the enrolled key's name,
+   /// and its signature over the body, before it is compressed, with the
+   /// double hash the client data has.
+   #[must_use]
+   pub fn signature_of(&self, body: &[u8]) -> String {
+      let outer = digest::digest(&digest::SHA256, body);
+      let signature: Signature = SigningKey::from(&self.fresh).sign(outer.as_ref());
+      format!(
+         "{}.{}",
+         BASE64.encode(self.key_id.as_bytes()),
+         BASE64.encode(signature.to_der().as_bytes())
+      )
+   }
+
    /// The variables for `ExchangeClientDataForAttestationTokenMutation` given
-   /// a fresh exchange `nonce` and the account's device, signed with the
-   /// enrolled key (the double hash the app uses).
+   /// a fresh exchange `nonce` and the phone the account presents, signed with
+   /// the enrolled key (the double hash the app uses).
    #[must_use]
    pub fn exchange_variables(
       &self,
       account: &str,
       nonce: &str,
       client_uuid: &str,
-      device: &Device,
+      phone: &Presented,
    ) -> String {
       // The app serialises client_data compactly, with no space after ':' or
       // ',', keys in this order. The bytes are what the key signs, so the exact
@@ -486,15 +545,13 @@ impl Forged {
       // 2026-12-24) show `{"userId":"…","nonce":"…",…}` with no whitespace; an
       // earlier note that it was Gson-spaced mistook X's returned JWT (which is
       // pretty-printed) for the app's own signed payload.
-      let app = super::android::identity();
-      let os_version = format!("{}/17.", device.model);
       let client_data = object(&[
          ("userId", account),
          ("nonce", nonce),
-         ("versionNumber", &app.version_code),
-         ("osVersionNumber", &os_version),
+         ("versionNumber", &phone.version_code),
+         ("osVersionNumber", &phone.os_version),
          ("osPlatform", "TwitterAndroid"),
-         ("deviceModel", device.model),
+         ("deviceModel", &phone.model),
          ("clientIdentifier", client_uuid),
       ]);
       // SHA256withECDSA over SHA-256(client_data): sign the digest, which the
@@ -800,7 +857,7 @@ mod tests {
          "2135",
          "99999999-8888-4777-8666-555555555555",
          "dev",
-         &device,
+         &device.presented(),
       );
       // client_data echoes the OnePlus model and the exchange nonce.
       let cd_b64 = vars
@@ -833,6 +890,15 @@ mod tests {
       let vk = VerifyingKey::from(forged.fresh.public_key());
       let outer = digest::digest(&digest::SHA256, cd.as_bytes());
       let sig = Signature::from_der(&sig_der).unwrap();
+      assert!(vk.verify(outer.as_ref(), &sig).is_ok());
+
+      // A body is signed with the same key, which the signature names.
+      let body = br#"{"variables":"{}"}"#;
+      let signed = forged.signature_of(body);
+      let (key, sig) = signed.split_once('.').unwrap();
+      assert_eq!(BASE64.decode(key.as_bytes()).unwrap(), b"dev-2135");
+      let sig = Signature::from_der(&BASE64.decode(sig.as_bytes()).unwrap()).unwrap();
+      let outer = digest::digest(&digest::SHA256, body);
       assert!(vk.verify(outer.as_ref(), &sig).is_ok());
    }
 

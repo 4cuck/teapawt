@@ -9,7 +9,6 @@ mod cookies;
 mod endpoints;
 pub mod exit_limits;
 mod filters;
-pub mod first_search;
 mod grok_link;
 pub mod http;
 mod latency;

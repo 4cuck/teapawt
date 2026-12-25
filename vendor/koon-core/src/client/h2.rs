@@ -463,6 +463,10 @@ impl super::Client {
                 request_failed(Error::InvalidHeader(message, crate::error::boxed(e)))
             })?;
         *request.headers_mut() = header_map(&headers).map_err(request_failed)?;
+        if repeats_apart(&headers) {
+            let listed = field_list(&headers).map_err(request_failed)?;
+            request.extensions_mut().insert(listed);
+        }
         self.stream_extensions(&shared, &mut request, &headers);
 
         let request_headers = with_pseudo_headers(
@@ -676,20 +680,40 @@ fn classify_h2_error(e: http2::Error) -> ExchangeError {
     }
 }
 
+fn header_field(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), Error> {
+    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+        let message = format!("invalid header name: {name:?}");
+        Error::InvalidHeader(message, crate::error::boxed(e))
+    })?;
+    let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|e| {
+        let message = format!("invalid value for header {name}");
+        Error::InvalidHeader(message, crate::error::boxed(e))
+    })?;
+    Ok((name, value))
+}
+
 pub(super) fn header_map(headers: &[(String, String)]) -> Result<HeaderMap, Error> {
     let mut map = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-            let message = format!("invalid header name: {name:?}");
-            Error::InvalidHeader(message, crate::error::boxed(e))
-        })?;
-        let value = HeaderValue::from_bytes(value.as_bytes()).map_err(|e| {
-            let message = format!("invalid value for header {name}");
-            Error::InvalidHeader(message, crate::error::boxed(e))
-        })?;
+        let (name, value) = header_field(name, value)?;
         map.append(name, value);
     }
     Ok(map)
+}
+
+/// Whether a header comes back after another one, which a `HeaderMap` loses.
+fn repeats_apart(headers: &[(String, String)]) -> bool {
+    headers.iter().enumerate().skip(2).any(|(i, (name, _))| {
+        headers[i - 1].0 != *name && headers[..i - 1].iter().any(|(earlier, _)| earlier == name)
+    })
+}
+
+fn field_list(headers: &[(String, String)]) -> Result<http2::frame::FieldList, Error> {
+    headers
+        .iter()
+        .map(|(name, value)| header_field(name, value))
+        .collect::<Result<_, _>>()
+        .map(http2::frame::FieldList)
 }
 
 pub(super) fn response_headers(map: &HeaderMap) -> Vec<(String, String)> {

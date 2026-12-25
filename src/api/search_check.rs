@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+use ring::rand::{
+   SecureRandom as _,
+   SystemRandom,
+};
 use tokio::time::{
    Instant,
    sleep,
@@ -20,6 +24,13 @@ use crate::error::{
    Result,
 };
 
+const WORDS: [&str; 40] = [
+   "pets", "music", "football", "recipes", "movies", "weather", "coffee", "travel", "dogs", "cats",
+   "memes", "gaming", "basketball", "art", "photography", "cars", "books", "fashion", "fitness",
+   "space", "history", "gardening", "pizza", "hiking", "anime", "baking", "soccer", "nature",
+   "comedy", "science", "camping", "tennis", "sneakers", "makeup", "guitar", "fishing", "beach",
+   "running", "design", "christmas",
+];
 const CHECK_GAP: Duration = Duration::from_secs(10);
 const CHECK_EVERY: Duration = Duration::from_mins(30);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
@@ -163,14 +174,27 @@ impl ApiClient {
       }
    }
 
+   /// The words and the tab an account is checked with. For one the register
+   /// tool made this can be its first search here, so it is asked what someone
+   /// might ask, on the tab the app opens, and not what every other is asked.
+   pub(super) fn check_search(&self, session_id: i64) -> (&'static str, &'static str) {
+      if !self.sessions.is_registered(session_id) {
+         return ("news", "Latest");
+      }
+      let mut raw = [0_u8; 2];
+      let _ = SystemRandom::new().fill(&mut raw);
+      (WORDS[usize::from(u16::from_le_bytes(raw)) % WORDS.len()], "Top")
+   }
+
    async fn search_as(&self, session_id: i64) -> Result<bool> {
       let api = self.search_probe_endpoint();
       let session = self.sessions.acquire_id(session_id, api).await?;
+      let (words, tab) = self.check_search(session_id);
       self
          .graphql_request_inner::<SearchTimelineData>(
             &session,
             api,
-            &endpoints::search_vars("news", None, "Latest"),
+            &endpoints::search_vars(words, None, tab),
             endpoints::SEARCH_FEATURES,
             None,
          )

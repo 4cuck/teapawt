@@ -26,6 +26,20 @@ pub(super) fn merge_caller_headers(
     merged
 }
 
+/// The same for an app, which may name a header twice in one request (`OkHttp`'s
+/// `addHeader`): the request's are kept as listed.
+pub(super) fn list_caller_headers(
+    client: &[(String, String)],
+    request: &[(String, String)],
+) -> Vec<(String, String)> {
+    client
+        .iter()
+        .filter(|(name, _)| header_value(request, name).is_none())
+        .chain(request)
+        .cloned()
+        .collect()
+}
+
 pub(super) fn cookie_header(
     client: &[(String, String)],
     request: &[(String, String)],

@@ -478,9 +478,30 @@ impl KeyboxPool {
    }
 
    /// The keybox an account attests through: one usable keybox chosen by the
-   /// account id, so it is stable across the account's calls.
-   fn entry_for(&self, session_id: i64) -> Option<i64> {
-      let ids = self.usable_ids();
+   /// account id, so it is stable across the account's calls. An account that
+   /// signed up through a keybox of the brand `made_with` keeps to that brand
+   /// while one is usable.
+   fn entry_for(&self, session_id: i64, made_with: Option<Brand>) -> Option<i64> {
+      let mut ids = self.usable_ids();
+      if let Some(brand) = made_with {
+         let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+         let same: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+               live
+                  .entries
+                  .get(id)
+                  .is_some_and(|entry| entry.record.brand == brand.as_str())
+            })
+            .collect();
+         if !same.is_empty() {
+            ids = same;
+         }
+      }
       if ids.is_empty() {
          return None;
       }
@@ -491,8 +512,8 @@ impl KeyboxPool {
    /// The device an account presents: a model of its keybox's brand. `None`
    /// when no keybox is usable (the caller falls back to a default phone).
    #[must_use]
-   pub fn device_for(&self, session_id: i64) -> Option<Device> {
-      let id = self.entry_for(session_id)?;
+   pub fn device_for(&self, session_id: i64, made_with: Option<Brand>) -> Option<Device> {
+      let id = self.entry_for(session_id, made_with)?;
       let live = self
          .live
          .read()
@@ -503,8 +524,12 @@ impl KeyboxPool {
 
    /// The keybox, by id, and the device for minting an account's token.
    #[must_use]
-   pub fn pick(&self, session_id: i64) -> Option<(i64, Arc<Keybox>, Device)> {
-      let id = self.entry_for(session_id)?;
+   pub fn pick(
+      &self,
+      session_id: i64,
+      made_with: Option<Brand>,
+   ) -> Option<(i64, Arc<Keybox>, Device)> {
+      let id = self.entry_for(session_id, made_with)?;
       let live = self
          .live
          .read()
@@ -685,7 +710,7 @@ mod tests {
       let xml = crate::api::attestation::sample_keybox_xml();
       let pool = KeyboxPool::with_store(Arc::new(MemStore::default()));
       assert!(!pool.any_usable());
-      assert_eq!(pool.device_for(7), None);
+      assert_eq!(pool.device_for(7, None), None);
 
       assert_eq!(
          pool.import(&xml, Brand::OnePlus).await.unwrap(),
@@ -698,16 +723,19 @@ mod tests {
       assert!(pool.any_usable());
 
       // The account now presents as a OnePlus device, and a keybox is pickable.
-      let device = pool.device_for(7).unwrap();
+      let device = pool.device_for(7, None).unwrap();
       assert_eq!(device.brand, Brand::OnePlus);
       assert!(device.user_agent().contains("OnePlus"));
-      assert!(pool.pick(7).is_some());
+      assert!(pool.pick(7, None).is_some());
+      // An account made with another brand attests through what there is.
+      assert!(pool.pick(7, Some(Brand::OnePlus)).is_some());
+      assert!(pool.pick(7, Some(Brand::Xiaomi)).is_some());
 
       // Disabling it removes it from use and omits the header path.
       let id = pool.panel().keyboxes[0].id;
       assert!(pool.set_enabled(id, false).await);
       assert!(!pool.any_usable());
-      assert_eq!(pool.device_for(7), None);
+      assert_eq!(pool.device_for(7, None), None);
       assert!(pool.set_enabled(id, true).await);
 
       // One X will not enrol for anyone is out of use until it is turned on

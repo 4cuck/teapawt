@@ -470,6 +470,19 @@ fn a_guest_token_is_read_from_its_answer() {
    }
 }
 
+/// The guest token of a recorded signup, issued 2026-12-24 at 19:44:41 UTC.
+#[test]
+fn a_guest_token_is_kept_for_two_hours() {
+   let token = "2136186318937891002";
+   let issued = 1_798_141_481_000;
+   assert!(guest_is_live(token, issued));
+   assert!(guest_is_live(token, issued + 119 * 60_000));
+   assert!(!guest_is_live(token, issued + 121 * 60_000));
+   for other in ["", "none", "0"] {
+      assert!(!guest_is_live(other, issued), "{other:?}");
+   }
+}
+
 /// An account that holds the token the app is given at login signs with it,
 /// and what it signs is what the URL says.
 #[test]

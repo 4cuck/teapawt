@@ -780,6 +780,74 @@ impl AccountPool {
    }
 }
 
+/// How an account was created as X's Android app: the phone it signed up on
+/// and what X gave that phone. The account's app calls present this phone, and
+/// not one worked out from its credential.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Signup {
+   pub device:       SignupDevice,
+   /// The guest token the account signed up under, sent on its app calls.
+   pub guest_token:  String,
+   /// The brand of the keybox that attested the signup.
+   pub keybox_brand: String,
+   /// The rest of the record: the proxy it went through, the address it was
+   /// made with, when, and whatever the tool has come to write since. Kept as
+   /// it came, for [`crate::signups`] to tell what the accounts X suspends
+   /// have in common. The importer leaves the credentials out.
+   #[serde(flatten)]
+   pub rest:         serde_json::Map<String, serde_json::Value>,
+}
+
+/// The key a phone enrolled with X and the `x-attest-token` it was last given.
+///
+/// With both, an account goes on as the phone it was before. With neither it
+/// enrols a new key, which X sees as the app installed afresh.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attestation {
+   /// PKCS#8, in base64.
+   pub private_key: String,
+   pub token:       String,
+   /// In unix seconds. 0 once X has refused the token.
+   pub expires_at:  i64,
+}
+
+impl std::fmt::Debug for Attestation {
+   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.debug_struct("Attestation")
+         .field("expires_at", &self.expires_at)
+         .finish_non_exhaustive()
+   }
+}
+
+/// The phone of a [`Signup`], as the register tool wrote it down.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SignupDevice {
+   pub user_agent:        String,
+   pub client_uuid:       String,
+   pub trusted_device_id: String,
+   pub device_id:         String,
+   pub model:             String,
+   pub os_version_number: String,
+   pub app:               SignupApp,
+   /// The rest of the phone, which no header names. Kept as it came.
+   #[serde(flatten)]
+   pub rest:              serde_json::Map<String, serde_json::Value>,
+}
+
+/// The version of the app on a [`SignupDevice`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SignupApp {
+   pub version:      String,
+   pub version_code: String,
+   pub flavor:       String,
+   pub api_version:  String,
+   #[serde(flatten)]
+   pub rest:         serde_json::Map<String, serde_json::Value>,
+}
+
 /// Immutable session credentials, loaded once and `Arc`-shared.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionCredentials {
@@ -790,6 +858,26 @@ pub struct SessionCredentials {
    pub oauth_secret: String,
    pub auth_token:   String,
    pub ct0:          String,
+   /// Set for an account created as the Android app and imported with its phone.
+   pub signup:       Option<Box<Signup>>,
+}
+
+impl SessionCredentials {
+   /// Whether the search check can verify this account: one held as cookies,
+   /// or one that signs its searches as the Android app it was created on.
+   #[must_use]
+   pub fn search_checked(&self) -> bool {
+      self.kind == SessionKind::Cookie || self.signup.is_some()
+   }
+
+   /// Whether this account may make the call `api`. One created on a phone
+   /// makes the app's own calls and no other: what the app has no query for
+   /// would leave as a browser, signed with the phone's token. A bare
+   /// operation name says nothing of which client asks, and passes.
+   #[must_use]
+   pub fn makes(&self, api: &str) -> bool {
+      self.signup.is_none() || is_app_call(api) || !api.contains('/')
+   }
 }
 
 /// Mutable rate-limit state, stored separately in the pool.
@@ -2167,6 +2255,13 @@ pub struct Session {
    /// removed when the account goes back, so the move can be undone.
    #[serde(default)]
    pub demoted_from: String,
+   /// The phone the account was created on, where it was imported with one.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub signup:       Option<Box<Signup>>,
+   /// The key and token that phone came with, on their way to a table of their
+   /// own. They are never part of the account's record.
+   #[serde(skip)]
+   pub attestation:  Option<Box<Attestation>>,
 }
 
 impl Session {
@@ -2183,6 +2278,7 @@ impl Session {
             oauth_secret: self.oauth_secret,
             auth_token:   self.auth_token,
             ct0:          self.ct0,
+            signup:       self.signup,
          },
          SessionLimits {
             limited:                  self.limited,

@@ -3,7 +3,6 @@
 mod admin_ads;
 mod admin_antiddos;
 mod admin_autobuy;
-mod admin_first_search;
 mod admin_grok;
 mod admin_keyboxes;
 mod admin_limits;
@@ -13,6 +12,7 @@ mod admin_pacing;
 mod admin_paygate;
 mod admin_proxies;
 mod admin_recent;
+mod admin_signups;
 pub(crate) mod admin_stats;
 mod admin_version;
 pub(crate) mod ads;
@@ -28,6 +28,10 @@ pub(crate) use admin_recent::{
    RecentAccountsPageData,
    RecentAccountsQuery,
    RecentScope,
+};
+pub(crate) use admin_signups::{
+   SIGNUPS_PATH,
+   SignupsQuery,
 };
 pub(crate) use admin_stats::{
    AccountData,

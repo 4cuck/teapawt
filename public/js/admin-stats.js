@@ -3490,38 +3490,6 @@
     }
   }
 
-  // ── First-search experiment (/admin/stats/first-search) ──────────────
-
-  let firstSearchBusy = false;
-
-  function firstSearchBanner() {
-    return document.getElementById('first-search-status') || document.getElementById('stats-status');
-  }
-
-  async function handleFirstSearchSave() {
-    if (firstSearchBusy) return;
-    firstSearchBusy = true;
-    const enabled = document.getElementById('first-search-enabled')?.value === 'on';
-    const source = document.getElementById('first-search-source')?.value || '';
-    const button = document.querySelector('[data-first-search-save]');
-    if (button) button.disabled = true;
-    setStatusBanner(firstSearchBanner(), 'Saving...', 'warn');
-    try {
-      const result = await postJson('/admin/stats/first-search/save', { enabled, source });
-      const message = result && typeof result.message === 'string' && result.message
-        ? result.message
-        : 'Saved.';
-      await refreshMain(window.location.href);
-      setStatusBanner(firstSearchBanner(), message, 'ok');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'The request failed.';
-      setStatusBanner(firstSearchBanner(), message, 'error');
-      if (button) button.disabled = false;
-    } finally {
-      firstSearchBusy = false;
-    }
-  }
-
   function handleVersionSave() {
     const read = (key) => (document.getElementById(`version-${key}`)?.value || '').trim();
     const version = read('version');
@@ -4629,11 +4597,6 @@
       return;
     }
 
-    if (target.closest('[data-first-search-save]')) {
-      event.preventDefault();
-      void handleFirstSearchSave();
-      return;
-    }
 
     if (target.closest('[data-version-save]')) {
       event.preventDefault();

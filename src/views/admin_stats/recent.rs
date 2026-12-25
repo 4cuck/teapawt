@@ -705,6 +705,9 @@ fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
             @if let Some(imported_at) = row.imported_at {
                small class="autobuy-sub" { (minute_label(imported_at)) }
             }
+            @if let Some(made_with) = row.made_with.as_deref() {
+               small class="autobuy-sub" { "Created with " (made_with) }
+            }
          }
          td class="admin-nowrap" {
             div class="admin-badge-row" {
@@ -1215,6 +1218,7 @@ mod tests {
          search_remaining:          Some(175),
          search_limit:              Some(187),
          latest_event:              None,
+         made_with:                 Some("evomi · Pixel 10 Pro".to_owned()),
       };
       let data = RecentAccountsPageData {
          total_stored:    8959,
@@ -1278,6 +1282,7 @@ mod tests {
       assert!(markup.contains("brightdata"));
       assert!(markup.contains("Batch #218"));
       assert!(markup.contains("quota 175/187"));
+      assert!(markup.contains("Created with evomi · Pixel 10 Pro"));
       assert!(markup.contains("Copy cookies"));
       assert!(markup.contains("Search Probe"));
       assert!(markup.contains("→ Public search"));

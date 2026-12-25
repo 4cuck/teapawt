@@ -2182,7 +2182,8 @@ impl SessionPool {
                   SessionKind::Cookie => spec,
                   SessionKind::OAuth => oauth_spec,
                };
-               Self::serves_visitor_slot_for(&lim, spec, allow_pass, now)
+               slot.credentials.makes(spec.api)
+                  && Self::serves_visitor_slot_for(&lim, spec, allow_pass, now)
                   && (!spec.is_search || !lim.search_paced_at(now, &search_pacing))
                   && (!is_view_clean_op || !lim.view_paced_at(now, &view_pacing))
             }
@@ -2676,6 +2677,9 @@ impl SessionPool {
             SessionKind::Cookie => cookie_spec,
             SessionKind::OAuth => oauth_spec,
          };
+         if !slot.credentials.makes(spec.api) {
+            continue;
+         }
          let lim = slot.read_limits();
          // The pool that owns the call: a search account takes no other,
          // and a public search never sees a search-pass account.
@@ -3402,6 +3406,9 @@ impl SessionPool {
                SessionKind::Cookie => cookie_spec,
                SessionKind::OAuth => oauth_spec,
             };
+            if !slot.credentials.makes(spec.api) {
+               continue;
+            }
             let is_search_account = slot.search_only.load(Ordering::Relaxed);
             let is_pass_account = slot.search_pass_only.load(Ordering::Relaxed);
             let is_view_pass_account = slot.view_pass_only.load(Ordering::Relaxed);
@@ -3810,8 +3817,8 @@ impl SessionPool {
             // Nothing brings these back but an operator.
          } else if lim.verified_op(spec.op_name) {
             pool.recovering += 1;
-         } else if slot.credentials.kind == SessionKind::Cookie {
-            // The search check verifies cookie accounts only. One it has
+         } else if slot.credentials.search_checked() {
+            // The search check verifies these accounts only. One it has
             // not verified in the grace is not counted on any longer.
             let since = slot.unverified_since.load(Ordering::Relaxed);
             if clock.saturating_sub(since) <= SEARCH_VERIFY_GRACE_SECS || since == 0 {
@@ -4353,8 +4360,15 @@ impl SessionPool {
       }
    }
 
-   /// Cookie accounts that still need a successful search for visitor
-   /// admission.
+   /// Whether an account was imported with its signup, by the register tool.
+   pub(super) fn is_registered(&self, session_id: i64) -> bool {
+      self
+         .slot(session_id)
+         .is_some_and(|slot| slot.credentials.signup.is_some())
+   }
+
+   /// Cookie accounts, and ones created as the Android app, that still need a
+   /// successful search for visitor admission.
    pub(super) async fn search_audit_ids(&self, api: &str) -> Vec<i64> {
       let spec = ApiSpec::new(api);
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -4362,7 +4376,7 @@ impl SessionPool {
          .slots()
          .iter()
          .filter(|slot| {
-            slot.credentials.kind == SessionKind::Cookie
+            slot.credentials.search_checked()
                && !slot.rejected.load(Ordering::Relaxed)
                && !slot.unavailable.load(Ordering::Relaxed)
                && (spec.self_service || slot.search_only.load(Ordering::Relaxed) == spec.is_search)
@@ -6185,6 +6199,9 @@ impl SessionPool {
    /// and the id lookup that write is keyed by.
    pub async fn acquire_id(&self, session_id: i64, api: &str) -> Result<SessionLease> {
       let slot = self.slot(session_id).ok_or(Error::NoSessions)?;
+      if !slot.credentials.makes(api) {
+         return Err(Error::NoSessions);
+      }
       let spec = ApiSpec::new(api);
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
       let pacing = self.search_pacing();
@@ -9684,13 +9701,15 @@ mod tests {
          account(11, "search-pass"),
          account(12, ""),
       ];
-      // The search check verifies cookie accounts only, so an OAuth account
-      // left unverified in a search pool is never going to be capacity.
+      // The search check leaves out an OAuth account that came without the
+      // phone it was created on, so one left unverified in a search pool is
+      // never going to be capacity.
       sessions.push(crate::types::Session {
          kind: SessionKind::OAuth,
          ..account(13, "search")
       });
       assert_eq!(pool.append_sessions(sessions).await, 13);
+      assert!(!pool.search_audit_ids(api).await.contains(&13));
 
       // Public pool: #1 verified; #2 verified with its window spent and a
       // rest running; #3 verified under an account-wide limit; #4 never
@@ -9769,6 +9788,57 @@ mod tests {
       assert_eq!((capacity.pass.ready, capacity.pass.overdue), (2, 0));
       // A view account is never waiting on the search check.
       assert_eq!(pool.slot(12).unwrap().unverified_since.load(relaxed), 0);
+   }
+
+   /// An account created on a phone is handed what the app asks, and never a
+   /// call that would leave as a browser, not even when it is the only one.
+   #[tokio::test]
+   async fn a_phone_s_account_is_only_handed_the_app_s_calls() {
+      use super::super::{
+         android,
+         endpoints,
+         methods::SendAs,
+      };
+
+      let phone = |id: i64| crate::types::Session {
+         id,
+         username: format!("made_{id}"),
+         kind: SessionKind::OAuth,
+         oauth_token: format!("{id}-token"),
+         oauth_secret: "secret".to_owned(),
+         signup: Some(Box::default()),
+         ..crate::types::Session::default()
+      };
+      let pool = SessionPool::empty_for_pacing_tests();
+      assert_eq!(pool.append_sessions(vec![phone(1)]).await, 1);
+      let app = android::key_for(SendAs::Android, endpoints::GRAPH_TWEET_DETAIL).unwrap();
+      assert!(pool.has_unlimited(app, None, 0).await);
+      assert_eq!(pool.acquire(app, None).await.unwrap().id, 1);
+      assert!(pool.acquire_id(1, app).await.is_ok());
+      for web in [
+         endpoints::GRAPH_TWEET_DETAIL,
+         endpoints::GRAPH_FOLLOWING,
+         endpoints::STRATO_TRANSLATE,
+         endpoints::ACCOUNT_SETTINGS,
+      ] {
+         assert!(!pool.has_unlimited(web, None, 0).await, "{web}");
+         assert!(pool.acquire(web, None).await.is_err(), "{web}");
+         assert!(pool.acquire_id(1, web).await.is_err(), "{web}");
+      }
+
+      // An account that is no phone's takes them, and is the one that does.
+      let browser = crate::types::Session {
+         signup: None,
+         kind: SessionKind::Cookie,
+         auth_token: "a".to_owned(),
+         ct0: "c".to_owned(),
+         ..phone(2)
+      };
+      assert_eq!(pool.append_sessions(vec![browser]).await, 1);
+      for _ in 0..5 {
+         let lease = pool.acquire(endpoints::GRAPH_FOLLOWING, None).await.unwrap();
+         assert_eq!(lease.id, 2);
+      }
    }
 
    /// A restart used to forget every rest, hand each resting account a call

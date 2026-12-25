@@ -3,6 +3,7 @@ mod accounts;
 mod ads;
 mod android_version;
 mod api;
+mod attest_key;
 mod autobuy;
 mod cache;
 mod config;
@@ -21,6 +22,7 @@ mod residential_proxies;
 mod routes;
 mod search_gate;
 mod search_pacing;
+mod signups;
 mod view_pacing;
 mod stats;
 mod store;
@@ -125,6 +127,9 @@ pub struct Shared {
    pub api:                 ApiClient,
    pub accounts:            AccountStore,
    pub stats:               Option<stats::StatsStore>,
+   /// How registered accounts were created and what became of them, for
+   /// `/admin/stats/signups`.
+   pub signups:             Arc<signups::SignupLog>,
    pub(crate) admission:    Arc<routes::timing::Admission>,
    pub http_client:         HttpClient,
    pub gif_transcoder:      Option<Arc<GifTranscoder>>,
@@ -170,9 +175,6 @@ pub struct Shared {
    /// The X Android app version accounts present, live-editable at
    /// `/admin/stats/version`. Applied to [`api::android`] as it is read.
    pub android_version:     Arc<android_version::AppVersion>,
-   /// The `query_source` experiment on app searches, live-editable at
-   /// `/admin/stats/first-search`. Applied to [`api::android`] as it is read.
-   pub first_search:        Arc<api::first_search::FirstSearch>,
    /// Temporary, non-intrusive ad settings, live-editable at
    /// `/admin/stats/ads`.
    pub ads:                 ads::AdsStore,
@@ -432,7 +434,6 @@ async fn main() -> eyre::Result<()> {
    // TEAPOT_ANDROID_AUTO_APPLY_IDS, apply) the ones that changed, so a release's
    // retired ids are refreshed on /admin/stats/version without a device capture.
    android_version.spawn_id_watch();
-   let first_search = api::first_search::FirstSearch::open().await;
    // How long an account X keeps refusing rests, and whether it is moved to
    // the other pool. Until this is read the pool rests as it always did and
    // moves nothing.
@@ -464,6 +465,7 @@ async fn main() -> eyre::Result<()> {
       api,
       accounts,
       stats,
+      signups: signups::SignupLog::open(),
       admission: Arc::new(routes::timing::Admission::new(
          usize::try_from(config.server.http_max_connections).unwrap_or(usize::MAX),
       )),
@@ -484,7 +486,6 @@ async fn main() -> eyre::Result<()> {
       residential_proxies,
       grok_pool,
       android_version,
-      first_search,
       ads,
       store,
    }));

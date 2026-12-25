@@ -23,7 +23,12 @@
 //! `POST` is not sent. What is signed in here is, for accounts held as cookies
 //! alone, the `OAuth` 1.0a token the app is given at login. Signed-in calls
 //! carry no `x-guest-token`: the app
-//! only keeps one in memory for two hours after a logged-out start. X
+//! only keeps one in memory for two hours after a logged-out start. The app
+//! goes on sending that one once it is signed in, searches included, so an
+//! account imported with the phone it was created on
+//! ([`crate::types::Signup`]) presents that phone ([`present`]) and its
+//! signup's guest token, renewed when its two hours are over
+//! ([`guest_is_live`]). X
 //! answered without attestation on that day, and may stop. Nothing X says to
 //! one of these calls is therefore taken for the end of an account: it is
 //! rested.
@@ -357,31 +362,6 @@ pub(crate) fn set_query_ids(ids: BTreeMap<String, String>) {
    *query_ids_cell().write().unwrap_or_else(PoisonError::into_inner) = Arc::new(ids);
 }
 
-/// An operator experiment: the `query_source` every app search goes out with,
-/// in place of the one the web client passes.
-///
-/// The app names where a search came from: `typed_query`, `typeahead_click` and
-/// so on. teapot sends `typed_query`. Forcing another on every search is the
-/// experiment, switched on `/admin/stats/first-search`
-/// ([`crate::api::first_search`]). `None` leaves each search its own source.
-static FIRST_SEARCH: OnceLock<RwLock<Option<Arc<str>>>> = OnceLock::new();
-
-fn first_search_cell() -> &'static RwLock<Option<Arc<str>>> {
-   FIRST_SEARCH.get_or_init(|| RwLock::new(None))
-}
-
-/// The `query_source` forced on every app search, if the experiment is on.
-#[must_use]
-pub(crate) fn first_search_source() -> Option<Arc<str>> {
-   first_search_cell().read().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
-/// Turn the experiment on with `source`, or off with `None`.
-pub(crate) fn set_first_search_source(source: Option<String>) {
-   *first_search_cell().write().unwrap_or_else(PoisonError::into_inner) =
-      source.map(Arc::from);
-}
-
 /// One row of the app query registry for the admin panel: the operation name
 /// calls are keyed by, the app's query name, the id compiled in, and the id in
 /// force (the operator override or the compiled one).
@@ -502,6 +482,12 @@ pub(crate) fn install_uuid(label: &str, credential: &str) -> String {
    )
 }
 
+/// The `x-twitter-client-deviceid` an account presents: the first eight bytes
+/// of its install id, hex, as the app reports `Settings.Secure.ANDROID_ID`.
+fn device_id(credential: &str) -> String {
+   HEXLOWER.encode(&install_bytes("device id", credential)[..8])
+}
+
 // ── The request ─────────────────────────────────────────────────────────
 
 /// The three kinds of request the app makes, which differ in their headers.
@@ -538,7 +524,7 @@ pub fn headers(
       HeaderValue::from_str(value).map_err(|_| Error::Internal("invalid app header value".into()))
    };
    let is = HeaderValue::from_static;
-   let device_id = HEXLOWER.encode(&install_bytes("device id", credential)[..8]);
+   let device_id = device_id(credential);
    // The phone the account presents: its keybox's brand ([`device`]), or the
    // default Pixel when no keybox is attesting the account.
    let user_agent = device.map_or_else(
@@ -590,6 +576,26 @@ pub fn headers(
    Ok(headers)
 }
 
+/// Present the phone an account was created on, in place of the one
+/// [`headers`] worked out for it. Each value takes the place of the one that is
+/// there, so the app's order stays.
+pub fn present(headers: &mut HeaderMap, device: &crate::types::SignupDevice) -> Result<()> {
+   for (name, value) in [
+      ("trusted-device-id", &device.trusted_device_id),
+      ("user-agent", &device.user_agent),
+      ("x-client-uuid", &device.client_uuid),
+      ("x-twitter-api-version", &device.app.api_version),
+      ("x-twitter-client-deviceid", &device.device_id),
+      ("x-twitter-client-flavor", &device.app.flavor),
+      ("x-twitter-client-version", &device.app.version),
+   ] {
+      let value = HeaderValue::from_str(value)
+         .map_err(|_| Error::Internal("invalid app header value".into()))?;
+      headers.insert(HeaderName::from_static(name), value);
+   }
+   Ok(())
+}
+
 /// What the app sends after the headers that sign it in. The cookies follow,
 /// wherever they were set.
 pub fn finish_headers(headers: &mut HeaderMap, form: Form) {
@@ -606,6 +612,35 @@ pub fn finish_headers(headers: &mut HeaderMap, form: Form) {
          HeaderValue::from_static("application/json"),
       );
    }
+}
+
+/// The longest JSON body the app sends as it is. A longer one it compresses.
+pub const PLAIN_MAX: usize = 512;
+
+/// [`finish_headers`] for a `POST` of JSON short enough to go out as it is.
+pub fn finish_plain_headers(headers: &mut HeaderMap) {
+   finish_headers(headers, Form::Rest);
+   headers.insert(
+      header::CONTENT_TYPE,
+      HeaderValue::from_static("application/json"),
+   );
+}
+
+/// `headers` with the `x-attest-signature` of the body they go with, where the
+/// app has it: ahead of the guest token and what signs the account in.
+#[must_use]
+pub fn attested(headers: &HeaderMap, signature: HeaderValue) -> HeaderMap {
+   let mut out = HeaderMap::with_capacity(headers.len() + 1);
+   let mut signature = Some(signature);
+   for (name, value) in headers {
+      if (name == "x-guest-token" || name == header::AUTHORIZATION)
+         && let Some(signature) = signature.take()
+      {
+         out.insert("x-attest-signature", signature);
+      }
+      out.append(name.clone(), value.clone());
+   }
+   out
 }
 
 /// The key an account's own settings are written under as the app's.
@@ -697,9 +732,34 @@ fn oauth_nonce() -> String {
 /// What the URL asks is signed with it, and so are the `fields` of a form. A
 /// body of any other kind is not.
 pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) -> String {
-   let (base, query) = url.split_once('?').unwrap_or((url, ""));
    let nonce = oauth_nonce();
    let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+   let encode = |text: &str| utf8_percent_encode(text, ESCAPED).to_string();
+   let signature = BASE64.encode(&signature(
+      method, url, fields, token, secret, &nonce, &timestamp,
+   ));
+
+   format!(
+      "OAuth realm=\"https://api.twitter.com/\", oauth_version=\"1.0\", oauth_token=\"{}\", \
+       oauth_nonce=\"{nonce}\", oauth_timestamp=\"{timestamp}\", oauth_signature=\"{}\", \
+       oauth_consumer_key=\"{}\", oauth_signature_method=\"HMAC-SHA1\"",
+      encode(token),
+      encode(&signature),
+      encode(endpoints::CONSUMER_KEY),
+   )
+}
+
+/// The `OAuth` 1.0a signature of a call.
+fn signature(
+   method: &str,
+   url: &str,
+   fields: &str,
+   token: &str,
+   secret: &str,
+   nonce: &str,
+   timestamp: &str,
+) -> Vec<u8> {
+   let (base, query) = url.split_once('?').unwrap_or((url, ""));
    let encode = |text: &str| utf8_percent_encode(text, ESCAPED).to_string();
 
    let mut params: Vec<(String, String)> = [query, fields]
@@ -713,9 +773,9 @@ pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) ->
       .collect();
    for (name, value) in [
       ("oauth_consumer_key", endpoints::CONSUMER_KEY),
-      ("oauth_nonce", &nonce),
+      ("oauth_nonce", nonce),
       ("oauth_signature_method", "HMAC-SHA1"),
-      ("oauth_timestamp", &timestamp),
+      ("oauth_timestamp", timestamp),
       ("oauth_token", token),
       ("oauth_version", "1.0"),
    ] {
@@ -736,16 +796,7 @@ pub fn sign(method: &str, url: &str, fields: &str, token: &str, secret: &str) ->
    );
    let signing_key = format!("{}&{}", encode(endpoints::CONSUMER_SECRET), encode(secret));
    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, signing_key.as_bytes());
-   let signature = BASE64.encode(hmac::sign(&key, base_string.as_bytes()).as_ref());
-
-   format!(
-      "OAuth realm=\"https://api.twitter.com/\", oauth_version=\"1.0\", oauth_token=\"{}\", \
-       oauth_nonce=\"{nonce}\", oauth_timestamp=\"{timestamp}\", oauth_signature=\"{}\", \
-       oauth_consumer_key=\"{}\", oauth_signature_method=\"HMAC-SHA1\"",
-      encode(token),
-      encode(&signature),
-      encode(endpoints::CONSUMER_KEY),
-   )
+   hmac::sign(&key, base_string.as_bytes()).as_ref().to_vec()
 }
 
 /// How long an account X refused a call as the app sits that query out.
@@ -757,6 +808,20 @@ pub const REFUSED_REST: Duration = Duration::from_hours(1);
 /// Where the app gets a guest token, with its bearer token alone. The
 /// attestation flow sends it as `x-guest-token` to tie enrol to exchange.
 pub const GUEST_URL: &str = "https://api.x.com/1.1/guest/activate.json";
+
+/// How long the app keeps a guest token, as its code has it.
+const GUEST_LIFE_MS: i64 = 2 * 60 * 60 * 1_000;
+/// What the milliseconds in X's ids are counted from.
+const ID_EPOCH_MS: i64 = 1_288_834_974_657;
+
+/// Whether the app would still have `token` at `now_ms`. A guest token is an
+/// id like any other of X's, and says when it was issued.
+#[must_use]
+pub fn guest_is_live(token: &str, now_ms: i64) -> bool {
+   token
+      .parse::<i64>()
+      .is_ok_and(|id| now_ms < (id >> 22) + ID_EPOCH_MS + GUEST_LIFE_MS)
+}
 
 /// The token in X's answer to [`GUEST_URL`].
 #[must_use]
@@ -772,6 +837,8 @@ pub fn guest_token(body: &[u8]) -> Option<String> {
 pub struct Prepared {
    pub url:     String,
    pub body:    Vec<u8>,
+   /// The body before it was compressed, which is what a phone's key signs.
+   pub plain:   Vec<u8>,
    pub polling: bool,
 }
 
@@ -819,6 +886,7 @@ impl Query {
          return Ok(Prepared {
             url,
             body: gzip(body.as_bytes())?,
+            plain: body.into_bytes(),
             polling,
          });
       }
@@ -831,6 +899,7 @@ impl Query {
       Ok(Prepared {
          url,
          body: Vec::new(),
+         plain: Vec::new(),
          polling,
       })
    }
@@ -900,16 +969,10 @@ fn given(asked: &Value, name: &str) -> Option<Value> {
 /// The tabs have the same names in both: `Top`, `Latest`, `People`, `Media`
 /// and `Lists`.
 fn search_variables(asked: &Value) -> Option<String> {
-   // The first-search experiment forces one `query_source` on every search; off,
-   // each keeps the one the web client chose (`typed_query`, a tab click, …).
-   let query_source = match first_search_source() {
-      Some(source) => Value::String(source.to_string()),
-      None => given(asked, "querySource")?,
-   };
    Some(object(&[
       ("query", given(asked, "rawQuery")?),
       ("timeline_type", given(asked, "product")?),
-      ("query_source", query_source),
+      ("query_source", given(asked, "querySource")?),
       ("count", 30.into()),
       ("cursor", asked["cursor"].clone()),
       ("autoplay_enabled", Value::Null),
