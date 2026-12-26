@@ -23,7 +23,7 @@ use crate::{
    types::AccountPool,
 };
 
-const IMPORT_CSS: &str = "/css/import.css?v=4";
+const IMPORT_CSS: &str = "/css/import.css?v=5";
 
 pub(crate) const PUBLIC_PATH: &str = "/import";
 pub(crate) const ADMIN_PATH: &str = "/admin/import";
@@ -166,8 +166,6 @@ pub(crate) fn admin(
    theme: &str,
    csrf: &str,
    selected_pool: &str,
-   max_chars: usize,
-   max_lines: usize,
    notice: Option<&AdminNotice>,
 ) -> Markup {
    let is_grok = selected_pool.trim() == "grok";
@@ -191,7 +189,7 @@ pub(crate) fn admin(
                }
             }
          }
-         form method="post" action=(ADMIN_PATH) autocomplete="off" {
+         form method="post" action=(ADMIN_PATH) enctype="multipart/form-data" autocomplete="off" {
             input type="hidden" name="csrf" value=(csrf);
             div class="import-field" {
                label for="import-pool" { "Pool" }
@@ -205,9 +203,13 @@ pub(crate) fn admin(
                }
             }
             div class="import-field" {
+               label for="import-file" { "Upload file (optional)" }
+               input id="import-file" name="file" type="file" accept=".jsonl,.json,.txt,text/plain";
+            }
+            div class="import-field" {
                label for="import-accounts" { "Account data" }
                p class="import-help" id="import-help" {
-                  "Paste a colon-, pipe-, or dash-delimited account export, a Netscape cookie file, "
+                  "Paste or upload a colon-, pipe-, or dash-delimited account export, a Netscape cookie file, "
                   "a JSON cookie export, or one Cookie header per line. Records missing "
                   code { "auth_token" } " are skipped. A record with no "
                   code { "ct0" } " is kept; the settings write collects one from X. Lines of the "
@@ -223,10 +225,10 @@ pub(crate) fn admin(
                   " from a logged-in Grok Plus browser, with its "
                   code { "x.ai" }
                   " " code { "sso" } " cookie); it is attached to a healthy X account automatically. Up to "
-                  (max_lines) " lines and 256 KiB. Not shown after submit."
+                  "512 MiB per upload (file or paste). Not shown after submit."
                }
-               textarea id="import-accounts" name="accounts" rows="12" maxlength=(max_chars)
-                  aria-describedby="import-help" spellcheck="false" autocapitalize="off" required {}
+               textarea id="import-accounts" name="accounts" rows="12"
+                  aria-describedby="import-help" spellcheck="false" autocapitalize="off" {}
             }
             button type="submit" class="import-submit" { "Import" }
          }
@@ -255,22 +257,22 @@ mod tests {
 
    #[test]
    fn admin_form_preserves_selected_pool_and_dashboard_gates_admin_link() {
-      let default_form = admin("Teapot", "token", "view", 1024, 10, None).into_string();
+      let default_form = admin("Teapot", "token", "view", None).into_string();
       assert!(default_form.contains("<option value=\"view-clean\">View-clean (non-suspended)</option>"));
       assert!(default_form.contains("<option value=\"view\" selected>View</option>"));
       assert!(default_form.contains("<option value=\"search\">Search</option>"));
       assert!(default_form.contains("<option value=\"search-pass\">Search-pass</option>"));
 
-      let clean_form = admin("Teapot", "token", "view-clean", 1024, 10, None).into_string();
+      let clean_form = admin("Teapot", "token", "view-clean", None).into_string();
       assert!(clean_form.contains("<option value=\"view-clean\" selected>View-clean (non-suspended)</option>"));
       assert!(clean_form.contains("<option value=\"view\">View</option>"));
 
-      let search_form = admin("Teapot", "token", "search", 1024, 10, None).into_string();
+      let search_form = admin("Teapot", "token", "search", None).into_string();
       assert!(search_form.contains("<option value=\"view\">View</option>"));
       assert!(search_form.contains("<option value=\"search\" selected>Search</option>"));
       assert!(search_form.contains("<option value=\"search-pass\">Search-pass</option>"));
 
-      let pass_form = admin("Teapot", "token", "search-pass", 1024, 10, None).into_string();
+      let pass_form = admin("Teapot", "token", "search-pass", None).into_string();
       assert!(pass_form.contains("<option value=\"view\">View</option>"));
       assert!(pass_form.contains("<option value=\"search\">Search</option>"));
       assert!(pass_form.contains("<option value=\"search-pass\" selected>Search-pass</option>"));

@@ -848,6 +848,41 @@ pub struct SignupApp {
    pub rest:         serde_json::Map<String, serde_json::Value>,
 }
 
+impl Signup {
+   /// The `(version, build, version_code)` this account signed up under, read
+   /// from `device.app` (falling back to the user-agent's `(<build>)` or
+   /// `<versionCode>-r-01` when `app.build` was omitted).
+   #[must_use]
+   pub fn app_release(&self) -> Option<(String, String, String)> {
+      let version = self.device.app.version.trim();
+      let version_code = self.device.app.version_code.trim();
+      if version.is_empty()
+         || version_code.is_empty()
+         || !version_code.bytes().all(|byte| byte.is_ascii_digit())
+      {
+         return None;
+      }
+      let from_ua = self
+         .device
+         .user_agent
+         .split_once('(')
+         .and_then(|(_, rest)| rest.split_once(')'))
+         .map(|(inside, _)| inside.trim())
+         .filter(|build| !build.is_empty());
+      let build = self
+         .device
+         .app
+         .rest
+         .get("build")
+         .and_then(serde_json::Value::as_str)
+         .map(str::trim)
+         .filter(|build| !build.is_empty())
+         .or(from_ua)
+         .map_or_else(|| format!("{version_code}-r-01"), str::to_owned);
+      Some((version.to_owned(), build, version_code.to_owned()))
+   }
+}
+
 /// Immutable session credentials, loaded once and `Arc`-shared.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionCredentials {
@@ -2321,6 +2356,38 @@ impl Session {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn signup_app_release_reads_build_or_falls_back_to_user_agent() {
+      let mut signup = Signup::default();
+      signup.device.app.version = "12.54.3-prod.01".to_owned();
+      signup.device.app.version_code = "312543001".to_owned();
+      signup.device.app.rest.insert(
+         "build".to_owned(),
+         serde_json::Value::String("312543001-r-01".to_owned()),
+      );
+      assert_eq!(
+         signup.app_release(),
+         Some((
+            "12.54.3-prod.01".to_owned(),
+            "312543001-r-01".to_owned(),
+            "312543001".to_owned(),
+         ))
+      );
+
+      // Missing `app.build`: extracts `(build)` from `userAgent`.
+      signup.device.app.rest.clear();
+      signup.device.user_agent =
+         "TwitterAndroid/12.54.4-prod.01 (312544002-r-02) Pixel+10/16 (Google;...)".to_owned();
+      assert_eq!(
+         signup.app_release(),
+         Some((
+            "12.54.3-prod.01".to_owned(),
+            "312544002-r-02".to_owned(),
+            "312543001".to_owned(),
+         ))
+      );
+   }
 
    #[test]
    fn a_bare_429_rests_the_call_briefly_and_keeps_the_window() {

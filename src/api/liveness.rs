@@ -393,6 +393,27 @@ fn home_body(signup: Option<&crate::types::Signup>) -> String {
          &format!(r#"\"battery_level\":{battery:.2}"#),
       );
    }
+   if let Some(free) = number("storageFreeBytes") {
+      body = body.replace(
+         r#"\"available_storage\":94037.0"#,
+         &format!(r#"\"available_storage\":{:.0}"#, free / 1_048_576.0),
+      );
+   }
+   if let Some(total) = number("storageTotalBytes") {
+      body = body.replace(
+         r#"\"max_storage\":228166.0"#,
+         &format!(r#"\"max_storage\":{:.0}"#, total / 1_048_576.0),
+      );
+   }
+   if signup
+      .device
+      .rest
+      .get("cellularData")
+      .and_then(serde_json::Value::as_bool)
+      == Some(true)
+   {
+      body = body.replace(r#"\"network_type\":\"wifi\""#, r#"\"network_type\":\"cellular\""#);
+   }
    body
 }
 
@@ -476,7 +497,7 @@ mod tests {
    #[test]
    fn a_home_refresh_names_the_screen_of_the_account_s_own_phone() {
       let signup: crate::types::Signup = serde_json::from_str(
-         r#"{"device":{"width":1080,"height":2400,"density":3,"batteryLevel":0.69}}"#,
+         r#"{"device":{"width":1080,"height":2400,"density":3,"batteryLevel":0.69,"storageTotalBytes":472105342112,"storageFreeBytes":148673251328,"cellularData":true}}"#,
       )
       .unwrap();
       let body = home_body(Some(&signup));
@@ -485,6 +506,9 @@ mod tests {
          "{body}"
       );
       assert!(body.contains(r#"\"battery_level\":0.69,"#), "{body}");
+      assert!(body.contains(r#"\"available_storage\":141786,"#), "{body}");
+      assert!(body.contains(r#"\"max_storage\":450235,"#), "{body}");
+      assert!(body.contains(r#"\"network_type\":\"cellular\""#), "{body}");
       let read: serde_json::Value = serde_json::from_str(&body).unwrap();
       let variables = read["variables"].as_str().unwrap();
       assert!(serde_json::from_str::<serde_json::Value>(variables).is_ok());

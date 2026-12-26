@@ -413,6 +413,19 @@ impl Keybox {
    /// `VerifyAndroidAttestationKeysMutation`. `client_uuid` is the account's
    /// `x-client-uuid`; X binds the enrolled key to it.
    pub fn forge(&self, account: &str, challenge: &str, client_uuid: &str) -> Result<Forged> {
+      self.forge_for(account, challenge, client_uuid, None)
+   }
+
+   /// [`Self::forge`] with the hardware/OS/app fields of `device` patched into
+   /// the template's `KeyDescription` extension so re-enrolment for an imported
+   /// phone matches the device it was created on.
+   pub fn forge_for(
+      &self,
+      account: &str,
+      challenge: &str,
+      client_uuid: &str,
+      device: Option<&crate::types::SignupDevice>,
+   ) -> Result<Forged> {
       if challenge.len() != TEMPLATE_CHALLENGE.len() {
          return Err(Error::Internal(
             "attestation challenge is not a UUID".into(),
@@ -432,7 +445,7 @@ impl Keybox {
          .get(4)
          .ok_or_else(|| Error::Internal("keybox leaf has no validity".into()))?;
       let subject = template_subject()?;
-      let extensions = template_extensions(challenge)?;
+      let extensions = template_extensions(challenge, device)?;
 
       let fresh = SecretKey::random(&mut rand_core::OsRng);
       let point = fresh.public_key().to_encoded_point(false);
@@ -604,8 +617,34 @@ fn template_subject() -> Result<&'static [u8]> {
 }
 
 /// The `[3]` extensions of [`TEMPLATE`] with the challenge swapped for
-/// `challenge`.
-fn template_extensions(challenge: &str) -> Result<Vec<u8>> {
+/// `challenge` and, when `device` is given, its `KeyDescription` fields
+/// patched to match that phone.
+fn template_extensions(
+   challenge: &str,
+   device: Option<&crate::types::SignupDevice>,
+) -> Result<Vec<u8>> {
+   const OFFICIAL_X_CERT_DIGEST: [u8; 32] = [
+      0x0f, 0xd9, 0xa0, 0xcf, 0xb0, 0x7b, 0x65, 0x95, 0x09, 0x97, 0xb4, 0xea, 0xeb, 0xdc, 0x53,
+      0x93, 0x13, 0x92, 0x39, 0x1a, 0xa4, 0x06, 0x53, 0x8a, 0x3b, 0x04, 0x07, 0x3b, 0xc2, 0xce,
+      0x2f, 0xe9,
+   ];
+   const TEMPLATE_VCODE_TLV: [u8; 6] = [0x02, 0x04, 0x12, 0xa0, 0xd4, 0x51];
+   const TEMPLATE_CERT_DIGEST: [u8; 32] = [
+      0x00, 0xc6, 0x7d, 0x98, 0x34, 0x42, 0x93, 0xa6, 0x50, 0x1e, 0xa7, 0x33, 0x71, 0x30, 0x7a,
+      0x36, 0xf5, 0x58, 0x68, 0x60, 0xa4, 0x20, 0x67, 0x11, 0xbb, 0x55, 0x55, 0xc6, 0x49, 0x85,
+      0xa0, 0x19,
+   ];
+   const TEMPLATE_BOOT_KEY: [u8; 32] = [
+      0x5e, 0x0b, 0xd1, 0xf9, 0x0f, 0x86, 0xe6, 0xd2, 0x02, 0xd4, 0xd4, 0x14, 0xeb, 0xfa, 0x2c,
+      0x4b, 0x2c, 0x1e, 0x06, 0x66, 0x31, 0x57, 0xd4, 0xaa, 0x4a, 0xc9, 0x83, 0x47, 0x98, 0x4d,
+      0x20, 0x2b,
+   ];
+   const TEMPLATE_BOOT_HASH: [u8; 32] = [
+      0x1f, 0x83, 0xe7, 0x04, 0x30, 0x57, 0xa3, 0xc8, 0x67, 0xec, 0x18, 0x17, 0x1f, 0x9a, 0x89,
+      0x8c, 0x65, 0xe3, 0x5b, 0xeb, 0x06, 0xe3, 0x8f, 0x90, 0xc8, 0x7b, 0x12, 0x7e, 0xdd, 0xc0,
+      0xf0, 0x7a,
+   ];
+
    let unreadable = || Error::Internal("attestation template extensions unreadable".into());
    let holder = children(TEMPLATE)
       .and_then(|cert| children(cert.first()?))
@@ -619,6 +658,88 @@ fn template_extensions(challenge: &str) -> Result<Vec<u8>> {
       .position(|w| w == TEMPLATE_CHALLENGE)
       .ok_or_else(unreadable)?;
    seq[pos..pos + challenge.len()].copy_from_slice(challenge.as_bytes());
+   if let Some(device) = device {
+      let patch_be = |buf: &mut [u8], marker: &[u8], val: u64, n: usize| {
+         if let Some(at) = buf.windows(marker.len()).position(|w| w == marker) {
+            let be = val.to_be_bytes();
+            let start = at + marker.len();
+            if let Some(dst) = buf.get_mut(start..start + n) {
+               dst.copy_from_slice(&be[8 - n..]);
+            }
+         }
+      };
+      let now_ms =
+         u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(5_000))
+            .unwrap_or(5_000)
+            - 5_000;
+      patch_be(&mut seq, &[0xBF, 0x85, 0x3D, 0x08, 0x02, 0x06], now_ms, 6);
+      if let Ok(vc) = device.app.version_code.trim().parse::<u32>()
+         && vc > 0
+         && let Some(at) = seq
+            .windows(TEMPLATE_VCODE_TLV.len())
+            .position(|w| w == TEMPLATE_VCODE_TLV)
+      {
+         seq[at + 2..at + 6].copy_from_slice(&vc.to_be_bytes());
+      }
+      if let Some(at) = seq
+         .windows(TEMPLATE_CERT_DIGEST.len())
+         .position(|w| w == TEMPLATE_CERT_DIGEST)
+      {
+         seq[at..at + 32].copy_from_slice(&OFFICIAL_X_CERT_DIGEST);
+      }
+      if let Some(seed) = device
+         .rest
+         .get("seed")
+         .and_then(serde_json::Value::as_str)
+         .filter(|s| !s.is_empty())
+      {
+         let bk = digest::digest(&digest::SHA256, format!("bootkey:{seed}").as_bytes());
+         let bh = digest::digest(&digest::SHA256, format!("boothash:{seed}").as_bytes());
+         if let Some(at) = seq
+            .windows(TEMPLATE_BOOT_KEY.len())
+            .position(|w| w == TEMPLATE_BOOT_KEY)
+         {
+            seq[at..at + 32].copy_from_slice(bk.as_ref());
+         }
+         if let Some(at) = seq
+            .windows(TEMPLATE_BOOT_HASH.len())
+            .position(|w| w == TEMPLATE_BOOT_HASH)
+         {
+            seq[at..at + 32].copy_from_slice(bh.as_ref());
+         }
+      }
+      if let Some(rel) = device
+         .rest
+         .get("release")
+         .and_then(|v| {
+            v.as_str()
+               .and_then(|s| s.trim().parse::<u64>().ok())
+               .or_else(|| v.as_u64())
+         })
+         .filter(|rel| (13..=20).contains(rel))
+      {
+         patch_be(
+            &mut seq,
+            &[0xBF, 0x85, 0x41, 0x05, 0x02, 0x03],
+            rel * 10_000,
+            3,
+         );
+      }
+      if let Some(sp) = device
+         .rest
+         .get("securityPatch")
+         .and_then(serde_json::Value::as_str)
+      {
+         let digits: String = sp.bytes().filter(u8::is_ascii_digit).map(char::from).collect();
+         if digits.len() == 8
+            && let (Ok(ym), Ok(ymd)) = (digits[..6].parse::<u64>(), digits.parse::<u64>())
+         {
+            patch_be(&mut seq, &[0xBF, 0x85, 0x42, 0x05, 0x02, 0x03], ym, 3);
+            patch_be(&mut seq, &[0xBF, 0x85, 0x4E, 0x06, 0x02, 0x04], ymd, 4);
+            patch_be(&mut seq, &[0xBF, 0x85, 0x4F, 0x06, 0x02, 0x04], ymd, 4);
+         }
+      }
+   }
    Ok(tlv(0xA3, &seq))
 }
 
@@ -917,5 +1038,43 @@ mod tests {
          assert_eq!(one, Device::of(brand, 42));
          assert!(!one.user_agent().is_empty());
       }
+   }
+
+   #[test]
+   fn forge_for_patches_imported_signup_device_fields() {
+      let keybox = Keybox::parse(&sample_keybox_xml()).unwrap();
+      let mut device = crate::types::SignupDevice::default();
+      device.app.version_code = "312543001".to_owned();
+      device.rest.insert("seed".to_owned(), serde_json::json!("abcseed"));
+      device.rest.insert("release".to_owned(), serde_json::json!("17"));
+      device
+         .rest
+         .insert("securityPatch".to_owned(), serde_json::json!("2026-09-01"));
+
+      let forged = keybox
+         .forge_for(
+            "2135",
+            "11111111-2222-4333-8444-555555555555",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            Some(&device),
+         )
+         .unwrap();
+      let chain = forged
+         .variables
+         .split("certificate_chain_base64\":\"")
+         .nth(1)
+         .unwrap()
+         .split('"')
+         .next()
+         .unwrap();
+      let leaf = BASE64
+         .decode(chain.split(',').next().unwrap().as_bytes())
+         .unwrap();
+      let expected_bk = digest::digest(&digest::SHA256, b"bootkey:abcseed");
+      let expected_bh = digest::digest(&digest::SHA256, b"boothash:abcseed");
+      assert!(leaf.windows(32).any(|w| w == expected_bk.as_ref()));
+      assert!(leaf.windows(32).any(|w| w == expected_bh.as_ref()));
+      assert!(leaf.windows(4).any(|w| w == 312_543_001_u32.to_be_bytes()));
+      assert!(leaf.windows(4).any(|w| w == 20_260_901_u32.to_be_bytes()));
    }
 }

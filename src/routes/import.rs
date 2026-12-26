@@ -9,6 +9,7 @@ use axum::{
    Router,
    body::to_bytes,
    extract::{
+      DefaultBodyLimit,
       Request,
       State,
    },
@@ -56,10 +57,13 @@ use crate::{
 
 pub(super) const LEGACY_ADMIN_PATH: &str = "/import/admin";
 
-const MAX_TEXT_BYTES: usize = 256 * 1024;
-const MAX_FORM_BYTES: usize = 3 * MAX_TEXT_BYTES + 1024;
-const MAX_LINES: usize = 1_000;
-const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum upload size accepted by the admin import endpoint, matching
+/// Cloudflare's 512 MiB upload cap so large `sessions.jsonl` exports can be
+/// uploaded or pasted in one batch.
+const MAX_TEXT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_FORM_BYTES: usize = 512 * 1024 * 1024;
+const BODY_TIMEOUT: Duration = Duration::from_mins(5);
+const ROUTE_TIMEOUT: Duration = Duration::from_mins(10);
 const CSRF_LIFETIME: i64 = 30 * 60;
 
 trait Backend: Clone + Send + Sync + 'static {
@@ -73,6 +77,9 @@ trait Backend: Clone + Send + Sync + 'static {
    /// Import Grok Plus cookie exports into the Grok pool. They are attached to
    /// healthy X accounts by the background worker, not stored as X accounts.
    fn upload_grok(&self, text: &str) -> impl Future<Output = Option<ImportSummary>> + Send;
+   fn adopt_app_version<'a>(&'a self, _text: &'a str) -> futures_core::future::BoxFuture<'a, ()> {
+      Box::pin(async {})
+   }
    fn on_accounts_imported(&self) {}
 }
 
@@ -133,6 +140,15 @@ impl Backend for AppState {
    fn on_accounts_imported(&self) {
       self.api.wake_account_reconcile();
    }
+
+   fn adopt_app_version<'a>(&'a self, text: &'a str) -> futures_core::future::BoxFuture<'a, ()> {
+      Box::pin(async move {
+         let signups = crate::accounts::imported_signups(text);
+         if !signups.is_empty() && self.android_version.adopt_from_signups(&signups).await {
+            self.android_version.spawn_id_refresh();
+         }
+      })
+   }
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -150,12 +166,13 @@ fn admin_routes<B: Backend>() -> Router<B> {
       .post(upload::<B>)
       .layer(tower_http::timeout::TimeoutLayer::with_status_code(
          StatusCode::REQUEST_TIMEOUT,
-         Duration::from_secs(40),
+         ROUTE_TIMEOUT,
       ))
       .layer(middleware::from_fn(private));
    Router::new()
       .route(ADMIN_PATH, methods.clone())
       .route(LEGACY_ADMIN_PATH, methods)
+      .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
 }
 
 pub(super) async fn administrator(state: &AppState, jar: &CookieJar) -> bool {
@@ -341,14 +358,7 @@ fn form<B: Backend>(
    let token = issue_csrf(state.csrf_key(), session, &state.origin(), now());
    (
       status,
-      view::admin(
-         theme,
-         &token,
-         selected_pool,
-         MAX_TEXT_BYTES,
-         MAX_LINES,
-         notice.as_ref(),
-      ),
+      view::admin(theme, &token, selected_pool, notice.as_ref()),
    )
       .into_response()
 }
@@ -374,7 +384,126 @@ async fn admin<B: Backend>(State(state): State<B>, jar: CookieJar) -> Response {
    )
 }
 
+enum FormKind {
+   UrlEncoded,
+   Multipart(String),
+}
+
+fn parse_form_kind(headers: &HeaderMap) -> Option<FormKind> {
+   let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+   let mut parts = value.split(';').map(str::trim);
+   let kind = parts.next()?;
+   if kind.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+      return Some(FormKind::UrlEncoded);
+   }
+   if kind.eq_ignore_ascii_case("multipart/form-data") {
+      for param in parts {
+         if let Some((name, raw)) = param.split_once('=')
+            && name.trim().eq_ignore_ascii_case("boundary")
+         {
+            let boundary = raw.trim().trim_matches('"');
+            if !boundary.is_empty() {
+               return Some(FormKind::Multipart(boundary.to_owned()));
+            }
+         }
+      }
+   }
+   None
+}
+
+#[derive(Default)]
+struct UploadFields {
+   csrf:     Option<String>,
+   pool:     Option<String>,
+   accounts: Option<String>,
+   file:     Option<String>,
+}
+
+fn push_field(
+   fields: &mut UploadFields,
+   name: &str,
+   value: String,
+) -> std::result::Result<(), &'static str> {
+   let slot = match name {
+      "csrf" => &mut fields.csrf,
+      "pool" => &mut fields.pool,
+      "accounts" => &mut fields.accounts,
+      "file" => &mut fields.file,
+      _ => return Err("Unexpected upload form fields."),
+   };
+   if slot.replace(value).is_some() {
+      return Err("Unexpected upload form fields.");
+   }
+   Ok(())
+}
+
+fn parse_multipart(body: &[u8], boundary: &str) -> std::result::Result<UploadFields, &'static str> {
+   let mut fields = UploadFields::default();
+   let marker = format!("--{boundary}").into_bytes();
+   let find_bytes = |haystack: &[u8], needle: &[u8]| -> Option<usize> {
+      haystack.windows(needle.len()).position(|w| w == needle)
+   };
+
+   let first = find_bytes(body, &marker).ok_or("Could not read the submitted form.")?;
+   let mut rest = &body[first + marker.len()..];
+   loop {
+      if rest.starts_with(b"--") {
+         break;
+      }
+      rest = rest
+         .strip_prefix(b"\r\n")
+         .or_else(|| rest.strip_prefix(b"\n"))
+         .ok_or("Could not read the submitted form.")?;
+      let (header_bytes, after_headers) = if let Some(at) = find_bytes(rest, b"\r\n\r\n") {
+         (&rest[..at], &rest[at + 4..])
+      } else if let Some(at) = find_bytes(rest, b"\n\n") {
+         (&rest[..at], &rest[at + 2..])
+      } else {
+         return Err("Could not read the submitted form.");
+      };
+      let header_text =
+         std::str::from_utf8(header_bytes).map_err(|_| "Could not read the submitted form.")?;
+      let mut name = None;
+      for line in header_text.lines() {
+         if let Some((hname, hval)) = line.split_once(':')
+            && hname.trim().eq_ignore_ascii_case("content-disposition")
+         {
+            for param in hval.split(';').map(str::trim) {
+               if let Some((k, v)) = param.split_once('=')
+                  && k.trim().eq_ignore_ascii_case("name")
+               {
+                  name = Some(v.trim().trim_matches('"').to_owned());
+               }
+            }
+         }
+      }
+      let next = find_bytes(after_headers, &marker).ok_or("Could not read the submitted form.")?;
+      let part_raw = &after_headers[..next];
+      let part_bytes = part_raw
+         .strip_suffix(b"\r\n")
+         .or_else(|| part_raw.strip_suffix(b"\n"))
+         .unwrap_or(part_raw);
+      let part_name = name.ok_or("Unexpected upload form fields.")?;
+      let part_value = std::str::from_utf8(part_bytes)
+         .map_err(|_| "Uploaded account data must be UTF-8 text.")?
+         .to_owned();
+      push_field(&mut fields, &part_name, part_value)?;
+      rest = &after_headers[next + marker.len()..];
+   }
+   Ok(fields)
+}
+
 async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Request) -> Response {
+   upload_with_limits(state, jar, request, MAX_TEXT_BYTES, MAX_FORM_BYTES).await
+}
+
+async fn upload_with_limits<B: Backend>(
+   state: B,
+   jar: CookieJar,
+   request: Request,
+   max_text_bytes: usize,
+   max_form_bytes: usize,
+) -> Response {
    let origin = state.origin();
    if cross_origin(request.headers(), &origin) {
       return (
@@ -411,30 +540,19 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
          "Use the form without URL parameters.",
       );
    }
-   let form_encoded = request
-      .headers()
-      .get(header::CONTENT_TYPE)
-      .and_then(|value| value.to_str().ok())
-      .is_some_and(|value| {
-         value.split(';').next().is_some_and(|kind| {
-            kind
-               .trim()
-               .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-         })
-      });
-   if !form_encoded {
+   let Some(form_kind) = parse_form_kind(request.headers()) else {
       return error_with_pool(
          "view",
          StatusCode::UNSUPPORTED_MEDIA_TYPE,
          "Use the upload form to submit account data.",
       );
-   }
+   };
    if request
       .headers()
       .get(header::CONTENT_LENGTH)
       .and_then(|length| length.to_str().ok())
       .and_then(|length| length.parse::<u64>().ok())
-      .is_some_and(|length| length > MAX_FORM_BYTES as u64)
+      .is_some_and(|length| length > max_form_bytes as u64)
    {
       return error_with_pool(
          "view",
@@ -443,7 +561,7 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
       );
    }
    let body =
-      match tokio::time::timeout(BODY_TIMEOUT, to_bytes(request.into_body(), MAX_FORM_BYTES)).await
+      match tokio::time::timeout(BODY_TIMEOUT, to_bytes(request.into_body(), max_form_bytes)).await
       {
          Ok(Ok(body)) => body,
          Ok(Err(err))
@@ -471,53 +589,59 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
             );
          },
       };
-   let (mut csrf, mut pool, mut accounts) = (None, None, None);
-   for (key, value) in form_urlencoded::parse(&body) {
-      let field = match key.as_ref() {
-         "csrf" => &mut csrf,
-         "pool" => &mut pool,
-         "accounts" => &mut accounts,
-         _ => {
-            return error_with_pool(
-               pool_selection(pool.as_deref()),
-               StatusCode::BAD_REQUEST,
-               "Unexpected upload form fields.",
-            );
-         },
-      };
-      if field.replace(value).is_some() {
-         return error_with_pool(
-            pool_selection(pool.as_deref()),
-            StatusCode::BAD_REQUEST,
-            "Unexpected upload form fields.",
-         );
-      }
-   }
-   let selected_pool = pool_selection(pool.as_deref());
-   if !csrf.is_some_and(|token| valid_csrf(state.csrf_key(), session, &origin, &token, now())) {
+   let fields = match form_kind {
+      FormKind::UrlEncoded => {
+         let mut fields = UploadFields::default();
+         for (key, value) in form_urlencoded::parse(&body) {
+            if let Err(msg) = push_field(&mut fields, key.as_ref(), value.into_owned()) {
+               return error_with_pool(pool_selection(fields.pool.as_deref()), StatusCode::BAD_REQUEST, msg);
+            }
+         }
+         fields
+      },
+      FormKind::Multipart(boundary) => {
+         match parse_multipart(&body, &boundary) {
+            Ok(fields) => fields,
+            Err(msg) => return error_with_pool("view", StatusCode::BAD_REQUEST, msg),
+         }
+      },
+   };
+   let selected_pool = pool_selection(fields.pool.as_deref());
+   if !fields
+      .csrf
+      .is_some_and(|token| valid_csrf(state.csrf_key(), session, &origin, &token, now()))
+   {
       return error_with_pool(
          selected_pool,
          StatusCode::FORBIDDEN,
          "The form expired or could not be verified. Reload the page and try again.",
       );
    }
-   let Some(accounts) = accounts.filter(|value| !value.trim().is_empty()) else {
+   let combined = match (
+      fields.accounts.filter(|v| !v.trim().is_empty()),
+      fields.file.filter(|v| !v.trim().is_empty()),
+   ) {
+      (Some(text), Some(file)) => Some(format!("{text}\n{file}")),
+      (Some(text), None) | (None, Some(text)) => Some(text),
+      (None, None) => None,
+   };
+   let Some(accounts) = combined else {
       return error_with_pool(
          selected_pool,
          StatusCode::BAD_REQUEST,
-         "Enter account data before importing.",
+         "Enter account data or choose a file before importing.",
       );
    };
-   if accounts.len() > MAX_TEXT_BYTES || accounts.lines().take(MAX_LINES + 1).count() > MAX_LINES {
+   if accounts.len() > max_text_bytes {
       return error_with_pool(
          selected_pool,
          StatusCode::PAYLOAD_TOO_LARGE,
-         "The account text exceeds the upload limit.",
+         "The account text exceeds the 512 MiB upload limit.",
       );
    }
    // Grok Plus accounts go to their own pool and are attached to healthy X
    // accounts by the background worker, not stored as X scraping accounts.
-   if pool.as_deref().map(str::trim) == Some("grok") {
+   if fields.pool.as_deref().map(str::trim) == Some("grok") {
       return match state.upload_grok(&accounts).await {
          Some(counts) => {
             form(
@@ -538,7 +662,7 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
          },
       };
    }
-   let Some(target_pool) = pool.as_deref().and_then(AccountPool::parse) else {
+   let Some(target_pool) = fields.pool.as_deref().and_then(AccountPool::parse) else {
       return error_with_pool(
          selected_pool,
          StatusCode::BAD_REQUEST,
@@ -547,6 +671,9 @@ async fn upload<B: Backend>(State(state): State<B>, jar: CookieJar, request: Req
    };
    match state.upload(&accounts, target_pool).await {
       Some(counts) => {
+         if counts.imported > 0 || counts.duplicates > 0 {
+            state.adopt_app_version(&accounts).await;
+         }
          if counts.imported > 0 {
             state.on_accounts_imported();
          }
@@ -592,9 +719,10 @@ mod tests {
 
    #[derive(Clone, Default)]
    struct Fixture {
-      writes:    Arc<AtomicUsize>,
-      last_pool: Arc<std::sync::Mutex<Option<AccountPool>>>,
-      failed:    bool,
+      writes:        Arc<AtomicUsize>,
+      version_checks: Arc<AtomicUsize>,
+      last_pool:     Arc<std::sync::Mutex<Option<AccountPool>>>,
+      failed:        bool,
    }
 
    impl Backend for Fixture {
@@ -660,6 +788,11 @@ mod tests {
             duplicates: 0,
             invalid:    0,
          })
+      }
+
+      fn adopt_app_version<'a>(&'a self, _text: &'a str) -> futures_core::future::BoxFuture<'a, ()> {
+         self.version_checks.fetch_add(1, Ordering::Relaxed);
+         Box::pin(async {})
       }
    }
 
@@ -794,7 +927,7 @@ mod tests {
          }
          let html = body(response).await;
          assert_eq!(html.contains("/css/themes/dracula.css?teapawt17"), themed);
-         assert_eq!(html.contains("/css/import.css?v=4"), themed);
+         assert_eq!(html.contains("/css/import.css?v=5"), themed);
       }
    }
 
@@ -871,6 +1004,7 @@ mod tests {
       assert!(html.contains("<option value=\"search\" selected>Search</option>"));
       assert!(!html.contains("synthetic private import input"));
       assert_eq!(state.writes.load(Ordering::Relaxed), 1);
+      assert_eq!(state.version_checks.load(Ordering::Relaxed), 1);
       assert_eq!(*state.last_pool.lock().unwrap(), Some(AccountPool::Search));
 
       let response = app
@@ -887,6 +1021,7 @@ mod tests {
       assert!(html.contains("Saved: 1 added"));
       assert!(html.contains("<option value=\"search-pass\" selected>Search-pass</option>"));
       assert_eq!(state.writes.load(Ordering::Relaxed), 2);
+      assert_eq!(state.version_checks.load(Ordering::Relaxed), 2);
       assert_eq!(
          *state.last_pool.lock().unwrap(),
          Some(AccountPool::SearchPass)
@@ -948,41 +1083,39 @@ mod tests {
 
    #[tokio::test]
    async fn admin_limits_and_store_errors_are_private_and_do_not_echo_data() {
+      assert_eq!(MAX_FORM_BYTES, 512 * 1024 * 1024);
+      assert_eq!(MAX_TEXT_BYTES, 512 * 1024 * 1024);
+
       let state = Fixture {
          failed: true,
          ..Fixture::default()
       };
       let app = app(state.clone());
       let csrf = issue_csrf(KEY, ADMIN, ORIGIN, now());
+
+      // A Content-Length over 512 MiB is refused immediately with 413.
+      let mut too_big = post_request(view::ADMIN_PATH, Some(ADMIN), ORIGIN, String::new());
+      too_big.headers_mut().insert(
+         header::CONTENT_LENGTH,
+         HeaderValue::from_str(&(MAX_FORM_BYTES + 1).to_string()).unwrap(),
+      );
+      let resp = app.clone().oneshot(too_big).await.unwrap();
+      assert_private(&resp, StatusCode::PAYLOAD_TOO_LARGE);
+
       for (path, submitted, status) in [
          (
-            view::ADMIN_PATH,
-            "~".repeat(MAX_FORM_BYTES),
-            StatusCode::PAYLOAD_TOO_LARGE,
-         ),
-         (
-            view::ADMIN_PATH,
-            "x".repeat(MAX_TEXT_BYTES + 1),
-            StatusCode::PAYLOAD_TOO_LARGE,
-         ),
-         (
-            view::ADMIN_PATH,
-            "line\n".repeat(MAX_LINES + 1),
-            StatusCode::PAYLOAD_TOO_LARGE,
-         ),
-         (
             "/admin/import?prefs=theme%3Dteapot&accounts=synthetic-secret-needle",
-            SECRET.into(),
+            SECRET,
             StatusCode::BAD_REQUEST,
          ),
          (
             "/import/admin?prefs=theme%3Dteapot&accounts=synthetic-secret-needle",
-            SECRET.into(),
+            SECRET,
             StatusCode::BAD_REQUEST,
          ),
          (
             view::ADMIN_PATH,
-            SECRET.into(),
+            SECRET,
             StatusCode::SERVICE_UNAVAILABLE,
          ),
       ] {
@@ -992,7 +1125,7 @@ mod tests {
                path,
                Some(ADMIN),
                ORIGIN,
-               payload(&csrf, &submitted),
+               payload(&csrf, submitted),
             ))
             .await
             .unwrap();
@@ -1002,11 +1135,64 @@ mod tests {
          assert!(!html.contains("synthetic-secret-needle"));
       }
       assert_eq!(state.writes.load(Ordering::Relaxed), 1);
+      assert_eq!(state.version_checks.load(Ordering::Relaxed), 0);
+
+      // Streaming form-size and decoded-text limits also enforce 413 cleanly.
+      let jar = CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(SESSION_COOKIE, ADMIN));
+      let over_form = upload_with_limits(
+         state.clone(),
+         jar.clone(),
+         post_request(view::ADMIN_PATH, Some(ADMIN), ORIGIN, payload(&csrf, &"~".repeat(64))),
+         64,
+         64,
+      )
+      .await;
+      assert_eq!(over_form.status(), StatusCode::PAYLOAD_TOO_LARGE);
+      let over_text = upload_with_limits(
+         state.clone(),
+         jar.clone(),
+         post_request(view::ADMIN_PATH, Some(ADMIN), ORIGIN, payload(&csrf, &"x".repeat(65))),
+         64,
+         1024,
+      )
+      .await;
+      assert_eq!(over_text.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+      // Multipart file upload imports cleanly and triggers version checks.
+      let ok_state = Fixture::default();
+      let boundary = "----teapotBoundary123";
+      let mp_body = format!(
+         "--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n\
+          --{boundary}\r\nContent-Disposition: form-data; name=\"pool\"\r\n\r\nsearch\r\n\
+          --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sessions.jsonl\"\r\nContent-Type: application/octet-stream\r\n\r\n{SECRET}\r\n\
+          --{boundary}\r\nContent-Disposition: form-data; name=\"accounts\"\r\n\r\n\r\n\
+          --{boundary}--\r\n"
+      );
+      let mp_req = Request::builder()
+         .method("POST")
+         .uri(view::ADMIN_PATH)
+         .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+         )
+         .header(header::ORIGIN, ORIGIN)
+         .header(header::COOKIE, format!("{SESSION_COOKIE}={ADMIN}"))
+         .body(Body::from(mp_body))
+         .unwrap();
+      let mp_resp = app_from(ok_state.clone()).oneshot(mp_req).await.unwrap();
+      assert_private(&mp_resp, StatusCode::OK);
+      assert_eq!(ok_state.writes.load(Ordering::Relaxed), 1);
+      assert_eq!(ok_state.version_checks.load(Ordering::Relaxed), 1);
+
       let response = app
          .oneshot(get_request(view::PUBLIC_PATH, None))
          .await
          .unwrap();
       assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
       assert!(body(response).await.contains("temporarily unavailable"));
+   }
+
+   fn app_from(state: Fixture) -> Router {
+      app(state)
    }
 }

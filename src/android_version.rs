@@ -376,16 +376,18 @@ fn auto_apply_ids() -> bool {
 /// The version in force lives in [`crate::api::android`]; this applies the saved
 /// override onto it and persists operator changes.
 pub struct AppVersion {
-   store: Arc<dyn VersionStore>,
-   live:  RwLock<Live>,
+   store:      Arc<dyn VersionStore>,
+   live:       RwLock<Live>,
+   adopt_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppVersion {
    /// Build it and lay any saved override over the compiled default.
    pub async fn open() -> Arc<Self> {
       let this = Arc::new(Self {
-         store: Arc::new(PgVersionStore::new()),
-         live:  RwLock::new(Live::default()),
+         store:      Arc::new(PgVersionStore::new()),
+         live:       RwLock::new(Live::default()),
+         adopt_lock: tokio::sync::Mutex::new(()),
       });
       if timeout(START_PATIENCE, this.restore()).await.is_err() {
          this.note_error("the database did not answer in time".to_owned());
@@ -398,6 +400,7 @@ impl AppVersion {
       Arc::new(Self {
          store,
          live: RwLock::new(Live::default()),
+         adopt_lock: tokio::sync::Mutex::new(()),
       })
    }
 
@@ -452,6 +455,99 @@ impl AppVersion {
       live.updated_at = 0;
       live.store_error = None;
       Ok(())
+   }
+
+   /// If `signups` carries an Android app release strictly newer than the one
+   /// currently in force on `/admin/stats/version`, adopt the newest such release
+   /// (keeping any saved GraphQL query-id overrides intact). Never downgrades.
+   pub async fn adopt_from_signups(&self, signups: &[crate::types::Signup]) -> bool {
+      let mut best: Option<AndroidVersion> = None;
+      for signup in signups {
+         let Some((version, build, version_code)) = signup.app_release() else {
+            continue;
+         };
+         let Ok(candidate) = (AndroidVersion {
+            version,
+            build,
+            version_code,
+            query_ids: BTreeMap::new(),
+         })
+         .validated() else {
+            continue;
+         };
+         if semver(&candidate.version).is_none() {
+            continue;
+         }
+         let beats = best.as_ref().is_none_or(|held| {
+            release_is_newer(
+               &candidate.version,
+               &candidate.version_code,
+               &held.version,
+               &held.version_code,
+            )
+         });
+         if beats {
+            best = Some(candidate);
+         }
+      }
+      let Some(best) = best else {
+         return false;
+      };
+      self.adopt_if_newer(&best.version, &best.build, &best.version_code).await
+   }
+
+   /// Adopt `(version, build, version_code)` if it is strictly newer than the
+   /// app release currently in force. Preserves existing query-id overrides.
+   pub async fn adopt_if_newer(&self, version: &str, build: &str, version_code: &str) -> bool {
+      let _guard = self.adopt_lock.lock().await;
+      let in_force = android::identity();
+      if !release_is_newer(version, version_code, &in_force.version, &in_force.version_code) {
+         return false;
+      }
+      let query_ids = (*android::query_ids()).clone();
+      let candidate = AndroidVersion {
+         version: version.to_owned(),
+         build: build.to_owned(),
+         version_code: version_code.to_owned(),
+         query_ids,
+      };
+      match self.save(candidate).await {
+         Ok(saved) => {
+            {
+               let mut live = self.live.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+               if live
+                  .available
+                  .as_deref()
+                  .is_some_and(|avail| !is_newer(avail, &saved.version))
+               {
+                  live.available = None;
+               }
+            }
+            tracing::info!(
+               from = %in_force.version,
+               to = %saved.version,
+               version_code = %saved.version_code,
+               "updated X Android app version from imported sessions.jsonl"
+            );
+            true
+         },
+         Err(err) => {
+            tracing::warn!(%err, "could not adopt newer app version from imported sessions.jsonl");
+            false
+         },
+      }
+   }
+
+   /// Inspect the APK mirror once in the background after an imported account
+   /// bumps the active app release, so changed query ids surface on
+   /// `/admin/stats/version`.
+   pub fn spawn_id_refresh(self: &Arc<Self>) {
+      let this = Arc::clone(self);
+      tokio::spawn(async move {
+         if let Err(error) = this.refresh_ids(true).await {
+            tracing::debug!(%error, "could not refresh query ids after app-version bump");
+         }
+      });
    }
 
    /// A redacted snapshot for the admin panel.
@@ -572,6 +668,21 @@ fn is_newer(candidate: &str, in_force: &str) -> bool {
    match (semver(candidate), semver(in_force)) {
       (Some(new), Some(old)) => new > old,
       _ => false,
+   }
+}
+
+/// Whether `(version, version_code)` is strictly newer than `(current_version,
+/// current_code)`. Compares numeric `version_code` first and falls back to
+/// semantic version when codes match or cannot be compared.
+fn release_is_newer(
+   version: &str,
+   version_code: &str,
+   current_version: &str,
+   current_code: &str,
+) -> bool {
+   match (code_of(version_code), code_of(current_code)) {
+      (Some(new), Some(old)) if new != old => new > old,
+      _ => is_newer(version, current_version),
    }
 }
 
@@ -869,6 +980,10 @@ mod tests {
       assert!(!is_newer("12.54.1-prod.02", "12.54.1-prod.01")); // same release
       assert!(!is_newer("12.53.0-prod.01", "12.54.1-prod.01")); // older
       assert!(!is_newer("garbage", "12.54.1-prod.01"));
+
+      assert!(release_is_newer("12.54.3-prod.01", "312543001", "12.54.2-prod.01", "312542001"));
+      assert!(!release_is_newer("12.54.2-prod.01", "312542001", "12.54.3-prod.01", "312543001"));
+      assert!(!release_is_newer("12.54.2-prod.01", "312542001", "12.54.2-prod.01", "312542001"));
    }
 
    #[tokio::test]
@@ -933,6 +1048,49 @@ mod tests {
       assert!(android::query_ids().is_empty());
       let panel = app.panel();
       assert!(!panel.overridden && panel.updated_at == 0 && panel.overridden_queries == 0);
+
+      // Adopting from imported `sessions.jsonl` accounts favors the newest
+      // release in the batch, keeps query-id overrides, clears an outdated Play
+      // Store alert, and refuses older imports.
+      let mut older = crate::types::Signup::default();
+      older.device.app.version = "12.54.1-prod.01".to_owned();
+      older.device.app.version_code = "312541001".to_owned();
+      older
+         .device
+         .app
+         .rest
+         .insert("build".to_owned(), serde_json::json!("312541001-r-01"));
+
+      let mut newer = crate::types::Signup::default();
+      newer.device.app.version = "12.99.0-prod.01".to_owned();
+      newer.device.app.version_code = "312990001".to_owned();
+      newer
+         .device
+         .app
+         .rest
+         .insert("build".to_owned(), serde_json::json!("312990001-r-01"));
+
+      app.save(AndroidVersion {
+         query_ids: [("SearchTimeline".to_owned(), "keepThisId123456".to_owned())]
+            .into_iter()
+            .collect(),
+         ..AndroidVersion::compiled()
+      })
+      .await
+      .unwrap();
+      app.live.write().unwrap().available = Some("12.99.0-prod.01".to_owned());
+
+      assert!(app.adopt_from_signups(&[older.clone(), newer]).await);
+      assert_eq!(android::identity().version.as_ref(), "12.99.0-prod.01");
+      assert_eq!(android::identity().version_code.as_ref(), "312990001");
+      assert_eq!(android::query_ids().get("SearchTimeline").unwrap(), "keepThisId123456");
+      assert!(app.panel().available.is_none());
+
+      // Importing an older release later never downgrades `/admin/stats/version`.
+      assert!(!app.adopt_from_signups(&[older]).await);
+      assert_eq!(android::identity().version.as_ref(), "12.99.0-prod.01");
+
+      app.reset().await.unwrap();
    }
 
    fn row(operation: &str, app_query: &str, effective: &str) -> QueryRow {

@@ -328,6 +328,11 @@ async fn main() -> eyre::Result<()> {
    let residential_proxies =
       residential_proxies::ResidentialProxies::open(config.residential_proxies.clone()).await;
 
+   // The X Android app version accounts present, laid over the compiled
+   // default. Read before the first call so every one presents the right
+   // version; the compiled default stands until then.
+   let android_version = android_version::AppVersion::open().await;
+
    // Initialize API client
    let mut api = ApiClient::new(
       &config,
@@ -338,7 +343,8 @@ async fn main() -> eyre::Result<()> {
       residential_proxies.clone(),
    )
    .await?
-   .with_telemetry(stats.clone());
+   .with_telemetry(stats.clone())
+   .with_android_version(Arc::clone(&android_version));
    // Every search account holds a random provider + max-lifetime sticky
    // session from the start; new accounts are assigned as they are imported.
    residential_proxies.ensure_assignments(&api.sessions.search_session_ids());
@@ -357,10 +363,6 @@ async fn main() -> eyre::Result<()> {
    let graphql_methods =
       graphql_methods::GraphqlMethods::open(&config.graphql_methods, api.request_methods().clone())
          .await;
-   // The X Android app version accounts present, laid over the compiled
-   // default. Read before the first call so every one presents the right
-   // version; the compiled default stands until then.
-   let android_version = android_version::AppVersion::open().await;
    // How long an account X keeps refusing rests, and whether it is moved to
    // the other pool. Until this is read the pool rests as it always did and
    // moves nothing.

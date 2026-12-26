@@ -179,6 +179,18 @@
   padding: .4rem .6rem;
   appearance: auto;
 }
+.import-field input[type="file"] {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: var(--bg_elements);
+  border: 1px solid var(--import-border);
+  border-radius: .35rem;
+  padding: .45rem .6rem;
+}
 .import-field textarea,
 .import-page textarea {
   box-sizing: border-box;

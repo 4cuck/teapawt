@@ -2201,6 +2201,9 @@ pub struct ApiClient {
    lookups:                        HttpClient,
    /// Settings for linking imported Grok Plus accounts to X accounts.
    pub(crate) grok_link_config:    crate::config::GrokLinkConfig,
+   /// Set from `main` so background reconciles adopt newer app releases when
+   /// phone-created accounts arrive outside `/import/admin`.
+   android_version:                Arc<std::sync::OnceLock<Arc<crate::android_version::AppVersion>>>,
 }
 
 impl ApiClient {
@@ -2263,6 +2266,7 @@ impl ApiClient {
       let filter_wakeup = Arc::new(tokio::sync::Notify::new());
       let search_check_wakeup = Arc::new(tokio::sync::Notify::new());
       let reconcile_wakeup = Arc::new(tokio::sync::Notify::new());
+      let android_version = Arc::new(std::sync::OnceLock::new());
       // One handle on the verbs, held with the pool that reports by them.
       // The file's choice to begin with: `graphql_methods` puts the one an
       // operator saved in force before the first request is served.
@@ -2284,6 +2288,7 @@ impl ApiClient {
          Arc::clone(&reconcile_wakeup),
          residential.clone(),
          proxies.clone(),
+         Arc::clone(&android_version),
       );
 
       Ok(Self {
@@ -2327,6 +2332,7 @@ impl ApiClient {
          .map_err(Error::InvalidConfig)?,
          lookups: HttpClient::new("", "", Purpose::Api),
          grok_link_config: config.grok_link.clone(),
+         android_version,
       })
    }
 
@@ -2463,6 +2469,14 @@ impl ApiClient {
 
    pub(crate) fn with_telemetry(mut self, telemetry: Option<crate::stats::StatsStore>) -> Self {
       self.telemetry = telemetry;
+      self
+   }
+
+   pub(crate) fn with_android_version(
+      self,
+      version: Arc<crate::android_version::AppVersion>,
+   ) -> Self {
+      let _ = self.android_version.set(version);
       self
    }
 
@@ -2635,6 +2649,7 @@ impl ApiClient {
       reconcile_wakeup: Arc<tokio::sync::Notify>,
       residential: ResidentialProxies,
       proxies: Option<Arc<ProxyPool>>,
+      android_version: Arc<std::sync::OnceLock<Arc<crate::android_version::AppVersion>>>,
    ) {
       tokio::spawn(async move {
          let mut every = interval(ACCOUNT_RECONCILE_EVERY);
@@ -2645,7 +2660,15 @@ impl ApiClient {
                _ = every.tick() => {},
                () = reconcile_wakeup.notified() => {},
             }
-            match Self::reconcile_accounts(&store, &pool, &cookies, &residential).await {
+            match Self::reconcile_accounts(
+               &store,
+               &pool,
+               &cookies,
+               &residential,
+               android_version.get(),
+            )
+            .await
+            {
                Ok(0) => {},
                Ok(added) => {
                   tracing::info!(added, "added imported accounts to the live pool");
@@ -2668,6 +2691,7 @@ impl ApiClient {
       pool: &SessionPool,
       cookies: &Jar,
       residential: &ResidentialProxies,
+      android_version: Option<&Arc<crate::android_version::AppVersion>>,
    ) -> Result<usize> {
       // Inventory is append-only. Avoid fetching credentials and cookies at
       // steady state; a count increase is enough to trigger an append pass.
@@ -2690,6 +2714,10 @@ impl ApiClient {
          .filter(|session| crate::types::AccountPool::from_stored(&session.pool).is_search())
          .map(|session| session.id)
          .collect();
+      let signups: Vec<crate::types::Signup> = new
+         .iter()
+         .filter_map(|session| session.signup.as_deref().cloned())
+         .collect();
       cookies
          .seed_imports(&new, store.load_cookies().await?)
          .await;
@@ -2698,6 +2726,12 @@ impl ApiClient {
       let added = pool.append_sessions(new).await;
       if added > 0 {
          residential.ensure_assignments(&new_search_ids);
+         if let Some(app_version) = android_version
+            && !signups.is_empty()
+            && app_version.adopt_from_signups(&signups).await
+         {
+            app_version.spawn_id_refresh();
+         }
       }
       Ok(added)
    }
@@ -5156,10 +5190,22 @@ impl ApiClient {
       &self,
       credentials: &crate::types::SessionCredentials,
    ) -> Option<super::attestation::Device> {
-      made_with(credentials).map_or_else(
-         || self.keyboxes.device_for(credentials.id, None),
-         |brand| Some(super::attestation::Device::of(brand, credentials.id)),
-      )
+      made_with(credentials)
+         .or_else(|| {
+            credentials
+               .signup
+               .as_deref()
+               .and_then(|s| s.device.rest.get("brand").and_then(serde_json::Value::as_str))
+               .and_then(|b| super::attestation::Brand::parse(&b.to_ascii_lowercase()))
+         })
+         .map(|brand| super::attestation::Device::of(brand, credentials.id))
+         .or_else(|| self.keyboxes.device_for(credentials.id, None))
+         .or_else(|| {
+            credentials
+               .signup
+               .is_some()
+               .then(|| super::attestation::Device::of(super::attestation::Brand::Google, credentials.id))
+         })
    }
 
    /// Keep the key and token an account's phone has now for the next start.
@@ -5344,7 +5390,9 @@ impl ApiClient {
 
       let (keybox_id, keybox, _) = self.keyboxes.pick(id, made_with(&credentials))?;
       let challenge = self.attest_nonce(&caller).await?;
-      let forged = keybox.forge(&account, &challenge, &client_uuid).ok()?;
+      let forged = keybox
+         .forge_for(&account, &challenge, &client_uuid, signup.map(|s| &s.device))
+         .ok()?;
       let enrolled = self
          .attest_call(&caller, ATTEST_ENROL, &forged.variables)
          .await?;
@@ -6416,13 +6464,13 @@ mod tests {
       );
       let residential = crate::residential_proxies::ResidentialProxies::for_tests();
       assert_eq!(
-         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential)
+         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential, None)
             .await
             .unwrap(),
          1
       );
       assert_eq!(
-         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential)
+         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential, None)
             .await
             .unwrap(),
          0

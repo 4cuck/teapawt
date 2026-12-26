@@ -1446,6 +1446,20 @@ pub(crate) fn parse_import_for_tests(line: &str) -> Session {
    parse_export(line).expect("an account line")
 }
 
+/// Every valid phone-signup record parsed out of `text`, so an import can
+/// update the global app version when an imported account carries a newer one.
+#[allow(
+   dead_code,
+   reason = "the standalone import CLI does not maintain the live app version"
+)]
+pub(crate) fn imported_signups(text: &str) -> Vec<Signup> {
+   let (accounts, _) = parse_import(text);
+   accounts
+      .into_iter()
+      .filter_map(|(session, _)| session.signup.map(|signup| *signup))
+      .collect()
+}
+
 /// What an import of `text` would find, without storing anything: the
 /// `auth_token` of each account, and how many lines are not an account.
 #[cfg(test)]
@@ -2139,6 +2153,73 @@ mod tests {
       assert_eq!(ids.len(), 2);
       assert!(audit_legacy(&format!("{source}\n{{\"id\":42}}")).is_err());
       assert!(audit_legacy(&format!("{source}\ninvalid")).is_err());
+   }
+
+   #[test]
+   fn sessions_jsonl_signup_preserves_device_and_release() {
+      let token = "2136741557504004096-abcDEF0123456789abcDEF01234567";
+      let secret = "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2h1G0ABCDE";
+      let line = serde_json::json!({
+         "username": "synthuser01",
+         "password": "synthpassword",
+         "created_at": 1_798_273_873,
+         "method": "android",
+         "kind": "oauth",
+         "oauth_token": token,
+         "oauth_secret": secret,
+         "user_id": "2136741557504004096",
+         "device": {
+            "brand": "nothing",
+            "model": "A069P",
+            "release": "17",
+            "securityPatch": "2026-09-01",
+            "seed": "5a3786d4e19c14df1137adcb6b7eab4bcd24c00748294764460e6fc92d25932e",
+            "clientUuid": "b7d0d4a2-6777-4a08-af67-5422dbb82131",
+            "trustedDeviceId": "e99fc869-2d41-4872-a156-c2a942735029",
+            "deviceId": "226af32b4d872ca5",
+            "userAgent": "TwitterAndroid/12.54.3-prod.01 (312543001-r-01) A069P/17 (Nothing;A069P;Nothing;FroggerPro;0;;1;2015)",
+            "osVersionNumber": "A069P/17.",
+            "app": {
+               "version": "12.54.3-prod.01",
+               "build": "312543001-r-01",
+               "versionCode": "312543001",
+               "flavor": "beta",
+               "apiVersion": "5",
+               "androidRelease": "17"
+            },
+            "storageTotalBytes": 472_105_342_112_i64,
+            "storageFreeBytes": 148_673_251_328_i64
+         },
+         "keybox_brand": "xiaomi",
+         "guest_token": "2136741476402913681",
+         "x_attest_token": "eyJ0.e30.c2ln",
+         "x_attest_signature": "sig",
+         "attest_key_id": "b7d0d4a2-6777-4a08-af67-5422dbb82131-6708306957060358"
+      })
+      .to_string();
+
+      let (accounts, summary) = parse_import(&line);
+      assert_eq!(summary.invalid, 0);
+      assert_eq!(accounts.len(), 1);
+      let signup = accounts[0].0.signup.as_deref().unwrap();
+      assert_eq!(signup.device.model, "A069P");
+      assert_eq!(
+         signup.device.user_agent,
+         "TwitterAndroid/12.54.3-prod.01 (312543001-r-01) A069P/17 \
+          (Nothing;A069P;Nothing;FroggerPro;0;;1;2015)"
+      );
+      assert_eq!(signup.device.client_uuid, "b7d0d4a2-6777-4a08-af67-5422dbb82131");
+      assert_eq!(signup.keybox_brand, "xiaomi");
+      assert_eq!(
+         signup.app_release(),
+         Some((
+            "12.54.3-prod.01".to_owned(),
+            "312543001-r-01".to_owned(),
+            "312543001".to_owned(),
+         ))
+      );
+      let signups = imported_signups(&line);
+      assert_eq!(signups.len(), 1);
    }
 
    #[test]
