@@ -296,7 +296,8 @@ const RATE_LIMIT_REPLACEMENTS: usize = 5;
 /// which is five round trips to X.
 const ATTEST_PATIENCE: Duration = Duration::from_secs(8);
 /// A token this close to its end is sent while the next one is minted.
-const ATTEST_RENEW_SECS: i64 = 120;
+/// Matches the Android app's ~41.5m refresh cadence on 60m tokens.
+const ATTEST_RENEW_SECS: i64 = 1200;
 /// A token this close to its end is not sent: X may read it after it is over.
 const ATTEST_MARGIN_SECS: i64 = 15;
 /// A token X refuses this soon after it was minted is refused for its key.
@@ -316,6 +317,7 @@ const ATTEST_NONCE: &str = "zzQeVYqY0YBwSsAob6OW0A/GenerateAttestationNonce";
 const ATTEST_ENROL: &str = "v6CsrFXQ7FPp4sYx_HoHoQ/VerifyAndroidAttestationKeysMutation";
 const ATTEST_EXCHANGE: &str =
    "dEq8__uuPra7tYj1S8TVZQ/ExchangeClientDataForAttestationTokenMutation";
+const ATTEST_PI_V2: &str = "kIZuMiSO-bVnDaehC_cN7w/GenerateAttestationTokenV2";
 /// Second copies of slow calls in flight at once. In a steady state about
 /// one call in ten is hedged; this cap keeps a sudden slowdown at X from
 /// doubling every call while the latency window catches up.
@@ -1592,7 +1594,7 @@ pub(super) fn browser_account(credentials: &crate::types::SessionCredentials) ->
 fn made_with(
    credentials: &crate::types::SessionCredentials,
 ) -> Option<super::attestation::Brand> {
-   super::attestation::Brand::parse(&credentials.signup.as_ref()?.keybox_brand)
+   super::attestation::Brand::parse_family(&credentials.signup.as_ref()?.keybox_brand)
 }
 
 /// The app's headers on a call an account makes, before the ones that sign it
@@ -4463,6 +4465,12 @@ impl ApiClient {
       // search that comes back empty with nothing left in its window is a
       // 200 too, and is one more refusal.
       self.sessions.note_answered(session.id, endpoint);
+      if endpoint.ends_with("/SearchTimeline") && self.liveness.enabled() {
+         let bytes = body.text();
+         if let Ok(text) = std::str::from_utf8(&bytes) {
+            self.note_search_liveness(session.id, search_query_of(variables), text);
+         }
+      }
       Ok((data, body))
    }
 
@@ -5197,14 +5205,12 @@ impl ApiClient {
       &self,
       credentials: &crate::types::SessionCredentials,
    ) -> Option<super::attestation::Device> {
-      made_with(credentials)
-         .or_else(|| {
-            credentials
-               .signup
-               .as_deref()
-               .and_then(|s| s.device.rest.get("brand").and_then(serde_json::Value::as_str))
-               .and_then(|b| super::attestation::Brand::parse(&b.to_ascii_lowercase()))
-         })
+      credentials
+         .signup
+         .as_deref()
+         .and_then(|s| s.device.rest.get("brand").and_then(serde_json::Value::as_str))
+         .and_then(super::attestation::Brand::parse_family)
+         .or_else(|| made_with(credentials))
          .map(|brand| super::attestation::Device::of(brand, credentials.id))
          .or_else(|| self.keyboxes.device_for(credentials.id, None))
          .or_else(|| {
@@ -5822,8 +5828,92 @@ impl ApiClient {
          header::CONTENT_TYPE,
          header::HeaderValue::from_static(body.content_type()),
       );
+      let headers = self.attest_body(session, headers, body.text().as_bytes());
       let text = bytes::Bytes::from_static(body.text().as_bytes());
       self.app.post_on(url, &headers, text, Some(&via)).await
+   }
+
+   /// Send one authenticated Android `GET` over the account's app exit for
+   /// liveness/cover traffic (typeahead, searchSafetyReadonly, avatars, post).
+   pub(super) async fn app_get_on_exit(
+      &self,
+      session: &SessionLease,
+      url: &str,
+      form: android::Form,
+      polling: bool,
+   ) {
+      let Ok(headers) = self
+         .android_headers(session, "GET", url, "", form, polling)
+         .await
+      else {
+         return;
+      };
+      let via = self.app_exit(session.id);
+      let _ = self.app.get_on(url, &headers, Some(&via)).await;
+   }
+
+   /// Run one Play Integrity background attempt (`GenerateAttestationNonce` ->
+   /// `GenerateAttestationTokenV2`) carrying the account's OAuth, guest
+   /// token, and `x-attest-token` + `x-attest-signature`. Returns `Some(true)`
+   /// if X issued a PI token, `Some(false)` if X rejected it (e.g. code 214),
+   /// or `None` if the request could not be sent.
+   pub(super) async fn attempt_play_integrity(
+      &self,
+      session: &SessionLease,
+      pi_token: &str,
+   ) -> Option<bool> {
+      let device = self.phone_of(session)?;
+      let account = self.known_user_id(session.id).await?;
+      let guest = self.signup_guest(session, Some(&device)).await?;
+      let _ = self.attest_token(session.id, Some(&device)).await;
+      let held = self
+         .attest_state()
+         .tokens
+         .get(&session.id)
+         .map(|entry| (Arc::clone(&entry.token), Arc::clone(&entry.key)));
+      let via = self.app_exit(session.id);
+      let caller = AttestCaller {
+         credentials: session,
+         device: &device,
+         guest: &guest,
+         via: &via,
+         held,
+      };
+      let nonce = self.attest_nonce(&caller).await?;
+      let signup = session.signup.as_deref();
+      let client_uuid = signup.map_or_else(
+         || android::install_uuid("client uuid", app_credential(session)),
+         |s| s.device.client_uuid.clone(),
+      );
+      let presented = signup.map_or_else(
+         || device.presented(),
+         |s| super::attestation::Presented {
+            model:        s.device.model.clone(),
+            os_version:   s.device.os_version_number.clone(),
+            version_code: s.device.app.version_code.clone(),
+         },
+      );
+      let user_agent = signup.map_or_else(
+         || device.user_agent(),
+         |s| s.device.user_agent.clone(),
+      );
+      let attestation_object =
+         super::attestation::client_data(&account, &nonce, &client_uuid, &presented);
+      let variables = serde_json::json!({
+         "account_id": account,
+         "attestation_object": attestation_object,
+         "signed_attestation_object": pi_token,
+         "device_id": client_uuid,
+         "user_agent": user_agent,
+      })
+      .to_string();
+      let answer = self.attest_call(&caller, ATTEST_PI_V2, &variables).await?;
+      Some(
+         answer
+            .pointer("/data/verify_play_integrity_attestation_v2/token")
+            .and_then(serde_json::Value::as_str)
+            .is_some(),
+      )
    }
 
    /// Make an app telemetry `POST` (the `/1.1/jot` client-event log) the way the
@@ -7074,8 +7164,8 @@ mod tests {
          ),
          (
             "settings",
-            "<PHONE> x-attest-token x-twitter-active-user x-guest-token authorization \
-             accept-encoding content-type",
+            "<PHONE> x-attest-token x-twitter-active-user x-attest-signature x-guest-token \
+             authorization accept-encoding content-type",
          ),
       ] {
          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

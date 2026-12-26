@@ -205,7 +205,7 @@ pub const SEARCH_KEY: &str = QUERIES[0].key;
 /// 2026-12-24. Kept apart from [`TIMELINE_FEATURES`] so search — the policed
 /// endpoint X retires query ids and gates fastest — can be matched to a capture
 /// without touching the profile timelines.
-const SEARCH_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
+const SEARCH_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":false,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
 
 /// The flags of a query for posts in a timeline, as the phone sent them on
 /// 2026-12-24 (12.54.2). On this release the profile timelines carry the same
@@ -668,6 +668,42 @@ pub fn safety_url(user_id: &str) -> String {
    format!("https://api.x.com/1.1/strato/column/User/{user_id}/search/searchSafety")
 }
 
+#[must_use]
+pub fn safety_readonly_url(user_id: &str) -> String {
+   format!("{}Readonly", safety_url(user_id))
+}
+
+#[must_use]
+pub fn typeahead_url(query: &str) -> String {
+   let vars = object(&[("query", json!(query)), ("max_count", Value::Null)]);
+   format!(
+      "{}/14squ4v-vs0nBuf9oxYdgQ/SearchTypeahead?variables={}&features={}",
+      endpoints::API_URL,
+      utf8_percent_encode(&vars, ESCAPED),
+      encoded(USER_FEATURES)
+   )
+}
+
+#[must_use]
+pub fn get_post_url(tweet_id: &str) -> String {
+   let vars = object(&[("rest_id", json!(tweet_id)), ("include_can_pay", true.into())]);
+   format!(
+      "{}/QoPMhPGFOm4u60hRNbYx3Q/GetPostById?variables={}&features={}",
+      endpoints::API_URL,
+      utf8_percent_encode(&vars, ESCAPED),
+      encoded(POSTS_FEATURES)
+   )
+}
+
+#[must_use]
+pub fn avatar_content_url(user_ids: &[String]) -> String {
+   let joined = user_ids.join(",");
+   format!(
+      "https://api.x.com/fleets/v1/avatar_content?user_ids={}&only_spaces=false",
+      utf8_percent_encode(&joined, ESCAPED)
+   )
+}
+
 /// The body of a call that is no query of the app's. Neither kind goes out
 /// compressed: the app does that to one of over 512 bytes.
 #[derive(Clone, Copy, Debug)]
@@ -928,9 +964,14 @@ const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
 static ENCODED_TIMELINE_FEATURES: LazyLock<String> =
    LazyLock::new(|| utf8_percent_encode(TIMELINE_FEATURES, ESCAPED).to_string());
 
+static ENCODED_SEARCH_FEATURES: LazyLock<String> =
+   LazyLock::new(|| utf8_percent_encode(SEARCH_FEATURES, ESCAPED).to_string());
+
 fn encoded(features: &'static str) -> String {
    if features == TIMELINE_FEATURES {
       ENCODED_TIMELINE_FEATURES.clone()
+   } else if features == SEARCH_FEATURES {
+      ENCODED_SEARCH_FEATURES.clone()
    } else {
       utf8_percent_encode(features, ESCAPED).to_string()
    }

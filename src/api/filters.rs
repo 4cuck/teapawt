@@ -66,7 +66,7 @@ const DISPLAY_SENSITIVE_FIELD: &str = "display_sensitive_media=true";
 /// settings write is a page-level action, not a read: one account every five
 /// seconds is about what a person changing their own settings produces, and
 /// twelve at once is a pattern no browser makes.
-const GAP: Duration = Duration::from_secs(5);
+const GAP: Duration = Duration::from_secs(12);
 
 /// What one resurrection did. The account holds a csrf token X accepts in
 /// every case this is returned for.
@@ -787,11 +787,16 @@ impl ApiClient {
       // that hides NSFW media. `false` records that search safety is
       // outstanding.
       if as_app {
-         self.show_sensitive_media_as_app(&session).await?;
+         if !self.account_settings_display_sensitive(&session).await? {
+            self.show_sensitive_media_as_app(&session).await?;
+         }
          let Some(user_id) = user_id else {
             return Ok(false);
          };
-         self.clear_search_safety_as_app(&session, &user_id).await?;
+         let safety = self.search_safety_as_app(&session, &user_id).await?;
+         if safety.opt_in_filtering || safety.opt_in_blocking {
+            self.clear_search_safety_as_app(&session, &user_id).await?;
+         }
          return Ok(true);
       }
       // A freshly imported cookie solves the JSD challenge before its first
@@ -803,6 +808,17 @@ impl ApiClient {
       };
       self.set_search_safety(&session, &user_id).await?;
       Ok(true)
+   }
+
+   /// Read whether `display_sensitive_media` is already enabled as X's Android app.
+   async fn account_settings_display_sensitive(&self, session: &SessionLease) -> Result<bool> {
+      let bytes = self
+         .send_minting(session, android::SETTINGS_KEY, || {
+            self.send_own_as_app(session, android::SETTINGS_URL, None)
+         })
+         .await?;
+      Self::check_api_errors(&bytes)?;
+      Ok(sensitive_media_is_on(&bytes).is_ok())
    }
 
    /// Turn the media toggle on as X's Android app does.

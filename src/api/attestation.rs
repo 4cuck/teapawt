@@ -133,6 +133,16 @@ impl Brand {
       Self::ALL.into_iter().find(|brand| brand.as_str() == value)
    }
 
+   /// Parse a device brand or sub-brand family (e.g. `poco` / `redmi` -> `Xiaomi`).
+   #[must_use]
+   pub fn parse_family(value: &str) -> Option<Self> {
+      let lower = value.trim().to_ascii_lowercase();
+      Self::parse(&lower).or(match lower.as_str() {
+         "poco" | "redmi" => Some(Self::Xiaomi),
+         _ => None,
+      })
+   }
+
    /// `Build.MANUFACTURER`, as the app puts it in the user agent.
    const fn manufacturer(self) -> &'static str {
       match self {
@@ -558,15 +568,7 @@ impl Forged {
       // 2026-12-24) show `{"userId":"…","nonce":"…",…}` with no whitespace; an
       // earlier note that it was Gson-spaced mistook X's returned JWT (which is
       // pretty-printed) for the app's own signed payload.
-      let client_data = object(&[
-         ("userId", account),
-         ("nonce", nonce),
-         ("versionNumber", &phone.version_code),
-         ("osVersionNumber", &phone.os_version),
-         ("osPlatform", "TwitterAndroid"),
-         ("deviceModel", &phone.model),
-         ("clientIdentifier", client_uuid),
-      ]);
+      let client_data = client_data(account, nonce, client_uuid, phone);
       // SHA256withECDSA over SHA-256(client_data): sign the digest, which the
       // signer hashes again.
       let outer = digest::digest(&digest::SHA256, client_data.as_bytes());
@@ -580,6 +582,22 @@ impl Forged {
          ("key_identifier", &BASE64.encode(self.key_id.as_bytes())),
       ])
    }
+}
+
+/// Compact client data JSON in the exact field order X's attestation and Play
+/// Integrity endpoints hash and verify (`userId`, `nonce`, `versionNumber`,
+/// `osVersionNumber`, `osPlatform`, `deviceModel`, `clientIdentifier`).
+#[must_use]
+pub fn client_data(account: &str, nonce: &str, client_uuid: &str, phone: &Presented) -> String {
+   object(&[
+      ("userId", account),
+      ("nonce", nonce),
+      ("versionNumber", &phone.version_code),
+      ("osVersionNumber", &phone.os_version),
+      ("osPlatform", "TwitterAndroid"),
+      ("deviceModel", &phone.model),
+      ("clientIdentifier", client_uuid),
+   ])
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

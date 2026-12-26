@@ -1,28 +1,21 @@
 //! Cover traffic that makes a search account look like a real, foregrounded X
 //! Android app rather than a pure scraper.
 //!
-//! A capture of the app shows that, while open, it sends far more background
-//! traffic than searches: a `badge_count` poll every ~30s, frequent
-//! `HomeTimeline` refreshes, and a steady stream of `/1.1/jot` client-event
-//! telemetry — in a 28-second browse, ~24 telemetry calls, 6 home refreshes and
-//! a badge poll against 6 searches. A teapot search account that only ever sends
-//! `SearchTimeline` is the opposite shape, which is a strong bot signal.
+//! Decrypted captures of the app (`12.53.0`–`12.54.3`) show that while open and
+//! searching it sends far more background and telemetry calls than searches:
+//! `badge_count` polls every ~30s, `HomeTimeline` refreshes, continuous
+//! `/1.1/jot/client_event` batches (~every 5s) with search-funnel & linger
+//! events, `SearchTypeahead`, `searchSafetyReadonly`, `fleets/v1/avatar_content`,
+//! `GetPostById`, and periodic Play Integrity attempts (`GenerateAttestationNonce`
+//! -> `GenerateAttestationTokenV2`). A teapot search account that only ever
+//! sends `SearchTimeline` is the opposite shape, which triggers X's
+//! `LatestTabSrpDenySuspendedUsers` gate.
 //!
-//! It sends the badge poll, a `HomeTimeline` refresh, and the `/1.1/jot`
-//! telemetry the app does — all answered `200` on an account signed in by OAuth
-//! or cookie. The telemetry is the subtle one: X takes it under the app's
-//! **bearer** token, not the account's own auth (an authenticated
-//! `auth_token`/`ct0`/csrf is answered `404`), so it goes out like the app's
-//! own app-level log ([`super::client::ApiClient::send_app_telemetry`]).
-//!
-//! This worker interleaves that footprint for each active search account, over
-//! the same residential exit its searches leave through (a phone has one
-//! address) and carrying the same `x-attest-token`, so the account presents one
-//! coherent app session. Responses are ignored; the point is the pattern.
-//!
-//! It is paced so as not to storm X or the residential providers: **light** (the
-//! default) touches each account about every ten minutes; **match** leans toward
-//! the capture's ratio. An operator sets it on `/admin/stats/liveness`.
+//! This worker interleaves both periodic background liveness (`liveness_round`)
+//! and non-blocking search-correlated cover traffic (`note_search_liveness`)
+//! over the account's own app exit (`app_exit`) carrying its `x-attest-token`
+//! and `x-attest-signature`, using per-account monotonic event sequences and
+//! realistic device status.
 
 use std::{
    collections::HashMap,
@@ -59,13 +52,25 @@ use super::{
 const TICK: Duration = Duration::from_secs(30);
 /// The most accounts pinged in one tick, so a large pool does not burst.
 const MAX_PER_TICK: usize = 40;
+/// Minimum seconds between search-triggered cover bursts on the same account.
+const SEARCH_COVER_COOLDOWN: Duration = Duration::from_secs(20);
+/// How often a `signup` account fires a background Play Integrity attempt.
+const PI_INTERVAL: Duration = Duration::from_secs(240);
 
 const BADGE_URL: &str =
    "https://api.x.com/2/badge_count/badge_count.json?supports_ntab_urt=1&include_xchat_count=1";
 const JOT_URL: &str = "https://api.x.com/1.1/jot/client_event";
+
+/// Captured standard Play Integrity protobuf tokens (12.54.2/3, Dec 24) used
+/// for background `GenerateAttestationTokenV2` attempts matching the app's
+/// periodic attestation behavior.
+const PI_TOKENS: &[&str] = &[
+   "CrcCARCnMGsQrD6KL-B9W9e4Xel95AMiO-8sUwd_QqBxFkq_AE5ux0o8Mw4ht2o216YEAYa_AJl_ruQshVYRrcRIWm9ganMmoLWLdKuAl_3zevl2X5AgMHYMyQnxsotIUOcr6XPT7iqBL1LT8XcHIm5HOEeKMChXSgA3m9Z4gEUAO54DUbxFsuj20F3OFBod73AuFc1fH5RX_dFZjydfYVW86uRhmHgLJMFInz-0RQUmAjNRzPI8v7nA_kEbZTvep66D6L-C3dj-VXz0fOivcZm8wTTCQvMI4urjQKC8lbUryRX0FCoDoD4CRGbP_Nf4ZK32RAFe0_ySBPxKC04k2AUqta8a_asH-PFnEegZgXQ4oHOHflV9lk_xvpjVIkbuaW_lec3do5q0Vd1n-lH7fuSJh7W9-G1wdCQaagHJyjW9ZhnzJEUEgcP9VOkrRnSK2qjwFAFO7XqeN0qYMqvFQGTCUhRxApi9eogG1cEKgsqyjdKVSxD2veoDX_YOnpOgUalmC_szzpwXcrHbp_pb7rFauOn_zproovmtU4vpnuaD0DHD8PI",
+   "CrcCARCnMGsQrD6KL-B9W9e4Xel95AMiO-8sUwd_QqBxFkq_AE5ux0o8Mw4ht2o216YEAYa_AJl_ruQshVYRrcRIWm9ganMmoLWLdKuAl_3zevl2X5AgMHYMyQnxsotIUOcr6XPT7iqBL1LT8XcHIm5HOEeKMChXSgA3m9Z4gEUAO54DUbxFsuj20F3OFBod73AuFc1fH5RX_dFZjydfYVW86uRhmHgLJMFInz-0RQUmAjNRzPI8v7nA_kEbZTvep66D6L-C3dj-VXz0fOivcZm8wTTCQvMI4urjQKC8lbUryRX0FCoDoD4CRGbP_Nf4ZK32RAFe0_ySBPxKC04k2AUqta8a_asH-PFnEegZgXQ4oHOHflV9lk_xvpjVIkbuaW_lec3do5q0Vd1n-lH7fuSJh7W9-G1wdCQaaQHJyjW9Ed0eV1vVFM_QAQkL4aHaL6ctIprw45yy1JNU4JMO3M6Go3oQ-urSxXF9ZLKc1d1aaJkMhUNCA0OdtuZ-HfUe9OWwMe7cJ3REIj41Bn7cYhDuxBn8SYEr8dMIcmDDVSuPyRV9FQ",
+];
+
 /// A plausible first-page `HomeTimeline` refresh: no cursor, nothing seen, and a
-/// device status whose values only need to be believable, not real. The feature
-/// flags are the app's for 12.54.2.
+/// device status whose values are patched from the account's own device.
 const HOME_BODY: &str = concat!(
    r#"{"variables":"{\"count\":30,\"cursor\":null,\"request_context\":\"\",\"autoplay_enabled\":true,"#,
    r#"\"include_can_pay\":true,\"seen_tweet_ids\":[],\"topic_ids\":null,\"tag\":null,\"include_cta\":false,"#,
@@ -99,8 +104,8 @@ CREATE TABLE IF NOT EXISTS liveness_settings (
 pub enum Mode {
    /// Touch each account about every ten minutes; home/jot only sometimes.
    Light,
-   /// Lean toward the capture's ratio: every account more often, with home and
-   /// jot most times.
+   /// Lean toward the capture's ratio: every account frequently, with home,
+   /// search telemetry, and jot almost every time.
    Match,
 }
 
@@ -138,9 +143,18 @@ impl Mode {
    const fn shape(self) -> (Duration, u32, u32) {
       match self {
          Self::Light => (Duration::from_secs(600), 20, 45),
-         Self::Match => (Duration::from_secs(150), 70, 85),
+         Self::Match => (Duration::from_secs(90), 70, 90),
       }
    }
+}
+
+#[derive(Clone)]
+struct AccountJotState {
+   start_ms:          i64,
+   seq:               u32,
+   safety_checked:    bool,
+   last_pi_at:        Option<Instant>,
+   last_search_cover: Option<Instant>,
 }
 
 /// The liveness setting in force, the per-account schedule, and persistence.
@@ -149,6 +163,8 @@ pub struct Liveness {
    mode:    AtomicU8,
    /// When each account was last pinged, so pings are spread not bursted.
    last:    StdMutex<HashMap<i64, Instant>>,
+   /// Per-account telemetry state (sequence numbers, start timestamp, safety/PI).
+   states:  StdMutex<HashMap<i64, AccountJotState>>,
    db:      tokio::sync::Mutex<Option<Client>>,
    /// Set once the store could not be read, for the panel to show.
    error:   RwLock<Option<String>>,
@@ -170,6 +186,7 @@ impl Liveness {
          enabled: AtomicBool::new(true),
          mode:    AtomicU8::new(0),
          last:    StdMutex::new(HashMap::new()),
+         states:  StdMutex::new(HashMap::new()),
          db:      tokio::sync::Mutex::new(None),
          error:   RwLock::new(None),
       });
@@ -281,6 +298,94 @@ impl Liveness {
          .unwrap_or_else(std::sync::PoisonError::into_inner)
          .insert(id, Instant::now());
    }
+
+   fn alloc_events(&self, id: i64, count: u32) -> (i64, u32) {
+      let now_ms = now_unix_ms();
+      let mut states = self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let entry = states.entry(id).or_insert_with(|| AccountJotState {
+         start_ms:          now_ms,
+         seq:               0,
+         safety_checked:    false,
+         last_pi_at:        None,
+         last_search_cover: None,
+      });
+      // Reset session start if idle > 2h so sequence numbers stay realistic.
+      if now_ms - entry.start_ms > 7_200_000 {
+         entry.start_ms = now_ms;
+         entry.seq = 0;
+      }
+      let first_seq = entry.seq.saturating_add(1);
+      entry.seq = entry.seq.saturating_add(count);
+      (entry.start_ms, first_seq)
+   }
+
+   fn take_safety_check_due(&self, id: i64) -> bool {
+      let now_ms = now_unix_ms();
+      let mut states = self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let entry = states.entry(id).or_insert_with(|| AccountJotState {
+         start_ms:          now_ms,
+         seq:               0,
+         safety_checked:    false,
+         last_pi_at:        None,
+         last_search_cover: None,
+      });
+      if entry.safety_checked {
+         false
+      } else {
+         entry.safety_checked = true;
+         true
+      }
+   }
+
+   fn claim_search_cover(&self, id: i64) -> bool {
+      let now = Instant::now();
+      let now_ms = now_unix_ms();
+      let mut states = self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let entry = states.entry(id).or_insert_with(|| AccountJotState {
+         start_ms:          now_ms,
+         seq:               0,
+         safety_checked:    false,
+         last_pi_at:        None,
+         last_search_cover: None,
+      });
+      if entry
+         .last_search_cover
+         .is_some_and(|at| now.duration_since(at) < SEARCH_COVER_COOLDOWN)
+      {
+         false
+      } else {
+         entry.last_search_cover = Some(now);
+         true
+      }
+   }
+
+   fn claim_pi_due(&self, id: i64) -> Option<usize> {
+      let now = Instant::now();
+      let now_ms = now_unix_ms();
+      let mut states = self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let entry = states.entry(id).or_insert_with(|| AccountJotState {
+         start_ms:          now_ms,
+         seq:               0,
+         safety_checked:    false,
+         last_pi_at:        None,
+         last_search_cover: None,
+      });
+      if entry
+         .last_pi_at
+         .is_some_and(|at| now.duration_since(at) < PI_INTERVAL)
+      {
+         None
+      } else {
+         entry.last_pi_at = Some(now);
+         let idx = usize::try_from(id.unsigned_abs() % PI_TOKENS.len() as u64).unwrap_or(0);
+         Some(idx)
+      }
+   }
+}
+
+fn now_unix_ms() -> i64 {
+   i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+      .unwrap_or(0)
 }
 
 /// A tiny deterministic roll in `0..100` from an account id and a salt, so a
@@ -305,6 +410,66 @@ fn longest_idle(last: &HashMap<i64, Instant>, ids: &[i64], now: Instant, gap: Du
    due
 }
 
+/// Extract up to 20 unique user `rest_id`s and one tweet `rest_id` from a
+/// `SearchTimeline` JSON body (either raw Android or converted web shape).
+pub(super) fn extract_search_entities(body: &str) -> (Vec<String>, Option<String>) {
+   let mut user_ids = Vec::new();
+   for marker in [r#""user_results":{"rest_id":""#, r#""rest_id":""#] {
+      if user_ids.len() >= 20 {
+         break;
+      }
+      let mut rest = body;
+      while let Some(pos) = rest.find(marker) {
+         let after = &rest[pos + marker.len()..];
+         if let Some(end) = after.find('"') {
+            let candidate = &after[..end];
+            if (5..=21).contains(&candidate.len())
+               && candidate.bytes().all(|b| b.is_ascii_digit())
+               && !user_ids.iter().any(|held| held == candidate)
+            {
+               user_ids.push(candidate.to_owned());
+               if user_ids.len() >= 20 {
+                  break;
+               }
+            }
+            rest = &after[end..];
+         } else {
+            break;
+         }
+      }
+   }
+
+   let tweet_id = body.find(r#""entry_id":"tweet-"#).and_then(|pos| {
+      let after = &body[pos + r#""entry_id":"tweet-"#.len()..];
+      let end = after.find('"')?;
+      let candidate = &after[..end];
+      ((10..=22).contains(&candidate.len()) && candidate.bytes().all(|b| b.is_ascii_digit()))
+         .then(|| candidate.to_owned())
+   });
+
+   (user_ids, tweet_id)
+}
+
+/// Extract a clean human-like typeahead string from a complex search query.
+fn clean_typeahead_term(raw: &str) -> Option<String> {
+   for token in raw.split_whitespace() {
+      let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '\''));
+      if trimmed.is_empty()
+         || trimmed.starts_with('-')
+         || trimmed.contains(':')
+         || trimmed.eq_ignore_ascii_case("OR")
+         || trimmed.eq_ignore_ascii_case("AND")
+      {
+         continue;
+      }
+      let clean = trimmed.trim_start_matches('#');
+      if clean.chars().count() >= 2 && clean.len() <= 32 {
+         return Some(clean.to_owned());
+      }
+   }
+   None
+}
+
 impl super::ApiClient {
    /// Run the liveness worker: every [`TICK`], give a capped, spread slice of
    /// active search accounts the app's background traffic.
@@ -317,6 +482,50 @@ impl super::ApiClient {
             }
             sleep(TICK).await;
          }
+      });
+   }
+
+   /// Trigger asynchronous, non-blocking search-correlated cover traffic
+   /// (`searchSafetyReadonly`, `SearchTypeahead`, `fleets/v1/avatar_content`,
+   /// search-funnel `jot/client_event`, and occasional `GetPostById`) right
+   /// after a real search executes on `session_id`.
+   pub(super) fn note_search_liveness(&self, session_id: i64, query: String, body_text: &str) {
+      if !self.sessions.is_search_session(session_id) || !self.liveness().claim_search_cover(session_id) {
+         return;
+      }
+      let (user_ids, tweet_id) = extract_search_entities(body_text);
+      let api = self.clone();
+      tokio::spawn(async move {
+         let Ok(session) = api.sessions.acquire_id(session_id, LIVENESS_KEY).await else {
+            return;
+         };
+         if api.liveness().take_safety_check_due(session_id)
+            && let Some(uid) = api.known_user_id(session_id).await
+         {
+            let url = android::safety_readonly_url(&uid);
+            api.app_get_on_exit(&session, &url, android::Form::Rest, false)
+               .await;
+         }
+         if let Some(term) = clean_typeahead_term(&query) {
+            let ta_url = android::typeahead_url(&term);
+            api.app_get_on_exit(&session, &ta_url, android::Form::Get, false)
+               .await;
+         }
+         if !user_ids.is_empty() {
+            let av_url = android::avatar_content_url(&user_ids);
+            api.app_get_on_exit(&session, &av_url, android::Form::Rest, false)
+               .await;
+         }
+         let jot = search_jot_body(&api.liveness(), session_id, &query, session.signup.as_deref());
+         let _ = api.send_app_telemetry(&session, JOT_URL, &jot).await;
+         if let Some(tid) = tweet_id
+            && now_unix_ms() % 3 == 0
+         {
+            let post_url = android::get_post_url(&tid);
+            api.app_get_on_exit(&session, &post_url, android::Form::Get, false)
+               .await;
+         }
+         drop(session);
       });
    }
 
@@ -337,8 +546,14 @@ impl super::ApiClient {
          if roll(id, 0x11) < home_odds {
             self.liveness_home(&session).await;
          }
-         if roll(id, 0x22) < jot_odds {
-            self.liveness_jot(&session).await;
+         let mut pi_attempted = None;
+         if session.signup.is_some()
+            && let Some(idx) = self.liveness().claim_pi_due(id)
+         {
+            pi_attempted = self.attempt_play_integrity(&session, PI_TOKENS[idx]).await;
+         }
+         if pi_attempted.is_some() || roll(id, 0x22) < jot_odds {
+            self.liveness_jot(&session, pi_attempted).await;
          }
          drop(session);
          // Spread the slice across the tick rather than firing it at once.
@@ -357,14 +572,20 @@ impl super::ApiClient {
          return;
       };
       let url = format!("{}/{}", endpoints::API_URL, home.resolved_path());
-      let body = home_body(session.signup.as_deref());
+      let body = home_body_live(session.signup.as_deref(), session.id);
       self.refresh_home(session, &url, &body).await;
    }
 
-   /// A `client_event` telemetry log, the app's biggest footprint, with a fresh
-   /// per-account payload.
-   async fn liveness_jot(&self, session: &SessionLease) {
-      let _ = self.send_app_telemetry(session, JOT_URL, &jot_body(session.id)).await;
+   /// A multi-event `client_event` telemetry log with incrementing sequence
+   /// numbers, device status, and optional Play Integrity outcome events.
+   async fn liveness_jot(&self, session: &SessionLease, pi_outcome: Option<bool>) {
+      let body = background_jot_body(
+         &self.liveness(),
+         session.id,
+         session.signup.as_deref(),
+         pi_outcome,
+      );
+      let _ = self.send_app_telemetry(session, JOT_URL, &body).await;
    }
 }
 
@@ -417,10 +638,145 @@ fn home_body(signup: Option<&crate::types::Signup>) -> String {
    body
 }
 
+/// Live [`home_body`] with realistic per-ping session depth and session time.
+fn home_body_live(signup: Option<&crate::types::Signup>, id: i64) -> String {
+   let mut body = home_body(signup);
+   let tick = (now_unix_ms().unsigned_abs() ^ id.unsigned_abs()) % 37;
+   let sess_time = 8 + tick;
+   let depth = tick % 3;
+   body = body.replace(
+      r#"\"curr_session_depth\":0,\"curr_session_time\":12"#,
+      &format!(r#"\"curr_session_depth\":{depth},\"curr_session_time\":{sess_time}"#),
+   );
+   body
+}
+
+/// Device status JSON fragment for `jot/client_event` items.
+fn jot_device_status(signup: Option<&crate::types::Signup>) -> serde_json::Value {
+   let number = |name: &str| {
+      signup
+         .and_then(|s| s.device.rest.get(name))
+         .and_then(serde_json::Value::as_f64)
+   };
+   let battery = number("batteryLevel").unwrap_or(0.68);
+   let brightness = number("screenBrightness").unwrap_or(0.41);
+   let free_mb = number("storageFreeBytes").map_or(94_037.0, |v| (v / 1_048_576.0).round());
+   let max_mb = number("storageTotalBytes").map_or(228_166.0, |v| (v / 1_048_576.0).round());
+   let cellular = signup.is_some_and(|s| {
+      s.device
+         .rest
+         .get("cellularData")
+         .and_then(serde_json::Value::as_bool)
+         == Some(true)
+   });
+   serde_json::json!({
+      "audio_route": "speaker",
+      "available_storage": free_mb,
+      "battery_level": (battery * 100.0).round() / 100.0,
+      "brightness_level": (brightness * 1000.0).round() / 1000.0,
+      "is_charging": false,
+      "max_storage": max_mb,
+      "network_type": if cellular { "cellular" } else { "wifi" },
+      "video_muted": true,
+      "volume_level": 0.5
+   })
+}
+
+fn encode_jot_events(
+   id: i64,
+   start_ms: i64,
+   first_seq: u32,
+   signup: Option<&crate::types::Signup>,
+   specs: &[(&str, Option<&str>)],
+) -> String {
+   let now_ms = now_unix_ms();
+   let session = android::install_uuid("jot session", &id.to_string());
+   let status = jot_device_status(signup);
+   let events: Vec<serde_json::Value> = specs
+      .iter()
+      .enumerate()
+      .map(|(offset, (name, query))| {
+         let seq = first_seq + u32::try_from(offset).unwrap_or(0);
+         let ts = now_ms + i64::try_from(offset * 15).unwrap_or(0);
+         let mut obj = serde_json::json!({
+            "_category_": "client_event",
+            "ts": ts,
+            "event_name": name,
+            "session_id": session,
+            "client_event_sequence_number": seq,
+            "client_event_sequence_start_timestamp": start_ms,
+            "format_version": 2,
+            "mobile_details": { "orientation": 1 },
+            "device_status": status,
+         });
+         if let Some(q) = query
+            && let Some(map) = obj.as_object_mut()
+         {
+            map.insert("query".to_owned(), serde_json::json!(q));
+            map.insert("message".to_owned(), serde_json::json!(q));
+         }
+         obj
+      })
+      .collect();
+   let log = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_owned());
+   format!(
+      "log={}&lang=en&client_sent_at_ms={now_ms}&mode=embedded",
+      urlencode(&log)
+   )
+}
+
+fn background_jot_body(
+   liveness: &Liveness,
+   id: i64,
+   signup: Option<&crate::types::Signup>,
+   pi_outcome: Option<bool>,
+) -> String {
+   let mut specs: Vec<(&str, Option<&str>)> = vec![
+      ("android:app::::become_active", None),
+      ("android:app:badge:update:all:zero", None),
+      ("android:home:home:::impression", None),
+      ("android:home:home:stream:linger:results", None),
+   ];
+   if let Some(succeeded) = pi_outcome {
+      specs.push(("android:attestation:::generate:create_nonce", None));
+      specs.push(("android:attestation:::generate:nonce_acquired", None));
+      specs.push(("android:attestation:::generate:generating_attestation", None));
+      specs.push(("android:attestation:::generate:success", None));
+      if !succeeded {
+         specs.push(("android:attestation:::generate:token_failure", None));
+         specs.push(("android:attestation:::generate:retry_scheduled", None));
+      }
+   }
+   let (start_ms, first_seq) =
+      liveness.alloc_events(id, u32::try_from(specs.len()).unwrap_or(1));
+   encode_jot_events(id, start_ms, first_seq, signup, &specs)
+}
+
+fn search_jot_body(
+   liveness: &Liveness,
+   id: i64,
+   query: &str,
+   signup: Option<&crate::types::Signup>,
+) -> String {
+   let q_opt = (!query.is_empty()).then_some(query);
+   let specs: [(&str, Option<&str>); 6] = [
+      ("android:search::search_box::search", q_opt),
+      ("android:search::::impression", None),
+      ("android:search:search_filter_top:::impression", None),
+      ("android:search:search_filter_top:::get_initial", None),
+      ("android:search:search_filter_top:stream::results", None),
+      ("android:search:search_filter_top:stream:linger:results", None),
+   ];
+   let (start_ms, first_seq) =
+      liveness.alloc_events(id, u32::try_from(specs.len()).unwrap_or(6));
+   encode_jot_events(id, start_ms, first_seq, signup, &specs)
+}
+
 /// A plausible `client_event` payload for `id`, with a fresh timestamp and the
 /// account's own session id, url-encoded as the `log` form field.
+#[cfg(test)]
 fn jot_body(id: i64) -> String {
-   let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+   let now_ms = now_unix_ms();
    let session = android::install_uuid("jot session", &id.to_string());
    let log = format!(
       r#"[{{"_category_":"client_event","ts":{now_ms},"event_name":"android:app::::become_active","session_id":"{session}","client_event_sequence_number":1,"client_event_sequence_start_timestamp":{now_ms},"format_version":2,"mobile_details":{{"orientation":1}}}}]"#
@@ -458,11 +814,16 @@ mod tests {
 
    use super::{
       HOME_BODY,
+      Liveness,
       MAX_PER_TICK,
       Mode,
+      clean_typeahead_term,
+      extract_search_entities,
       home_body,
+      home_body_live,
       jot_body,
       longest_idle,
+      search_jot_body,
       urlencode,
    };
 
@@ -477,12 +838,9 @@ mod tests {
    fn a_jot_body_is_a_log_form_of_one_become_active_event() {
       let body = jot_body(1234);
       assert!(body.starts_with("log="), "{body}");
-      // Unreserved runs — letters, digits, `_` — survive url-encoding, so the
-      // event's telltale names are still literally present in the form value.
       assert!(body.contains("client_event"), "{body}");
       assert!(body.contains("become_active"), "{body}");
       assert!(body.contains("session_id"), "{body}");
-      // The JSON's structural bytes must be escaped, not raw.
       assert!(!body.contains('{') && !body.contains('"'), "{body}");
    }
 
@@ -513,6 +871,7 @@ mod tests {
       let variables = read["variables"].as_str().unwrap();
       assert!(serde_json::from_str::<serde_json::Value>(variables).is_ok());
       assert_eq!(home_body(None), HOME_BODY);
+      assert!(home_body_live(Some(&signup), 7).contains("battery_level"));
    }
 
    #[test]
@@ -523,13 +882,11 @@ mod tests {
 
    #[test]
    fn longest_idle_serves_never_pinged_first_and_skips_the_recent() {
-      // Build times by advancing from a base so no `Instant` goes before boot.
       let base = Instant::now();
       let later = base + Duration::from_secs(600);
       let mut last = HashMap::new();
-      last.insert(1_i64, later); // pinged "now": idle 0
-      last.insert(2_i64, base); // pinged 600s ago: idle 600s
-      // id 3 never pinged: maximally idle.
+      last.insert(1_i64, later);
+      last.insert(2_i64, base);
       let gap = Duration::from_secs(150);
       let due = longest_idle(&last, &[1, 2, 3], later, gap);
       assert_eq!(due, vec![3, 2], "1 is within the gap; 3 (never) sorts before 2");
@@ -538,7 +895,7 @@ mod tests {
    #[test]
    fn longest_idle_caps_a_large_pool_to_one_tick() {
       let now = Instant::now();
-      let last = HashMap::new(); // nobody pinged: every id is due
+      let last = HashMap::new();
       let ids: Vec<i64> = (0..(MAX_PER_TICK as i64 + 25)).collect();
       let due = longest_idle(&last, &ids, now, Duration::from_secs(150));
       assert_eq!(due.len(), MAX_PER_TICK);
@@ -554,5 +911,35 @@ mod tests {
       assert_eq!(Mode::parse("match"), Mode::Match);
       assert_eq!(Mode::parse("LIGHT"), Mode::Light);
       assert_eq!(Mode::parse("whatever"), Mode::Light);
+   }
+
+   #[test]
+   fn search_entities_and_typeahead_terms_extract_cleanly() {
+      let body = r#"{"entry_id":"tweet-2136345795339182081","user_results":{"rest_id":"1137770852450295808"}}"#;
+      let (users, tweet) = extract_search_entities(body);
+      assert_eq!(users, vec!["1137770852450295808"]);
+      assert_eq!(tweet.as_deref(), Some("2136345795339182081"));
+      assert_eq!(
+         clean_typeahead_term("since:2026-12-26 (filter:links -filter:replies) (#Sweepstakes OR #sweeps)"),
+         Some("Sweepstakes".to_owned())
+      );
+      assert_eq!(clean_typeahead_term("since:2026-12-26 -filter:replies"), None);
+   }
+
+   #[tokio::test]
+   async fn search_jot_body_increments_sequence_numbers_and_carries_search_events() {
+      let liv = Liveness {
+         enabled: std::sync::atomic::AtomicBool::new(true),
+         mode:    std::sync::atomic::AtomicU8::new(1),
+         last:    std::sync::Mutex::new(HashMap::new()),
+         states:  std::sync::Mutex::new(HashMap::new()),
+         db:      tokio::sync::Mutex::new(None),
+         error:   std::sync::RwLock::new(None),
+      };
+      let first = search_jot_body(&liv, 9, "cats", None);
+      let second = search_jot_body(&liv, 9, "dogs", None);
+      assert!(first.contains("search_box") && first.contains("linger"));
+      assert!(first.contains("client_event_sequence_number%22%3A1"));
+      assert!(second.contains("client_event_sequence_number%22%3A7"));
    }
 }
