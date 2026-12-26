@@ -187,7 +187,7 @@ impl ApiClient {
    }
 
    async fn search_as(&self, session_id: i64) -> Result<bool> {
-      let api = self.search_probe_endpoint();
+      let api = self.search_probe_endpoint_for(self.sessions.is_registered(session_id));
       let session = self.sessions.acquire_id(session_id, api).await?;
       let (words, tab) = self.check_search(session_id);
       self

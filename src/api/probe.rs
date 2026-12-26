@@ -97,10 +97,11 @@ impl ApiClient {
    pub(super) async fn probe_search_capable(&self, session_id: i64) -> Result<bool> {
       let session = self.sessions.probe_lease(session_id).await?;
       let (words, tab) = self.check_search(session_id);
+      let endpoint = self.search_probe_endpoint_for(session.signup.is_some());
       self
          .graphql_request_inner::<super::schema::SearchTimelineData>(
             &session,
-            self.search_probe_endpoint(),
+            endpoint,
             &endpoints::search_vars(words, None, tab),
             endpoints::SEARCH_FEATURES,
             None,

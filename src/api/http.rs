@@ -3940,6 +3940,312 @@ mod tests {
       }
    }
 
+   /// What `Purpose::App` (`for_app`) puts on the wire: the exact Conscrypt/OkHttp 5
+   /// `ClientHello` (`t13d1513h2_8daaf6152771_eca864cca44a`) and HTTP/2 setup
+   /// (`4:16777216|16711681|0|m,p,a,s`, initial stream 3) seen across every capture.
+   #[tokio::test]
+   async fn the_android_client_sends_okhttp5_client_hello_and_http2() {
+      use data_encoding::HEXLOWER;
+      use koon_core::http2::config::{
+         PseudoHeader,
+         SettingId,
+      };
+      use ring::digest::{
+         SHA256,
+         digest,
+      };
+      use tokio::{
+         io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+         },
+         net::TcpListener,
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let port = listener.local_addr().unwrap().port();
+      let capture = tokio::spawn(async move {
+         let (mut socket, _) = listener.accept().await.unwrap();
+         let mut req = Vec::new();
+         let mut buf = [0_u8; 4096];
+         while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            req.extend_from_slice(&buf[..n]);
+         }
+         socket
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+         let mut rec = Vec::new();
+         while rec.len() < 5 {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            rec.extend_from_slice(&buf[..n]);
+         }
+         let need = 5 + usize::from(u16::from_be_bytes([rec[3], rec[4]]));
+         while rec.len() < need {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            rec.extend_from_slice(&buf[..n]);
+         }
+         rec
+      });
+
+      let proxy = ProxyConfig {
+         host:     "127.0.0.1".to_owned(),
+         port,
+         kind:     ProxyKind::Http,
+         username: None,
+         password: None,
+      };
+      let app = HttpClient::new("", "", Purpose::Api)
+         .with_primary_proxies(vec![proxy.clone()])
+         .for_app();
+      let egress = Egress {
+         session: 1,
+         proxy:   Some(proxy),
+      };
+      let _ = app
+         .get_once_on_with_deadline(
+            "https://api.x.com/robots.txt",
+            &HeaderMap::new(),
+            Some(&egress),
+            Some(Duration::from_secs(2)),
+         )
+         .await;
+
+      let rec = timeout(Duration::from_secs(2), capture).await.unwrap().unwrap();
+      assert_eq!(rec.len(), 517);
+      assert_eq!((rec[0], rec[1], rec[2]), (0x16, 0x03, 0x01));
+      assert_eq!(rec[5], 0x01);
+
+      let ch = &rec[9..];
+      let ch_ver = u16::from_be_bytes([ch[0], ch[1]]);
+      let sid_len = usize::from(ch[34]);
+      assert_eq!((ch_ver, sid_len), (0x0303, 32));
+      let mut i = 35 + sid_len;
+      let cs_len = usize::from(u16::from_be_bytes([ch[i], ch[i + 1]]));
+      i += 2;
+      let ciphers: Vec<u16> = ch[i..i + cs_len]
+         .chunks_exact(2)
+         .map(|c| u16::from_be_bytes([c[0], c[1]]))
+         .collect();
+      i += cs_len;
+      let comp_len = usize::from(ch[i]);
+      i += 1 + comp_len;
+      let ext_total = usize::from(u16::from_be_bytes([ch[i], ch[i + 1]]));
+      i += 2;
+      let end = i + ext_total;
+
+      let mut exts = Vec::new();
+      let mut groups = Vec::new();
+      let mut ec_pf = Vec::new();
+      let mut alpn = Vec::new();
+      let mut sigalgs = Vec::new();
+      let mut key_shares = Vec::new();
+      let mut supported_versions = Vec::new();
+      while i + 4 <= end {
+         let ext_type = u16::from_be_bytes([ch[i], ch[i + 1]]);
+         let ext_len = usize::from(u16::from_be_bytes([ch[i + 2], ch[i + 3]]));
+         i += 4;
+         let data = &ch[i..i + ext_len];
+         i += ext_len;
+         exts.push(ext_type);
+         match ext_type {
+            10 => {
+               let gl = usize::from(u16::from_be_bytes([data[0], data[1]]));
+               groups.extend(
+                  data[2..2 + gl]
+                     .chunks_exact(2)
+                     .map(|g| u16::from_be_bytes([g[0], g[1]])),
+               );
+            },
+            11 => ec_pf.extend_from_slice(&data[1..1 + usize::from(data[0])]),
+            13 => {
+               let sl = usize::from(u16::from_be_bytes([data[0], data[1]]));
+               sigalgs.extend(
+                  data[2..2 + sl]
+                     .chunks_exact(2)
+                     .map(|s| u16::from_be_bytes([s[0], s[1]])),
+               );
+            },
+            16 => {
+               let mut k = 2;
+               while k < data.len() {
+                  let len = usize::from(data[k]);
+                  k += 1;
+                  alpn.push(String::from_utf8_lossy(&data[k..k + len]).into_owned());
+                  k += len;
+               }
+            },
+            43 => {
+               supported_versions.extend(
+                  data[1..1 + usize::from(data[0])]
+                     .chunks_exact(2)
+                     .map(|v| u16::from_be_bytes([v[0], v[1]])),
+               );
+            },
+            51 => {
+               let kl = usize::from(u16::from_be_bytes([data[0], data[1]]));
+               let mut k = 2;
+               while k + 4 <= 2 + kl {
+                  let group = u16::from_be_bytes([data[k], data[k + 1]]);
+                  let len = usize::from(u16::from_be_bytes([data[k + 2], data[k + 3]]));
+                  key_shares.push(group);
+                  k += 4 + len;
+               }
+            },
+            _ => {},
+         }
+      }
+
+      assert_eq!(supported_versions, [0x0304, 0x0303]);
+      assert_eq!(alpn, ["h2", "http/1.1"]);
+      assert_eq!(key_shares, [0x001d]);
+      assert_eq!(groups, [0x001d, 0x0017, 0x0018]);
+      assert_eq!(sigalgs, [
+         0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201
+      ]);
+      assert_eq!(exts, [0, 23, 65281, 10, 11, 35, 16, 5, 13, 51, 45, 43, 21]);
+      let ja3_full = format!(
+         "{ch_ver},{},{},{},{}",
+         ciphers.iter().map(u16::to_string).collect::<Vec<_>>().join("-"),
+         exts.iter().map(u16::to_string).collect::<Vec<_>>().join("-"),
+         groups.iter().map(u16::to_string).collect::<Vec<_>>().join("-"),
+         ec_pf.iter().map(u8::to_string).collect::<Vec<_>>().join("-"),
+      );
+      assert_eq!(
+         ja3_full,
+         "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,\
+          0-23-65281-10-11-35-16-5-13-51-45-43-21,29-23-24,0"
+      );
+
+      let mut sorted_ciphers = ciphers.clone();
+      sorted_ciphers.sort_unstable();
+      let mut sorted_exts: Vec<u16> = exts
+         .iter()
+         .copied()
+         .filter(|&e| e != 0 && e != 16)
+         .collect();
+      sorted_exts.sort_unstable();
+      let ja4_b_input = sorted_ciphers
+         .iter()
+         .map(|c| format!("{c:04x}"))
+         .collect::<Vec<_>>()
+         .join(",");
+      let ja4_c_input = format!(
+         "{}_{}",
+         sorted_exts
+            .iter()
+            .map(|e| format!("{e:04x}"))
+            .collect::<Vec<_>>()
+            .join(","),
+         sigalgs
+            .iter()
+            .map(|s| format!("{s:04x}"))
+            .collect::<Vec<_>>()
+            .join(","),
+      );
+      let ja4 = format!(
+         "t13d{:02}{:02}h2_{}_{}",
+         ciphers.len(),
+         exts.len(),
+         &HEXLOWER.encode(digest(&SHA256, ja4_b_input.as_bytes()).as_ref())[..12],
+         &HEXLOWER.encode(digest(&SHA256, ja4_c_input.as_bytes()).as_ref())[..12],
+      );
+      assert_eq!(ja4, "t13d1513h2_8daaf6152771_eca864cca44a");
+
+      let profile = super::super::android::profile();
+      assert!(profile.quic.is_none());
+      assert_eq!(profile.http2.initial_window_size, 16_777_216);
+      assert_eq!(profile.http2.initial_conn_window_size, 16_777_216);
+      assert_eq!(profile.http2.initial_stream_id, Some(3));
+      assert_eq!(profile.http2.settings_order, [SettingId::InitialWindowSize]);
+      assert_eq!(profile.http2.pseudo_header_order, [
+         PseudoHeader::Method,
+         PseudoHeader::Path,
+         PseudoHeader::Authority,
+         PseudoHeader::Scheme,
+      ]);
+   }
+
+   #[tokio::test]
+   #[ignore = "reaches tls.browserleaks.com and tls.peet.ws as OkHttp 5 via proxies.txt"]
+   async fn the_android_client_matches_okhttp5_through_socks5_exits() {
+      let content = fs::read_to_string("proxies.txt").expect("proxies.txt");
+      let mut exits = Vec::new();
+      for line in content.lines() {
+         let line = line.trim();
+         if line.is_empty() || line.starts_with('#') {
+            continue;
+         }
+         let mut parts = line.splitn(4, ':');
+         let host = parts.next().unwrap().to_owned();
+         let port: u16 = parts.next().unwrap().parse().unwrap();
+         let user = parts.next().unwrap().to_owned();
+         let pass = parts.next().unwrap().to_owned();
+         exits.push(ProxyConfig {
+            host,
+            port,
+            kind: ProxyKind::Socks5,
+            username: Some(user),
+            password: Some(pass),
+         });
+      }
+      let exit = exits.first().unwrap().clone();
+      let app = HttpClient::new("", "", Purpose::Api)
+         .with_primary_proxies(exits)
+         .for_app();
+      let egress = Egress {
+         session: 1,
+         proxy:   Some(exit),
+      };
+
+      let bl = app
+         .get_once_on_with_deadline(
+            "https://tls.browserleaks.com/json",
+            &HeaderMap::new(),
+            Some(&egress),
+            None,
+         )
+         .await
+         .unwrap()
+         .text()
+         .await
+         .unwrap();
+      let bl: serde_json::Value = serde_json::from_str(&bl).unwrap();
+      assert_eq!(bl["ja4"], "t13d1513h2_8daaf6152771_eca864cca44a");
+      assert_eq!(bl["ja3_hash"], "1d714db2228763eab228fc28ce7f8e4f");
+      assert_eq!(bl["ja3n_hash"], "ab22845823d9af0946cb87050d0a5679");
+      assert_eq!(bl["akamai_text"], "4:16777216|16711681|0|m,p,a,s");
+      assert_eq!(bl["akamai_hash"], "605a1154008045d7e3cb3c6fb062c0ce");
+
+      let peet = app
+         .get_once_on_with_deadline(
+            "https://tls.peet.ws/api/all",
+            &HeaderMap::new(),
+            Some(&egress),
+            None,
+         )
+         .await
+         .unwrap()
+         .text()
+         .await
+         .unwrap();
+      let peet: serde_json::Value = serde_json::from_str(&peet).unwrap();
+      assert_eq!(peet["tls"]["ja4"], "t13d1513h2_8daaf6152771_eca864cca44a");
+      assert_eq!(peet["tls"]["ja3_hash"], "1d714db2228763eab228fc28ce7f8e4f");
+      assert_eq!(
+         peet["http2"]["akamai_fingerprint"],
+         "4:16777216|16711681|0|m,p,a,s"
+      );
+      assert_eq!(
+         peet["http2"]["akamai_fingerprint_hash"],
+         "605a1154008045d7e3cb3c6fb062c0ce"
+      );
+   }
+
    #[test]
    fn media_unowned_client_round_robins_healthy_exits() {
       let proxies = vec![proxy_on(10001), proxy_on(10002), proxy_on(10003)];

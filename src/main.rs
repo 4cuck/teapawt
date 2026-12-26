@@ -346,6 +346,27 @@ async fn main() -> eyre::Result<()> {
    // Before any account is handed a call: the zone it says is its exit's
    // from the first one. Nothing is asked unless `timezoneFromExit` is set.
    api.learn_exit_zones().await;
+
+   let search_pacing =
+      search_pacing::SearchPacing::open(config.search_pacing, api.sessions.clone()).await;
+   let view_pacing =
+      view_pacing::ViewPacing::open(config.view_pacing, api.sessions.clone()).await;
+   // The verb an operator chose for each GraphQL query, and the client calls
+   // go out as (`SendAs`), over the file's. Load these before background
+   // workers start so `search_check` never runs its first pass with `Web`.
+   let graphql_methods =
+      graphql_methods::GraphqlMethods::open(&config.graphql_methods, api.request_methods().clone())
+         .await;
+   // The X Android app version accounts present, laid over the compiled
+   // default. Read before the first call so every one presents the right
+   // version; the compiled default stands until then.
+   let android_version = android_version::AppVersion::open().await;
+   // How long an account X keeps refusing rests, and whether it is moved to
+   // the other pool. Until this is read the pool rests as it always did and
+   // moves nothing.
+   let refused_accounts =
+      refused_accounts::RefusedAccounts::open(config.refused_accounts, api.sessions.clone()).await;
+
    api.spawn_tid_warmup();
    api.spawn_filter_sync();
    api.spawn_search_check();
@@ -355,6 +376,10 @@ async fn main() -> eyre::Result<()> {
    api.spawn_liveness();
    // Mark any submitted keybox whose certificate Google has revoked.
    api.keyboxes().spawn_revocation_worker();
+   // Alert on /admin/stats/version when a newer app is on the Play Store, and
+   // suggest updated query ids from new APKs.
+   android_version.spawn_version_watch();
+   android_version.spawn_id_watch();
 
    // Initialize GIF transcoder if local mode
    let mut http_client = HttpClient::new(
@@ -414,31 +439,6 @@ async fn main() -> eyre::Result<()> {
       config.turnstile.configured(),
    )
    .await;
-
-   let search_pacing =
-      search_pacing::SearchPacing::open(config.search_pacing, api.sessions.clone()).await;
-   let view_pacing =
-      view_pacing::ViewPacing::open(config.view_pacing, api.sessions.clone()).await;
-   // The verb an operator chose for each GraphQL query, over the file's. Read
-   // before a visitor's first request is taken; until then the file's stands.
-   let graphql_methods =
-      graphql_methods::GraphqlMethods::open(&config.graphql_methods, api.request_methods().clone())
-         .await;
-   // The X Android app version accounts present, laid over the compiled
-   // default. Read before the first call so every one presents the right
-   // version; the compiled default stands until then.
-   let android_version = android_version::AppVersion::open().await;
-   // Alert on /admin/stats/version when a newer app is on the Play Store.
-   android_version.spawn_version_watch();
-   // Read the newest app's GraphQL query ids from its APK and suggest (or, under
-   // TEAPOT_ANDROID_AUTO_APPLY_IDS, apply) the ones that changed, so a release's
-   // retired ids are refreshed on /admin/stats/version without a device capture.
-   android_version.spawn_id_watch();
-   // How long an account X keeps refusing rests, and whether it is moved to
-   // the other pool. Until this is read the pool rests as it always did and
-   // moves nothing.
-   let refused_accounts =
-      refused_accounts::RefusedAccounts::open(config.refused_accounts, api.sessions.clone()).await;
 
    // Pool of imported Grok Plus accounts. Each imported account is linked to
    // a healthy X search account by the background attach worker.

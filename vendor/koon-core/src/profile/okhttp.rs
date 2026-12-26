@@ -141,12 +141,12 @@ fn okhttp_tls(major: u32) -> TlsConfig {
         cert_compression: vec![],
         psk_key_exchange_modes: true,
         session_ticket: true,
-        key_shares_limit: None,
+        key_shares_limit: Some(1),
         delegated_credentials: None,
         record_size_limit: None,
         server_padding: None,
         server_padding_trial: None,
-        preserve_tls13_cipher_order: false,
+        preserve_tls13_cipher_order: true,
         danger_accept_invalid_certs: false,
     }
 }

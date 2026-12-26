@@ -629,6 +629,21 @@ fn logged_variables(variables: &str) -> String {
    shown
 }
 
+/// The search endpoint chosen by `methods` and `sessions`: `SearchTimeline` as
+/// the app (`android::SEARCH_KEY`) whenever `registered_phone` is true or
+/// `methods.send_as()` covers search; otherwise the web client's `SearchTimeline`.
+fn probe_search_key(
+   methods: &RequestMethods,
+   sessions: &SessionPool,
+   registered_phone: bool,
+) -> &'static str {
+   if registered_phone {
+      return android::SEARCH_KEY;
+   }
+   android::key_for(methods.send_as(), endpoints::GRAPH_SEARCH_TIMELINE)
+      .unwrap_or_else(|| search_order(sessions.search_pacing().effective_request_mode()).0)
+}
+
 /// The key a search is made under in `mode` and the key it goes on to, as
 /// [`ApiClient::search_endpoint_order`] describes.
 const fn search_order(
@@ -812,6 +827,23 @@ mod order_tests {
          let (first, _) = order(&methods, &pool, detail).await;
          assert!(!is_app_call(&first), "{first}");
       }
+
+      // Phone-created accounts probe SearchTimeline as the Android app even when
+      // `SendAs` is `Web`, while cookie accounts follow `SendAs`.
+      methods.set_send_as(SendAs::Web);
+      assert_eq!(
+         probe_search_key(&methods, &pool, true),
+         android::SEARCH_KEY
+      );
+      assert_eq!(
+         probe_search_key(&methods, &pool, false),
+         endpoints::GRAPH_SEARCH_TIMELINE
+      );
+      methods.set_send_as(SendAs::AndroidSearch);
+      assert_eq!(
+         probe_search_key(&methods, &pool, false),
+         android::SEARCH_KEY
+      );
    }
 
    #[tokio::test]
@@ -2991,9 +3023,10 @@ impl ApiClient {
       )
    }
 
-   /// Bucket key used by operator probes and `search_check`.
-   pub(super) fn search_probe_endpoint(&self) -> &'static str {
-      self.search_endpoint_order().0
+   /// Bucket key used by operator probes and `search_check`. Phone-created
+   /// accounts always probe as the Android app even when `SendAs` is `Web`.
+   pub(super) fn search_probe_endpoint_for(&self, registered_phone: bool) -> &'static str {
+      probe_search_key(&self.methods, &self.sessions, registered_phone)
    }
 
    /// [`graphql_request`](Self::graphql_request), and the body the answer was
