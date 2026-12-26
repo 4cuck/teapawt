@@ -4785,9 +4785,12 @@ impl ApiClient {
          // this one query. X's own replacement for a `ct0` is still taken. So
          // is its word that the account is suspended, to a write of the
          // account's own settings: that costs it nothing but the next write.
+         let cookie_on_app = is_app_call(endpoint)
+            && session.kind == SessionKind::Cookie
+            && session.signup.is_none();
          let own_suspension =
             is_settings_probe_endpoint(endpoint) && twitter_error_code(&body) == Some(64);
-         if is_app_call(endpoint)
+         if cookie_on_app
             && fresh_ct0.is_none()
             && !own_suspension
             && (status.as_u16() == 401
@@ -4798,7 +4801,8 @@ impl ApiClient {
             return Err(self.credentials_refused(session, endpoint, said).await);
          }
          if status.as_u16() == 401
-            || (status.as_u16() == 403 && twitter_error_code(&body) == Some(326))
+            || (status.as_u16() == 403
+               && matches!(twitter_error_code(&body), Some(326 | 89 | 32)))
          {
             let shown = log_upstream(&body);
             tracing::error!(
@@ -5051,7 +5055,10 @@ impl ApiClient {
       endpoint: &str,
       said: String,
    ) -> Error {
-      if is_app_call(endpoint) {
+      if is_app_call(endpoint)
+         && session.kind == SessionKind::Cookie
+         && session.signup.is_none()
+      {
          self.app_call_refused(session, endpoint, &said);
          return Error::AccountRefused;
       }
@@ -6656,6 +6663,30 @@ mod tests {
       let (heard, state) = hear(23, app, "403 Forbidden", "<html>denied</html>").await;
       assert!(!matches!(heard, Error::AccountRefused), "{heard:?}");
       assert!(state.available && !state.suspended);
+
+      // A phone-signup OAuth account has no web fallback: 401 and 403 code 326
+      // reject it outright (out of search-pass), and 403 code 64 moves it to
+      // the public suspended view pool instead of resting the app call.
+      let phone = |id: i64| crate::types::Session {
+         id,
+         username: format!("phone_{id}"),
+         kind: SessionKind::OAuth,
+         oauth_token: "1234567890123456789-tok".to_owned(),
+         oauth_secret: "secret".to_owned(),
+         pool: "search-pass".to_owned(),
+         signup: Some(Box::new(crate::types::Signup::default())),
+         ..crate::types::Session::default()
+      };
+      assert_eq!(pool.append_sessions(vec![phone(41), phone(42), phone(43)]).await, 3);
+      let (heard, state) = hear(41, android::SETTINGS_KEY, "403 Forbidden", &error(326)).await;
+      assert!(matches!(heard, Error::SessionRejected(_)), "{heard:?}");
+      assert!(state.credentials_rejected && state.pool == "rejected");
+      let (heard, state) = hear(42, android::SEARCH_KEY, "401 Unauthorized", &error(89)).await;
+      assert!(matches!(heard, Error::SessionRejected(_)), "{heard:?}");
+      assert!(state.credentials_rejected && state.pool == "rejected");
+      let (heard, state) = hear(43, android::SEARCH_KEY, "403 Forbidden", &error(64)).await;
+      assert!(matches!(heard, Error::AccountRefused), "{heard:?}");
+      assert!(state.suspended && state.pool == "view" && state.filters_failed);
 
       // An empty 404 says that the app's search is gone, and not the account's
       // use for searches: that is said of the web client's.

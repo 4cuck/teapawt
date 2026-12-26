@@ -651,11 +651,12 @@ impl ApiClient {
             Err(err @ Error::UserSuspended(_)) => {
                tracing::info!(session_id = id, "X says this account is suspended: {err}");
                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-               let already_paced = self
-                  .sessions
-                  .account_state(id)
-                  .await
-                  .is_some_and(|st| st.filters_failed && st.filters_retry_at > now);
+               let state = self.sessions.account_state(id).await;
+               let already_paced = state.as_ref().is_some_and(|st| {
+                  st.filters_failed
+                     && st.filters_retry_at > now
+                     && (!self.sessions.is_registered(id) || st.suspended)
+               });
                if !already_paced {
                   self
                      .sessions
@@ -682,19 +683,30 @@ impl ApiClient {
                outcome.refused += 1;
             },
             Err(err) => {
-               // A settings rejection says nothing conclusive about search
-               // access, so it is paced rather than written to `search_banned`.
+               // A settings rejection on a cookie account says nothing
+               // conclusive about search access, so it is paced rather than
+               // written to `search_banned`. Phone-signup OAuth accounts have
+               // no web fallback and must not remain in search pools while
+               // their NSFW/search-safety filters are refused, so demote them
+               // to the public view pool automatically.
                tracing::debug!(session_id = id, "could not change account settings: {err}");
-               // Code 34 is X refusing the transaction id, not the account.
-               // Believing it for a day is what left every imported account
-               // hiding NSFW posts after a bad id generator shipped.
-               // Nor is X refusing the write to its Android app, which it can
-               // stop taking from every account at once.
                let wait = if matches!(err, Error::AccountSettingsNotFound | Error::AccountRefused) {
                   UNEXPLAINED_REFUSAL
                } else {
                   REFUSAL_MEMORY
                };
+               if self.sessions.is_registered(id)
+                  && matches!(err, Error::AccountRefused | Error::AccountSettingsNotFound)
+               {
+                  self
+                     .sessions
+                     .demote_to_view(
+                        id,
+                        Some(crate::stats::Restriction::SettingsRejected),
+                        "Settings write refused for phone account; moved to view pool",
+                     )
+                     .await;
+               }
                self
                   .sessions
                   .mark_filters_failed(

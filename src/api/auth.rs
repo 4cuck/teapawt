@@ -4480,12 +4480,15 @@ impl SessionPool {
       restriction: Option<crate::stats::Restriction>,
       evidence: &'static str,
    ) {
-      if probe == SuspensionProbe::Settings {
-         // The settings write was refused. Nothing about search is known, so
-         // the account is paced — never benched, never moved. A view account
-         // already banned from search (or refused settings before) backs off
-         // aggressively instead of repeating thousands of rejected POSTs every
-         // 24 hours across shared proxy exits.
+      let is_phone = self
+         .slot(session_id)
+         .is_some_and(|slot| slot.credentials.signup.is_some());
+      if probe == SuspensionProbe::Settings && !is_phone {
+         // The settings write was refused for a cookie session. Nothing about
+         // search is known, so the account is paced — never benched, never
+         // moved. A view account already banned from search (or refused
+         // settings before) backs off aggressively instead of repeating
+         // thousands of rejected POSTs every 24 hours across shared proxy exits.
          let retry_after = self
             .slot(session_id)
             .map(|slot| {
@@ -4515,9 +4518,9 @@ impl SessionPool {
          let in_search = lim.search_only;
          let was_search_pass = lim.search_pass_only;
          // A view account refused on a real call has nothing left: it cannot
-         // search, and the pool kept for it does not work either. Community,
-         // list, and suspended-search-gate refusals are not that test: a
-         // read-only suspended account is refused those and still reads
+         // search, and the pool kept for it does not work either. Settings,
+         // community, list, and suspended-search-gate refusals never retire it:
+         // a read-only suspended account is refused those and still reads
          // profiles and posts.
          let retire = probe == SuspensionProbe::Data && already_suspended && !in_search;
          if retire {
@@ -7444,6 +7447,36 @@ mod tests {
       assert!(!lim.search_banned);
       assert!(lim.search_only);
       drop(lim);
+
+      // By contrast, a phone-signup OAuth account has no web fallback: if X
+      // refuses its settings write as suspended, it moves out of search-pass
+      // into the public suspended view pool automatically.
+      let phone = crate::types::Session {
+         id: 2,
+         username: "phone".to_owned(),
+         kind: SessionKind::OAuth,
+         oauth_token: "1234567890-tok".to_owned(),
+         oauth_secret: "secret".to_owned(),
+         pool: "search-pass".to_owned(),
+         signup: Some(Box::new(crate::types::Signup::default())),
+         ..crate::types::Session::default()
+      };
+      assert_eq!(pool.append_sessions(vec![phone]).await, 1);
+      pool.mark_verified(2, crate::api::android::SEARCH_KEY).await;
+      pool
+         .note_suspended(
+            2,
+            SuspensionProbe::Settings,
+            None,
+            "Settings write refused: account suspended",
+         )
+         .await;
+      let state = pool.account_state(2).await.unwrap();
+      assert_eq!(state.pool, "view");
+      assert!(state.suspended);
+      assert!(state.search_banned);
+      assert!(state.filters_failed);
+      assert_eq!(state.filters_retry_at, i64::MAX);
 
       fs::remove_file(path).await.unwrap();
    }
