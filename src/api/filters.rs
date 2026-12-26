@@ -280,6 +280,24 @@ mod tests {
       assert_eq!(twid_user_id(&BTreeMap::new()), None);
    }
 
+   #[test]
+   fn phone_accounts_always_write_filters_as_the_app() {
+      use super::super::methods::SendAs;
+
+      for send_as in [SendAs::Web, SendAs::AndroidSearch, SendAs::Android] {
+         for is_search in [false, true] {
+            assert!(
+               super::writes_as_app_for(true, is_search, send_as),
+               "phone signup account must write filters as app under {send_as:?} (search={is_search})"
+            );
+         }
+      }
+      assert!(!super::writes_as_app_for(false, true, SendAs::Web));
+      assert!(!super::writes_as_app_for(false, false, SendAs::AndroidSearch));
+      assert!(super::writes_as_app_for(false, true, SendAs::AndroidSearch));
+      assert!(super::writes_as_app_for(false, false, SendAs::Android));
+   }
+
    /// Both settings are turned off through X's Android app on a real account,
    /// and nothing is asked of X as its web client on the way. They are turned
    /// on first, so that finding them off afterwards says who did it.
@@ -403,6 +421,127 @@ mod tests {
             "asked as the web client: {key}"
          );
       }
+   }
+
+   #[tokio::test]
+   #[ignore = "exercises filter clearing and NSFW search on a live sessions.jsonl account"]
+   async fn a_phone_signup_account_disables_nsfw_and_search_safety() {
+      use crate::{
+         accounts::AccountStore,
+         api::{
+            android,
+            auth::SessionPool,
+            client::ApiClient,
+            endpoints,
+            methods::SendAs,
+            proxy_pool::ProxyPool,
+            schema::SearchTimelineData,
+         },
+         config::Config,
+         types::AccountPool,
+      };
+
+      let line = std::env::var("TEAPOT_SIGNUP_LINE").unwrap();
+      let store = AccountStore::connect().await.unwrap();
+      let none = std::env::temp_dir().join(format!("teapot-phone-filters-{}.jsonl", std::process::id()));
+      std::fs::write(&none, "").unwrap();
+      store.migrate_legacy(none.to_str().unwrap(), "").await.unwrap();
+      std::fs::remove_file(&none).unwrap();
+
+      let imported = store.import_text(line.trim(), AccountPool::Search).await.unwrap();
+      assert_eq!(imported.imported, 1, "expected 1 imported signup account: {imported:?}");
+
+      let pool = SessionPool::from_store(store.clone(), 4).await.unwrap();
+      let id = pool.session_ids()[0];
+      let user_id = pool
+         .credentials(id)
+         .and_then(|c| token_user_id(&c.oauth_token).map(str::to_owned))
+         .unwrap();
+
+      let mut config = Config::for_tests();
+      config.config.socks_proxies_file = "proxies.txt".to_owned();
+      config.config.session_proxies_file = "session-proxies.json".to_owned();
+      let exits = ProxyPool::load(&config).await.unwrap();
+      assert!(exits.is_some(), "no exits to send through");
+      let api = ApiClient::new(
+         &config,
+         pool.clone(),
+         exits,
+         Vec::new(),
+         store,
+         crate::residential_proxies::ResidentialProxies::for_tests(),
+      )
+      .await
+      .unwrap();
+      api.request_methods().set_send_as(SendAs::Android);
+      if let (Ok(xml), Ok(brand)) = (
+         std::env::var("TEAPOT_KEYBOX_XML"),
+         std::env::var("TEAPOT_KEYBOX_BRAND"),
+      ) && let Some(brand) = crate::api::attestation::Brand::parse(&brand)
+      {
+         api.keyboxes().import(&xml, brand).await.unwrap();
+      }
+
+      let inspect = async |label: &str| {
+         let session = pool.acquire_id(id, android::SETTINGS_KEY).await.unwrap();
+         let safety_url = format!("{}Readonly", android::safety_url(&user_id));
+         let safety_resp = api.send_own_as_app(&session, &safety_url, None).await.unwrap();
+         let safety_status = safety_resp.status();
+         let safety_text = safety_resp.text().await.unwrap_or_default();
+
+         let settings_resp = api
+            .send_own_as_app(&session, android::SETTINGS_URL, None)
+            .await
+            .unwrap();
+         let settings_status = settings_resp.status();
+         let settings_json: serde_json::Value =
+            serde_json::from_slice(settings_resp.text().await.unwrap_or_default().as_bytes())
+               .unwrap_or_default();
+         eprintln!(
+            "[{label}] safety=({safety_status}) {safety_text} | settings=({settings_status}) \
+             display_sensitive_media={} allow_media_tagging={} nsfw_user={} nsfw_admin={}",
+            settings_json["display_sensitive_media"],
+            settings_json["allow_media_tagging"],
+            settings_json["nsfw_user"],
+            settings_json["nsfw_admin"],
+         );
+      };
+
+      inspect("before").await;
+      let cleared = api.clear_session_filters(id).await;
+      eprintln!("[clear_session_filters] result = {cleared:?}");
+      inspect("after").await;
+      assert!(matches!(cleared, Ok(true)), "clear_session_filters failed: {cleared:?}");
+
+      // Verify NSFW search works via Android SearchTimelineQuery after clearing filters.
+      let session = pool.probe_lease(id).await.unwrap();
+      let (parsed, body) = api
+         .graphql_request_inner::<SearchTimelineData>(
+            &session,
+            android::SEARCH_KEY,
+            &endpoints::search_vars("nsfw", None, "Latest"),
+            endpoints::SEARCH_FEATURES,
+            None,
+         )
+         .await
+         .unwrap();
+      eprintln!(
+         "[SearchTimeline nsfw] len={} has_timeline={} empty={}",
+         body.text().len(),
+         parsed.search_by_raw_query.is_some(),
+         crate::api::client::search_answer_is_empty(&body.text())
+      );
+   }
+}
+
+const fn writes_as_app_for(has_signup: bool, is_search: bool, send_as: SendAs) -> bool {
+   if has_signup {
+      return true;
+   }
+   match send_as {
+      SendAs::Web => false,
+      SendAs::AndroidSearch => is_search,
+      SendAs::Android => true,
    }
 }
 
@@ -595,14 +734,19 @@ impl ApiClient {
       outcome
    }
 
-   /// Whether an account's own settings are written as X's Android app: where
-   /// that is the client its searches go out as.
+   /// Whether an account's own settings are written as X's Android app:
+   /// always true for accounts imported with a phone signup (they carry no web
+   /// cookies), and otherwise where searches go out as the app.
    fn writes_as_app(&self, session_id: i64) -> bool {
-      match self.request_methods().send_as() {
-         SendAs::Web => false,
-         SendAs::AndroidSearch => self.sessions.is_search_session(session_id),
-         SendAs::Android => true,
-      }
+      let has_signup = self
+         .sessions
+         .credentials(session_id)
+         .is_some_and(|credentials| credentials.signup.is_some());
+      writes_as_app_for(
+         has_signup,
+         self.sessions.is_search_session(session_id),
+         self.request_methods().send_as(),
+      )
    }
 
    /// Write both settings for one account.

@@ -5928,7 +5928,7 @@ impl SessionPool {
          .slots()
          .iter()
          .filter(|slot| {
-            slot.credentials.kind == SessionKind::Cookie
+            (slot.credentials.kind == SessionKind::Cookie || slot.credentials.signup.is_some())
                && !slot.rejected.load(Ordering::Relaxed)
                && !slot.unavailable.load(Ordering::Relaxed)
          })
@@ -6602,6 +6602,27 @@ mod tests {
       );
 
       pool.mark_filters_cleared(7).await;
+      assert!(pool.pending_filter_sync_ids().await.is_empty());
+
+      // An imported phone (`signup`) account uses OAuth, not Cookie, yet must
+      // still be picked up for filter clearing instead of staying pending.
+      let mut phone = crate::types::Session {
+         id: 8,
+         username: "phoneuser".to_owned(),
+         kind: SessionKind::OAuth,
+         oauth_token: "1234567890-token".to_owned(),
+         oauth_secret: "secret".to_owned(),
+         pool: "search-pass".to_owned(),
+         signup: Some(Box::new(crate::types::Signup::default())),
+         ..crate::types::Session::default()
+      };
+      assert_eq!(pool.append_sessions(vec![phone.clone()]).await, 1);
+      assert_eq!(pool.pending_filter_sync_ids().await, vec![8]);
+      pool.mark_filters_cleared(8).await;
+      assert!(pool.pending_filter_sync_ids().await.is_empty());
+      phone.id = 9;
+      phone.signup = None;
+      assert_eq!(pool.append_sessions(vec![phone]).await, 1);
       assert!(pool.pending_filter_sync_ids().await.is_empty());
 
       fs::remove_file(path).await.unwrap();
