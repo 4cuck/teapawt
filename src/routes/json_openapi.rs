@@ -49,8 +49,13 @@ pub fn document(origin: &str) -> Value {
             "get": {
                "operationId": "openWebSocket",
                "summary": "Upgrade to a Search Pass WebSocket",
-               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search requires a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. community_search and all other reads stay open in both search maintenance modes. Global API maintenance disables the socket.",
+               "description": "Send a Search Pass key in the upgrade headers or connect from a whitelisted IP. No cookies or URL keys. Supports RFC 7692 permessage-deflate compression (server_no_context_takeover; client_no_context_takeover) when negotiated via Sec-WebSocket-Extensions, plus optional per-request compress (gzip, deflate, zstd) returning compressed binary frames. Every data GET has an x-websocket-op. Send a JSON text frame with that op, an optional string request_id, and the GET path and query parameters as top-level strings. count also accepts an integer and tweets accepts ids as an array of strings. Answers contain request_id if sent, status, body (the HTTP JSON) and retry_after in seconds when applicable. During configurable search maintenance, search requires a live key approved for /api/search. IP access alone is insufficient. Admin-only mode pauses WebSocket search for everyone. community_search and all other reads stay open in both search maintenance modes. Global API maintenance disables the socket.",
                "externalDocs": { "url": format!("{origin}/api#websocket") },
+               "x-websocket-compression": {
+                  "extension": "permessage-deflate",
+                  "parameters": ["server_no_context_takeover", "client_no_context_takeover"],
+                  "per_message": ["gzip", "deflate", "zstd"]
+               },
                "x-websocket-operations": {},
                "security": [{ "bearerAuth": [] }, { "apiKey": [] }],
                "parameters": [],
@@ -344,6 +349,7 @@ pub fn document(origin: &str) -> Value {
       },
       "components": components(),
    });
+   insert_list_paths(doc["paths"].as_object_mut().expect("paths object"));
    // OpenAPI describes the upgrade, not the message protocol. Link each
    // socket command to the GET that defines its parameters and answer.
    for (op, path) in super::api_read_paths() {
@@ -351,6 +357,143 @@ pub fn document(origin: &str) -> Value {
       doc["paths"][path]["get"]["x-websocket-op"] = Value::from(op);
    }
    doc
+}
+
+fn insert_list_paths(paths: &mut serde_json::Map<String, Value>) {
+   paths.insert(
+      "/api/lists/search".into(),
+      json!({
+         "get": operation(
+            "listSearch",
+            "Search public lists",
+            "Search public lists by keyword using X's Android SearchTimelineQuery (timeline_type=Lists). Works on suspended view accounts and does not consume Search Pass tweet-search quota. count accepts 1..=100 (default 20; X returns up to ~99 per page). Continue with meta.cursor.",
+            with_count(vec![
+               json!({
+                  "name": "q",
+                  "in": "query",
+                  "required": true,
+                  "schema": { "type": "string", "maxLength": 512 },
+                  "description": "Keyword query. At most 512 characters."
+               }),
+               json!({ "$ref": "#/components/parameters/Cursor" }),
+            ], 100),
+            &["ListPage"],
+            "Public lists matching q.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/lists/id/{id}".into(),
+      json!({
+         "get": operation(
+            "listById",
+            "ListByRestId",
+            "Metadata for one list by numeric id, including member_count, subscriber_count, created_at, is_private, and owner metadata. No search quota is used.",
+            vec![snowflake("id", "List id.")],
+            &["ListEnvelope"],
+            "The list.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/lists/by_slug/{username}/{slug}".into(),
+      json!({
+         "get": operation(
+            "listBySlug",
+            "ListBySlug",
+            "Metadata for one list by owner username and slug. No search quota is used.",
+            vec![
+               username(),
+               json!({
+                  "name": "slug",
+                  "in": "path",
+                  "required": true,
+                  "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,100}$" },
+                  "description": "List slug."
+               }),
+            ],
+            &["ListEnvelope"],
+            "The list.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/lists/{id}/members".into(),
+      json!({
+         "get": operation(
+            "listMembers",
+            "ListMembers",
+            "Users inside a list. count accepts 1..=100 (default 20). Continue with meta.cursor. No search quota is used.",
+            with_count(with_page(vec![snowflake("id", "List id.")]), 100),
+            &["AccountPage"],
+            "Members of the list.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/users/{username}/lists".into(),
+      json!({
+         "get": operation(
+            "userLists",
+            "ListOwnerships",
+            "Public lists created/owned by a user. count accepts 1..=100 (default 20). Continue with meta.cursor. No search quota is used.",
+            with_count(vec![
+               username(),
+               json!({ "$ref": "#/components/parameters/Cursor" }),
+            ], 100),
+            &["ListPage"],
+            "Lists owned by the user.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/users/id/{id}/lists".into(),
+      json!({
+         "get": operation(
+            "userListsById",
+            "ListOwnerships by user id",
+            "Public lists created/owned by a numeric user id. count accepts 1..=100 (default 20). Continue with meta.cursor. No search quota is used.",
+            with_count(vec![
+               snowflake("id", "User id."),
+               json!({ "$ref": "#/components/parameters/Cursor" }),
+            ], 100),
+            &["ListPage"],
+            "Lists owned by the user.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/users/{username}/list_memberships".into(),
+      json!({
+         "get": operation(
+            "listMemberships",
+            "ListMemberships",
+            "Public lists a user is a member of. Note: X does not expose another user's private followed/subscribed lists publicly. count accepts 1..=100 (default 20). Continue with meta.cursor. No search quota is used.",
+            with_count(vec![
+               username(),
+               json!({ "$ref": "#/components/parameters/Cursor" }),
+            ], 100),
+            &["ListPage"],
+            "Lists the user is a member of.",
+         )
+      }),
+   );
+   paths.insert(
+      "/api/users/id/{id}/list_memberships".into(),
+      json!({
+         "get": operation(
+            "listMembershipsById",
+            "ListMemberships by user id",
+            "Public lists a numeric user id is a member of. count accepts 1..=100 (default 20). Continue with meta.cursor. No search quota is used.",
+            with_count(vec![
+               snowflake("id", "User id."),
+               json!({ "$ref": "#/components/parameters/Cursor" }),
+            ], 100),
+            &["ListPage"],
+            "Lists the user is a member of.",
+         )
+      }),
+   );
 }
 
 fn operation(
@@ -666,6 +809,7 @@ fn components() -> Value {
    schemas.insert("RawSearchTimeline".into(), raw_search_schema());
    schemas.insert("PostEnvelope".into(), envelope("Post"));
    schemas.insert("AccountEnvelope".into(), envelope("Account"));
+   schemas.insert("ListEnvelope".into(), envelope("List"));
    schemas.insert("AboutEnvelope".into(), envelope("About"));
    schemas.insert("Account".into(), account_schema());
    schemas.insert("Post".into(), post_schema());
@@ -770,14 +914,30 @@ fn components() -> Value {
       "List".into(),
       json!({
          "type": "object",
-         "required": ["id", "name"],
+         "required": ["id", "list_id", "name", "member_count", "subscriber_count"],
          "properties": {
             "id": { "type": "string" },
+            "list_id": { "type": "string" },
             "name": { "type": "string" },
             "description": { "type": "string" },
             "username": { "type": "string" },
             "members": { "type": "integer" },
-            "subscribers": { "type": "integer" }
+            "subscribers": { "type": "integer" },
+            "member_count": { "type": "integer" },
+            "subscriber_count": { "type": "integer" },
+            "created_at": { "type": "string", "format": "date-time" },
+            "is_private": { "type": "boolean" },
+            "owner": {
+               "type": "object",
+               "properties": {
+                  "user_id": { "type": "string" },
+                  "username": { "type": "string" },
+                  "name": { "type": "string" },
+                  "verified": { "type": "boolean" },
+                  "verified_type": { "type": "string" },
+                  "followers_count": { "type": "integer" }
+               }
+            }
          }
       }),
    );
@@ -1053,11 +1213,19 @@ mod tests {
       let ws = &paths["/api/ws"]["get"];
       assert!(ws["responses"]["101"].is_object());
       assert_eq!(
+         ws["x-websocket-compression"],
+         json!({
+            "extension": "permessage-deflate",
+            "parameters": ["server_no_context_takeover", "client_no_context_takeover"],
+            "per_message": ["gzip", "deflate", "zstd"]
+         })
+      );
+      assert_eq!(
          ws["security"],
          json!([{ "bearerAuth": [] }, { "apiKey": [] }])
       );
       let operations = ws["x-websocket-operations"].as_object().unwrap();
-      assert_eq!(operations.len(), 24);
+      assert_eq!(operations.len(), 32);
       assert_eq!(paths.len(), operations.len() + 1);
       assert!(ws.get("x-websocket-op").is_none());
       for (op, path) in operations {

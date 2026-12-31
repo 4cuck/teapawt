@@ -91,6 +91,7 @@ use crate::{
          ListByIdData,
          ListBySlugData,
          ListMembersData,
+         UserListsData,
          ListTimelineData,
          LiveStreamStatus,
          ProfileSpotlightsData,
@@ -379,9 +380,24 @@ fn is_search_account_retryable_error(err: &Error) -> bool {
 fn search_query_of(variables: &str) -> String {
    serde_json::from_str::<serde_json::Value>(variables)
       .ok()
-      .and_then(|value| value.get("rawQuery")?.as_str().map(str::to_owned))
+      .and_then(|value| {
+         value
+            .get("rawQuery")
+            .or_else(|| value.get("query"))?
+            .as_str()
+            .map(str::to_owned)
+      })
       .map(|query| query.chars().take(120).collect())
       .unwrap_or_default()
+}
+
+/// True when a `SearchTimeline` request asks for a non-empty pagination
+/// `cursor` (scrolling down inside an already-opened search).
+fn is_paged_search_variables(variables: &str) -> bool {
+   serde_json::from_str::<serde_json::Value>(variables)
+      .ok()
+      .and_then(|value| value.get("cursor")?.as_str().map(|s| !s.is_empty()))
+      .unwrap_or(false)
 }
 
 /// True when a `SearchTimeline` request asks for a tweet search (`Latest`,
@@ -1657,6 +1673,94 @@ pub(super) fn install_csrf(
    Ok(())
 }
 
+fn signup_proxies_txt_port(signup: &crate::types::Signup) -> Option<u16> {
+   let (provider, session) = signup.proxy_hint()?;
+   if !provider.eq_ignore_ascii_case("proxies_txt") {
+      return None;
+   }
+   session.parse::<u16>().ok().or_else(|| {
+      signup
+         .rest
+         .get("proxy")
+         .and_then(|v| v.get("port"))
+         .and_then(serde_json::Value::as_u64)
+         .and_then(|p| u16::try_from(p).ok())
+   })
+}
+
+fn is_tapered_search_count(
+   residential: &crate::residential_proxies::ResidentialProxies,
+   searches_completed: u64,
+) -> bool {
+   let taper = residential.taper_after_searches();
+   taper > 0 && searches_completed >= u64::from(taper)
+}
+
+fn resolve_search_proxy(
+   sessions: &SessionPool,
+   residential: &crate::residential_proxies::ResidentialProxies,
+   proxies: Option<&ProxyPool>,
+   session_id: i64,
+   searches_completed: u64,
+) -> Option<(ProxyConfig, bool)> {
+   if is_tapered_search_count(residential, searches_completed) {
+      return None;
+   }
+   if residential.enabled() && residential.maintain_signup_ip()
+      && let Some(pool) = proxies
+      && let Some(creds) = sessions.credentials(session_id)
+      && let Some(signup) = creds.signup.as_deref()
+      && let Some(port) = signup_proxies_txt_port(signup)
+      && pool.has_port(port)
+   {
+      return Some((pool.for_port(port), false));
+   }
+   residential.proxy_for_account(session_id).map(|p| (p, true))
+}
+
+fn reconcile_residential_for_pool(
+   sessions: &SessionPool,
+   residential: &crate::residential_proxies::ResidentialProxies,
+   proxies: Option<&ProxyPool>,
+) {
+   let maintain_signup = residential.maintain_signup_ip();
+   let mut tapered = Vec::new();
+   let hints: Vec<(i64, Option<(String, String)>)> = sessions
+      .search_session_ids()
+      .into_iter()
+      .filter_map(|id| {
+         if is_tapered_search_count(residential, sessions.search_total_count(id)) {
+            tapered.push(id);
+            return None;
+         }
+         let creds = sessions.credentials(id);
+         if maintain_signup
+            && let Some(c) = creds.as_ref()
+            && let Some(signup) = c.signup.as_deref()
+            && let Some(port) = signup_proxies_txt_port(signup)
+            && proxies.is_some_and(|p| p.has_port(port))
+         {
+            return None;
+         }
+         let hint = creds.and_then(|c| {
+            c.signup
+               .as_deref()
+               .and_then(crate::types::Signup::proxy_hint)
+               .map(|(p, s)| (p.to_owned(), s.to_owned()))
+         });
+         Some((id, hint))
+      })
+      .collect();
+   if !tapered.is_empty() {
+      residential.release_accounts(tapered);
+   }
+   residential.ensure_assignments_with_hints(
+      hints
+         .iter()
+         .map(|(id, hint)| (*id, hint.as_ref().map(|(p, s)| (p.as_str(), s.as_str())))),
+   );
+}
+
 pub(super) fn twitter_error_code(body: &str) -> Option<i64> {
    #[derive(Deserialize)]
    struct ErrorCheck {
@@ -2148,6 +2252,12 @@ pub struct ApiClient {
    /// Cover traffic that makes a search account look like a live app, not a
    /// bare scraper ([`super::liveness`]).
    liveness:                       Arc<super::liveness::Liveness>,
+   /// Configurable per-account pacing for clearing NSFW / search-safety
+   /// filters ([`super::filters`]).
+   filter_sync:                    Arc<super::filters::FilterSync>,
+   /// Configurable per-account pacing for `search_check` verification probes
+   /// ([`super::search_check`]).
+   search_check:                   Arc<super::search_check::SearchCheck>,
    pub(crate) sessions:            SessionPool,
    /// Where the keys of imported phones are kept from one start to the next.
    accounts:                       AccountStore,
@@ -2299,6 +2409,8 @@ impl ApiClient {
          keyboxes: crate::keyboxes::KeyboxPool::open().await,
          attest: Arc::default(),
          liveness: super::liveness::Liveness::open().await,
+         filter_sync: super::filters::FilterSync::open().await,
+         search_check: super::search_check::SearchCheck::open().await,
          client,
          sessions,
          proxies,
@@ -2355,7 +2467,7 @@ impl ApiClient {
       let residential = self
          .sessions
          .is_search_session(session_id)
-         .then(|| self.residential.proxy_for_account(session_id))
+         .then(|| self.search_proxy_for(session_id))
          .flatten();
       let egress = residential.map_or_else(
          || self.egress_for_id(session_id),
@@ -2667,6 +2779,7 @@ impl ApiClient {
                &pool,
                &cookies,
                &residential,
+               proxies.as_deref(),
                android_version.get(),
             )
             .await
@@ -2693,6 +2806,7 @@ impl ApiClient {
       pool: &SessionPool,
       cookies: &Jar,
       residential: &ResidentialProxies,
+      proxies: Option<&ProxyPool>,
       android_version: Option<&Arc<crate::android_version::AppVersion>>,
    ) -> Result<usize> {
       // Inventory is append-only. Avoid fetching credentials and cookies at
@@ -2709,12 +2823,31 @@ impl ApiClient {
       if new.is_empty() {
          return Ok(0);
       }
-      // New search accounts get a random residential provider and a fresh
-      // max-lifetime sticky session before their first search.
-      let new_search_ids: Vec<i64> = new
+      // New search accounts get a matching signup residential provider (if
+      // active, keeping their sticky signup session) or a random active
+      // provider BEFORE entering the session pool, so `search_check` and
+      // `filters` never jump a freshly registered account onto SOCKS5.
+      // Accounts created on a `proxies.txt` exit keep their signup port directly.
+      let maintain_signup = residential.maintain_signup_ip();
+      let new_search_hints: Vec<(i64, Option<(String, String)>)> = new
          .iter()
          .filter(|session| crate::types::AccountPool::from_stored(&session.pool).is_search())
-         .map(|session| session.id)
+         .filter(|session| {
+            !(maintain_signup
+               && session
+                  .signup
+                  .as_deref()
+                  .and_then(signup_proxies_txt_port)
+                  .is_some_and(|port| proxies.is_some_and(|p| p.has_port(port))))
+         })
+         .map(|session| {
+            let hint = session
+               .signup
+               .as_deref()
+               .and_then(crate::types::Signup::proxy_hint)
+               .map(|(prov, sess)| (prov.to_owned(), sess.to_owned()));
+            (session.id, hint)
+         })
          .collect();
       let signups: Vec<crate::types::Signup> = new
          .iter()
@@ -2723,11 +2856,15 @@ impl ApiClient {
       cookies
          .seed_imports(&new, store.load_cookies().await?)
          .await;
+      residential.ensure_assignments_with_hints(
+         new_search_hints
+            .iter()
+            .map(|(id, hint)| (*id, hint.as_ref().map(|(p, s)| (p.as_str(), s.as_str())))),
+      );
       // ProxyPool's immutable legacy pins and deterministic mappings are
       // already defined for these ids. No lease can see an unbound slot.
       let added = pool.append_sessions(new).await;
       if added > 0 {
-         residential.ensure_assignments(&new_search_ids);
          if let Some(app_version) = android_version
             && !signups.is_empty()
             && app_version.adopt_from_signups(&signups).await
@@ -2887,8 +3024,15 @@ impl ApiClient {
    }
 
    /// The browser and proxy a request for this session goes out as.
+   /// Search sessions always share one sticky exit (`app_exit`) so GraphQL
+   /// calls, telemetry, and `SearchTimeline` never split across datacenter and
+   /// residential IPs.
    pub(crate) fn egress_for(&self, session: &SessionLease) -> Egress {
-      self.egress_for_id(session.id)
+      self.app_exit(session.id)
+   }
+
+   pub(crate) fn egress_for_with_kind(&self, session: &SessionLease) -> (Egress, bool) {
+      self.app_exit_with_kind(session.id)
    }
 
    pub(crate) fn egress_for_id(&self, session_id: i64) -> Egress {
@@ -2902,19 +3046,56 @@ impl ApiClient {
    }
 
    /// The browser and proxy a `SearchTimeline` call for this session goes
-   /// out as. Search accounts are routed through their assigned residential
-   /// provider's sticky session; when residential proxies are off or no
-   /// provider is usable, search keeps the SOCKS5 exit.
+   /// out as, along with whether it routes over a slower residential provider
+   /// (which gets a longer header stall budget than datacenter exits).
    pub(crate) fn egress_for_search(&self, session: &SessionLease) -> Egress {
-      match self.residential.proxy_for_account(session.id) {
-         Some(proxy) => {
-            Egress {
-               session: session.id,
-               proxy:   Some(proxy),
-            }
+      self.search_egress_with_kind(session).0
+   }
+
+   fn search_egress_with_kind(&self, session: &SessionLease) -> (Egress, bool) {
+      match self.search_proxy_for_count(session.id, session.prior_searches) {
+         Some((proxy, is_residential)) => {
+            (
+               Egress {
+                  session: session.id,
+                  proxy:   Some(proxy),
+               },
+               is_residential,
+            )
          },
-         None => self.egress_for(session),
+         None => (self.egress_for_id(session.id), false),
       }
+   }
+
+   fn is_tapered_count(&self, searches_completed: u64) -> bool {
+      let taper = self.residential.taper_after_searches();
+      taper > 0 && searches_completed >= u64::from(taper)
+   }
+
+   fn search_proxy_for(&self, session_id: i64) -> Option<ProxyConfig> {
+      self.search_proxy_for_with_kind(session_id).map(|(p, _)| p)
+   }
+
+   fn search_proxy_for_with_kind(&self, session_id: i64) -> Option<(ProxyConfig, bool)> {
+      self.search_proxy_for_count(session_id, self.sessions.search_total_count(session_id))
+   }
+
+   fn search_proxy_for_count(
+      &self,
+      session_id: i64,
+      searches_completed: u64,
+   ) -> Option<(ProxyConfig, bool)> {
+      resolve_search_proxy(
+         &self.sessions,
+         &self.residential,
+         self.proxies.as_deref(),
+         session_id,
+         searches_completed,
+      )
+   }
+
+   pub(crate) fn reconcile_residential_assignments(&self) {
+      reconcile_residential_for_pool(&self.sessions, &self.residential, self.proxies.as_deref());
    }
 
    pub(crate) async fn bearer_and_tid(
@@ -3698,20 +3879,25 @@ impl ApiClient {
       if endpoint.ends_with("/SearchTimeline") {
          // Per-provider response times, health, and suspension rates for
          // /admin/stats/proxies. Only attempts that actually went out
-         // through a residential binding are counted (record_result is a
-         // no-op for unbound accounts).
-         let (outcome, error) = match &result {
-            Ok(_) => (SearchOutcome::Success, None),
-            Err(Error::RateLimited) => (SearchOutcome::RateLimited, None),
-            Err(Error::UpstreamForbidden) => (SearchOutcome::Failure, None),
-            Err(Error::UserSuspended(_) | Error::AccountRefused) => {
-               (SearchOutcome::Suspended, None)
-            },
-            Err(err) => (SearchOutcome::Failure, Some(err.to_string())),
-         };
-         self
-            .residential
-            .record_result(session.id, elapsed, outcome, error);
+         // through a residential binding are counted (post-taper SOCKS5 calls
+         // are excluded even if an old binding existed).
+         if session.used_residential.load(Ordering::Relaxed) {
+            let (outcome, error) = match &result {
+               Ok(_) => (SearchOutcome::Success, None),
+               Err(Error::RateLimited) => (SearchOutcome::RateLimited, None),
+               Err(Error::UpstreamForbidden) => (SearchOutcome::Failure, None),
+               Err(Error::UserSuspended(_) | Error::AccountRefused) => {
+                  (SearchOutcome::Suspended, None)
+               },
+               Err(err) => (SearchOutcome::Failure, Some(err.to_string())),
+            };
+            self
+               .residential
+               .record_result(session.id, elapsed, outcome, error);
+         }
+         if self.is_tapered_count(self.sessions.search_total_count(session.id)) {
+            self.residential.release_accounts([session.id]);
+         }
       }
       (session, result)
    }
@@ -3929,6 +4115,16 @@ impl ApiClient {
       // on a POST request.
       let method = if wire.post { "POST" } else { "GET" };
       let refused = sent_tid && self.tid.is_refused(method, &path).await;
+      if is_search
+         && !from_web
+         && self.liveness.enabled()
+         && is_tweet_search_variables(variables)
+         && !is_paged_search_variables(variables)
+      {
+         self
+            .pre_search_liveness(session, &search_query_of(variables))
+            .await;
+      }
       let mut result = self
          .graphql_attempt(session, endpoint, &wire, variables, field_toggles, !refused)
          .await;
@@ -4113,12 +4309,16 @@ impl ApiClient {
          )
       };
       let is_search = endpoint.ends_with("/SearchTimeline");
-      // SearchTimeline leaves through the account's residential provider;
-      // every other call keeps the SOCKS5 exit.
-      let egress = if is_search {
-         self.egress_for_search(session)
+      // SearchTimeline and search-session app calls both ride the account's
+      // sticky exit (`search_proxy_for`), which may be a slower residential proxy.
+      let (egress, using_residential) = if is_search {
+         let (egress, is_res) = self.search_egress_with_kind(session);
+         session
+            .used_residential
+            .store(is_res, std::sync::atomic::Ordering::Relaxed);
+         (egress, is_res)
       } else {
-         self.egress_for(session)
+         self.egress_for_with_kind(session)
       };
       let headers = if from_app.is_some() {
          let form = if use_post {
@@ -4166,7 +4366,7 @@ impl ApiClient {
       };
 
       let transport_fault = |err: &Error| -> Option<crate::residential_proxies::ProxyFault> {
-         if is_search && self.residential.enabled() {
+         if is_search && using_residential && self.residential.enabled() {
             classify_transport_fault(&err.to_string())
          } else {
             None
@@ -4178,7 +4378,13 @@ impl ApiClient {
       // on a stall or a dropped connection as a POST just as it is as a GET.
       // It reads and changes nothing, so the verb an operator chose for it
       // does not cost it the second connection.
-      let deadline = Some(self.latency.header_deadline(endpoint));
+      const RESIDENTIAL_HEADER_DEADLINE: Duration = Duration::from_secs(8);
+      let base_deadline = self.latency.header_deadline(endpoint);
+      let deadline = Some(if using_residential {
+         base_deadline.max(RESIDENTIAL_HEADER_DEADLINE)
+      } else {
+         base_deadline
+      });
       let stack = self.stack_for(endpoint);
       let sent = if use_post && is_search {
          stack
@@ -4209,7 +4415,13 @@ impl ApiClient {
          },
       };
       let (bytes, response_limits) = self
-         .account_response_inner(session, endpoint, Some((path, variables)), response)
+         .account_response_inner(
+            session,
+            endpoint,
+            Some((path, variables)),
+            using_residential,
+            response,
+         )
          .await?;
       // From here on an answer is read, kept and shared in one shape,
       // whichever way it was sent.
@@ -4484,7 +4696,7 @@ impl ApiClient {
       response: super::http::Response,
    ) -> Result<(bytes::Bytes, bool)> {
       let (bytes, limits) = self
-         .account_response_inner(session, endpoint, None, response)
+         .account_response_inner(session, endpoint, None, false, response)
          .await?;
       self.sessions.note_answered(session.id, endpoint);
       Ok((bytes, limits.limit_recorded))
@@ -4495,6 +4707,7 @@ impl ApiClient {
       session: &SessionLease,
       endpoint: &str,
       graphql_request: Option<(&str, &str)>,
+      using_residential: bool,
       response: super::http::Response,
    ) -> Result<(bytes::Bytes, ResponseLimits)> {
       note_backoff_asked(response.headers(), response.status(), endpoint);
@@ -4601,6 +4814,7 @@ impl ApiClient {
          // account itself is not at fault, so the spend is refunded and the
          // search retries on another account.
          if endpoint.ends_with("/SearchTimeline")
+            && using_residential
             && self.residential.enabled()
             && self.residential.provider_for_account(session.id).is_some()
             && let Some(fault) = classify_http_fault(status.as_u16(), &body)
@@ -5107,6 +5321,32 @@ impl ApiClient {
       &self.liveness
    }
 
+   /// Live pacing settings for NSFW / search-safety filter clearing.
+   #[must_use]
+   pub fn filter_sync(&self) -> &Arc<super::filters::FilterSync> {
+      &self.filter_sync
+   }
+
+   /// Wake the background NSFW / search-safety filter sync immediately.
+   pub fn wake_filter_sync(&self) {
+      self.filter_wakeup.notify_one();
+   }
+
+   /// Live pacing settings for `search_check` (`SearchTimeline` verification).
+   #[must_use]
+   pub fn search_check(&self) -> &Arc<super::search_check::SearchCheck> {
+      &self.search_check
+   }
+
+   /// Number of search accounts currently waiting for `search_check`.
+   pub async fn pending_search_check(&self) -> usize {
+      self
+         .sessions
+         .search_audit_ids(endpoints::GRAPH_SEARCH_TIMELINE)
+         .await
+         .len()
+   }
+
    fn attest_state(&self) -> std::sync::MutexGuard<'_, AttestState> {
       self
          .attest
@@ -5353,7 +5593,7 @@ impl ApiClient {
       {
          return before;
       }
-      if before.is_none() && !self.keyboxes.any_usable() {
+      if before.is_none() && !self.keyboxes.any_usable_for(made_with(&credentials), signup.is_some()) {
          return None;
       }
       let via = self.app_exit(id);
@@ -5401,22 +5641,46 @@ impl ApiClient {
          tracing::warn!(session_id = id, "X no longer takes this account's key; it enrols another");
       }
 
-      let (keybox_id, keybox, _) = self.keyboxes.pick(id, made_with(&credentials))?;
+      let signup_kb_id = signup.and_then(|s| s.keybox_id);
+      let signup_kb_kind = signup.and_then(|s| super::attestation::KeyboxKind::parse(&s.keybox_kind));
+      let (keybox_id, keybox, _) = self.keyboxes.pick_for_account(
+         id,
+         made_with(&credentials),
+         signup_kb_id,
+         signup_kb_kind,
+      )?;
       let challenge = self.attest_nonce(&caller).await?;
       let forged = keybox
          .forge_for(&account, &challenge, &client_uuid, signup.map(|s| &s.device))
          .ok()?;
-      let enrolled = self
-         .attest_call(&caller, ATTEST_ENROL, &forged.variables)
+      let (enrol_status, enrolled_opt) = self
+         .attest_call_status(&caller, ATTEST_ENROL, &forged.variables)
          .await?;
-      let accepted = enrolled
+      let enrolled = enrolled_opt.unwrap_or(serde_json::Value::Null);
+      let explicit_accept = enrolled
          .pointer("/data/verify_android_key_attestation")
-         .and_then(serde_json::Value::as_bool)
-         == Some(true);
-      self.keyboxes.note_enrolment(keybox_id, accepted);
-      if !accepted {
+         .and_then(serde_json::Value::as_bool);
+      let err_code = enrolled
+         .pointer("/errors/0/code")
+         .and_then(serde_json::Value::as_i64);
+      let rate_or_transient = enrol_status == 429
+         || enrol_status >= 500
+         || err_code.is_some_and(|code| NOT_THE_KEY.contains(&code));
+      let outcome = if explicit_accept == Some(true) {
+         super::attestation::EnrolOutcome::Accepted
+      } else if explicit_accept == Some(false) && !rate_or_transient {
+         super::attestation::EnrolOutcome::Refused
+      } else if rate_or_transient || explicit_accept.is_none() {
+         super::attestation::EnrolOutcome::RateLimited
+      } else {
+         super::attestation::EnrolOutcome::Refused
+      };
+      self.keyboxes.note_enrolment_outcome(keybox_id, outcome);
+      if outcome != super::attestation::EnrolOutcome::Accepted {
          tracing::warn!(
             session_id = id,
+            status = enrol_status,
+            keybox_id,
             "X did not enrol this account's attestation key: {}",
             log_upstream(&enrolled.to_string())
          );
@@ -5455,7 +5719,7 @@ impl ApiClient {
       let signed = key.exchange_variables(account, nonce, client_uuid, presented);
       let exchanged = asked(self.attest_call(caller, ATTEST_EXCHANGE, &signed).await)?;
       let data = exchanged.pointer("/data/exchange_android_attestation_for_token");
-      let token = data
+      let token: Arc<str> = data
          .and_then(|data| data.get("token")?.as_str())
          .ok_or_else(|| unminted(&exchanged))?
          .into();
@@ -5465,7 +5729,12 @@ impl ApiClient {
          .and_then(serde_json::Value::as_f64)
          .unwrap_or(3_600_000.0);
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
-      Ok((token, now + (lasts_ms as i64) / 1000))
+      let ttl_exp = now + (lasts_ms as i64) / 1000;
+      let jwt_exp = crate::attest_key::TokenFacts::read(&token)
+         .map(|f| f.expires_at)
+         .unwrap_or(0)
+         .min(now + 86_400);
+      Ok((token, ttl_exp.max(jwt_exp)))
    }
 
    /// A fresh nonce of X's, for a key to attest or client data to carry.
@@ -5486,6 +5755,15 @@ impl ApiClient {
       path: &str,
       variables: &str,
    ) -> Option<serde_json::Value> {
+      self.attest_call_status(caller, path, variables).await?.1
+   }
+
+   async fn attest_call_status(
+      &self,
+      caller: &AttestCaller<'_>,
+      path: &str,
+      variables: &str,
+   ) -> Option<(u16, Option<serde_json::Value>)> {
       let id = caller.credentials.id;
       let url = format!("{}/{path}", endpoints::API_URL);
       let mut renewed = false;
@@ -5496,13 +5774,14 @@ impl ApiClient {
             .post_on(&url, &headers, body, Some(caller.via))
             .await
             .ok()?;
+         let status = answer.status().as_u16();
          let fresh_ct0 = answer
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()
             .find_map(ct0_cookie);
          if !renewed
-            && answer.status().as_u16() == 403
+            && status == 403
             && !has_app_token(caller.credentials)
             && !self.sessions.is_ct0_dead(id)
             && let Some(ct0) = fresh_ct0
@@ -5511,16 +5790,17 @@ impl ApiClient {
             renewed = true;
             continue;
          }
-         let said: serde_json::Value =
-            serde_json::from_slice(&answer.bytes().await.ok()?).ok()?;
+         let raw = answer.bytes().await.ok()?;
+         let said = serde_json::from_slice::<serde_json::Value>(&raw).ok();
          if said
-            .pointer("/errors/0/code")
+            .as_ref()
+            .and_then(|v| v.pointer("/errors/0/code"))
             .and_then(serde_json::Value::as_i64)
             == Some(BAD_GUEST_TOKEN)
          {
             self.drop_signup_guest(caller.credentials);
          }
-         return Some(said);
+         return Some((status, said));
       }
    }
 
@@ -5568,18 +5848,25 @@ impl ApiClient {
 
    /// The exit an account's app calls leave through: a phone has one address.
    fn app_exit(&self, id: i64) -> Egress {
+      self.app_exit_with_kind(id).0
+   }
+
+   pub(crate) fn app_exit_with_kind(&self, id: i64) -> (Egress, bool) {
       self
          .sessions
          .is_search_session(id)
-         .then(|| self.residential.proxy_for_account(id))
+         .then(|| self.search_proxy_for_with_kind(id))
          .flatten()
          .map_or_else(
-            || self.egress_for_id(id),
-            |proxy| {
-               Egress {
-                  session: id,
-                  proxy:   Some(proxy),
-               }
+            || (self.egress_for_id(id), false),
+            |(proxy, is_residential)| {
+               (
+                  Egress {
+                     session: id,
+                     proxy:   Some(proxy),
+                  },
+                  is_residential,
+               )
             },
          )
    }
@@ -6561,13 +6848,13 @@ mod tests {
       );
       let residential = crate::residential_proxies::ResidentialProxies::for_tests();
       assert_eq!(
-         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential, None)
+         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential, None, None)
             .await
             .unwrap(),
          1
       );
       assert_eq!(
-         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential, None)
+         ApiClient::reconcile_accounts(&store, &pool, &jar, &residential, None, None)
             .await
             .unwrap(),
          0
@@ -6697,7 +6984,7 @@ mod tests {
          let lease = pool.probe_lease(id).await.unwrap();
          let response = answer(head, body).await;
          let heard = api
-            .account_response_inner(&lease, endpoint, Some(("id/Name", "{}")), response)
+            .account_response_inner(&lease, endpoint, Some(("id/Name", "{}")), false, response)
             .await
             .map(|_| ())
             .unwrap_err();
@@ -9057,6 +9344,72 @@ mod tests {
       )));
       assert!(!is_search_account_retryable_error(
          &Error::SearchDenylisted
+      ));
+   }
+
+   #[tokio::test]
+   async fn residential_taper_off_routes_to_socks5_and_releases_assignments() {
+      let pool = SessionPool::empty_for_pacing_tests();
+      assert_eq!(
+         pool.append_sessions(vec![
+            crate::types::Session {
+               id: 1,
+               username: "u1".to_owned(),
+               pool: "search".to_owned(),
+               kind: SessionKind::Cookie,
+               auth_token: "tok1".to_owned(),
+               ct0: "ct01".to_owned(),
+               ..Default::default()
+            },
+            crate::types::Session {
+               id: 2,
+               username: "u2".to_owned(),
+               pool: "search".to_owned(),
+               kind: SessionKind::Cookie,
+               auth_token: "tok2".to_owned(),
+               ct0: "ct02".to_owned(),
+               ..Default::default()
+            },
+         ])
+         .await,
+         2
+      );
+      let pacing = crate::config::SearchPacingConfig::default();
+      for _ in 0..100 {
+         pool.note_search_for_tests(2, &pacing);
+      }
+      assert_eq!(pool.search_total_count(1), 0);
+      assert_eq!(pool.search_total_count(2), 100);
+      assert_eq!(pool.count_tapered_search_accounts(100), 1);
+      assert_eq!(pool.count_tapered_search_accounts(0), 0);
+
+      let (res, _store) = crate::residential_proxies::tests::rig(
+         crate::residential_proxies::tests::MemStore::default(),
+      );
+
+      // Reconcile assigns fresh account #1 and skips/releases tapered account #2.
+      reconcile_residential_for_pool(&pool, &res, None);
+      assert!(res.provider_for_account(1).is_some());
+      assert_eq!(res.provider_for_account(2), None);
+
+      // Count boundary checks: 99 -> residential, 100 -> SOCKS5 (None).
+      assert!(matches!(
+         resolve_search_proxy(&pool, &res, None, 1, 99),
+         Some((_, true))
+      ));
+      assert!(resolve_search_proxy(&pool, &res, None, 1, 100).is_none());
+      assert!(resolve_search_proxy(&pool, &res, None, 1, pool.search_total_count(1)).is_some());
+      assert!(resolve_search_proxy(&pool, &res, None, 2, pool.search_total_count(2)).is_none());
+
+      // Disabling taper_after_searches (0) restores residential routing for #2.
+      let mut off = res.settings();
+      off.taper_after_searches = 0;
+      res.save(off).await.unwrap();
+      reconcile_residential_for_pool(&pool, &res, None);
+      assert!(res.provider_for_account(2).is_some());
+      assert!(matches!(
+         resolve_search_proxy(&pool, &res, None, 2, 100),
+         Some((_, true))
       ));
    }
 }

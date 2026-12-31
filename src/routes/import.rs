@@ -175,7 +175,7 @@ fn admin_routes<B: Backend>() -> Router<B> {
       .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
 }
 
-pub(super) async fn administrator(state: &AppState, jar: &CookieJar) -> bool {
+pub(crate) async fn administrator(state: &AppState, jar: &CookieJar) -> bool {
    let Some(id) = state.passes.signed_in(jar) else {
       return false;
    };
@@ -294,7 +294,7 @@ fn valid_csrf(secret: &str, session: &str, origin: &str, token: &str, now: i64) 
    .is_ok()
 }
 
-pub(super) fn cross_origin(headers: &HeaderMap, origin: &str) -> bool {
+pub(crate) fn cross_origin(headers: &HeaderMap, origin: &str) -> bool {
    if headers
       .get("sec-fetch-site")
       .is_some_and(|value| !matches!(value.as_bytes(), b"same-origin" | b"none"))

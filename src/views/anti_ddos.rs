@@ -126,6 +126,23 @@ pub fn render_gate(page: &GatePage<'_>) -> Markup {
    }
 }
 
+/// The home page notice while Cloudflare Edge Turnstile anti-scraping is active.
+pub fn edge_turnstile_notice() -> Markup {
+   html! {
+       aside class="home-announce" role="status" {
+           strong { "Why there is a Cloudflare check before loading profiles and feeds" }
+           p {
+               "AI companies and automated scrapers have been pulling terabytes of traffic every day from this instance while paying nothing at all to cover the servers, bandwidth, or X accounts they burn through. To stop unpaid scraping and keep the site online for real people, Cloudflare verification is enabled on profiles, posts, media, and RSS feeds."
+           }
+           p {
+               "Already have a " a href="/search-pass" { "Search Pass" }
+               " or " a href="/api" { "API key" }
+               "? Signed-in Search Pass holders, API keys, and whitelisted IPs bypass the Cloudflare check completely."
+           }
+       }
+   }
+}
+
 /// The home page notice while the global Anti-DDoS gate is active.
 /// `check_minutes` adds the Turnstile check duration for visitors who have
 /// not cleared the gate yet; `None` (or non-positive minutes) omits it.
@@ -233,5 +250,14 @@ mod tests {
          assert!(!notice.contains("AS132203"));
          assert!(!notice.contains("fast again"));
       }
+   }
+
+   #[test]
+   fn edge_turnstile_notice_explains_unpaid_ai_scraping_and_search_pass_bypass() {
+      let notice = edge_turnstile_notice().into_string();
+      assert!(notice.contains("AI companies"));
+      assert!(notice.contains("paying nothing"));
+      assert!(notice.contains("/search-pass"));
+      assert!(notice.contains("/api"));
    }
 }

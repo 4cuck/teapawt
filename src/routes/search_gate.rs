@@ -154,8 +154,22 @@ pub struct Prompt<'a> {
    pub fields:   &'a [(&'a str, &'a str)],
 }
 
+const fn should_degrade_rate_limited_pass(
+   endpoint: Endpoint,
+   mode: SearchGateMode,
+   has_pass: bool,
+   has_free_offer: bool,
+) -> bool {
+   !has_free_offer
+      && has_pass
+      && matches!(endpoint.channel(), crate::passes::limits::Channel::Browser)
+      && !matches!(mode, SearchGateMode::AdminOnly)
+}
+
 /// Return the result source whose quota was charged. `Err` is a refusal,
 /// a Turnstile prompt, or the redirect that stores a solved check.
+/// When a Search Pass user reaches their live rate limit in browser mode,
+/// falls back to `SearchSource::Degraded` instead of a rate-limit error page.
 pub async fn admit(
    state: &AppState,
    jar: &CookieJar,
@@ -163,9 +177,8 @@ pub async fn admit(
    token: Option<&str>,
    prompt: Prompt<'_>,
 ) -> Result<SearchSource, Response> {
-   let (source, charge) = authorize(state, jar, prefs, token, prompt).await?;
-   charge()?;
-   Ok(source)
+   let (_source, charge) = authorize(state, jar, prefs, token, prompt).await?;
+   charge()
 }
 
 /// Run every access check before a cache read. Ordinary searches charge
@@ -176,37 +189,49 @@ pub(super) async fn authorize(
    prefs: &Prefs,
    token: Option<&str>,
    prompt: Prompt<'_>,
-) -> Result<(SearchSource, impl FnOnce() -> Result<(), Response>), Response> {
+) -> Result<(SearchSource, impl FnOnce() -> Result<SearchSource, Response>), Response> {
    let access = state.search_gate.access(None);
    check_browser(state, jar, prefs, token, &prompt, access).await?;
+   let has_pass = state.passes.admits(jar);
    let (source, charge) =
       state
          .passes
          .prepare_search(Some(jar), prompt.endpoint, access.public_source());
    let charge_browser = move || {
-      charge().map_err(|(limit, offer)| {
-         let (title, content) = match offer {
-            Some(rates) if access.mode != SearchGateMode::AdminOnly => {
-               let price = crate::donations::format_usd(state.passes.price_cents());
-               (
-                  "Free live search limit · Search Pass",
-                  search_view::render_free_live_limit(limit, rates, &price),
-               )
-            },
-            _ => {
-               (
-                  "Search limit reached",
-                  search_view::render_search_limit(limit),
-               )
-            },
-         };
-         let markup = layout::PageLayout::new(&state.config, title, content)
-            .prefs(prefs)
-            .referer(prompt.resume)
-            .no_ads()
-            .render();
-         limited(limit, Html(markup.into_string()))
-      })
+      match charge() {
+         Ok(()) => Ok(source),
+         Err((limit, offer)) => {
+            if should_degrade_rate_limited_pass(
+               prompt.endpoint,
+               access.mode,
+               has_pass,
+               offer.is_some(),
+            ) {
+               return Ok(SearchSource::Degraded);
+            }
+            let (title, content) = match offer {
+               Some(rates) if access.mode != SearchGateMode::AdminOnly => {
+                  let price = crate::donations::format_usd(state.passes.price_cents());
+                  (
+                     "Free live search limit · Search Pass",
+                     search_view::render_free_live_limit(limit, rates, &price),
+                  )
+               },
+               _ => {
+                  (
+                     "Search limit reached",
+                     search_view::render_search_limit(limit),
+                  )
+               },
+            };
+            let markup = layout::PageLayout::new(&state.config, title, content)
+               .prefs(prefs)
+               .referer(prompt.resume)
+               .no_ads()
+               .render();
+            Err(limited(limit, Html(markup.into_string())))
+         },
+      }
    };
    Ok((source, charge_browser))
 }
@@ -818,5 +843,48 @@ mod tests {
       assert!(!pass_valid(key, &jar, public));
       assert!(!pass_valid(key, &jar, other));
       assert!(!pass_valid(key, &jar, Check::Standard));
+   }
+
+   #[test]
+   fn rate_limited_search_pass_degrades_only_on_browser_non_admin_modes() {
+      for ep in [
+         Endpoint::Search,
+         Endpoint::Hashtag,
+         Endpoint::Profile,
+         Endpoint::Quotes,
+      ] {
+         for mode in [
+            SearchGateMode::Off,
+            SearchGateMode::Turnstile,
+            SearchGateMode::PassOnly,
+            SearchGateMode::BrowserMaintenance,
+         ] {
+            assert!(should_degrade_rate_limited_pass(ep, mode, true, false));
+         }
+         assert!(!should_degrade_rate_limited_pass(
+            ep,
+            SearchGateMode::AdminOnly,
+            true,
+            false
+         ));
+         assert!(!should_degrade_rate_limited_pass(
+            ep,
+            SearchGateMode::Off,
+            false,
+            true
+         ));
+      }
+      assert!(!should_degrade_rate_limited_pass(
+         Endpoint::Api,
+         SearchGateMode::PassOnly,
+         true,
+         false
+      ));
+      assert!(!should_degrade_rate_limited_pass(
+         Endpoint::Rss,
+         SearchGateMode::PassOnly,
+         true,
+         false
+      ));
    }
 }

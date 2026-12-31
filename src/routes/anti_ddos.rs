@@ -349,6 +349,40 @@ fn gated_request(request: &Request) -> bool {
    matches!(*request.method(), Method::GET | Method::HEAD) && !is_open(request.uri().path())
 }
 
+fn is_media_proxy(path: &str) -> bool {
+   path.starts_with("/pic/") || path.starts_with("/video/") || path.starts_with("/gif/")
+}
+
+/// Whether the request carried a header, cookie, or query string that matches
+/// the Cloudflare Edge Turnstile bypass expression (`paid_search_pass=` or
+/// `tpk_`). When `state.passes.admits(&jar)` is false, this means the caller
+/// presented a forged, revoked, or expired bypass credential and must not slip
+/// past origin unchallenged.
+fn claimed_edge_bypass(jar: &CookieJar, request: &Request) -> bool {
+   if jar.get(crate::passes::SESSION_COOKIE).is_some() {
+      return true;
+   }
+   let headers = request.headers();
+   if headers
+      .get(header::AUTHORIZATION)
+      .and_then(|value| value.to_str().ok())
+      .is_some_and(|value| value.contains("tpk_"))
+   {
+      return true;
+   }
+   if headers
+      .get("x-api-key")
+      .and_then(|value| value.to_str().ok())
+      .is_some_and(|value| value.contains("tpk_"))
+   {
+      return true;
+   }
+   request
+      .uri()
+      .query()
+      .is_some_and(|query| query.contains("key=tpk_"))
+}
+
 pub async fn gate(
    State(state): State<AppState>,
    ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -359,10 +393,13 @@ pub async fn gate(
    // The settings in force for this request. Switched off on the admin
    // page, the gate is out of the way from the next request on.
    let config = state.gate.settings();
-   if !config.enabled
+   let edge_forgery_target = config.cloudflare_turnstile
+      && matches!(*request.method(), Method::GET | Method::HEAD)
+      && (gated_request(&request) || is_media_proxy(request.uri().path()));
+   if (!config.enabled && !edge_forgery_target)
       || !state.config.turnstile.configured()
       || !state.trusted_proxies.contains(&peer.ip())
-      || !gated_request(&request)
+      || (!gated_request(&request) && !edge_forgery_target)
    {
       return next.run(request).await;
    }
@@ -370,8 +407,14 @@ pub async fn gate(
    if visitor.verified_bot || cleared_for(&state, &jar, config.pass_minutes) {
       return next.run(request).await;
    }
+   let forged_bypass = edge_forgery_target && claimed_edge_bypass(&jar, &request);
    let now = now();
-   let Some(reason) = reason(&config, &visitor, flood_share(&state, now), now) else {
+   let reason = if config.enabled && gated_request(&request) {
+      reason(&config, &visitor, flood_share(&state, now), now)
+   } else {
+      None
+   };
+   let Some(reason) = reason.or_else(|| forged_bypass.then_some(Reason::Everyone)) else {
       return next.run(request).await;
    };
    // An embed is shown inside another site's page, where the check can be
@@ -389,7 +432,22 @@ pub async fn gate(
       .path_and_query()
       .map_or("/", |path| path.as_str())
       .to_owned();
-   challenge(&state, &jar, reason, &resume, config.pass_minutes, false)
+   let mut response = challenge(&state, &jar, reason, &resume, config.pass_minutes, false);
+   // Clear a stale or forged Search Pass session cookie so a real user whose
+   // pass lapsed drops it and falls back cleanly to Cloudflare's check.
+   if forged_bypass && jar.get(crate::passes::SESSION_COOKIE).is_some() {
+      let clear = Cookie::build((crate::passes::SESSION_COOKIE, ""))
+         .path("/")
+         .http_only(true)
+         .secure(state.config.server.https)
+         .same_site(SameSite::Lax)
+         .max_age(Duration::ZERO)
+         .build();
+      if let Ok(value) = HeaderValue::from_str(&clear.to_string()) {
+         response.headers_mut().append(header::SET_COOKIE, value);
+      }
+   }
+   response
 }
 
 pub fn router() -> Router<AppState> {
@@ -806,5 +864,34 @@ mod tests {
       assert_eq!(safe_resume("//evil.example/"), "/");
       assert_eq!(safe_resume("https://evil.example/"), "/");
       assert_eq!(safe_resume("/\\evil.example"), "/");
+   }
+
+   #[test]
+   fn forged_bypass_detector_spots_fake_cookie_headers_and_rss_key() {
+      let plain = Request::builder().uri("/jack").body(axum::body::Body::empty()).unwrap();
+      assert!(!claimed_edge_bypass(&CookieJar::new(), &plain));
+
+      let fake_cookie = CookieJar::new().add(Cookie::new(crate::passes::SESSION_COOKIE, "fake"));
+      assert!(claimed_edge_bypass(&fake_cookie, &plain));
+
+      let fake_auth = Request::builder()
+         .uri("/jack")
+         .header(header::AUTHORIZATION, "Bearer tpk_0000000000000000")
+         .body(axum::body::Body::empty())
+         .unwrap();
+      assert!(claimed_edge_bypass(&CookieJar::new(), &fake_auth));
+
+      let fake_xkey = Request::builder()
+         .uri("/jack")
+         .header("x-api-key", "tpk_0000000000000000")
+         .body(axum::body::Body::empty())
+         .unwrap();
+      assert!(claimed_edge_bypass(&CookieJar::new(), &fake_xkey));
+
+      let fake_rss = Request::builder()
+         .uri("/jack/rss?key=tpk_0000000000000000")
+         .body(axum::body::Body::empty())
+         .unwrap();
+      assert!(claimed_edge_bypass(&CookieJar::new(), &fake_rss));
    }
 }

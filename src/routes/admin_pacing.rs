@@ -43,6 +43,16 @@ use super::import::{
 };
 use crate::{
    AppState,
+   api::{
+      FilterSync,
+      FilterSyncInput,
+      FilterSyncPanel,
+      SearchCheck,
+      SearchCheckInput,
+      SearchCheckPanel,
+      describe_filter_sync,
+      describe_search_check,
+   },
    config::{
       SearchPacingConfig as Settings,
       ViewPacingConfig as ViewSettings,
@@ -86,6 +96,12 @@ trait Backend: Clone + Send + Sync + 'static {
    fn view_pacing(&self) -> &ViewPacing;
    fn methods(&self) -> &GraphqlMethods;
    fn refused_accounts(&self) -> &RefusedAccounts;
+   fn filter_sync(&self) -> &FilterSync;
+   fn pending_filter_sync(&self) -> impl Future<Output = usize> + Send;
+   fn wake_filter_sync(&self);
+   fn search_check(&self) -> &SearchCheck;
+   fn pending_search_check(&self) -> impl Future<Output = usize> + Send;
+   fn wake_search_check(&self);
    fn search_gate_status(&self) -> SearchGateStatus;
 }
 
@@ -116,6 +132,30 @@ impl Backend for AppState {
 
    fn refused_accounts(&self) -> &RefusedAccounts {
       &self.refused_accounts
+   }
+
+   fn filter_sync(&self) -> &FilterSync {
+      self.api.filter_sync()
+   }
+
+   async fn pending_filter_sync(&self) -> usize {
+      self.api.sessions.pending_filter_sync_ids().await.len()
+   }
+
+   fn wake_filter_sync(&self) {
+      self.api.wake_filter_sync();
+   }
+
+   fn search_check(&self) -> &SearchCheck {
+      self.api.search_check()
+   }
+
+   async fn pending_search_check(&self) -> usize {
+      self.api.pending_search_check().await
+   }
+
+   fn wake_search_check(&self) {
+      self.api.wake_search_check();
    }
 
    fn search_gate_status(&self) -> SearchGateStatus {
@@ -155,6 +195,30 @@ fn routes<B: Backend>() -> Router<B> {
       .route(
          "/admin/stats/pacing/refused/reset",
          post(use_refused_file::<B>),
+      )
+      .route(
+         "/admin/stats/pacing/filters/settings",
+         post(save_filters::<B>),
+      )
+      .route(
+         "/admin/stats/pacing/filters/reset",
+         post(reset_filters::<B>),
+      )
+      .route(
+         "/admin/stats/pacing/filters/run",
+         post(run_filters::<B>),
+      )
+      .route(
+         "/admin/stats/pacing/search-check/settings",
+         post(save_search_check::<B>),
+      )
+      .route(
+         "/admin/stats/pacing/search-check/reset",
+         post(reset_search_check::<B>),
+      )
+      .route(
+         "/admin/stats/pacing/search-check/run",
+         post(run_search_check::<B>),
       )
 }
 
@@ -220,6 +284,16 @@ async fn page<B: Backend>(State(state): State<B>, jar: CookieJar) -> Response {
    if state.refused_accounts().unread() {
       let _ = tokio::time::timeout(RETRY_PATIENCE, state.refused_accounts().restore()).await;
    }
+   if state.filter_sync().unread() {
+      let _ = tokio::time::timeout(RETRY_PATIENCE, state.filter_sync().restore()).await;
+   }
+   if state.search_check().unread() {
+      let _ = tokio::time::timeout(RETRY_PATIENCE, state.search_check().restore()).await;
+   }
+   let filter_sync_panel: FilterSyncPanel =
+      state.filter_sync().panel(state.pending_filter_sync().await);
+   let search_check_panel: SearchCheckPanel =
+      state.search_check().panel(state.pending_search_check().await);
    Html(
       view::pacing(
          &theme,
@@ -227,6 +301,8 @@ async fn page<B: Backend>(State(state): State<B>, jar: CookieJar) -> Response {
          &view_panel(&state),
          &state.methods().panel(),
          &state.refused_accounts().panel(),
+         &filter_sync_panel,
+         &search_check_panel,
          &state.search_gate_status(),
       )
       .into_string(),
@@ -568,6 +644,146 @@ async fn use_refused_file<B: Backend>(
    }
 }
 
+/// Save NSFW / search-safety filter clearing intervals (residential vs other)
+/// live, persist to Postgres, and wake the sync worker immediately.
+async fn save_filters<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return refused(StatusCode::BAD_REQUEST, "Could not read request body.");
+   };
+   let Ok(input) = serde_json::from_slice::<FilterSyncInput>(&body) else {
+      return refused(
+         StatusCode::BAD_REQUEST,
+         "Expected JSON with \"residential_gap_ms\" and \"non_residential_gap_ms\".",
+      );
+   };
+   let settings = match input.validate() {
+      Ok(settings) => settings,
+      Err(message) => return refused(StatusCode::BAD_REQUEST, message),
+   };
+   match state.filter_sync().save(settings).await {
+      Ok(()) => {
+         state.wake_filter_sync();
+         done(format!(
+            "NSFW filter sync pacing saved. {}",
+            describe_filter_sync(settings)
+         ))
+      },
+      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   }
+}
+
+async fn reset_filters<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   match state.filter_sync().reset().await {
+      Ok(true) => {
+         state.wake_filter_sync();
+         done("NSFW filter sync pacing reset to defaults (1s residential · 3s other).")
+      },
+      Ok(false) => {
+         done("Already using default NSFW filter sync pacing (1s residential · 3s other).")
+      },
+      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   }
+}
+
+async fn run_filters<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   let pending = state.pending_filter_sync().await;
+   state.wake_filter_sync();
+   done(format!(
+      "NSFW filter sync woken ({pending} pending account(s))."
+   ))
+}
+
+/// Save `search_check` verification intervals (residential vs other) live,
+/// persist to Postgres, and wake the worker immediately.
+async fn save_search_check<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return refused(StatusCode::BAD_REQUEST, "Could not read request body.");
+   };
+   let Ok(input) = serde_json::from_slice::<SearchCheckInput>(&body) else {
+      return refused(
+         StatusCode::BAD_REQUEST,
+         "Expected JSON with \"residential_gap_ms\" and \"non_residential_gap_ms\".",
+      );
+   };
+   let settings = match input.validate() {
+      Ok(settings) => settings,
+      Err(message) => return refused(StatusCode::BAD_REQUEST, message),
+   };
+   match state.search_check().save(settings).await {
+      Ok(()) => {
+         state.wake_search_check();
+         done(format!(
+            "Search verification pacing saved. {}",
+            describe_search_check(settings)
+         ))
+      },
+      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   }
+}
+
+async fn reset_search_check<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   match state.search_check().reset().await {
+      Ok(true) => {
+         state.wake_search_check();
+         done("Search verification pacing reset to defaults (1s residential · 3s other).")
+      },
+      Ok(false) => {
+         done("Already using default search verification pacing (1s residential · 3s other).")
+      },
+      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   }
+}
+
+async fn run_search_check<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   let pending = state.pending_search_check().await;
+   state.wake_search_check();
+   done(format!(
+      "Search verification woken ({pending} pending account(s))."
+   ))
+}
+
 #[cfg(test)]
 mod tests {
    use std::sync::Arc;
@@ -621,10 +837,12 @@ mod tests {
 
    #[derive(Clone)]
    struct Fixture {
-      pacing:      SearchPacing,
-      view_pacing: ViewPacing,
-      methods:     GraphqlMethods,
-      refused:     RefusedAccounts,
+      pacing:       SearchPacing,
+      view_pacing:  ViewPacing,
+      methods:      GraphqlMethods,
+      refused:      RefusedAccounts,
+      filter_sync:  Arc<FilterSync>,
+      search_check: Arc<SearchCheck>,
    }
 
    impl Backend for Fixture {
@@ -657,6 +875,26 @@ mod tests {
          &self.refused
       }
 
+      fn filter_sync(&self) -> &FilterSync {
+         &self.filter_sync
+      }
+
+      async fn pending_filter_sync(&self) -> usize {
+         0
+      }
+
+      fn wake_filter_sync(&self) {}
+
+      fn search_check(&self) -> &SearchCheck {
+         &self.search_check
+      }
+
+      async fn pending_search_check(&self) -> usize {
+         0
+      }
+
+      fn wake_search_check(&self) {}
+
       fn search_gate_status(&self) -> SearchGateStatus {
          SearchGateStatus {
             mode:                      crate::config::SearchGateMode::PassOnly,
@@ -685,6 +923,8 @@ mod tests {
       /// and where they are saved.
       refused_pool:  SessionPool,
       refused_store: Arc<MemStore>,
+      filter_sync:   Arc<FilterSync>,
+      search_check:  Arc<SearchCheck>,
    }
 
    fn site() -> Site {
@@ -694,11 +934,15 @@ mod tests {
          methods_rig(MemStore::default(), &GraphqlMethodsConfig::default());
       let (refused, refused_store, refused_pool) =
          refused_rig(MemStore::default(), RefusedAccountsConfig::default());
+      let filter_sync = FilterSync::in_memory();
+      let search_check = SearchCheck::in_memory();
       let app = routes::<Fixture>().with_state(Fixture {
          pacing: pacing.clone(),
          view_pacing,
          methods: methods_controller,
          refused,
+         filter_sync: Arc::clone(&filter_sync),
+         search_check: Arc::clone(&search_check),
       });
       Site {
          app,
@@ -709,6 +953,8 @@ mod tests {
          methods_store,
          refused_pool,
          refused_store,
+         filter_sync,
+         search_check,
       }
    }
 
@@ -926,6 +1172,8 @@ mod tests {
          view_pacing,
          methods: methods_controller.clone(),
          refused: refused.clone(),
+         filter_sync: FilterSync::in_memory(),
+         search_check: SearchCheck::in_memory(),
       });
       store.fail(false);
       methods_store.fail(false);
@@ -1417,5 +1665,167 @@ mod tests {
       assert!(site.store.row().is_none());
       assert_eq!(site.methods.current(), Verbs::defaults());
       assert!(site.methods_store.row().is_none());
+   }
+
+   #[tokio::test]
+   async fn admin_saves_resets_and_triggers_filter_sync_pacing_live() {
+      let site = site();
+      assert_eq!(site.filter_sync.gap(true), Duration::from_secs(1));
+      assert_eq!(site.filter_sync.gap(false), Duration::from_secs(3));
+
+      // Non-admin and cross-origin rejected.
+      let resp = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/filters/settings",
+            None,
+            ORIGIN,
+            r#"{"residential_gap_ms":500,"non_residential_gap_ms":2000}"#,
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+      // Invalid bounds rejected.
+      let resp = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/filters/settings",
+            Some(ADMIN),
+            ORIGIN,
+            r#"{"residential_gap_ms":999999,"non_residential_gap_ms":2000}"#,
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+      // Valid save updates live gaps.
+      let resp = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/filters/settings",
+            Some(ADMIN),
+            ORIGIN,
+            r#"{"residential_gap_ms":500,"non_residential_gap_ms":2500}"#,
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(site.filter_sync.gap(true), Duration::from_millis(500));
+      assert_eq!(site.filter_sync.gap(false), Duration::from_millis(2500));
+
+      // Page renders the NSFW filter sync card and saved intervals.
+      let page = text(
+         site
+            .app
+            .clone()
+            .oneshot(call(Method::GET, "/admin/stats/pacing", Some(ADMIN), ORIGIN, ""))
+            .await
+            .unwrap(),
+      )
+      .await;
+      assert!(page.contains("id=\"filter-sync-settings\""));
+      assert!(page.contains("0.5s"));
+      assert!(page.contains("2.5s"));
+
+      // Run trigger succeeds.
+      let resp = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/filters/run",
+            Some(ADMIN),
+            ORIGIN,
+            "",
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+
+      // Reset restores 1s / 3s defaults.
+      let resp = site
+         .app
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/filters/reset",
+            Some(ADMIN),
+            ORIGIN,
+            "",
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(site.filter_sync.gap(true), Duration::from_secs(1));
+      assert_eq!(site.filter_sync.gap(false), Duration::from_secs(3));
+   }
+
+   #[tokio::test]
+   async fn admin_saves_resets_and_triggers_search_check_pacing_live() {
+      let site = site();
+      assert_eq!(site.search_check.gap(true), Duration::from_secs(1));
+      assert_eq!(site.search_check.gap(false), Duration::from_secs(3));
+
+      let resp = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/search-check/settings",
+            Some(ADMIN),
+            ORIGIN,
+            r#"{"residential_gap_ms":500,"non_residential_gap_ms":2000}"#,
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(site.search_check.gap(true), Duration::from_millis(500));
+      assert_eq!(site.search_check.gap(false), Duration::from_millis(2000));
+
+      let page = text(
+         site
+            .app
+            .clone()
+            .oneshot(call(Method::GET, "/admin/stats/pacing", Some(ADMIN), ORIGIN, ""))
+            .await
+            .unwrap(),
+      )
+      .await;
+      assert!(page.contains("id=\"search-check-settings\""));
+
+      let resp = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/search-check/run",
+            Some(ADMIN),
+            ORIGIN,
+            "",
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+
+      let resp = site
+         .app
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/pacing/search-check/reset",
+            Some(ADMIN),
+            ORIGIN,
+            "",
+         ))
+         .await
+         .unwrap();
+      assert_eq!(resp.status(), StatusCode::OK);
+      assert_eq!(site.search_check.gap(true), Duration::from_secs(1));
+      assert_eq!(site.search_check.gap(false), Duration::from_secs(3));
    }
 }

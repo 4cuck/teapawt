@@ -195,6 +195,11 @@ pub const DIMENSIONS: &[Dimension] = &[
       label: "App version",
       read:  |signup| text(signup, "/device/app/version"),
    },
+   Dimension {
+      key:   "seed",
+      label: "Creation seed",
+      read:  |signup| text(signup, "/device/seed"),
+   },
 ];
 
 /// The text or number at `pointer`, if there is one.
@@ -597,6 +602,7 @@ pub(crate) mod tests {
             "brand": "google",
             "model": "Pixel 10 Pro XL",
             "deviceName": "Google Pixel 10 Pro XL",
+            "seed": "deadbeef1234",
             "app": { "version": "12.54.2-prod.01", "androidRelease": "16" }
          },
          "proxy": {
@@ -639,6 +645,7 @@ pub(crate) mod tests {
          ("contact", "outlook.com"),
          ("keybox", "oneplus"),
          ("app", "12.54.2-prod.01"),
+         ("seed", "deadbeef1234"),
       ] {
          assert_eq!(made.fact(key), value, "{key}");
       }

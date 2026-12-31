@@ -33,8 +33,28 @@ pub use clearance::ClearanceStatus;
 pub use client::*;
 pub use grok_link::spawn_grok_worker;
 pub use filters::{
+   DEFAULT_NON_RESIDENTIAL_GAP_MS,
+   DEFAULT_RESIDENTIAL_GAP_MS,
+   FILTER_SYNC_MAX_GAP_MS,
+   FilterSync,
+   FilterSyncInput,
+   FilterSyncPanel,
    Resurrected,
    SafetyWrite,
+   describe_filter_sync,
+   filter_sync_tally,
+   format_gap_ms,
+   format_gap_secs_input,
+};
+pub use search_check::{
+   DEFAULT_SEARCH_CHECK_NON_RESIDENTIAL_GAP_MS,
+   DEFAULT_SEARCH_CHECK_RESIDENTIAL_GAP_MS,
+   SEARCH_CHECK_MAX_GAP_MS,
+   SearchCheck,
+   SearchCheckInput,
+   SearchCheckPanel,
+   describe_search_check,
+   search_check_tally,
 };
 pub use http::HttpClient;
 pub use parser::{

@@ -10,7 +10,7 @@ use crate::AppState;
 /// Axum matches in merge order, so anything that would be swallowed by
 /// `timeline`'s greedy `/{username}` must be merged before it.
 pub fn router(indexnow_key: &str) -> Router<AppState> {
-   Router::new()
+   let r = Router::new()
       .merge(super::seo::router(indexnow_key))
       .merge(super::agents::router())
       .merge(super::pages::router())
@@ -25,6 +25,7 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::admin_paygate::router())
       .merge(super::admin_autobuy::router())
       .merge(super::admin_antiddos::router())
+      .merge(super::admin_api_reads::router())
       .merge(super::admin_limits::router())
       .merge(super::admin_maintenance::router())
       .merge(super::admin_pacing::router())
@@ -56,8 +57,10 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::trending::router())
       .merge(super::community::router())
       .merge(super::notes::router())
-      .merge(super::unsupported::i_catchall_router())
-      .merge(super::timeline::router())
+      .merge(super::unsupported::i_catchall_router());
+   #[cfg(local_ext)]
+   let r = r.merge(crate::local_ext::router());
+   r.merge(super::timeline::router())
 }
 
 #[cfg(test)]

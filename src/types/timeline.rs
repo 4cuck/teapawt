@@ -394,20 +394,25 @@ mod tests {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct List {
-   pub id:           String,
-   pub name:         String,
-   pub user_id:      String,
-   pub username:     String,
-   pub description:  String,
-   pub members:      i32,
-   pub subscribers:  i32,
-   pub banner:       String,
+   pub id:              String,
+   pub name:            String,
+   pub user_id:         String,
+   pub username:        String,
+   pub owner_name:      String,
+   pub owner_verified:  Option<super::VerifiedType>,
+   pub owner_followers: Option<i64>,
+   pub created_at:      Option<i64>,
+   pub is_private:      Option<bool>,
+   pub description:     String,
+   pub members:         i32,
+   pub subscribers:     i32,
+   pub banner:          String,
    /// Custom list image. Empty when X would show a colored list icon instead.
-   pub cover:        String,
+   pub cover:           String,
    /// Short line X already formatted, such as "73 members".
-   pub members_text: String,
+   pub members_text:    String,
    /// Short line X already formatted, such as "587 followers including @name".
-   pub followers:    String,
+   pub followers:       String,
    /// Member photos shown beside the follower line.
-   pub pictures:     Vec<String>,
+   pub pictures:        Vec<String>,
 }

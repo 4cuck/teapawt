@@ -314,25 +314,72 @@ struct Index {
    overrides:    HashMap<i64, limits::SearchOverride>,
    sessions:     HashMap<String, i64>,
    addresses:    HashMap<String, Vec<i64>>,
-   /// SHA-256 of an API key, mapped to the pass that minted it.
-   keys:         HashMap<String, i64>,
+   /// SHA-256 of an API key, mapped to `(account_id, label)`.
+   keys:         HashMap<String, (i64, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct PresentedKey {
+   account_id: i64,
+   label:      Option<String>,
+}
+
+/// Authenticated Search Pass caller resolved from the in-memory index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassIdentity {
+   pub account_id: i64,
+   pub auth_kind:  &'static str,
+   pub key_label:  String,
 }
 
 tokio::task_local! {
    /// Set for a request that sent the API key of a pass that is paid up,
-   /// carrying the owning account id. The key is checked once where the
-   /// request comes in, and every later question about the pass reads this.
-   static PRESENTED_KEY: i64;
+   /// carrying the owning account id and key label. The key is checked once
+   /// where the request comes in, and every later question about the pass
+   /// reads this.
+   static PRESENTED_KEY: PresentedKey;
 }
 
 /// Run `future` as a request that sent a live API key owned by `account_id`.
+#[cfg(test)]
 pub async fn scope_presented<F: std::future::Future>(account_id: i64, future: F) -> F::Output {
-   PRESENTED_KEY.scope(account_id, future).await
+   PRESENTED_KEY
+      .scope(
+         PresentedKey {
+            account_id,
+            label: None,
+         },
+         future,
+      )
+      .await
+}
+
+/// Run `future` as a request that sent a live API key owned by `account_id`
+/// with its stored key prefix `label` (e.g. `tpk_1a2b3c4d`).
+pub async fn scope_presented_with_label<F: std::future::Future>(
+   account_id: i64,
+   label: String,
+   future: F,
+) -> F::Output {
+   PRESENTED_KEY
+      .scope(
+         PresentedKey {
+            account_id,
+            label: Some(label),
+         },
+         future,
+      )
+      .await
 }
 
 /// Account id of the live API key presented on this request, if any.
 pub(crate) fn presented_account_id() -> Option<i64> {
-   PRESENTED_KEY.try_with(|id| *id).ok()
+   PRESENTED_KEY.try_with(|key| key.account_id).ok()
+}
+
+/// Label of the live API key presented on this request, if any.
+pub(crate) fn presented_key_label() -> Option<String> {
+   PRESENTED_KEY.try_with(|key| key.label.clone()).ok().flatten()
 }
 
 /// Whether this request sent an API key for a pass that is still paid up.
@@ -421,10 +468,46 @@ impl Index {
    }
 
    /// Whether `hash` is an API key for a pass that is still paid up,
+   /// returning the owning account id and key label.
+   fn key_identity(&self, hash: &str, now: i64) -> Option<(i64, String)> {
+      let (id, label) = self.keys.get(hash)?;
+      self.active(*id, now).then(|| (*id, label.clone()))
+   }
+
+   /// Whether `hash` is an API key for a pass that is still paid up,
    /// returning the owning account id.
+   #[cfg(test)]
    fn key_account(&self, hash: &str, now: i64) -> Option<i64> {
-      let &id = self.keys.get(hash)?;
-      self.active(id, now).then_some(id)
+      self.key_identity(hash, now).map(|(id, _)| id)
+   }
+
+   fn request_identity(&self, jar: Option<&CookieJar>, now: i64) -> Option<PassIdentity> {
+      if let Some(account_id) = presented_account_id() {
+         let key_label = presented_key_label().unwrap_or_else(|| "api_key".to_owned());
+         return Some(PassIdentity {
+            account_id,
+            auth_kind: "api_key",
+            key_label,
+         });
+      }
+      if let Some(account_id) = jar
+         .and_then(session_hash)
+         .and_then(|hash| self.sessions.get(&hash).copied())
+         .filter(|&id| self.active(id, now))
+      {
+         return Some(PassIdentity {
+            account_id,
+            auth_kind: "cookie",
+            key_label: "cookie".to_owned(),
+         });
+      }
+      self.address_account(now).map(|account_id| {
+         PassIdentity {
+            account_id,
+            auth_kind: "ip",
+            key_label: "ip".to_owned(),
+         }
+      })
    }
 
    /// Whether `hash` is an API key for a pass that is still paid up.
@@ -568,10 +651,10 @@ impl PassStore {
                   .push(row.get(1));
             }
             for row in db
-               .query("SELECT key_hash, account_id FROM pass_keys", &[])
+               .query("SELECT key_hash, account_id, label FROM pass_keys", &[])
                .await?
             {
-               index.keys.insert(row.get(0), row.get(1));
+               index.keys.insert(row.get(0), (row.get(1), row.get(2)));
             }
             *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
             Ok(())
@@ -594,19 +677,51 @@ impl PassStore {
    }
 
    /// Whether `key` belongs to a pass that is still paid up, returning its
+   /// owning account id and stored prefix label.
+   #[must_use]
+   pub fn accept_key_identity(&self, key: &str) -> Option<(i64, String)> {
+      let canonical = secret::canonical_api_key(key)?;
+      self.key_owner_with_label(&ApiKeyHash(secret::digest(&canonical)))
+   }
+
+   /// Whether `key` belongs to a pass that is still paid up, returning its
    /// owning account id.
    #[must_use]
    pub fn accept_key_account(&self, key: &str) -> Option<i64> {
-      let canonical = secret::canonical_api_key(key)?;
-      self.key_owner(&ApiKeyHash(secret::digest(&canonical)))
+      self.accept_key_identity(key).map(|(id, _)| id)
    }
 
-   pub(crate) fn key_owner(&self, hash: &ApiKeyHash) -> Option<i64> {
+   pub(crate) fn key_owner_with_label(&self, hash: &ApiKeyHash) -> Option<(i64, String)> {
       self
          .index
          .read()
          .unwrap_or_else(PoisonError::into_inner)
-         .key_account(&hash.0, now())
+         .key_identity(&hash.0, now())
+   }
+
+   /// Identify the active Search Pass account backing this request (API key,
+   /// signed-in cookie, or whitelisted IP) from the in-memory index.
+   #[must_use]
+   pub fn identify_request(&self, jar: Option<&CookieJar>) -> Option<PassIdentity> {
+      self
+         .index
+         .read()
+         .unwrap_or_else(PoisonError::into_inner)
+         .request_identity(jar, now())
+   }
+
+   /// Every whitelisted IP/CIDR key currently backed by at least one paid-up
+   /// Search Pass, for syncing Cloudflare's `$teapot_pass_ips` bypass list.
+   #[must_use]
+   pub fn active_whitelisted_ips(&self) -> Vec<String> {
+      let now = now();
+      let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+      index
+         .addresses
+         .iter()
+         .filter(|(_, accounts)| accounts.iter().any(|&id| index.active(id, now)))
+         .map(|(ip, _)| ip.clone())
+         .collect()
    }
 
    /// Whether `key` belongs to a pass that is still paid up.
@@ -1965,7 +2080,8 @@ impl PassStore {
       let mut index = self.index.write().unwrap();
       let hash = secret::digest(key);
       if let Some(id) = owner {
-         index.keys.insert(hash, id);
+         let label = key.get(..12).unwrap_or(key).to_owned();
+         index.keys.insert(hash, (id, label));
       } else {
          index.keys.remove(&hash);
       }
@@ -2098,8 +2214,8 @@ mod tests {
       let mut index = Index::default();
       index.paid_until.insert(1, now + 10);
       index.paid_until.insert(2, now - 10);
-      index.keys.insert("paid".into(), 1);
-      index.keys.insert("lapsed".into(), 2);
+      index.keys.insert("paid".into(), (1, "tpk_paid0001".into()));
+      index.keys.insert("lapsed".into(), (2, "tpk_lapsed02".into()));
       assert!(index.key_active("paid", now));
       assert!(!index.key_active("lapsed", now));
       assert!(!index.key_active("missing", now));

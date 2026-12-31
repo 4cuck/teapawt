@@ -303,11 +303,15 @@ async fn home(State(state): State<AppState>, jar: CookieJar, headers: HeaderMap)
       let check_minutes = (gate.pass_minutes > 0).then_some(gate.pass_minutes);
       crate::views::anti_ddos::gate_notice(check_minutes)
    });
+   let edge_note = gate
+      .cloudflare_turnstile
+      .then(crate::views::anti_ddos::edge_turnstile_notice);
    let price = crate::donations::format_usd(state.passes.price_cents());
    let public_source = public_search.then(|| search_access.public_source());
    let notice = Some(html! {
        (donate_view::donate_drive_banner(&progress))
        (maintenance_notice(search_access, search_paused))
+       @if let Some(edge_note) = edge_note { (edge_note) }
        @if let Some(gate_note) = gate_note { (gate_note) }
        @if let Some(firefox_note) = firefox_note { (firefox_note) }
    });

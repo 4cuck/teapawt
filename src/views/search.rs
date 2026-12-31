@@ -535,6 +535,9 @@ pub enum SearchNotice {
    Cached,
    /// Community-search results for a free visitor.
    Degraded,
+   /// Cached or community-search results served because a Search Pass holder
+   /// reached their live search rate limit in browser mode.
+   PassDegraded,
    /// A stored page, served because X failed just now. Not part of degraded
    /// search: a Search Pass holder can be shown one too.
    Stale,
@@ -561,6 +564,10 @@ impl SearchNotice {
             "These results include only community posts and may be incomplete. This is temporary \
              and applies only to free searches: Search Pass holders get full, live results."
          },
+         Self::PassDegraded => {
+            "Your Search Pass live rate limit was reached. Showing cached or community results \
+             until your limit resets."
+         },
          Self::Stale => {
             "Live search is temporarily unavailable. These cached results may be incomplete or out \
              of date."
@@ -568,10 +575,21 @@ impl SearchNotice {
       }
    }
 
+   /// Adapt a degraded notice for a browser Search Pass holder who fell back
+   /// after hitting their live rate limit.
+   #[must_use]
+   pub const fn for_browser(self, has_pass: bool) -> Self {
+      if has_pass && matches!(self, Self::Cached | Self::Degraded) {
+         Self::PassDegraded
+      } else {
+         self
+      }
+   }
+
    /// Whether a Search Pass would have been given the full answer.
    #[must_use]
    pub const fn free_only(self) -> bool {
-      !matches!(self, Self::Stale)
+      !matches!(self, Self::Stale | Self::PassDegraded)
    }
 }
 
@@ -847,6 +865,15 @@ mod tests {
       let page = with_notice(html! { p { "results" } }, Some(stale)).into_string();
       assert!(page.contains("Limited search results"), "{page}");
       assert!(!page.contains("/search-pass"), "{page}");
+
+      let pass_deg = SearchNotice::Cached.for_browser(true);
+      assert_eq!(pass_deg, SearchNotice::PassDegraded);
+      assert!(!pass_deg.free_only());
+      assert!(pass_deg.text().contains("rate limit"));
+      let pass_page = with_notice(html! { p { "results" } }, Some(pass_deg)).into_string();
+      assert!(pass_page.contains("Limited search results"), "{pass_page}");
+      assert!(!pass_page.contains("/search-pass"), "{pass_page}");
+      assert!(!pass_page.contains("free searches"), "{pass_page}");
 
       assert_eq!(
          with_notice(html! { p { "results" } }, None).into_string(),

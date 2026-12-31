@@ -831,7 +831,10 @@ async fn addresses(
             .remove_address(account_id, form.ip.trim())
             .await
          {
-            Ok(()) => see_note("removed"),
+            Ok(()) => {
+               spawn_pass_ip_sync(&state);
+               see_note("removed")
+            },
             Err(err) => {
                tracing::warn!("search pass address not removed: {err}");
                see_note("unavailable")
@@ -844,7 +847,10 @@ async fn addresses(
       return see_note("bad-ip");
    };
    match state.passes.add_address(account_id, &key).await {
-      Ok(Listing::Added) => see_note("added"),
+      Ok(Listing::Added) => {
+         spawn_pass_ip_sync(&state);
+         see_note("added")
+      },
       Ok(Listing::AlreadyListed) => see_note("listed"),
       Ok(Listing::Full) => see_note("full"),
       Err(err) => {
@@ -852,6 +858,19 @@ async fn addresses(
          see_note("unavailable")
       },
    }
+}
+
+fn spawn_pass_ip_sync(state: &AppState) {
+   if !state.cloudflare.configured() {
+      return;
+   }
+   let edge = state.cloudflare.clone();
+   let ips = state.passes.active_whitelisted_ips();
+   tokio::spawn(async move {
+      if let Err(err) = edge.sync_pass_ips(&ips).await {
+         tracing::warn!("Cloudflare pass IP list sync failed after address update: {err}");
+      }
+   });
 }
 
 #[derive(Deserialize)]

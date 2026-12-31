@@ -5,7 +5,10 @@ mod android_version;
 mod api;
 mod attest_key;
 mod autobuy;
+#[cfg(local_ext)]
+include!(concat!(env!("OUT_DIR"), "/local_ext.rs"));
 mod cache;
+mod cloudflare;
 mod config;
 mod donations;
 mod error;
@@ -13,6 +16,7 @@ mod gate;
 mod graphql_methods;
 mod grok_pool;
 mod keyboxes;
+mod pass_reads;
 mod passes;
 mod paygate;
 mod paygate_ledger;
@@ -138,7 +142,9 @@ pub struct Shared {
    pub trusted_proxies:     Arc<[IpAddr]>,
    pub donations:           Arc<donations::DonationLedger>,
    pub paygate_ledger:      paygate_ledger::PayGateLedger,
+   pub pass_reads:          pass_reads::PassReadTracker,
    pub passes:              Arc<passes::PassStore>,
+   pub cloudflare:          cloudflare::CloudflareEdge,
    /// Buys X accounts when the search pools run low. Inert without a
    /// configured seller.
    pub autobuy:             autobuy::AutoBuy,
@@ -345,9 +351,10 @@ async fn main() -> eyre::Result<()> {
    .await?
    .with_telemetry(stats.clone())
    .with_android_version(Arc::clone(&android_version));
-   // Every search account holds a random provider + max-lifetime sticky
-   // session from the start; new accounts are assigned as they are imported.
-   residential_proxies.ensure_assignments(&api.sessions.search_session_ids());
+   // Every search account holds its signup proxy exit (or a residential
+   // provider + sticky session) from the start; new accounts are assigned
+   // before entering the pool.
+   api.reconcile_residential_assignments();
    api.sessions.set_telemetry(stats.clone());
    // Before any account is handed a call: the zone it says is its exit's
    // from the first one. Nothing is asked unless `timezoneFromExit` is set.
@@ -433,6 +440,40 @@ async fn main() -> eyre::Result<()> {
    )
    .await;
 
+   // Cloudflare edge anti-scraping Turnstile manager & `$teapot_pass_ips` sync.
+   let cloudflare = cloudflare::CloudflareEdge::new(
+      config.cloudflare.clone(),
+      gate.settings().cloudflare_turnstile,
+   );
+   if cloudflare.configured() {
+      let cf_sync = cloudflare.clone();
+      let passes_sync = Arc::clone(&passes);
+      let cf_enabled = gate.settings().cloudflare_turnstile;
+      tokio::spawn(async move {
+         // Initial pass IP sync + rule reconciliation on startup, then periodic IP sync.
+         let ips = passes_sync.active_whitelisted_ips();
+         if let Err(err) = cf_sync.sync_pass_ips(&ips).await {
+            tracing::warn!("initial Cloudflare pass IP sync failed: {err}");
+         }
+         if let Err(err) = cf_sync.set_turnstile_enabled(cf_enabled).await {
+            tracing::warn!("initial Cloudflare edge Turnstile sync failed: {err}");
+         }
+         let mut interval = tokio::time::interval(Duration::from_secs(600));
+         interval.tick().await;
+         loop {
+            interval.tick().await;
+            let ips = passes_sync.active_whitelisted_ips();
+            if let Err(err) = cf_sync.sync_pass_ips(&ips).await {
+               tracing::warn!("periodic Cloudflare pass IP sync failed: {err}");
+            }
+         }
+      });
+   }
+
+   // Persistent Search Pass API reads & bandwidth tracker for `/admin/stats/api-reads`.
+   let pass_reads = pass_reads::PassReadTracker::open();
+   pass_reads.init_and_spawn().await;
+
    let search_gate = search_gate::SearchGate::open(
       config.search_gate.resolve(&config.turnstile),
       config.search_gate.maintenance_public_search.unwrap_or(true),
@@ -477,7 +518,9 @@ async fn main() -> eyre::Result<()> {
       trusted_proxies: trusted_proxies.into(),
       donations: donations::DonationLedger::open(&config.donations.ledger_file),
       paygate_ledger,
+      pass_reads,
       passes,
+      cloudflare,
       autobuy,
       gate,
       search_gate,
@@ -493,6 +536,8 @@ async fn main() -> eyre::Result<()> {
    }));
 
    // Build the router with specific routes before static files
+   #[cfg(local_ext)]
+   local_ext::spawn(state.clone());
    let static_dir = config.server.static_dir.clone();
    let app = Router::new()
         .merge(routes::router(&config.config.indexnow_key))

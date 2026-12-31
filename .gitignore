@@ -5,6 +5,7 @@
 !.editorconfig
 !.envrc
 !.gitignore
+!build.rs
 !.rustfmt.toml
 !.taplo.toml
 !flake.lock

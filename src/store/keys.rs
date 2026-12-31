@@ -51,6 +51,29 @@ pub fn list_members(id: &str, cursor: Option<&str>) -> String {
    format!("list_members|{id}|{}", cursor.unwrap_or(""))
 }
 
+pub fn list_members_count(id: &str, count: u32, cursor: Option<&str>) -> String {
+   format!("list_members|{id}|{count}|{}", cursor.unwrap_or(""))
+}
+
+pub fn list_slug(username: &str, slug: &str) -> String {
+   format!(
+      "list_slug|{}|{}",
+      username.to_ascii_lowercase(),
+      slug.to_ascii_lowercase()
+   )
+}
+
+pub fn user_lists(user_id: &str, count: u32, cursor: Option<&str>) -> String {
+   format!("user_lists|{user_id}|{count}|{}", cursor.unwrap_or(""))
+}
+
+pub fn list_memberships(user_id: &str, count: u32, cursor: Option<&str>) -> String {
+   format!(
+      "list_memberships|{user_id}|{count}|{}",
+      cursor.unwrap_or("")
+   )
+}
+
 pub fn community_meta(id: &str) -> String {
    format!("comm_meta|{id}")
 }
@@ -166,6 +189,17 @@ pub fn search_users_cursor(query: &str, cursor: &str) -> String {
 
 pub fn search_lists(query: &str, cursor: Option<&str>) -> String {
    format!("search_lists|{}|{}", search_text(query), cursor.unwrap_or(""))
+}
+
+pub fn search_lists_count(query: &str, count: u32, cursor: Option<&str>) -> String {
+   if count == 20 {
+      return search_lists(query, cursor);
+   }
+   format!(
+      "search_lists|{count}|{}|{}",
+      search_text(query),
+      cursor.unwrap_or("")
+   )
 }
 
 pub fn article(id: &str) -> String {

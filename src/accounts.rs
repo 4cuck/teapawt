@@ -730,35 +730,37 @@ impl AccountStore {
             summary.imported += 1;
          }
       }
-      let imported = count_to_db(summary.imported)?;
-      let duplicates = count_to_db(summary.duplicates)?;
-      let invalid = count_to_db(summary.invalid)?;
-      let batch_pool = pool.as_str();
-      let batch_id: i64 = tx
-         .query_one(
-            "INSERT INTO account_import_batches \
-             (imported_at, imported, duplicates, invalid, pool, source) \
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-            &[
-               &imported_at,
-               &imported,
-               &duplicates,
-               &invalid,
-               &batch_pool,
-               &source_label,
-            ],
-         )
-         .await
-         .map_err(db_error)?
-         .try_get(0)
-         .map_err(db_error)?;
-      if !inserted_ids.is_empty() {
-         tx.execute(
-            "UPDATE account_sessions SET import_batch_id = $1 WHERE id = ANY($2)",
-            &[&batch_id, &inserted_ids],
-         )
-         .await
-         .map_err(db_error)?;
+      if source_label != "autoreg" {
+         let imported = count_to_db(summary.imported)?;
+         let duplicates = count_to_db(summary.duplicates)?;
+         let invalid = count_to_db(summary.invalid)?;
+         let batch_pool = pool.as_str();
+         let batch_id: i64 = tx
+            .query_one(
+               "INSERT INTO account_import_batches \
+                (imported_at, imported, duplicates, invalid, pool, source) \
+                VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+               &[
+                  &imported_at,
+                  &imported,
+                  &duplicates,
+                  &invalid,
+                  &batch_pool,
+                  &source_label,
+               ],
+            )
+            .await
+            .map_err(db_error)?
+            .try_get(0)
+            .map_err(db_error)?;
+         if !inserted_ids.is_empty() {
+            tx.execute(
+               "UPDATE account_sessions SET import_batch_id = $1 WHERE id = ANY($2)",
+               &[&batch_id, &inserted_ids],
+            )
+            .await
+            .map_err(db_error)?;
+         }
       }
       tx.commit().await.map_err(db_error)?;
       self.invalidate_stats_cache();
@@ -773,8 +775,8 @@ impl AccountStore {
       let client = self.client.lock().await;
       client
          .query(
-            "SELECT imported_at, imported, duplicates, invalid FROM account_import_batches ORDER \
-             BY id DESC LIMIT 10",
+            "SELECT imported_at, imported, duplicates, invalid FROM account_import_batches \
+             WHERE coalesce(source, '') <> 'autoreg' ORDER BY id DESC LIMIT 10",
             &[],
          )
          .await
@@ -1116,6 +1118,57 @@ impl AccountStore {
          .into_iter()
          .map(|row| row.get(0))
          .collect())
+   }
+
+   /// Account IDs whose signup device record used a creation `seed` matching `seed_query`.
+   pub async fn find_identities_by_seed(&self, seed_query: &str, limit: i64) -> Result<Vec<i64>> {
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let clean = seed_query.trim().replace(['\\', '%', '_'], "");
+      if clean.is_empty() {
+         return Ok(Vec::new());
+      }
+      let pattern = format!("%{clean}%");
+      Ok(client
+         .query(
+            "SELECT id FROM account_sessions
+          WHERE coalesce(body->'signup'->'device'->>'seed', '') ILIKE $1
+          ORDER BY ordinal DESC LIMIT $2",
+            &[&pattern, &limit.clamp(1, 500)],
+         )
+         .await
+         .map_err(db_error)?
+         .into_iter()
+         .map(|row| row.get(0))
+         .collect())
+   }
+
+   /// Creation seeds for the given accounts (from stored signup device metadata, when present).
+   pub async fn account_seeds(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+      if ids.is_empty() {
+         return Ok(HashMap::new());
+      }
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let rows = client
+         .query(
+            "SELECT id, coalesce(body->'signup'->'device'->>'seed', '')
+          FROM account_sessions
+          WHERE id = ANY($1)",
+            &[&ids],
+         )
+         .await
+         .map_err(db_error)?;
+      let mut out = HashMap::with_capacity(rows.len());
+      for row in rows {
+         let id: i64 = row.try_get(0).map_err(db_error)?;
+         let seed: String = row.try_get(1).map_err(db_error)?;
+         let trimmed = seed.trim();
+         if !trimmed.is_empty() {
+            out.insert(id, trimmed.to_owned());
+         }
+      }
+      Ok(out)
    }
 
    pub async fn stats(&self) -> Result<Stats> {

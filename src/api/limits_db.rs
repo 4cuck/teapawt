@@ -216,6 +216,58 @@ impl Connected {
             Err(err) => tracing::warn!(id, "ignoring unreadable session row: {err}"),
          }
       }
+      // Best-effort backfill of cumulative search count for existing accounts
+      // persisted before `search_total_count` existed so accounts already at
+      // or past the taper-off threshold immediately move to SOCKS5 on startup.
+      let mut backfill: HashMap<i64, u64> = HashMap::new();
+      if let Ok(rows) = self
+         .client
+         .query(
+            "SELECT account_id, (searches + empty)::bigint FROM signup_outcomes WHERE (searches + \
+             empty) > 0",
+            &[],
+         )
+         .await
+      {
+         for row in rows {
+            let id: i64 = row.get(0);
+            let n: i64 = row.get(1);
+            if n > 0 {
+               let entry = backfill.entry(id).or_insert(0);
+               *entry = (*entry).max(n as u64);
+            }
+         }
+      }
+      if let Ok(rows) = self
+         .client
+         .query(
+            "SELECT session_id, COALESCE(SUM(non_empty + empty), 0)::bigint FROM \
+             stats_search_account_minutes GROUP BY session_id",
+            &[],
+         )
+         .await
+      {
+         for row in rows {
+            let id: i64 = row.get(0);
+            let n: i64 = row.get(1);
+            if n > 0 {
+               let entry = backfill.entry(id).or_insert(0);
+               *entry = (*entry).max(n as u64);
+            }
+         }
+      }
+      for (id, lim) in &mut limits {
+         if lim.search_total_count == 0 {
+            let seed = backfill
+               .get(id)
+               .copied()
+               .unwrap_or(0)
+               .max(u64::from(lim.search_day_count));
+            if seed > 0 {
+               lim.search_total_count = seed;
+            }
+         }
+      }
       Ok(limits)
    }
 

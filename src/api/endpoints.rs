@@ -69,10 +69,20 @@ pub const GRAPH_NFL_SCHEDULE: &str = "I0s-QbdS2Bq_PRCSTCoz8g/NFLSchedule";
 pub const GRAPH_AI_TREND: &str = "70JIli1rci1EkuMbkjGBiw/AiTrendByRestId";
 /// Lists search uses the same query id with `product=Lists`.
 pub const GRAPH_SEARCH_LISTS: &str = GRAPH_SEARCH_TIMELINE;
+/// Dedicated key for `list_search` so it routes through Android's
+/// `SearchTimelineQuery` (`timeline_type: "Lists"`) across suspended view
+/// accounts instead of the web/search-pass `SearchTimeline` bucket.
+pub const GRAPH_LIST_SEARCH: &str = "sWZ1gDRWJeyq091NSuyu8A/ListSearch";
+/// Dedicated key for people search (`f=users`) so it routes through Android's
+/// `SearchTimelineQuery` (`timeline_type: "People"`) across suspended view
+/// accounts instead of the web/search-pass `SearchTimeline` bucket.
+pub const GRAPH_PEOPLE_SEARCH: &str = "sWZ1gDRWJeyq091NSuyu8A/PeopleSearch";
 pub const GRAPH_LIST_BY_ID: &str = "T-YE5ZY0cd0UVtWu8AP04Q/ListByRestId";
 pub const GRAPH_LIST_BY_SLUG: &str = "K6wihoTiTrzNzSF8y1aeKQ/ListBySlug";
 pub const GRAPH_LIST_TWEETS: &str = "wD-euF_1WoOc5VygdYIhYA/ListLatestTweetsTimeline";
 pub const GRAPH_LIST_MEMBERS: &str = "BQp2IEYkgxuSxqbTAr1e1g/ListMembers";
+pub const GRAPH_LIST_OWNERSHIPS: &str = "xcq9Wy_zlLIXaG7VK99Hew/ListOwnerships";
+pub const GRAPH_LIST_MEMBERSHIPS: &str = "WadnzGZ8WErxkx75fEckuw/ListMemberships";
 pub const GRAPH_USER_TWEETS_AND_REPLIES: &str = "kkaJ0Mf34PZVarrxzLihjg/UserTweetsAndReplies";
 /// Web query for a profile's Replies tab. It lists replies and threads alone:
 /// X's current web client has no tab with the account's other posts beside
@@ -474,7 +484,28 @@ pub fn user_replies_vars(user_id: &str, cursor: Option<&str>) -> String {
 }
 
 pub fn list_members_vars(list_id: &str, cursor: Option<&str>) -> String {
-   vars(json!({ "listId": list_id, "cursor": cursor, "count": 20 }))
+   list_members_vars_count(list_id, cursor, 20)
+}
+
+pub fn list_members_vars_count(list_id: &str, cursor: Option<&str>, count: u32) -> String {
+   vars(json!({ "listId": list_id, "cursor": cursor, "count": count }))
+}
+
+pub fn list_ownerships_vars(user_id: &str, cursor: Option<&str>, count: u32) -> String {
+   vars(json!({
+      "userId": user_id,
+      "count": count,
+      "cursor": cursor,
+      "isListMemberTargetUserId": "0",
+   }))
+}
+
+pub fn list_memberships_vars(user_id: &str, cursor: Option<&str>, count: u32) -> String {
+   vars(json!({
+      "userId": user_id,
+      "count": count,
+      "cursor": cursor,
+   }))
 }
 
 pub fn list_by_slug_vars(screen_name: &str, list_slug: &str) -> String {
@@ -844,6 +875,19 @@ pub fn game_referer(endpoint: &str, variables: &str) -> Option<String> {
 /// on this query id, and the cursor is omitted on the first page.
 pub fn search_list_vars(raw_query: &str, cursor: Option<&str>) -> String {
    search_vars(raw_query, cursor, "Lists")
+}
+
+pub fn search_list_vars_count(raw_query: &str, cursor: Option<&str>, count: u32) -> String {
+   let variables = SearchTimelineVars {
+      raw_query,
+      count,
+      cursor,
+      query_source: "typed_query",
+      product: "Lists",
+      with_grok_translated_bio: false,
+      with_quick_promote_eligibility_tweet_fields: false,
+   };
+   serde_json::to_string(&variables).expect("strings, a number and flags always serialize")
 }
 
 /// Variables for the global community post search fallback. Not taken from a

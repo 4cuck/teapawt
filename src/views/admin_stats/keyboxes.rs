@@ -94,6 +94,15 @@ fn content(panel: &KeyboxPanel, now: i64) -> Markup {
                   span class="admin-badge admin-badge--warn" { "No usable keybox" }
                }
                span class="admin-badge admin-badge--neutral" { (panel.total) " total" }
+               @if panel.hardware > 0 {
+                  span class="admin-badge admin-badge--ok" { (panel.hardware) " hardware" }
+               }
+               @if panel.rkp > 0 {
+                  span class="admin-badge admin-badge--neutral" { (panel.rkp) " RKP" }
+               }
+               @if panel.autoreg_only > 0 {
+                  span class="admin-badge admin-badge--warn" { (panel.autoreg_only) " autoreg-only" }
+               }
                @if panel.disabled > 0 {
                   span class="admin-badge admin-badge--neutral" { (panel.disabled) " disabled" }
                }
@@ -143,29 +152,53 @@ fn submit_card() -> Markup {
          p class="admin-hint" {
             "Paste an "
             code { "AndroidAttestation" }
-            " keybox XML (an EC private key and its certificate chain). Choose the phone brand the "
-            "keybox should present as — accounts that attest through it will spoof a current model "
-            "of that brand. The XML holds a private key and is never shown again after submit; the "
-            "leaf's expiry and Google revocation status are detected automatically."
+            " keybox XML (an EC private key and its certificate chain). Leave the brand on "
+            strong { "Auto-detect" }
+            " to inspect the XML automatically, or pick a specific brand override. The XML holds a "
+            "private key and is never shown again after submit; the leaf's expiry and Google "
+            "revocation status are detected automatically."
          }
          div class="admin-field-grid" {
             label class="admin-filter-field" {
                "Device brand"
                select id="keybox-brand" data-keybox="brand" {
+                  option value="auto" selected { "Auto-detect (recommended)" }
                   @for brand in Brand::ALL {
-                     option value=(brand.as_str()) selected[brand == Brand::OnePlus] { (brand.label()) }
+                     option value=(brand.as_str()) { (brand.label()) }
                   }
                }
             }
          }
          label class="admin-filter-field" {
             "Keybox XML"
-            textarea id="keybox-xml" data-keybox="xml" rows="10" spellcheck="false"
+            textarea id="keybox-xml" data-keybox="xml" rows="8" spellcheck="false"
                autocapitalize="off" autocomplete="off"
                placeholder="<?xml version=\"1.0\"?><AndroidAttestation>…</AndroidAttestation>" {}
          }
          div class="admin-action-buttons" {
             button class="admin-btn admin-btn--primary" type="button" data-keybox-submit { "Submit keybox" }
+         }
+         hr style="border:none;border-top:1px solid var(--admin-border);margin:16px 0 12px;";
+         h3 style="margin:0 0 4px;" { "Bulk upload" }
+         p class="admin-hint" {
+            "Add many at once: pick any number of keybox "
+            code { ".xml" }
+            " files (a file packed with several "
+            code { "<Keybox>" }
+            " blocks is split automatically). The chosen brand above applies to all, or leave it on "
+            strong { "Auto-detect" }
+            ". Up to 512 MB per upload."
+         }
+         div class="admin-field-grid" {
+            label class="admin-filter-field" {
+               "Keybox files"
+               input id="keybox-files" type="file" multiple
+                  accept=".xml,.txt,text/xml,application/xml" {}
+            }
+         }
+         div class="admin-action-buttons" {
+            button class="admin-btn admin-btn--primary" type="button" data-keybox-bulk { "Upload selected files" }
+            span id="keybox-files-count" class="admin-hint" {}
          }
       }
    }
@@ -173,21 +206,37 @@ fn submit_card() -> Markup {
 
 fn keybox_row(row: &KeyboxRow) -> Markup {
    let (badge_class, badge_text) = status(row);
+   let kind_cls = if row.kind == "hardware" {
+      "admin-badge admin-badge--ok"
+   } else {
+      "admin-badge admin-badge--neutral"
+   };
+   // Detail that used to take a second line now lives in a hover title, so each
+   // keybox is a single dense row (operators run 40+ at a time).
+   let id_serial = format!("id {} · serial {}", row.id, row.fingerprint);
+   let enrol = format!(
+      "enrol ok {} · 429 {} · refused {}",
+      row.enrolments_ok, row.enrolments_rate_limited, row.enrolments_refused
+   );
    html! {
       tr {
-         td {
+         td title=(id_serial) {
             strong { (row.brand_label) }
-            br;
-            span class="admin-hint" { "serial " (row.fingerprint) }
+            " "
+            span class=(kind_cls) { (row.kind_label) }
+            @if row.autoreg_only {
+               " "
+               span class="admin-badge admin-badge--warn" { "autoreg" }
+            }
          }
-         td {
+         td title=(enrol) {
             span class=(badge_class) { (badge_text) }
+            @if row.cooldown_secs > 0 {
+               " "
+               span class="admin-badge admin-badge--warn" { (row.cooldown_secs) "s" }
+            }
          }
-         td {
-            (expiry_label(row))
-            br;
-            span class="admin-hint" { (minute_label(row.expiry)) }
-         }
+         td title=(minute_label(row.expiry)) { (expiry_label(row)) }
          td { (minute_label(row.added_at)) }
          td {
             div class="admin-action-buttons" {
@@ -195,6 +244,14 @@ fn keybox_row(row: &KeyboxRow) -> Markup {
                   button class="admin-btn" type="button" data-keybox-disable=(row.id) { "Disable" }
                } @else {
                   button class="admin-btn admin-btn--primary" type="button" data-keybox-enable=(row.id) { "Enable" }
+               }
+               @if row.autoreg_only {
+                  button class="admin-btn" type="button" data-keybox-role=(row.id) data-autoreg-only="false" { "Share" }
+               } @else {
+                  button class="admin-btn" type="button" data-keybox-role=(row.id) data-autoreg-only="true" { "Reserve" }
+               }
+               @if row.refused || row.cooldown_secs > 0 {
+                  button class="admin-btn admin-btn--primary" type="button" data-keybox-reset=(row.id) { "Retry" }
                }
                button class="admin-btn admin-btn--danger" type="button" data-keybox-delete=(row.id) { "Delete" }
             }
@@ -251,42 +308,59 @@ mod tests {
 
    fn sample_panel() -> KeyboxPanel {
       KeyboxPanel {
-         store_error: None,
-         total:       2,
-         usable:      1,
-         expired:     1,
-         revoked:     0,
-         disabled:    0,
-         keyboxes:    vec![
+         store_error:  None,
+         total:        2,
+         usable:       1,
+         hardware:     0,
+         rkp:          2,
+         autoreg_only: 0,
+         expired:      1,
+         revoked:      0,
+         disabled:     0,
+         keyboxes:     vec![
             KeyboxRow {
-               id:              11,
-               brand:           "oneplus".to_owned(),
-               brand_label:     "OnePlus".to_owned(),
-               fingerprint:     "8a39be66f74c4f23ab1698bb719c8a5e".to_owned(),
-               expiry:          1_798_000_000,
-               expires_in_days: 42,
-               expired:         false,
-               enabled:         true,
-               revoked:         false,
-               refused:         false,
-               usable:          true,
-               note:            String::new(),
-               added_at:        1_700_000_050,
+               id:                      11,
+               brand:                   "oneplus".to_owned(),
+               brand_label:             "OnePlus".to_owned(),
+               kind:                    "rkp".to_owned(),
+               kind_label:              "RKP".to_owned(),
+               fingerprint:             "8a39be66f74c4f23ab1698bb719c8a5e".to_owned(),
+               expiry:                  1_798_000_000,
+               expires_in_days:         42,
+               expired:                 false,
+               enabled:                 true,
+               autoreg_only:            false,
+               revoked:                 false,
+               refused:                 false,
+               usable:                  true,
+               cooldown_secs:           0,
+               enrolments_ok:           0,
+               enrolments_refused:      0,
+               enrolments_rate_limited: 0,
+               note:                    String::new(),
+               added_at:                1_700_000_050,
             },
             KeyboxRow {
-               id:              12,
-               brand:           "xiaomi".to_owned(),
-               brand_label:     "Xiaomi".to_owned(),
-               fingerprint:     "deadbeef".to_owned(),
-               expiry:          1_600_000_000,
-               expires_in_days: -5,
-               expired:         true,
-               enabled:         true,
-               revoked:         false,
-               refused:         false,
-               usable:          false,
-               note:            String::new(),
-               added_at:        1_600_000_000,
+               id:                      12,
+               brand:                   "xiaomi".to_owned(),
+               brand_label:             "Xiaomi".to_owned(),
+               kind:                    "rkp".to_owned(),
+               kind_label:              "RKP".to_owned(),
+               fingerprint:             "deadbeef".to_owned(),
+               expiry:                  1_600_000_000,
+               expires_in_days:         -5,
+               expired:                 true,
+               enabled:                 true,
+               autoreg_only:            false,
+               revoked:                 false,
+               refused:                 false,
+               usable:                  false,
+               cooldown_secs:           0,
+               enrolments_ok:           0,
+               enrolments_refused:      0,
+               enrolments_rate_limited: 0,
+               note:                    String::new(),
+               added_at:                1_600_000_000,
             },
          ],
       }
@@ -302,9 +376,10 @@ mod tests {
             "<a href=\"/admin/stats/keyboxes\" aria-current=\"page\">Android keyboxes</a>"
          )
       );
-      // The submit form offers every brand and defaults to OnePlus.
+      // The submit form defaults to Auto-detect and offers every brand.
       assert!(markup.contains("data-keybox=\"brand\""));
-      assert!(markup.contains("<option value=\"oneplus\" selected>OnePlus</option>"));
+      assert!(markup.contains("<option value=\"auto\" selected>Auto-detect (recommended)</option>"));
+      assert!(markup.contains("value=\"oneplus\""));
       assert!(markup.contains("value=\"xiaomi\""));
       assert!(markup.contains("value=\"motorola\""));
       assert!(markup.contains("data-keybox-submit"));
@@ -321,13 +396,16 @@ mod tests {
    #[test]
    fn an_empty_panel_recommends_submitting_a_keybox() {
       let panel = KeyboxPanel {
-         store_error: None,
-         total:       0,
-         usable:      0,
-         expired:     0,
-         revoked:     0,
-         disabled:    0,
-         keyboxes:    Vec::new(),
+         store_error:  None,
+         total:        0,
+         usable:       0,
+         hardware:     0,
+         rkp:          0,
+         autoreg_only: 0,
+         expired:      0,
+         revoked:      0,
+         disabled:     0,
+         keyboxes:     Vec::new(),
       };
       let markup = keyboxes("black", &panel).into_string();
       assert!(markup.contains("No usable keybox"));

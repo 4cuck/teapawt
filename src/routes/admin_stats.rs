@@ -111,6 +111,7 @@ pub(crate) struct InvestigationQuery {
    pub status: Option<String>,
    pub pool:   Option<String>,
    pub q:      Option<String>,
+   pub seed:   Option<String>,
    pub before: Option<i64>,
 }
 
@@ -148,6 +149,7 @@ impl InvestigationQuery {
                }
             },
             "q" => parsed.q = Some(trimmed.to_owned()),
+            "seed" => parsed.seed = Some(trimmed.to_owned()),
             "before" => {
                if let Ok(cursor) = trimmed.parse::<i64>()
                   && cursor > 0
@@ -163,6 +165,10 @@ impl InvestigationQuery {
 
    pub(crate) fn has_filters(&self) -> bool {
       self.q.as_deref().is_some_and(|val| !val.trim().is_empty())
+         || self
+            .seed
+            .as_deref()
+            .is_some_and(|val| !val.trim().is_empty())
          || self.kind.as_deref().is_some_and(|val| {
             let trimmed = val.trim();
             !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("all")
@@ -188,6 +194,15 @@ impl InvestigationQuery {
          .filter(|val| !val.is_empty())
       {
          serializer.append_pair("q", search);
+         any = true;
+      }
+      if let Some(seed) = self
+         .seed
+         .as_deref()
+         .map(str::trim)
+         .filter(|val| !val.is_empty())
+      {
+         serializer.append_pair("seed", seed);
          any = true;
       }
       if let Some(kind) = self
@@ -233,6 +248,8 @@ impl InvestigationQuery {
 pub(crate) struct Observation {
    pub event:               AccountEvent,
    pub identity:            Option<AccountIdentity>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub seed:                Option<String>,
    pub active:              Option<bool>,
    pub demoted_from_search: bool,
 }
@@ -617,7 +634,7 @@ fn range(request: &Request) -> i32 {
    range_from_uri(request.uri())
 }
 
-pub(super) fn forbidden_html(theme: &str) -> Response {
+pub(crate) fn forbidden_html(theme: &str) -> Response {
    (
       StatusCode::FORBIDDEN,
       Html(view::forbidden(theme).into_string()),
@@ -931,7 +948,7 @@ async fn investigation(state: &AppState, query: &InvestigationQuery) -> Option<I
       .status
       .as_deref()
       .filter(|status| matches!(*status, "active" | "historical"));
-   let ids = match query
+   let q_ids = match query
       .q
       .as_deref()
       .map(str::trim)
@@ -939,6 +956,24 @@ async fn investigation(state: &AppState, query: &InvestigationQuery) -> Option<I
    {
       Some(search) => Some(state.accounts.find_identities(search, 500).await.ok()?),
       None => None,
+   };
+   let seed_ids = match query
+      .seed
+      .as_deref()
+      .map(str::trim)
+      .filter(|val| !val.is_empty())
+   {
+      Some(seed_q) => Some(state.accounts.find_identities_by_seed(seed_q, 500).await.ok()?),
+      None => None,
+   };
+   let ids = match (q_ids, seed_ids) {
+      (Some(a), Some(b)) => {
+         let set: std::collections::HashSet<i64> = b.into_iter().collect();
+         Some(a.into_iter().filter(|id| set.contains(id)).collect())
+      },
+      (Some(a), None) => Some(a),
+      (None, Some(b)) => Some(b),
+      (None, None) => None,
    };
    let now = now_unix();
    if ids.as_ref().is_some_and(Vec::is_empty) {
@@ -976,11 +1011,13 @@ async fn investigation(state: &AppState, query: &InvestigationQuery) -> Option<I
       unique_ids.sort_unstable();
       unique_ids.dedup();
 
-      let (identities_res, states) = tokio::join!(
+      let (identities_res, seeds_res, states) = tokio::join!(
          state.accounts.identities(&unique_ids),
+         state.accounts.account_seeds(&unique_ids),
          state.api.sessions.account_states(&unique_ids),
       );
       let identities = identities_res.unwrap_or_default();
+      let seeds = seeds_res.unwrap_or_default();
 
       for event in events {
          let current = states.get(&event.session_id);
@@ -1027,10 +1064,12 @@ async fn investigation(state: &AppState, query: &InvestigationQuery) -> Option<I
             ident.pool = live_pool.to_owned();
          }
          let demoted_from_search = current.is_some_and(|account| account.demoted_from_search);
+         let seed = seeds.get(&event.session_id).cloned();
 
          observations.push(Observation {
             event,
             identity,
+            seed,
             active,
             demoted_from_search,
          });
@@ -2258,16 +2297,18 @@ mod tests {
       let query = InvestigationQuery::from_uri(&uri);
       assert_eq!(query.before, Some(12625));
 
-      let noisy: Uri = "/admin/stats/restrictions?q=alice&q=bob&kind=2&kind=5&status=active&\
+      let noisy: Uri = "/admin/stats/restrictions?q=alice&q=bob&seed=7bb05271&kind=2&kind=5&status=active&\
                         pool=view&before=999&before=bad&before=-3"
          .parse()
          .unwrap();
       let parsed = InvestigationQuery::from_uri(&noisy);
       assert_eq!(parsed.q.as_deref(), Some("bob"));
+      assert_eq!(parsed.seed.as_deref(), Some("7bb05271"));
       assert_eq!(parsed.kind.as_deref(), Some("5"));
       assert_eq!(parsed.status.as_deref(), Some("active"));
       assert_eq!(parsed.pool.as_deref(), Some("view"));
       assert_eq!(parsed.before, Some(999));
+      assert!(parsed.has_filters());
 
       let invalid_only: Uri = "/admin/stats/restrictions?before=notanumber"
          .parse()

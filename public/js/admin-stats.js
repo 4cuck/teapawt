@@ -133,7 +133,7 @@
     return Boolean(
       active instanceof Element &&
       active.matches('input, select, textarea') &&
-      active.closest('#pacing-settings, #view-pacing-settings, #refused-settings, #method-settings')
+      active.closest('#pacing-settings, #view-pacing-settings, #filter-sync-settings, #search-check-settings, #refused-settings, #method-settings')
     );
   }
 
@@ -2292,7 +2292,7 @@
     ['pass_minutes', 'A solved check lasts'],
     ['surge_per_minute', 'Surge rate']
   ];
-  const GATE_SWITCHES = ['enabled', 'automatic', 'everyone'];
+  const GATE_SWITCHES = ['enabled', 'automatic', 'everyone', 'cloudflare_turnstile'];
   const GATE_LISTS = ['blocked_asns', 'watched_countries'];
 
   // The Anti-DDoS page's own banner, or the overview's: a check that went up
@@ -2333,7 +2333,7 @@
     if (gateBusy) return;
     gateBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '#gate-save, #gate-discard, #gate-lift, #gate-reset'
+      '#gate-save, #gate-discard, #gate-lift, #gate-reset, #gate-cf-toggle, #gate-cf-sync-ips'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
@@ -2418,6 +2418,35 @@
       '/admin/stats/antiddos/reset',
       undefined,
       'The configuration file\'s settings are in force.'
+    );
+  }
+
+  function handleGateCloudflareToggle(button) {
+    if (!gateEditsMayGo()) return;
+    const nextEnabled = button.getAttribute('data-cf-next') === 'true';
+    const label = nextEnabled ? 'Turn ON' : 'Turn OFF';
+    const sure = window.confirm(
+      nextEnabled
+        ? 'Turn ON Cloudflare Edge Turnstile (Managed Challenge) across all Teapot domains? Search Pass holders and API keys remain exempt.'
+        : 'Turn OFF Cloudflare Edge Turnstile across all Teapot domains right now?'
+    );
+    if (!sure) return;
+    void runGateAction(
+      `${label} Cloudflare Edge Turnstile across all zones...`,
+      '/admin/stats/antiddos/cloudflare',
+      { enabled: nextEnabled },
+      nextEnabled
+        ? 'Cloudflare Edge Turnstile turned ON.'
+        : 'Cloudflare Edge Turnstile turned OFF.'
+    );
+  }
+
+  function handleGateCloudflareSyncIps() {
+    void runGateAction(
+      'Syncing active Search Pass whitelisted IPs to Cloudflare...',
+      '/admin/stats/antiddos/cloudflare/sync-ips',
+      undefined,
+      'Search Pass IPs synced to Cloudflare.'
     );
   }
 
@@ -2828,7 +2857,7 @@
     if (pacingBusy) return;
     pacingBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset, [data-send-as], [data-raw-searches]'
+      '#pacing-save, #pacing-discard, #pacing-reset, #view-pacing-save, #view-pacing-discard, #view-pacing-reset, #filter-sync-save, #filter-sync-discard, #filter-sync-reset, #filter-sync-run, #search-check-save, #search-check-discard, #search-check-reset, #search-check-run, #refused-save, #refused-discard, #refused-reset, #method-save, #method-discard, #method-reset, [data-send-as], [data-raw-searches]'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
@@ -3179,6 +3208,170 @@
     );
   }
 
+  // ── NSFW filter sync pacing (/admin/stats/pacing) ──────────────────────
+
+  function formatFilterSyncInputSecs(ms) {
+    if (ms === 0) return '0';
+    if (ms % 1000 === 0) return String(ms / 1000);
+    return (ms / 1000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  }
+
+  function syncFilterSyncPresets(root) {
+    const resiEl = root.querySelector('[data-filter-sync="residential_secs"]');
+    const otherEl = root.querySelector('[data-filter-sync="non_residential_secs"]');
+    const resiMs = resiEl ? Math.round(Number(resiEl.value.trim()) * 1000) : Number.NaN;
+    const otherMs = otherEl ? Math.round(Number(otherEl.value.trim()) * 1000) : Number.NaN;
+    for (const btn of root.querySelectorAll('[data-filter-sync-resi]')) {
+      const preset = Number(btn.getAttribute('data-filter-sync-resi'));
+      btn.classList.toggle('admin-btn--primary', Number.isFinite(resiMs) && preset === resiMs);
+    }
+    for (const btn of root.querySelectorAll('[data-filter-sync-other]')) {
+      const preset = Number(btn.getAttribute('data-filter-sync-other'));
+      btn.classList.toggle('admin-btn--primary', Number.isFinite(otherMs) && preset === otherMs);
+    }
+  }
+
+  function collectFilterSyncSettings(root) {
+    const readMs = (field, label) => {
+      const input = root.querySelector(`[data-filter-sync="${field}"]`);
+      const raw = input ? input.value.trim() : '';
+      const secs = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(secs) || secs < 0 || secs > 60) {
+        return { error: `"${label}" must be between 0 and 60 seconds.`, input };
+      }
+      return { ms: Math.round(secs * 1000), input };
+    };
+    const resi = readMs('residential_secs', 'Residential proxy interval');
+    if (resi.error) return resi;
+    const other = readMs('non_residential_secs', 'Non-residential proxy interval');
+    if (other.error) return other;
+    return {
+      settings: {
+        residential_gap_ms: resi.ms,
+        non_residential_gap_ms: other.ms
+      }
+    };
+  }
+
+  function handleFilterSyncSave() {
+    const root = document.getElementById('filter-sync-settings');
+    if (!root) return;
+    const { settings, error, input } = collectFilterSyncSettings(root);
+    if (error) {
+      setStatusBanner(pacingBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    void runPacingAction(
+      'Saving NSFW filter sync pacing...',
+      '/admin/stats/pacing/filters/settings',
+      settings,
+      'NSFW filter sync pacing saved.'
+    );
+  }
+
+  function handleFilterSyncReset() {
+    if (pacingDirty && !window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    void runPacingAction(
+      'Resetting NSFW filter sync pacing to defaults...',
+      '/admin/stats/pacing/filters/reset',
+      undefined,
+      'NSFW filter sync pacing reset to defaults (1s / 3s).'
+    );
+  }
+
+  function handleFilterSyncRun() {
+    void runPacingAction(
+      'Waking NSFW filter sync...',
+      '/admin/stats/pacing/filters/run',
+      undefined,
+      'NSFW filter sync woken.'
+    );
+  }
+
+  // ── Search verification pacing (/admin/stats/pacing) ──────────────────
+
+  function syncSearchCheckPresets(root) {
+    const resiEl = root.querySelector('[data-search-check="residential_secs"]');
+    const otherEl = root.querySelector('[data-search-check="non_residential_secs"]');
+    const resiMs = resiEl ? Math.round(Number(resiEl.value.trim()) * 1000) : Number.NaN;
+    const otherMs = otherEl ? Math.round(Number(otherEl.value.trim()) * 1000) : Number.NaN;
+    for (const btn of root.querySelectorAll('[data-search-check-resi]')) {
+      const preset = Number(btn.getAttribute('data-search-check-resi'));
+      btn.classList.toggle('admin-btn--primary', Number.isFinite(resiMs) && preset === resiMs);
+    }
+    for (const btn of root.querySelectorAll('[data-search-check-other]')) {
+      const preset = Number(btn.getAttribute('data-search-check-other'));
+      btn.classList.toggle('admin-btn--primary', Number.isFinite(otherMs) && preset === otherMs);
+    }
+  }
+
+  function collectSearchCheckSettings(root) {
+    const readMs = (field, label) => {
+      const input = root.querySelector(`[data-search-check="${field}"]`);
+      const raw = input ? input.value.trim() : '';
+      const secs = raw === '' ? Number.NaN : Number(raw);
+      if (!Number.isFinite(secs) || secs < 0 || secs > 60) {
+        return { error: `"${label}" must be between 0 and 60 seconds.`, input };
+      }
+      return { ms: Math.round(secs * 1000), input };
+    };
+    const resi = readMs('residential_secs', 'Residential proxy interval');
+    if (resi.error) return resi;
+    const other = readMs('non_residential_secs', 'Non-residential proxy interval');
+    if (other.error) return other;
+    return {
+      settings: {
+        residential_gap_ms: resi.ms,
+        non_residential_gap_ms: other.ms
+      }
+    };
+  }
+
+  function handleSearchCheckSave() {
+    const root = document.getElementById('search-check-settings');
+    if (!root) return;
+    const { settings, error, input } = collectSearchCheckSettings(root);
+    if (error) {
+      setStatusBanner(pacingBanner(), error, 'error');
+      if (input) input.focus();
+      return;
+    }
+    void runPacingAction(
+      'Saving search verification pacing...',
+      '/admin/stats/pacing/search-check/settings',
+      settings,
+      'Search verification pacing saved.'
+    );
+  }
+
+  function handleSearchCheckReset() {
+    if (pacingDirty && !window.confirm(
+      'The settings have changes that are not saved, and this will discard them. Go on?'
+    )) {
+      return;
+    }
+    void runPacingAction(
+      'Resetting search verification pacing to defaults...',
+      '/admin/stats/pacing/search-check/reset',
+      undefined,
+      'Search verification pacing reset to defaults (1s / 3s).'
+    );
+  }
+
+  function handleSearchCheckRun() {
+    void runPacingAction(
+      'Waking search verification...',
+      '/admin/stats/pacing/search-check/run',
+      undefined,
+      'Search verification woken.'
+    );
+  }
+
   // ── Residential proxies (/admin/stats/proxies) ────────────────────────
 
   function proxiesBanner() {
@@ -3209,7 +3402,10 @@
       if (sticky.error) return sticky;
       const ttl = providerNumber(row, 'session_ttl_minutes', 'Session TTL minutes', false);
       if (ttl.error) return ttl;
+      const latency = providerNumber(row, 'latency_ms', 'Max latency ms', true);
+      if (latency.error) return latency;
       const enabledField = row.querySelector('[data-field="enabled"]');
+      const latencyEnabledField = row.querySelector('[data-field="latency_enabled"]');
       providers.push({
         id: providerField(row, 'id'),
         name: providerField(row, 'name'),
@@ -3223,11 +3419,31 @@
         country: providerField(row, 'country') || 'US',
         state: providerField(row, 'state'),
         city: providerField(row, 'city'),
-        session_ttl_minutes: ttl.value
+        session_ttl_minutes: ttl.value,
+        latency_ms: latency.value,
+        latency_enabled: latencyEnabledField ? Boolean(latencyEnabledField.checked) : true
       });
     }
     const enabled = root.querySelector('[data-proxies="enabled"]');
-    return { settings: { enabled: Boolean(enabled && enabled.checked), providers } };
+    const maintainSignup = root.querySelector('[data-proxies="maintain_signup_ip"]');
+    const taperField = root.querySelector('[data-proxies="taper_after_searches"]');
+    let taper_after_searches = 100;
+    if (taperField) {
+      const raw = taperField.value.trim();
+      const parsed = raw === '' ? 100 : Number(raw);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 100000) {
+        return { error: 'Taper off after searches must be a whole number between 0 and 100000.' };
+      }
+      taper_after_searches = parsed;
+    }
+    return {
+      settings: {
+        enabled: Boolean(enabled && enabled.checked),
+        maintain_signup_ip: maintainSignup ? Boolean(maintainSignup.checked) : true,
+        taper_after_searches,
+        providers
+      }
+    };
   }
 
   async function runProxiesAction(pending, path, body, fallback) {
@@ -3355,7 +3571,7 @@
     if (keyboxBusy) return;
     keyboxBusy = true;
     const buttons = Array.from(document.querySelectorAll(
-      '[data-keybox-submit], [data-keybox-enable], [data-keybox-disable], [data-keybox-delete]'
+      '[data-keybox-submit], [data-keybox-enable], [data-keybox-disable], [data-keybox-role], [data-keybox-reset], [data-keybox-delete]'
     ));
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
@@ -3398,12 +3614,8 @@
   }
 
   function handleKeyboxSubmit() {
-    const brand = document.getElementById('keybox-brand')?.value || '';
+    const brand = document.getElementById('keybox-brand')?.value || 'auto';
     const xml = document.getElementById('keybox-xml')?.value.trim() || '';
-    if (!brand) {
-      setStatusBanner(keyboxBanner(), 'Choose which phone brand this keybox belongs to.', 'error');
-      return;
-    }
     if (!xml) {
       setStatusBanner(keyboxBanner(), 'Paste an AndroidAttestation keybox XML first.', 'error');
       return;
@@ -3415,6 +3627,46 @@
       'Keybox added.',
       false
     );
+  }
+
+  // Bulk upload: read every selected .xml file in the browser and post them as
+  // one array. The brand select applies to all (or Auto-detect per keybox).
+  async function handleKeyboxBulk() {
+    const input = document.getElementById('keybox-files');
+    const files = input && input.files ? Array.from(input.files) : [];
+    if (!files.length) {
+      setStatusBanner(keyboxBanner(), 'Choose one or more keybox .xml files first.', 'error');
+      return;
+    }
+    const brand = document.getElementById('keybox-brand')?.value || 'auto';
+    setStatusBanner(keyboxBanner(), 'Reading ' + files.length + ' file(s)...', 'warn');
+    let xmls;
+    try {
+      xmls = await Promise.all(files.map((file) => file.text()));
+    } catch (error) {
+      setStatusBanner(keyboxBanner(), 'Could not read the selected files.', 'error');
+      return;
+    }
+    xmls = xmls.filter((text) => text && text.trim());
+    if (!xmls.length) {
+      setStatusBanner(keyboxBanner(), 'The selected files were empty.', 'error');
+      return;
+    }
+    void runKeyboxAction(
+      'Importing ' + xmls.length + ' keybox file(s)...',
+      '/admin/stats/keyboxes/submit-bulk',
+      { brand, xmls },
+      'Keyboxes imported.',
+      false
+    );
+  }
+
+  function updateKeyboxFileCount() {
+    const input = document.getElementById('keybox-files');
+    const label = document.getElementById('keybox-files-count');
+    if (!input || !label) return;
+    const n = input.files ? input.files.length : 0;
+    label.textContent = n ? n + ' file(s) selected' : '';
   }
 
   // ── X Android app version (/admin/stats/version) ─────────────────────
@@ -3876,6 +4128,22 @@
       }
       return;
     }
+    const filterSyncRoot = target.closest('#filter-sync-settings');
+    if (filterSyncRoot) {
+      if (target.matches('[data-filter-sync]')) {
+        notePacingEdit();
+        syncFilterSyncPresets(filterSyncRoot);
+      }
+      return;
+    }
+    const searchCheckRoot = target.closest('#search-check-settings');
+    if (searchCheckRoot) {
+      if (target.matches('[data-search-check]')) {
+        notePacingEdit();
+        syncSearchCheckPresets(searchCheckRoot);
+      }
+      return;
+    }
     if (target.closest('#view-pacing-settings')) {
       if (target.matches('[data-view-pacing-calc="accounts"]')) {
         const raw = Number(target.value.trim());
@@ -3950,6 +4218,9 @@
   }
   document.addEventListener('input', noteGateEdit);
   document.addEventListener('change', noteGateEdit);
+  document.addEventListener('change', (event) => {
+    if (event.target && event.target.id === 'keybox-files') updateKeyboxFileCount();
+  });
 
   document.addEventListener('focusin', syncCountdownText);
   document.addEventListener('focusout', () => {
@@ -4215,6 +4486,19 @@
       return;
     }
 
+    const cfToggleBtn = target.closest('#gate-cf-toggle');
+    if (cfToggleBtn) {
+      event.preventDefault();
+      handleGateCloudflareToggle(cfToggleBtn);
+      return;
+    }
+
+    if (target.closest('#gate-cf-sync-ips')) {
+      event.preventDefault();
+      handleGateCloudflareSyncIps();
+      return;
+    }
+
     if (target.closest('#ads-save')) {
       event.preventDefault();
       handleAdsSave();
@@ -4448,6 +4732,116 @@
       return;
     }
 
+    const filterResiPreset = target.closest('[data-filter-sync-resi]');
+    if (filterResiPreset) {
+      event.preventDefault();
+      const root = filterResiPreset.closest('#filter-sync-settings');
+      const input = root ? root.querySelector('[data-filter-sync="residential_secs"]') : null;
+      const ms = Number(filterResiPreset.getAttribute('data-filter-sync-resi'));
+      if (input && Number.isFinite(ms) && ms >= 0) {
+        input.value = formatFilterSyncInputSecs(Math.round(ms));
+        notePacingEdit();
+        syncFilterSyncPresets(root);
+      }
+      return;
+    }
+
+    const filterOtherPreset = target.closest('[data-filter-sync-other]');
+    if (filterOtherPreset) {
+      event.preventDefault();
+      const root = filterOtherPreset.closest('#filter-sync-settings');
+      const input = root ? root.querySelector('[data-filter-sync="non_residential_secs"]') : null;
+      const ms = Number(filterOtherPreset.getAttribute('data-filter-sync-other'));
+      if (input && Number.isFinite(ms) && ms >= 0) {
+        input.value = formatFilterSyncInputSecs(Math.round(ms));
+        notePacingEdit();
+        syncFilterSyncPresets(root);
+      }
+      return;
+    }
+
+    if (target.closest('#filter-sync-save')) {
+      event.preventDefault();
+      handleFilterSyncSave();
+      return;
+    }
+
+    if (target.closest('#filter-sync-discard')) {
+      event.preventDefault();
+      pacingDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(pacingBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#filter-sync-reset')) {
+      event.preventDefault();
+      handleFilterSyncReset();
+      return;
+    }
+
+    if (target.closest('#filter-sync-run')) {
+      event.preventDefault();
+      handleFilterSyncRun();
+      return;
+    }
+
+    const searchCheckResiPreset = target.closest('[data-search-check-resi]');
+    if (searchCheckResiPreset) {
+      event.preventDefault();
+      const root = searchCheckResiPreset.closest('#search-check-settings');
+      const input = root ? root.querySelector('[data-search-check="residential_secs"]') : null;
+      const ms = Number(searchCheckResiPreset.getAttribute('data-search-check-resi'));
+      if (input && Number.isFinite(ms) && ms >= 0) {
+        input.value = formatFilterSyncInputSecs(Math.round(ms));
+        notePacingEdit();
+        syncSearchCheckPresets(root);
+      }
+      return;
+    }
+
+    const searchCheckOtherPreset = target.closest('[data-search-check-other]');
+    if (searchCheckOtherPreset) {
+      event.preventDefault();
+      const root = searchCheckOtherPreset.closest('#search-check-settings');
+      const input = root ? root.querySelector('[data-search-check="non_residential_secs"]') : null;
+      const ms = Number(searchCheckOtherPreset.getAttribute('data-search-check-other'));
+      if (input && Number.isFinite(ms) && ms >= 0) {
+        input.value = formatFilterSyncInputSecs(Math.round(ms));
+        notePacingEdit();
+        syncSearchCheckPresets(root);
+      }
+      return;
+    }
+
+    if (target.closest('#search-check-save')) {
+      event.preventDefault();
+      handleSearchCheckSave();
+      return;
+    }
+
+    if (target.closest('#search-check-discard')) {
+      event.preventDefault();
+      pacingDirty = false;
+      void refreshMain(window.location.href).then(() => {
+        setStatusBanner(pacingBanner(), 'Unsaved changes discarded.', 'ok');
+      });
+      return;
+    }
+
+    if (target.closest('#search-check-reset')) {
+      event.preventDefault();
+      handleSearchCheckReset();
+      return;
+    }
+
+    if (target.closest('#search-check-run')) {
+      event.preventDefault();
+      handleSearchCheckRun();
+      return;
+    }
+
     if (target.closest('#proxies-save')) {
       event.preventDefault();
       handleProxiesSave();
@@ -4549,6 +4943,12 @@
       return;
     }
 
+    if (target.closest('[data-keybox-bulk]')) {
+      event.preventDefault();
+      void handleKeyboxBulk();
+      return;
+    }
+
     const keyboxEnable = target.closest('[data-keybox-enable]');
     if (keyboxEnable) {
       event.preventDefault();
@@ -4570,6 +4970,33 @@
         '/admin/stats/keyboxes/disable',
         { id: Number(keyboxDisable.dataset.keyboxDisable) },
         'Keybox disabled.',
+        true
+      );
+      return;
+    }
+
+    const keyboxRole = target.closest('[data-keybox-role]');
+    if (keyboxRole) {
+      event.preventDefault();
+      const autoregOnly = keyboxRole.dataset.autoregOnly === 'true';
+      void runKeyboxAction(
+        autoregOnly ? 'Reserving keybox for autoreg...' : 'Sharing keybox with search...',
+        '/admin/stats/keyboxes/role',
+        { id: Number(keyboxRole.dataset.keyboxRole), autoreg_only: autoregOnly },
+        'Keybox role updated.',
+        true
+      );
+      return;
+    }
+
+    const keyboxReset = target.closest('[data-keybox-reset]');
+    if (keyboxReset) {
+      event.preventDefault();
+      void runKeyboxAction(
+        'Resetting keybox cooldown/refusals...',
+        '/admin/stats/keyboxes/reset',
+        { id: Number(keyboxReset.dataset.keyboxReset) },
+        'Keybox counters reset.',
         true
       );
       return;

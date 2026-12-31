@@ -147,6 +147,18 @@ impl ProxyPool {
       })
    }
 
+   /// Whether `port` is present in the configured SOCKS5 pool.
+   #[must_use]
+   pub fn has_port(&self, port: u16) -> bool {
+      self.fallback_ports.binary_search(&port).is_ok()
+   }
+
+   /// SOCKS5 config for an explicit `port` from the pool.
+   #[must_use]
+   pub fn for_port(&self, port: u16) -> ProxyConfig {
+      self.at_port(port)
+   }
+
    /// Every exit's port, lowest first. An exit's place here is the number
    /// the pool knows it by ([`super::exit_limits`]).
    #[must_use]

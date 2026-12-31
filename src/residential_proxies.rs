@@ -228,6 +228,10 @@ pub trait Store: Send + Sync + 'static {
       &'a self,
       assignment: &'a Assignment,
    ) -> BoxFuture<'a, Result<(), String>>;
+   fn delete_assignments<'a>(
+      &'a self,
+      account_ids: &'a [i64],
+   ) -> BoxFuture<'a, Result<(), String>>;
    fn load_provider_states(&self) -> BoxFuture<'_, Result<Vec<(String, ProviderState)>, String>>;
    fn save_provider_state<'a>(
       &'a self,
@@ -389,6 +393,27 @@ impl Store for PgStore {
       })
    }
 
+   fn delete_assignments<'a>(
+      &'a self,
+      account_ids: &'a [i64],
+   ) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         if account_ids.is_empty() {
+            return Ok(());
+         }
+         self
+            .with(async |db| {
+               db.execute(
+                  "DELETE FROM residential_proxy_assignments WHERE account_id = ANY($1)",
+                  &[&account_ids],
+               )
+               .await
+               .map(|_| ())
+            })
+            .await
+      })
+   }
+
    fn load_provider_states(&self) -> BoxFuture<'_, Result<Vec<(String, ProviderState)>, String>> {
       Box::pin(async move {
          self
@@ -532,6 +557,7 @@ pub fn new_session_id(provider: &ResidentialProxyProviderConfig) -> String {
       ResidentialProviderKind::Proxyrack | ResidentialProviderKind::BrightData => {
          random_session_id(16)
       },
+      ResidentialProviderKind::Evomi => random_session_id(10),
    }
 }
 
@@ -642,14 +668,61 @@ pub fn build_proxy(provider: &ResidentialProxyProviderConfig, session_id: &str) 
             port = sticky;
          }
       },
+      ResidentialProviderKind::Evomi => {
+         let is_premium = provider.is_evomi_premium();
+         let base_pass = if provider.latency_enabled && !is_premium {
+            provider.password.clone()
+         } else {
+            strip_evomi_latency(&provider.password)
+         };
+         password = format!("{base_pass}_country-{}", country_lower(provider));
+         let region = provider.state.trim().replace(' ', "");
+         let city = provider.city.trim().replace(' ', "");
+         if !region.is_empty() {
+            password.push_str(&format!("_region-{region}"));
+         } else if !city.is_empty() {
+            password.push_str(&format!("_city-{city}"));
+         }
+         if !is_premium
+            && provider.latency_enabled
+            && let Some(latency_ms) = provider.latency_ms.filter(|&ms| ms > 0)
+            && !provider.password.contains("_extended-1")
+            && !password.contains("_latency-")
+         {
+            password.push_str(&format!("_latency-{latency_ms}"));
+         }
+         if ttl == 0 {
+            password.push_str(&format!("_hardsession-{session_id}"));
+         } else {
+            password.push_str(&format!("_session-{session_id}_lifetime-{}", ttl.clamp(1, 1_440)));
+         }
+      },
    }
+   let kind = if provider.kind == ResidentialProviderKind::Evomi && port == 1002 {
+      ProxyKind::Socks5
+   } else {
+      ProxyKind::Http
+   };
    ProxyConfig {
       host: provider.host.clone(),
       port,
-      kind: ProxyKind::Http,
+      kind,
       username: Some(username),
       password: Some(password),
    }
+}
+
+fn strip_evomi_latency(password: &str) -> String {
+   let mut out = password.to_owned();
+   while let Some(idx) = out.find("_latency-") {
+      let after = idx + "_latency-".len();
+      let digits_len = out[after..].bytes().take_while(u8::is_ascii_digit).count();
+      out.replace_range(idx..after + digits_len, "");
+   }
+   while out.contains("__") {
+      out = out.replace("__", "_");
+   }
+   out.trim_end_matches('_').to_owned()
 }
 
 fn append_iproyal_targeting(password: &mut String, provider: &ResidentialProxyProviderConfig) {
@@ -789,6 +862,8 @@ pub struct ProviderHealth {
    pub state:                        String,
    pub city:                         String,
    pub session_ttl_minutes:          u32,
+   pub latency_ms:                   Option<u32>,
+   pub latency_enabled:              bool,
    pub effective_ttl_minutes:        u32,
    pub retention:                    String,
    /// `active`, `kicked`, `disabled`, or `unconfigured`.
@@ -817,15 +892,18 @@ pub struct ProviderHealth {
 /// Snapshot rendered by `/admin/stats/proxies` and `/admin/stats/proxies/data`.
 #[derive(Clone, Debug, Serialize)]
 pub struct Panel {
-   pub enabled:           bool,
-   pub file_enabled:      bool,
-   pub saved_at:          Option<i64>,
-   pub store_error:       Option<String>,
-   pub providers:         Vec<ProviderHealth>,
-   pub active_providers:  usize,
-   pub assigned_accounts: usize,
-   pub total_requests:    u64,
-   pub total_suspensions: i64,
+   pub enabled:              bool,
+   pub maintain_signup_ip:   bool,
+   pub taper_after_searches: u32,
+   pub tapered_accounts:     usize,
+   pub file_enabled:         bool,
+   pub saved_at:             Option<i64>,
+   pub store_error:          Option<String>,
+   pub providers:            Vec<ProviderHealth>,
+   pub active_providers:     usize,
+   pub assigned_accounts:    usize,
+   pub total_requests:       u64,
+   pub total_suspensions:    i64,
 }
 
 struct Live {
@@ -847,6 +925,7 @@ struct Inner {
 
 enum PersistJob {
    Assignment(Assignment),
+   DeleteAssignments(Vec<i64>),
    ProviderState(String, ProviderState),
 }
 
@@ -912,6 +991,11 @@ impl ResidentialProxies {
                PersistJob::Assignment(assignment) => {
                   if let Err(err) = store.save_assignment(&assignment).await {
                      tracing::warn!("residential proxy assignment was not saved: {err}");
+                  }
+               },
+               PersistJob::DeleteAssignments(account_ids) => {
+                  if let Err(err) = store.delete_assignments(&account_ids).await {
+                     tracing::warn!("residential proxy assignments were not deleted: {err}");
                   }
                },
                PersistJob::ProviderState(provider_id, state) => {
@@ -1068,6 +1152,49 @@ impl ResidentialProxies {
          .enabled
    }
 
+   #[must_use]
+   pub fn maintain_signup_ip(&self) -> bool {
+      self
+         .inner
+         .live
+         .read()
+         .unwrap_or_else(PoisonError::into_inner)
+         .settings
+         .maintain_signup_ip
+   }
+
+   #[must_use]
+   pub fn taper_after_searches(&self) -> u32 {
+      self
+         .inner
+         .live
+         .read()
+         .unwrap_or_else(PoisonError::into_inner)
+         .settings
+         .taper_after_searches
+   }
+
+   /// Remove residential assignments for accounts that have tapered off onto
+   /// SOCKS5 so `assigned_accounts` and provider health counts stay accurate.
+   pub fn release_accounts(&self, account_ids: impl IntoIterator<Item = i64>) {
+      let mut removed = Vec::new();
+      {
+         let mut live = self
+            .inner
+            .live
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+         for id in account_ids {
+            if live.assignments.remove(&id).is_some() {
+               removed.push(id);
+            }
+         }
+      }
+      if !removed.is_empty() {
+         self.queue(PersistJob::DeleteAssignments(removed));
+      }
+   }
+
    fn active_providers(live: &Live) -> Vec<ResidentialProxyProviderConfig> {
       live
          .settings
@@ -1212,6 +1339,114 @@ impl ResidentialProxies {
       for account_id in account_ids {
          let _ = self.proxy_for_account(*account_id);
       }
+   }
+
+   /// Ensure each `(account_id, optional (provider, sticky_session))` holds an
+   /// active residential provider binding. When `maintain_signup_ip` is enabled
+   /// (default), accounts carrying a matching active signup proxy hint are bound
+   /// (or rebound if previously assigned a different provider) to that exact
+   /// provider and sticky session so post-signup searches keep the creation IP.
+   pub fn ensure_assignments_with_hints<'a>(
+      &self,
+      accounts: impl IntoIterator<Item = (i64, Option<(&'a str, &'a str)>)>,
+   ) {
+      let (enabled, maintain_signup) = {
+         let live = self
+            .inner
+            .live
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+         (live.settings.enabled, live.settings.maintain_signup_ip)
+      };
+      if !enabled {
+         return;
+      }
+      for (account_id, hint) in accounts {
+         if maintain_signup
+            && let Some((hint_provider, hint_session)) = hint
+            && self.assign_hinted(account_id, hint_provider, hint_session).is_some()
+         {
+            continue;
+         }
+         let already_usable = {
+            let live = self
+               .inner
+               .live
+               .read()
+               .unwrap_or_else(PoisonError::into_inner);
+            live
+               .assignments
+               .get(&account_id)
+               .and_then(|assignment| {
+                  live
+                     .settings
+                     .providers
+                     .iter()
+                     .find(|p| p.id == assignment.provider_id)
+               })
+               .is_some_and(|provider| provider_usable(&live.settings, provider, &live.states))
+         };
+         if already_usable {
+            continue;
+         }
+         let _ = self.assign(account_id, None);
+      }
+   }
+
+   fn assign_hinted(
+      &self,
+      account_id: i64,
+      hint_provider: &str,
+      hint_session: &str,
+   ) -> Option<ProxyConfig> {
+      let clean_session = hint_session.trim();
+      if !(4..=48).contains(&clean_session.len())
+         || !clean_session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+      {
+         return None;
+      }
+      let norm_hint = normalize_provider_slug(hint_provider);
+      let is_premium_hint = norm_hint == "evomi_premium";
+      let mut live = self
+         .inner
+         .live
+         .write()
+         .unwrap_or_else(PoisonError::into_inner);
+      let active = Self::active_providers(&live);
+      let provider = active
+         .iter()
+         .find(|p| normalize_provider_slug(&p.id) == norm_hint)
+         .or_else(|| {
+            active.iter().find(|p| {
+               if is_premium_hint {
+                  p.is_evomi_premium()
+               } else if norm_hint == "evomi" {
+                  p.kind == ResidentialProviderKind::Evomi && !p.is_evomi_premium()
+               } else {
+                  p.kind.as_str() == norm_hint
+               }
+            })
+         })?
+         .clone();
+      if let Some(existing) = live.assignments.get(&account_id)
+         && existing.provider_id == provider.id
+         && existing.session_id == clean_session
+      {
+         return Some(build_proxy(&provider, &existing.session_id));
+      }
+      let assignment = Assignment {
+         account_id,
+         provider_id: provider.id.clone(),
+         session_id: clean_session.to_owned(),
+         assigned_at: now_unix(),
+      };
+      let proxy = build_proxy(&provider, &assignment.session_id);
+      live.assignments.insert(account_id, assignment.clone());
+      drop(live);
+      self.queue(PersistJob::Assignment(assignment));
+      Some(proxy)
    }
 
    /// Provider currently bound to `account_id`, if any.
@@ -1437,6 +1672,8 @@ impl ResidentialProxies {
                state: provider.state.clone(),
                city: provider.city.clone(),
                session_ttl_minutes: provider.session_ttl_minutes,
+               latency_ms: provider.latency_ms,
+               latency_enabled: provider.latency_enabled,
                effective_ttl_minutes: effective_ttl_minutes(provider),
                retention: provider.kind.retention_hint().to_owned(),
                status: status.to_owned(),
@@ -1467,6 +1704,9 @@ impl ResidentialProxies {
          .collect::<Vec<_>>();
       Panel {
          enabled: live.settings.enabled,
+         maintain_signup_ip: live.settings.maintain_signup_ip,
+         taper_after_searches: live.settings.taper_after_searches,
+         tapered_accounts: 0,
          file_enabled: self.inner.file.enabled,
          saved_at: live.saved_at,
          store_error: live.store_error.clone(),
@@ -1485,9 +1725,13 @@ impl ResidentialProxies {
 /// JSON payload submitted by the `/admin/stats/proxies` provider editor.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProvidersInput {
-   pub enabled:   bool,
+   pub enabled:              bool,
+   #[serde(default = "default_true")]
+   pub maintain_signup_ip:   bool,
    #[serde(default)]
-   pub providers: Vec<ProviderInput>,
+   pub taper_after_searches: Option<f64>,
+   #[serde(default)]
+   pub providers:            Vec<ProviderInput>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1515,10 +1759,18 @@ pub struct ProviderInput {
    pub city:                String,
    #[serde(default)]
    pub session_ttl_minutes: f64,
+   #[serde(default)]
+   pub latency_ms:          Option<f64>,
+   #[serde(default)]
+   pub latency_enabled:     Option<bool>,
 }
 
 const fn default_true() -> bool {
    true
+}
+
+fn normalize_provider_slug(raw: &str) -> String {
+   raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
 }
 
 fn whole(value: f64, min: u64, max: u64, label: &str) -> Result<u64, String> {
@@ -1627,6 +1879,39 @@ impl ProvidersInput {
                ));
             }
          };
+         let latency_ms = match input.latency_ms {
+            Some(raw) => {
+               let parsed = u32::try_from(whole(raw, 0, 10_000, "Max latency ms")?)
+                  .map_err(|_| "Max latency ms is out of range.".to_owned())?;
+               (parsed > 0).then_some(parsed)
+            },
+            None => None,
+         };
+         let is_evomi_premium = kind == ResidentialProviderKind::Evomi
+            && (id.eq_ignore_ascii_case("evomi_premium")
+               || id.eq_ignore_ascii_case("evomi-premium")
+               || host.to_ascii_lowercase().contains("premium-residential")
+               || password.contains("_mode-"));
+         let latency_enabled = input.latency_enabled.unwrap_or(latency_ms.is_some());
+         if latency_enabled && latency_ms.is_some() && kind != ResidentialProviderKind::Evomi {
+            return Err(format!(
+               "Provider {id}: max latency ms is only supported for Evomi Core Residential providers."
+            ));
+         }
+         if latency_enabled && latency_ms.is_some() && is_evomi_premium {
+            return Err(format!(
+               "Provider {id}: Evomi _latency-<ms> is only supported on Core Residential, not Premium Residential (_mode-quality)."
+            ));
+         }
+         if latency_enabled
+            && latency_ms.is_some()
+            && kind == ResidentialProviderKind::Evomi
+            && password.contains("_extended-1")
+         {
+            return Err(format!(
+               "Provider {id}: Evomi _latency-<ms> cannot be combined with _extended-1."
+            ));
+         }
          providers.push(ResidentialProxyProviderConfig {
             id,
             name,
@@ -1647,10 +1932,21 @@ impl ProvidersInput {
                "Session TTL minutes",
             )?)
             .map_err(|_| "Session TTL minutes is out of range.".to_owned())?,
+            latency_ms,
+            latency_enabled,
          });
       }
+      let taper_after_searches = match self.taper_after_searches {
+         Some(raw) => {
+            u32::try_from(whole(raw, 0, 100_000, "Taper off after searches")?)
+               .map_err(|_| "Taper off after searches is out of range.".to_owned())?
+         },
+         None => current.taper_after_searches,
+      };
       Ok(ResidentialProxiesConfig {
          enabled: self.enabled,
+         maintain_signup_ip: self.maintain_signup_ip,
+         taper_after_searches,
          providers,
       })
    }
@@ -1733,6 +2029,21 @@ pub(crate) mod tests {
          })
       }
 
+      fn delete_assignments<'a>(
+         &'a self,
+         account_ids: &'a [i64],
+      ) -> BoxFuture<'a, Result<(), String>> {
+         let account_ids = account_ids.to_vec();
+         Box::pin(async move {
+            self.guard()?;
+            let mut assignments = self.assignments.lock().unwrap();
+            for id in account_ids {
+               assignments.remove(&id);
+            }
+            Ok(())
+         })
+      }
+
       fn load_provider_states(
          &self,
       ) -> BoxFuture<'_, Result<Vec<(String, ProviderState)>, String>> {
@@ -1774,6 +2085,7 @@ pub(crate) mod tests {
          ResidentialProviderKind::BrightData => ("brd.superproxy.io", 33_335),
          ResidentialProviderKind::GoProxy => ("proxy.goproxy.com", 30_000),
          ResidentialProviderKind::DataImpulse => ("gw.dataimpulse.com", 10_000),
+         ResidentialProviderKind::Evomi => ("rp.evomi.com", 1002),
       };
       ResidentialProxyProviderConfig {
          id: id.to_owned(),
@@ -1789,13 +2101,17 @@ pub(crate) mod tests {
          state: "newyork".to_owned(),
          city: String::new(),
          session_ttl_minutes: 0,
+         latency_ms: None,
+         latency_enabled: true,
       }
    }
 
    pub(crate) fn file() -> ResidentialProxiesConfig {
       ResidentialProxiesConfig {
-         enabled:   true,
-         providers: vec![
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: crate::config::default_taper_after_searches(),
+         providers:            vec![
             provider("iproyal", ResidentialProviderKind::Iproyal),
             provider("brightdata", ResidentialProviderKind::BrightData),
          ],
@@ -1860,6 +2176,76 @@ pub(crate) mod tests {
          Some("baseuser__cr.us;state.newyork;sessttl.1440")
       );
       assert_eq!(built.port, 12_345);
+
+      let mut evomi = provider("evomi", ResidentialProviderKind::Evomi);
+      evomi.state = String::new();
+      let built = build_proxy(&evomi, "abc123def9");
+      assert_eq!(built.kind, ProxyKind::Socks5);
+      assert_eq!(built.port, 1002);
+      assert_eq!(built.username.as_deref(), Some("baseuser"));
+      assert_eq!(
+         built.password.as_deref(),
+         Some("basepass_country-us_hardsession-abc123def9")
+      );
+
+      evomi.session_ttl_minutes = 1440;
+      evomi.port = 1000;
+      let built_ttl = build_proxy(&evomi, "abc123def9");
+      assert_eq!(built_ttl.kind, ProxyKind::Http);
+      assert_eq!(
+         built_ttl.password.as_deref(),
+         Some("basepass_country-us_session-abc123def9_lifetime-1440")
+      );
+
+      evomi.port = 1002;
+      evomi.session_ttl_minutes = 0;
+      evomi.latency_ms = Some(50);
+      let built_lat = build_proxy(&evomi, "abc123def9");
+      assert_eq!(built_lat.kind, ProxyKind::Socks5);
+      assert_eq!(
+         built_lat.password.as_deref(),
+         Some("basepass_country-us_latency-50_hardsession-abc123def9")
+      );
+
+      evomi.session_ttl_minutes = 1440;
+      let built_lat_ttl = build_proxy(&evomi, "abc123def9");
+      assert_eq!(
+         built_lat_ttl.password.as_deref(),
+         Some("basepass_country-us_latency-50_session-abc123def9_lifetime-1440")
+      );
+
+      // Turning latency_enabled = false disables _latency- while keeping latency_ms = Some(50).
+      evomi.latency_enabled = false;
+      let built_lat_off = build_proxy(&evomi, "abc123def9");
+      assert_eq!(
+         built_lat_off.password.as_deref(),
+         Some("basepass_country-us_session-abc123def9_lifetime-1440")
+      );
+      evomi.latency_enabled = true;
+
+      // Evomi Premium (_mode-quality) never emits _latency- and preserves _mode-quality.
+      let mut evomi_prem = provider("evomi_premium", ResidentialProviderKind::Evomi);
+      evomi_prem.host = "premium-residential.evomi.com".to_owned();
+      evomi_prem.password = "pass_mode-quality".to_owned();
+      evomi_prem.state = String::new();
+      evomi_prem.latency_ms = Some(50);
+      evomi_prem.latency_enabled = false;
+      let built_prem = build_proxy(&evomi_prem, "abcd1234ef");
+      assert_eq!(built_prem.kind, ProxyKind::Socks5);
+      assert_eq!(built_prem.host, "premium-residential.evomi.com");
+      assert_eq!(
+         built_prem.password.as_deref(),
+         Some("pass_mode-quality_country-us_hardsession-abcd1234ef")
+      );
+
+      // Evomi docs: _latency-<ms> cannot be combined with _extended-1.
+      evomi.password = "basepass_extended-1".to_owned();
+      let built_ext = build_proxy(&evomi, "abc123def9");
+      assert!(
+         !built_ext.password.as_deref().unwrap_or_default().contains("_latency-"),
+         "latency must not combine with _extended-1: {:?}",
+         built_ext.password
+      );
    }
 
    #[test]
@@ -1987,6 +2373,52 @@ pub(crate) mod tests {
    }
 
    #[tokio::test]
+   async fn hinted_assignments_keep_matching_signup_provider_and_session() {
+      let mut cfg = file();
+      let mut evomi = provider("evomi", ResidentialProviderKind::Evomi);
+      evomi.state = String::new();
+      let mut evomi_prem = provider("evomi-premium", ResidentialProviderKind::Evomi);
+      evomi_prem.host = "premium-residential.evomi.com".to_owned();
+      evomi_prem.password = "prempass_mode-quality".to_owned();
+      evomi_prem.state = String::new();
+      cfg.providers.push(evomi);
+      cfg.providers.push(evomi_prem);
+      let store = Arc::new(MemStore::default());
+      let pool = ResidentialProxies::assemble(cfg, store);
+
+      // Pre-assign 101 to iproyal (simulating an account created before evomi was added).
+      assert_eq!(pool.provider_for_account(101), None);
+      let _ = pool.proxy_for_account(101);
+
+      pool.ensure_assignments_with_hints([
+         (101, Some(("evomi", "3e34bd9b9d3a"))),
+         (102, Some(("unknown", "abcdef123456"))),
+         (103, None),
+         (104, Some(("evomi_premium", "abcd1234ef"))),
+      ]);
+
+      // maintain_signup_ip = true rebinds 101 back onto evomi + its signup session.
+      assert_eq!(pool.provider_for_account(101).as_deref(), Some("evomi"));
+      let p101 = pool.proxy_for_account(101).unwrap();
+      assert_eq!(p101.kind, ProxyKind::Socks5);
+      assert_eq!(
+         p101.password.as_deref(),
+         Some("basepass_country-us_hardsession-3e34bd9b9d3a")
+      );
+      assert!(pool.provider_for_account(102).is_some());
+      assert!(pool.provider_for_account(103).is_some());
+
+      // evomi_premium hint binds specifically to evomi-premium, not Core evomi.
+      assert_eq!(pool.provider_for_account(104).as_deref(), Some("evomi-premium"));
+      let p104 = pool.proxy_for_account(104).unwrap();
+      assert_eq!(p104.host, "premium-residential.evomi.com");
+      assert_eq!(
+         p104.password.as_deref(),
+         Some("prempass_mode-quality_country-us_hardsession-abcd1234ef")
+      );
+   }
+
+   #[tokio::test]
    async fn attach_uses_residential_even_when_search_routing_is_off() {
       let (pool, _store) = rig(MemStore::default());
       // With residential search routing on, both search and attach get an exit.
@@ -2017,8 +2449,10 @@ pub(crate) mod tests {
    fn validates_provider_editor_payloads() {
       let current = file();
       let valid = ProvidersInput {
-         enabled:   true,
-         providers: vec![ProviderInput {
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: None,
+         providers:            vec![ProviderInput {
             id:                  "iproyal".to_owned(),
             name:                "IPRoyal".to_owned(),
             kind:                "iproyal".to_owned(),
@@ -2032,17 +2466,111 @@ pub(crate) mod tests {
             state:               "newyork".to_owned(),
             city:                String::new(),
             session_ttl_minutes: 0.0,
+            latency_ms:          None,
+            latency_enabled:     None,
          }],
       }
       .validate(&current)
       .unwrap();
-      // Blank password keeps the stored one.
+      // Blank password keeps the stored one, and omitted taper keeps current (100).
       assert_eq!(valid.providers[0].password, "basepass");
       assert_eq!(valid.providers[0].country, "US");
+      assert_eq!(valid.taper_after_searches, 100);
+
+      let evomi_valid = ProvidersInput {
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: Some(0.0),
+         providers:            vec![ProviderInput {
+            id:                  "evomi".to_owned(),
+            name:                "Evomi".to_owned(),
+            kind:                "evomi".to_owned(),
+            enabled:             true,
+            host:                "rp.evomi.com".to_owned(),
+            port:                1002.0,
+            sticky_port_max:     None,
+            username:            "user".to_owned(),
+            password:            "pass".to_owned(),
+            country:             "US".to_owned(),
+            state:               String::new(),
+            city:                String::new(),
+            session_ttl_minutes: 0.0,
+            latency_ms:          Some(50.0),
+            latency_enabled:     Some(true),
+         }],
+      }
+      .validate(&current)
+      .unwrap();
+      assert_eq!(evomi_valid.taper_after_searches, 0);
+      assert_eq!(evomi_valid.providers[0].latency_ms, Some(50));
+      assert!(evomi_valid.providers[0].latency_enabled);
+
+      // Disabling latency_enabled preserves latency_ms without failing validation.
+      let evomi_lat_off = ProvidersInput {
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: Some(250.0),
+         providers:            vec![ProviderInput {
+            id:                  "evomi".to_owned(),
+            name:                "Evomi".to_owned(),
+            kind:                "evomi".to_owned(),
+            enabled:             true,
+            host:                "rp.evomi.com".to_owned(),
+            port:                1002.0,
+            sticky_port_max:     None,
+            username:            "user".to_owned(),
+            password:            "pass".to_owned(),
+            country:             "US".to_owned(),
+            state:               String::new(),
+            city:                String::new(),
+            session_ttl_minutes: 0.0,
+            latency_ms:          Some(50.0),
+            latency_enabled:     Some(false),
+         }],
+      }
+      .validate(&current)
+      .unwrap();
+      assert_eq!(evomi_lat_off.taper_after_searches, 250);
+      assert_eq!(evomi_lat_off.providers[0].latency_ms, Some(50));
+      assert!(!evomi_lat_off.providers[0].latency_enabled);
+
+      let taper_bad = ProvidersInput {
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: Some(-1.0),
+         providers:            Vec::new(),
+      };
+      assert!(taper_bad.validate(&current).is_err());
+
+      let evomi_ext_bad = ProvidersInput {
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: None,
+         providers:            vec![ProviderInput {
+            id:                  "evomi".to_owned(),
+            name:                "Evomi".to_owned(),
+            kind:                "evomi".to_owned(),
+            enabled:             true,
+            host:                "rp.evomi.com".to_owned(),
+            port:                1002.0,
+            sticky_port_max:     None,
+            username:            "user".to_owned(),
+            password:            "pass_extended-1".to_owned(),
+            country:             "US".to_owned(),
+            state:               String::new(),
+            city:                String::new(),
+            session_ttl_minutes: 0.0,
+            latency_ms:          Some(50.0),
+            latency_enabled:     Some(true),
+         }],
+      };
+      assert!(evomi_ext_bad.validate(&current).is_err());
 
       let bad = ProvidersInput {
-         enabled:   true,
-         providers: vec![ProviderInput {
+         enabled:              true,
+         maintain_signup_ip:   true,
+         taper_after_searches: None,
+         providers:            vec![ProviderInput {
             id:                  "Bad Id".to_owned(),
             name:                String::new(),
             kind:                "iproyal".to_owned(),
@@ -2056,8 +2584,23 @@ pub(crate) mod tests {
             state:               String::new(),
             city:                String::new(),
             session_ttl_minutes: 0.0,
+            latency_ms:          None,
+            latency_enabled:     None,
          }],
       };
       assert!(bad.validate(&current).is_err());
+   }
+
+   #[test]
+   fn release_accounts_unbinds_tapered_accounts_from_panel() {
+      let (pool, _store) = rig(MemStore::default());
+      assert!(pool.proxy_for_account(1).is_some());
+      assert!(pool.proxy_for_account(2).is_some());
+      assert_eq!(pool.panel().assigned_accounts, 2);
+
+      pool.release_accounts([1]);
+      assert_eq!(pool.provider_for_account(1), None);
+      assert!(pool.provider_for_account(2).is_some());
+      assert_eq!(pool.panel().assigned_accounts, 1);
    }
 }

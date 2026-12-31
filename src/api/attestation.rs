@@ -29,6 +29,7 @@ use p256::{
       signature::Signer as _,
    },
    elliptic_curve::sec1::ToEncodedPoint as _,
+   pkcs8::DecodePrivateKey as _,
 };
 use ring::digest;
 use time::OffsetDateTime;
@@ -141,6 +142,46 @@ impl Brand {
          "poco" | "redmi" => Some(Self::Xiaomi),
          _ => None,
       })
+   }
+
+   /// Infer the phone brand from an `AndroidAttestation` keybox XML when the
+   /// operator leaves selection on auto-detect. Looks at `DeviceID`, XML
+   /// comments, and certificate subjects/issuers for explicit OEM hints, and
+   /// otherwise picks a balanced Android brand deterministically from the leaf
+   /// certificate serial.
+   #[must_use]
+   pub fn detect_from_xml(xml: &str) -> (Self, bool) {
+      let lower = xml.to_ascii_lowercase();
+      let explicit: &[(&str, Self)] = &[
+         ("samsung", Self::Samsung),
+         ("knox", Self::Samsung),
+         ("xiaomi", Self::Xiaomi),
+         ("poco", Self::Xiaomi),
+         ("redmi", Self::Xiaomi),
+         ("miui", Self::Xiaomi),
+         ("oneplus", Self::OnePlus),
+         ("oppo", Self::Oppo),
+         ("realme", Self::Realme),
+         ("motorola", Self::Motorola),
+         ("nothing", Self::Nothing),
+         ("vivo", Self::Vivo),
+         ("iqoo", Self::Vivo),
+         ("honor", Self::Honor),
+         ("asus", Self::Asus),
+         ("pixel", Self::Google),
+      ];
+      for (needle, brand) in explicit {
+         if lower.contains(needle) {
+            return (*brand, true);
+         }
+      }
+      if let Ok(kb) = Keybox::parse(xml) {
+         let fp = kb.fingerprint();
+         let b = u8::from_str_radix(fp.get(..2).unwrap_or("00"), 16).unwrap_or(0);
+         let choices = [Self::Google, Self::OnePlus, Self::Xiaomi, Self::Samsung];
+         return (choices[(b as usize) % choices.len()], false);
+      }
+      (Self::Google, false)
    }
 
    /// `Build.MANUFACTURER`, as the app puts it in the user agent.
@@ -256,27 +297,43 @@ impl Device {
    /// The app's user agent for this device.
    #[must_use]
    pub fn user_agent(&self) -> String {
-      let model = self.model.replace(' ', "+");
+      let model = java_url_encode(self.model);
+      let mfr = java_url_encode(self.manufacturer);
+      let bt = java_url_encode(self.brand_tag);
+      let prod = java_url_encode(self.product);
       let app = super::android::identity();
       format!(
-         "TwitterAndroid/{} ({}) {model}/17 ({};{model};{};{};0;;1;2015)",
+         "TwitterAndroid/{} ({}) {model}/17 ({mfr};{model};{bt};{prod};0;;1;2015)",
          app.version,
          app.build,
-         self.manufacturer,
-         self.brand_tag,
-         self.product,
       )
    }
 
    /// What this device's client data says of it.
    #[must_use]
    pub fn presented(&self) -> Presented {
+      let model_enc = java_url_encode(self.model);
       Presented {
-         model:        self.model.to_owned(),
-         os_version:   format!("{}/17.", self.model),
+         model:        model_enc.clone(),
+         os_version:   format!("{model_enc}/17."),
          version_code: super::android::identity().version_code.to_string(),
       }
    }
+}
+
+fn java_url_encode(s: &str) -> String {
+   use std::fmt::Write as _;
+   let mut out = String::with_capacity(s.len() + 8);
+   for &b in s.as_bytes() {
+      match b {
+         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'*' | b'_' => out.push(b as char),
+         b' ' => out.push('+'),
+         _ => {
+            let _ = write!(out, "%{b:02X}");
+         },
+      }
+   }
+   out
 }
 
 /// The phone and app version the exchange's client data names.
@@ -360,6 +417,122 @@ fn p256_spki(point65: &[u8]) -> Vec<u8> {
 
 // ── Keybox ──────────────────────────────────────────────────────────────────
 
+/// Whether a keybox is a factory-provisioned hardware attestation chain (e.g.
+/// TEE / Google Hardware Attestation Root `f92009e853b6b045`) or an ephemeral
+/// Google Remote Key Provisioning (`Droid CA` / `Key Attestation CA1`) chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboxKind {
+   Hardware,
+   Rkp,
+}
+
+impl KeyboxKind {
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::Hardware => "hardware",
+         Self::Rkp => "rkp",
+      }
+   }
+
+   #[must_use]
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Hardware => "Hardware",
+         Self::Rkp => "RKP",
+      }
+   }
+
+   #[must_use]
+   pub fn parse(raw: &str) -> Option<Self> {
+      match raw.trim().to_ascii_lowercase().as_str() {
+         "hardware" | "hw" | "factory" => Some(Self::Hardware),
+         "rkp" | "remote" => Some(Self::Rkp),
+         _ => None,
+      }
+   }
+}
+
+/// How autoreg picks a keybox for a signup attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyboxMode {
+   #[default]
+   TargetBrand,
+   Pinned,
+   Any,
+   /// Brand-agnostic: pick the best (freshest, least rate-limited) usable keybox
+   /// from the whole pool regardless of its tagged brand. Android hardware key
+   /// attestation roots at Google's shared hardware-attestation root, and the
+   /// forged leaf's device properties come from the presented device profile,
+   /// not the keybox's origin device — so any keybox attests for any brand.
+   Universal,
+   Off,
+}
+
+impl KeyboxMode {
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::TargetBrand => "target_brand",
+         Self::Pinned => "pinned",
+         Self::Any => "any",
+         Self::Universal => "universal",
+         Self::Off => "off",
+      }
+   }
+
+   #[must_use]
+   pub fn parse(raw: &str) -> Self {
+      match raw.trim().to_ascii_lowercase().as_str() {
+         "pinned" | "pin" => Self::Pinned,
+         "any" | "all" => Self::Any,
+         "universal" | "brand_agnostic" | "any_brand" => Self::Universal,
+         "off" | "none" | "disabled" => Self::Off,
+         _ => Self::TargetBrand,
+      }
+   }
+}
+
+/// How autoreg prioritizes Hardware vs RKP keyboxes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyboxHardwareMode {
+   #[default]
+   PreferHardware,
+   HardwareOnly,
+   Any,
+   RkpOnly,
+}
+
+impl KeyboxHardwareMode {
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::PreferHardware => "prefer_hardware",
+         Self::HardwareOnly => "hardware_only",
+         Self::Any => "any",
+         Self::RkpOnly => "rkp_only",
+      }
+   }
+
+   #[must_use]
+   pub fn parse(raw: &str) -> Self {
+      match raw.trim().to_ascii_lowercase().as_str() {
+         "hardware_only" | "hw_only" | "hardware" => Self::HardwareOnly,
+         "rkp_only" | "rkp" => Self::RkpOnly,
+         "any" | "both" => Self::Any,
+         _ => Self::PreferHardware,
+      }
+   }
+}
+
+/// Outcome of a `VerifyAndroidAttestationKeysMutation` attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrolOutcome {
+   Accepted,
+   Refused,
+   RateLimited,
+}
+
 /// A parsed Android attestation keybox: the device attestation key and its
 /// Google-rooted certificate chain, with the soonest certificate expiry.
 pub struct Keybox {
@@ -371,30 +544,24 @@ pub struct Keybox {
    pub expiry:  i64,
    /// The hex serial of every certificate, for the Google revocation check.
    pub serials: Vec<String>,
+   /// Factory hardware keybox vs Google Remote Key Provisioning (RKP).
+   pub kind:    KeyboxKind,
 }
 
 impl Keybox {
    /// Parse an `AndroidAttestation` keybox XML.
+   ///
+   /// Multi-algorithm hardware keyboxes carry both `<Key algorithm="ecdsa">`
+   /// and `<Key algorithm="rsa">` blocks; only the ECDSA key and its
+   /// certificate chain belong to the attestation chain we forge.
    pub fn parse(xml: &str) -> Result<Self> {
       let bad = |what: &str| Error::Internal(format!("keybox: {what}"));
-      let certs = pem_blocks(xml, "CERTIFICATE");
+      let section = ecdsa_key_section(xml).ok_or_else(|| bad("no ECDSA key section"))?;
+      let certs = pem_blocks(section, "CERTIFICATE");
       if certs.len() < 2 {
          return Err(bad("expected a certificate chain"));
       }
-      let begin = "-----BEGIN EC PRIVATE KEY-----";
-      let end = "-----END EC PRIVATE KEY-----";
-      let start = xml.find(begin).ok_or_else(|| bad("no EC private key"))?;
-      let body: String = xml
-         .get(start + begin.len()..)
-         .and_then(|rest| rest.split(end).next())
-         .ok_or_else(|| bad("unterminated private key"))?
-         .chars()
-         .filter(|c| !c.is_whitespace())
-         .collect();
-      let der = BASE64
-         .decode(body.as_bytes())
-         .map_err(|_| bad("private key is not base64"))?;
-      let key = SecretKey::from_sec1_der(&der).map_err(|_| bad("private key is not SEC1 P-256"))?;
+      let key = parse_ec_private_key(section, &bad)?;
 
       let mut expiry = i64::MAX;
       let mut serials = Vec::with_capacity(certs.len());
@@ -404,11 +571,13 @@ impl Keybox {
          expiry = expiry.min(not_after);
          serials.push(serial);
       }
+      let kind = detect_keybox_kind(&certs);
       Ok(Self {
          certs,
          key,
          expiry,
          serials,
+         kind,
       })
    }
 
@@ -602,6 +771,128 @@ pub fn client_data(account: &str, nonce: &str, client_uuid: &str, phone: &Presen
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
+/// Slice `xml` to the `<Key algorithm="ecdsa">...</Key>` element when `<Key>`
+/// elements are present so dual-algorithm keyboxes (ECDSA + RSA) never append
+/// RSA certificates onto the ECDSA chain. Falls back to all of `xml` when no
+/// `<Key>` wrapper exists.
+fn ecdsa_key_section(xml: &str) -> Option<&str> {
+   let bytes = xml.as_bytes();
+   let mut i = 0;
+   let mut saw_key_tag = false;
+   while i + 4 < bytes.len() {
+      if bytes[i] == b'<'
+         && bytes.get(i + 1..i + 4).is_some_and(|s| s.eq_ignore_ascii_case(b"key"))
+         && bytes
+            .get(i + 4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+      {
+         saw_key_tag = true;
+         let gt_rel = bytes[i + 4..].iter().position(|&b| b == b'>')?;
+         let open_end = i + 4 + gt_rel;
+         if tag_has_ecdsa_algorithm(&xml[i..=open_end]) {
+            let body_start = open_end + 1;
+            if let Some(close_rel) = find_close_key_tag(&bytes[body_start..]) {
+               return Some(&xml[body_start..body_start + close_rel]);
+            }
+            return Some(&xml[body_start..]);
+         }
+         i = open_end + 1;
+      } else {
+         i += 1;
+      }
+   }
+   (!saw_key_tag).then_some(xml)
+}
+
+fn tag_has_ecdsa_algorithm(open_tag: &str) -> bool {
+   let b = open_tag.as_bytes();
+   for i in 1..b.len() {
+      if b[i - 1].is_ascii_whitespace()
+         && b.get(i..i + 9)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"algorithm"))
+      {
+         let mut p = i + 9;
+         while b.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+         }
+         if b.get(p) != Some(&b'=') {
+            continue;
+         }
+         p += 1;
+         while b.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+         }
+         let Some(&quote) = b.get(p).filter(|&&c| c == b'"' || c == b'\'') else {
+            continue;
+         };
+         p += 1;
+         if b.get(p..p + 5)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"ecdsa"))
+            && b.get(p + 5) == Some(&quote)
+         {
+            return true;
+         }
+      }
+   }
+   false
+}
+
+fn find_close_key_tag(bytes: &[u8]) -> Option<usize> {
+   let mut i = 0;
+   while i + 5 <= bytes.len() {
+      if bytes[i] == b'<'
+         && bytes.get(i + 1) == Some(&b'/')
+         && bytes
+            .get(i + 2..i + 5)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"key"))
+      {
+         let mut p = i + 5;
+         while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+         }
+         if bytes.get(p) == Some(&b'>') {
+            return Some(i);
+         }
+      }
+      i += 1;
+   }
+   None
+}
+
+fn parse_ec_private_key(section: &str, bad: &dyn Fn(&str) -> Error) -> Result<SecretKey> {
+   if let Some(start) = section.find("-----BEGIN EC PRIVATE KEY-----") {
+      let begin = "-----BEGIN EC PRIVATE KEY-----";
+      let end = "-----END EC PRIVATE KEY-----";
+      let body: String = section
+         .get(start + begin.len()..)
+         .and_then(|rest| rest.split_once(end).map(|(b, _)| b))
+         .ok_or_else(|| bad("unterminated private key"))?
+         .chars()
+         .filter(|c| !c.is_whitespace())
+         .collect();
+      let der = BASE64
+         .decode(body.as_bytes())
+         .map_err(|_| bad("private key is not base64"))?;
+      return SecretKey::from_sec1_der(&der).map_err(|_| bad("private key is not SEC1 P-256"));
+   }
+   if let Some(start) = section.find("-----BEGIN PRIVATE KEY-----") {
+      let begin = "-----BEGIN PRIVATE KEY-----";
+      let end = "-----END PRIVATE KEY-----";
+      let body: String = section
+         .get(start + begin.len()..)
+         .and_then(|rest| rest.split_once(end).map(|(b, _)| b))
+         .ok_or_else(|| bad("unterminated private key"))?
+         .chars()
+         .filter(|c| !c.is_whitespace())
+         .collect();
+      let der = BASE64
+         .decode(body.as_bytes())
+         .map_err(|_| bad("private key is not base64"))?;
+      return SecretKey::from_pkcs8_der(&der).map_err(|_| bad("private key is not PKCS#8 P-256"));
+   }
+   Err(bad("no EC private key"))
+}
+
 /// Every base64 PEM block of `tag` in `xml`, decoded to DER.
 fn pem_blocks(xml: &str, tag: &str) -> Vec<Vec<u8>> {
    let (begin, end) = (
@@ -614,14 +905,14 @@ fn pem_blocks(xml: &str, tag: &str) -> Vec<Vec<u8>> {
       let Some(after) = rest.get(start + begin.len()..) else {
          break;
       };
-      let Some(block) = after.split(&end).next() else {
+      let Some((block, tail)) = after.split_once(&end) else {
          break;
       };
       let body: String = block.chars().filter(|c| !c.is_whitespace()).collect();
       if let Ok(der) = BASE64.decode(body.as_bytes()) {
          out.push(der);
       }
-      rest = after.get(block.len()..).unwrap_or("");
+      rest = tail;
    }
    out
 }
@@ -774,6 +1065,31 @@ fn cert_serial_and_expiry(cert: &[u8]) -> Option<(String, i64)> {
    Some((serial.trim_start_matches('0').to_owned(), not_after))
 }
 
+fn cert_validity_span(cert: &[u8]) -> Option<i64> {
+   let tbs = children(children(cert)?.first()?)?;
+   let validity = children(tbs.get(4)?)?;
+   let not_before = parse_asn1_time(validity.first()?)?;
+   let not_after = parse_asn1_time(validity.get(1)?)?;
+   Some(not_after.saturating_sub(not_before))
+}
+
+fn detect_keybox_kind(certs: &[Vec<u8>]) -> KeyboxKind {
+   let has_rkp_ca = certs.iter().any(|der| {
+      der.windows(8).any(|w| w == b"Droid CA")
+         || der.windows(18).any(|w| w == b"Key Attestation CA")
+   });
+   if has_rkp_ca {
+      return KeyboxKind::Rkp;
+   }
+   if let Some(leaf) = certs.first()
+      && let Some(span) = cert_validity_span(leaf)
+      && span <= 120 * 86_400
+   {
+      return KeyboxKind::Rkp;
+   }
+   KeyboxKind::Hardware
+}
+
 /// A UTCTime (`0x17`) or GeneralizedTime (`0x18`) TLV as a unix timestamp.
 fn parse_asn1_time(tlv_bytes: &[u8]) -> Option<i64> {
    let (tag, cs, cl) = read_tl(tlv_bytes, 0)?;
@@ -834,6 +1150,22 @@ pub fn is_live(expiry: i64) -> bool {
 /// [`Keybox::fingerprint`] is `"11"`.
 #[cfg(test)]
 pub(crate) fn sample_keybox_xml() -> String {
+   sample_keybox_xml_kind(0x11, "Example Attestation CA", "Example Attestation Root", b"200101000000Z", b"450101000000Z")
+}
+
+#[cfg(test)]
+pub(crate) fn sample_rkp_keybox_xml() -> String {
+   sample_keybox_xml_kind(0x55, "Droid CA3", "Key Attestation CA1", b"261215000000Z", b"450101000000Z")
+}
+
+#[cfg(test)]
+pub(crate) fn sample_keybox_xml_kind(
+   leaf_serial: u8,
+   ca_cn: &str,
+   root_cn: &str,
+   not_before: &[u8],
+   not_after: &[u8],
+) -> String {
    use p256::ecdsa::{
       Signature,
       SigningKey,
@@ -847,10 +1179,9 @@ pub(crate) fn sample_keybox_xml() -> String {
       tlv(0x30, &tlv(0x31, &tlv(0x30, &attribute)))
    }
 
-   // notBefore 2020, notAfter 2045: live for the life of the repository.
    let validity = {
-      let mut spans = tlv(0x17, b"200101000000Z");
-      spans.extend(tlv(0x17, b"450101000000Z"));
+      let mut spans = tlv(0x17, not_before);
+      spans.extend(tlv(0x17, not_after));
       tlv(0x30, &spans)
    };
 
@@ -878,30 +1209,10 @@ pub(crate) fn sample_keybox_xml() -> String {
    let ca = SecretKey::random(&mut rand_core::OsRng);
    // The leaf (device key) comes first, then three disposable CA certificates.
    let chain = [
-      cert(
-         0x11,
-         &device,
-         "Example Attestation CA",
-         "Android Keystore Key",
-      ),
-      cert(
-         0x22,
-         &ca,
-         "Example Attestation CA",
-         "Example Attestation CA",
-      ),
-      cert(
-         0x33,
-         &ca,
-         "Example Attestation Root",
-         "Example Attestation CA",
-      ),
-      cert(
-         0x44,
-         &ca,
-         "Example Attestation Root",
-         "Example Attestation Root",
-      ),
+      cert(leaf_serial, &device, ca_cn, "Android Keystore Key"),
+      cert(0x22, &ca, ca_cn, ca_cn),
+      cert(0x33, &ca, root_cn, ca_cn),
+      cert(0x44, &ca, root_cn, root_cn),
    ];
 
    // The parser strips whitespace, so the base64 body goes on one line.
@@ -1049,7 +1360,11 @@ mod tests {
       // The phone part is the brand's, whatever app version is in force.
       assert!(ua.starts_with("TwitterAndroid/"), "{ua}");
       assert!(ua.contains(" CPH2581/17 (OnePlus;CPH2581;OnePlus;OP594DL1;0;;1;2015)"), "{ua}");
-      // Every brand yields a stable, parseable device.
+      // Every brand yields a stable, parseable device, with URLEncoder.encode on spaced models.
+      let px = Device::of(Brand::Google, 1); // Pixel 8 Pro
+      assert_eq!(px.presented().model, "Pixel+8+Pro");
+      assert_eq!(px.presented().os_version, "Pixel+8+Pro/17.");
+      assert!(px.user_agent().contains(" Pixel+8+Pro/17 (Google;Pixel+8+Pro;google;husky;0;;1;2015)"), "{}", px.user_agent());
       for brand in Brand::ALL {
          assert_eq!(Brand::parse(brand.as_str()), Some(brand));
          let one = Device::of(brand, 42);
@@ -1094,5 +1409,89 @@ mod tests {
       assert!(leaf.windows(32).any(|w| w == expected_bh.as_ref()));
       assert!(leaf.windows(4).any(|w| w == 312_543_001_u32.to_be_bytes()));
       assert!(leaf.windows(4).any(|w| w == 20_260_901_u32.to_be_bytes()));
+   }
+
+   #[test]
+   fn multi_algorithm_keybox_ignores_rsa_key_and_certificates() {
+      let ecdsa_xml = sample_keybox_xml();
+      let ec_start = ecdsa_xml.find("<Key algorithm=\"ecdsa\">").unwrap();
+      let ec_end = ecdsa_xml.find("</Key>").unwrap() + "</Key>".len();
+      let ec_block = &ecdsa_xml[ec_start..ec_end];
+      let rsa_block = ec_block
+         .replace("algorithm=\"ecdsa\"", "algorithm=\"rsa\"")
+         .replace("BEGIN EC PRIVATE KEY", "BEGIN RSA PRIVATE KEY")
+         .replace("END EC PRIVATE KEY", "END RSA PRIVATE KEY");
+
+      // ECDSA followed by RSA (standard hardware factory keybox layout).
+      let ecdsa_then_rsa = ecdsa_xml.replace("</Key>", &format!("</Key>\n    {rsa_block}"));
+      let kb = Keybox::parse(&ecdsa_then_rsa).unwrap();
+      assert_eq!(kb.certs.len(), 4, "must not append RSA certificates");
+      assert_eq!(kb.fingerprint(), "11");
+      let forged = kb
+         .forge("2135", "11111111-2222-4333-8444-555555555555", "dev")
+         .unwrap();
+      let chain = forged
+         .variables
+         .split("certificate_chain_base64\":\"")
+         .nth(1)
+         .unwrap()
+         .split('"')
+         .next()
+         .unwrap();
+      assert_eq!(chain.split(',').count(), 5);
+
+      // RSA followed by ECDSA (single quotes / uppercase attribute).
+      let rsa_first = ecdsa_xml.replace(
+         ec_block,
+         &format!(
+            "{rsa_block}\n    {}",
+            ec_block.replace("algorithm=\"ecdsa\"", "algorithm='ECDSA'")
+         ),
+      );
+      let kb2 = Keybox::parse(&rsa_first).unwrap();
+      assert_eq!(kb2.certs.len(), 4);
+      assert_eq!(kb2.fingerprint(), "11");
+
+      // RSA-only keybox must fail instead of reading RSA certs.
+      let rsa_only = ecdsa_xml.replace(ec_block, &rsa_block);
+      assert!(Keybox::parse(&rsa_only).is_err());
+   }
+
+   #[test]
+   fn pkcs8_ec_private_key_in_ecdsa_keybox_parses() {
+      use p256::pkcs8::EncodePrivateKey as _;
+      let xml = sample_keybox_xml();
+      let kb0 = Keybox::parse(&xml).unwrap();
+      let pkcs8_b64 = BASE64.encode(kb0.key.to_pkcs8_der().unwrap().as_bytes());
+      let begin = "-----BEGIN EC PRIVATE KEY-----";
+      let end = "-----END EC PRIVATE KEY-----";
+      let s = xml.find(begin).unwrap();
+      let e = xml.find(end).unwrap() + end.len();
+      let pkcs8_xml = format!(
+         "{}-----BEGIN PRIVATE KEY-----\n{pkcs8_b64}\n-----END PRIVATE KEY-----{}",
+         &xml[..s],
+         &xml[e..],
+      );
+      let kb1 = Keybox::parse(&pkcs8_xml).unwrap();
+      assert_eq!(kb1.certs.len(), 4);
+      assert_eq!(kb1.fingerprint(), "11");
+   }
+
+   #[test]
+   fn keybox_kind_detects_hardware_vs_rkp() {
+      let hw = Keybox::parse(&sample_keybox_xml()).unwrap();
+      assert_eq!(hw.kind, KeyboxKind::Hardware);
+
+      let rkp = Keybox::parse(&sample_rkp_keybox_xml()).unwrap();
+      assert_eq!(rkp.kind, KeyboxKind::Rkp);
+
+      let short_lived = sample_keybox_xml_kind(
+         0x66,
+         "OEM Attestation CA",
+         "OEM Root",
+         b"261201000000Z",
+         b"261220000000Z",
+      );
+      assert_eq!(Keybox::parse(&short_lived).unwrap().kind, KeyboxKind::Rkp);
    }
 }

@@ -48,6 +48,7 @@ pub use search::{
    parse_list_members,
    parse_list_search,
    parse_retweeters,
+   parse_user_lists,
    parse_user_search,
    users_in,
 };

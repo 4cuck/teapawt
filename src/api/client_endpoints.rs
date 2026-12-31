@@ -42,6 +42,7 @@ use super::{
    ListBySlugData,
    ListMembersData,
    ListTimelineData,
+   UserListsData,
    LiveStreamStatus,
    PaginatedResult,
    PhotoRail,
@@ -1773,9 +1774,17 @@ impl ApiClient {
       query: &str,
       cursor: Option<&str>,
    ) -> Result<PaginatedResult<User>> {
+      let endpoint = if matches!(
+         self.methods.send_as(),
+         crate::api::methods::SendAs::Android | crate::api::methods::SendAs::AndroidSearch
+      ) {
+         endpoints::GRAPH_PEOPLE_SEARCH
+      } else {
+         endpoints::GRAPH_SEARCH_TIMELINE
+      };
       let data = self
          .graphql_request::<SearchTimelineData>(
-            endpoints::GRAPH_SEARCH_TIMELINE,
+            endpoint,
             &endpoints::search_vars(query, cursor, "People"),
             endpoints::SEARCH_FEATURES,
             None,
@@ -1784,7 +1793,9 @@ impl ApiClient {
       Ok(parser::parse_user_search(&data))
    }
 
-   /// Search lists. Uses the web client's Lists query id and variables.
+   /// Search lists. Routes through Android's `SearchTimelineQuery`
+   /// (`timeline_type: "Lists"`) across suspended view accounts when Android
+   /// mode is active, or falls back to web `SearchTimeline` when `SendAs::Web`.
    /// A denylisted string is remembered and rewritten the same way a post
    /// search is.
    pub async fn search_lists(
@@ -1792,8 +1803,19 @@ impl ApiClient {
       query: &str,
       cursor: Option<&str>,
    ) -> Result<PaginatedResult<List>> {
+      self.search_lists_count(query, cursor, 20).await
+   }
+
+   /// Search lists with an explicit page size hint (`count` 1..=100; X returns
+   /// up to ~99 lists per page).
+   pub async fn search_lists_count(
+      &self,
+      query: &str,
+      cursor: Option<&str>,
+      count: u32,
+   ) -> Result<PaginatedResult<List>> {
       let sent = self.denylist.prepare(query);
-      match self.fetch_list_search(&sent, cursor).await {
+      match self.fetch_list_search(&sent, cursor, count).await {
          Err(Error::SearchDenylisted) => {
             tracing::info!(query = sent, "X denylisted this search, remembering it");
             self.denylist.remember(&sent);
@@ -1801,7 +1823,7 @@ impl ApiClient {
             if retry == sent {
                return Err(Error::SearchDenylisted);
             }
-            match self.fetch_list_search(&retry, cursor).await {
+            match self.fetch_list_search(&retry, cursor, count).await {
                Err(Error::SearchDenylisted) => {
                   self.denylist.remember(&retry);
                   Err(Error::SearchDenylisted)
@@ -1817,11 +1839,20 @@ impl ApiClient {
       &self,
       query: &str,
       cursor: Option<&str>,
+      count: u32,
    ) -> Result<PaginatedResult<List>> {
+      let endpoint = if matches!(
+         self.methods.send_as(),
+         crate::api::methods::SendAs::Android | crate::api::methods::SendAs::AndroidSearch
+      ) {
+         endpoints::GRAPH_LIST_SEARCH
+      } else {
+         endpoints::GRAPH_SEARCH_LISTS
+      };
       let data = self
          .graphql_request::<SearchTimelineData>(
-            endpoints::GRAPH_SEARCH_LISTS,
-            &endpoints::search_list_vars(query, cursor),
+            endpoint,
+            &endpoints::search_list_vars_count(query, cursor, count),
             endpoints::LIST_SEARCH_FEATURES,
             None,
          )
@@ -2079,15 +2110,64 @@ impl ApiClient {
       list_id: &str,
       cursor: Option<&str>,
    ) -> Result<PaginatedResult<User>> {
+      self.get_list_members_count(list_id, cursor, 20).await
+   }
+
+   /// Get list members with an explicit page size (`count` 1..=100).
+   pub async fn get_list_members_count(
+      &self,
+      list_id: &str,
+      cursor: Option<&str>,
+      count: u32,
+   ) -> Result<PaginatedResult<User>> {
       let data = self
          .graphql_request::<ListMembersData>(
             endpoints::GRAPH_LIST_MEMBERS,
-            &endpoints::list_members_vars(list_id, cursor),
+            &endpoints::list_members_vars_count(list_id, cursor, count),
             endpoints::GQL_FEATURES,
             None,
          )
          .await?;
       Ok(parser::parse_list_members(&data))
+   }
+
+   /// Lists created/owned by `user_id` (`ListOwnerships`, 500/15m, works on
+   /// suspended accounts).
+   pub async fn get_user_lists(
+      &self,
+      user_id: &str,
+      cursor: Option<&str>,
+      count: u32,
+   ) -> Result<PaginatedResult<List>> {
+      let data = self
+         .graphql_request::<UserListsData>(
+            endpoints::GRAPH_LIST_OWNERSHIPS,
+            &endpoints::list_ownerships_vars(user_id, cursor, count),
+            endpoints::LIST_BY_ID_FEATURES,
+            None,
+         )
+         .await?;
+      Ok(parser::parse_user_lists(&data))
+   }
+
+   /// Lists `user_id` is a member of (`ListMemberships`, 500/15m, works on
+   /// suspended accounts). Note: X does not expose another user's private
+   /// followed/subscribed list feed publicly.
+   pub async fn get_user_list_memberships(
+      &self,
+      user_id: &str,
+      cursor: Option<&str>,
+      count: u32,
+   ) -> Result<PaginatedResult<List>> {
+      let data = self
+         .graphql_request::<UserListsData>(
+            endpoints::GRAPH_LIST_MEMBERSHIPS,
+            &endpoints::list_memberships_vars(user_id, cursor, count),
+            endpoints::LIST_BY_ID_FEATURES,
+            None,
+         )
+         .await?;
+      Ok(parser::parse_user_lists(&data))
    }
 
    /// Get users who retweeted a tweet.

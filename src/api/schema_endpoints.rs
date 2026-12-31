@@ -353,7 +353,7 @@ pub struct ListMembersData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct ListMembersNested {
-   #[serde(alias = "membersTimeline")]
+   #[serde(alias = "membersTimeline", alias = "timeline_response")]
    pub members_timeline: Option<TimelinePayload>,
 }
 
@@ -363,6 +363,48 @@ impl ListMembersData {
          .list
          .as_ref()
          .and_then(|nested| nested.members_timeline.as_ref())
+         .map(|payload| payload.timeline.instructions.as_slice())
+         .unwrap_or_default()
+   }
+}
+
+// ── User lists (ListOwnerships / ListMemberships) ──
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct UserListsData {
+   pub user:            Option<UserListsOuter>,
+   pub user_by_rest_id: Option<UserListsResult>,
+   pub user_result:     Option<UserListsOuter>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct UserListsOuter {
+   pub result: Option<UserListsResult>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct UserListsResult {
+   #[serde(alias = "timeline_response")]
+   pub timeline: Option<TimelinePayload>,
+}
+
+impl UserListsData {
+   pub fn instructions(&self) -> &[Instruction] {
+      self
+         .user
+         .as_ref()
+         .and_then(|outer| outer.result.as_ref())
+         .or(self.user_by_rest_id.as_ref())
+         .or_else(|| {
+            self
+               .user_result
+               .as_ref()
+               .and_then(|outer| outer.result.as_ref())
+         })
+         .and_then(|res| res.timeline.as_ref())
          .map(|payload| payload.timeline.instructions.as_slice())
          .unwrap_or_default()
    }

@@ -119,6 +119,14 @@ pub(crate) fn restrictions(
                      placeholder="Username or numeric ID";
                }
                label class="admin-filter-field" {
+                  "Creation seed"
+                  input
+                     type="search"
+                     name="seed"
+                     value=(query.seed.as_deref().unwrap_or(""))
+                     placeholder="Seed or prefix";
+               }
+               label class="admin-filter-field" {
                   "Observation kind"
                   select name="kind" {
                      option value="" { "All observation kinds" }
@@ -180,6 +188,7 @@ pub(crate) fn restrictions(
                      tr {
                         th scope="col" class="admin-col-time" { "Observed (local)" }
                         th scope="col" { "Account" }
+                        th scope="col" { "Seed" }
                         th scope="col" { "Pool" }
                         th scope="col" { "Observation" }
                         th scope="col" class="admin-col-state" { "Runtime state" }
@@ -235,6 +244,26 @@ pub(crate) fn rows(events: &[Observation]) -> Markup {
                }
             }
             td class="admin-nowrap" {
+               @if let Some(seed_val) = observation.seed.as_deref().filter(|s| !s.is_empty()) {
+                  @let short = if seed_val.len() <= 14 { seed_val.to_owned() } else { format!("{}…", &seed_val[..12]) };
+                  @let filter_uri = format!(
+                     "/admin/stats/restrictions?seed={}",
+                     form_urlencoded::byte_serialize(seed_val.as_bytes()).collect::<String>()
+                  );
+                  @let survival_uri = format!(
+                     "/admin/stats/signups?by=seed&is={}",
+                     form_urlencoded::byte_serialize(seed_val.as_bytes()).collect::<String>()
+                  );
+                  a href=(filter_uri) title=(seed_val) { code { (short) } }
+                  " "
+                  small {
+                     a class="admin-muted" href=(survival_uri) title="View all accounts created with this seed" { "survival" }
+                  }
+               } @else {
+                  span class="admin-muted" { "—" }
+               }
+            }
+            td class="admin-nowrap" {
                span class=(pool_badge_class(pool)) {
                   (pool)
                }
@@ -284,6 +313,7 @@ mod tests {
          status: Some("historical".to_owned()),
          pool:   Some("view".to_owned()),
          q:      None,
+         seed:   Some("7bb05271".to_owned()),
          before: Some(12_675),
       };
       let canonical = query.to_uri("/admin/stats/restrictions", None);
@@ -301,6 +331,7 @@ mod tests {
          events:      vec![Observation {
             event,
             identity: None,
+            seed: Some("7bb05271dc7eddfa".to_owned()),
             active: Some(false),
             demoted_from_search: true,
          }],
@@ -311,8 +342,11 @@ mod tests {
       assert!(html.contains("before=12625"));
       assert!(!html.contains("before=12675&amp;before=12625"));
       assert!(!html.contains("before=12675&before=12625"));
+      assert!(html.contains("seed=7bb05271"));
+      assert!(html.contains("/admin/stats/restrictions?seed=7bb05271dc7eddfa"));
+      assert!(html.contains("/admin/stats/signups?by=seed&amp;is=7bb05271dc7eddfa"));
       assert!(html.contains(
-         "href=\"/admin/stats/restrictions?kind=2&amp;status=historical&amp;pool=view\""
+         "href=\"/admin/stats/restrictions?seed=7bb05271&amp;kind=2&amp;status=historical&amp;pool=view\""
       ));
    }
 }

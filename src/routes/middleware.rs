@@ -46,6 +46,137 @@ use crate::{
    types::Prefs,
 };
 
+fn is_control_or_static_path(path: &str) -> bool {
+   if matches!(
+      path,
+      "/" | "/about"
+         | "/contact"
+         | "/support"
+         | "/help"
+         | "/pool-counts"
+         | "/robots.txt"
+         | "/sitemap.xml"
+         | "/llms.txt"
+         | "/auth.md"
+         | "/openapi.json"
+         | "/api"
+         | "/api/openapi.json"
+         | "/api/ws"
+         | "/settings"
+         | "/saveprefs"
+         | "/enablehls"
+         | "/logo.svg"
+         | "/logo.png"
+         | "/favicon.ico"
+         | "/site.webmanifest"
+         | "/opensearch.xml"
+   ) {
+      return true;
+   }
+   if super::middleware::is_admin_path(path) {
+      return true;
+   }
+   for page in ["/admin", "/search-pass", "/donate", "/import", "/debug", "/ads"] {
+      if path == page
+         || path
+            .strip_prefix(page)
+            .is_some_and(|rest| rest.starts_with('/'))
+      {
+         return true;
+      }
+   }
+   [
+      "/.",
+      "/css/",
+      "/js/",
+      "/fonts/",
+      "/public/",
+      "/md/",
+      "/favicon",
+      "/android-chrome-",
+      "/apple-touch-icon",
+      "/sitemap",
+   ]
+   .iter()
+   .any(|prefix| path.starts_with(prefix))
+}
+
+fn classify_browser_op(path: &str) -> &'static str {
+   if path.starts_with("/pic/") {
+      return "browser_pic";
+   }
+   if path.starts_with("/video/") || path.starts_with("/gif/") {
+      return "browser_video";
+   }
+   if path == "/search" || path.starts_with("/search/") || path.starts_with("/hashtag/") {
+      return "browser_search";
+   }
+   if path == "/explore"
+      || path.starts_with("/explore/")
+      || path.starts_with("/trending/")
+      || path == "/i/trends"
+   {
+      return "browser_explore";
+   }
+   if path == "/timeline" || path.starts_with("/timeline/") {
+      return "browser_timeline";
+   }
+   if path.starts_with("/i/lists/") {
+      return "browser_list";
+   }
+   if path.starts_with("/i/communities/") {
+      return "browser_community";
+   }
+   if path.starts_with("/i/spaces/") || path.starts_with("/i/broadcasts/") {
+      return "browser_space";
+   }
+   if path.starts_with("/api/v1/statuses/") || path.starts_with("/embed/") {
+      return "browser_embed";
+   }
+   let mut segs = path.trim_start_matches('/').split('/');
+   let _first = segs.next();
+   match segs.next() {
+      Some("status") => "browser_status",
+      Some("lists") => "browser_list",
+      Some("with_replies" | "media" | "search" | "following" | "followers" | "reposts") => {
+         "browser_profile_tab"
+      },
+      _ => "browser_profile",
+   }
+}
+
+fn tracked_api_read(
+   method: &Method,
+   path: &str,
+   wants_markdown: bool,
+) -> Option<(&'static str, &'static str)> {
+   if let Some(op) = super::json_api::read_op_for_path(path) {
+      return Some(("http", op));
+   }
+   if path == "/mcp" {
+      return Some(("agent", "mcp"));
+   }
+   if path == "/a2a" || path.starts_with("/a2a/") {
+      return Some(("agent", "a2a"));
+   }
+   if !matches!(*method, Method::GET | Method::HEAD) {
+      return None;
+   }
+   if path == "/search/rss" {
+      return Some(("rss", "search_rss"));
+   }
+   if (path == "/rss" || path.ends_with("/rss")) && path != "/hashtag/rss" {
+      return Some(("rss", "feed_rss"));
+   }
+   if is_control_or_static_path(path) {
+      return None;
+   }
+   if path.ends_with(".md") || wants_markdown {
+      return Some(("agent", "markdown"));
+   }
+   Some(("browser", classify_browser_op(path)))
+}
+
 /// Refuse any route whose `{id}` cannot be a snowflake before a handler spends
 /// cookies, prefs or a session on it.
 pub async fn snowflake_guard(
@@ -136,17 +267,53 @@ pub async fn client_middleware(
    let presented = crate::passes::presented_api_key(request.headers())
       .as_ref()
       .or(url_key.as_ref())
-      .and_then(|key| state.passes.accept_key_account(key));
+      .and_then(|key| state.passes.accept_key_identity(key));
+   let wants_markdown = request
+      .extensions()
+      .get::<super::agents::WantsMarkdown>()
+      .is_some();
+   let tracked_read = tracked_api_read(request.method(), &path, wants_markdown);
    let mut response = crate::utils::host::scope(origin, async move {
       crate::ads::scope_page_context(ad_ctx, async move {
          budget::CLIENT
             .scope(client, async move {
                let run = async move {
                   let has_pass = state.passes.admits(&jar);
-                  budget::SEARCH_PASS.scope(has_pass, next.run(request)).await
+                  let response = budget::SEARCH_PASS.scope(has_pass, next.run(request)).await;
+                  if let Some((transport, op)) = tracked_read
+                     && response.status() != StatusCode::UNAUTHORIZED
+                     && let Some(identity) = state.passes.identify_request(Some(&jar))
+                  {
+                     use axum::body::HttpBody as _;
+                     let bytes = response
+                        .body()
+                        .size_hint()
+                        .exact()
+                        .or_else(|| {
+                           response
+                              .headers()
+                              .get(header::CONTENT_LENGTH)
+                              .and_then(|val| val.to_str().ok())
+                              .and_then(|val| val.parse::<u64>().ok())
+                        })
+                        .unwrap_or(0);
+                     let client_key = budget::current_client();
+                     state.pass_reads.record(crate::pass_reads::ReadSample {
+                        account_id:     identity.account_id,
+                        key_label:      &identity.key_label,
+                        transport,
+                        op,
+                        outcome:        crate::pass_reads::ReadOutcome::from_status(
+                           response.status().as_u16(),
+                        ),
+                        response_bytes: bytes,
+                        client_key:     client_key.as_ref().map(budget::ClientKey::as_str),
+                     });
+                  }
+                  response
                };
-               if let Some(account_id) = presented {
-                  crate::passes::scope_presented(account_id, run).await
+               if let Some((account_id, label)) = presented {
+                  crate::passes::scope_presented_with_label(account_id, label, run).await
                } else {
                   run.await
                }
@@ -545,5 +712,80 @@ mod tests {
          .unwrap();
 
       assert_eq!(response.status(), StatusCode::OK);
+   }
+
+   #[test]
+   fn tracked_api_read_classifies_api_browser_rss_agent_and_skips_static() {
+      use super::{
+         Method,
+         tracked_api_read,
+      };
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/api/search", false),
+         Some(("http", "search"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::POST, "/mcp", false),
+         Some(("agent", "mcp"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/jack/rss", false),
+         Some(("rss", "feed_rss"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/hashtag/rss", false),
+         Some(("browser", "browser_search"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/jack", false),
+         Some(("browser", "browser_profile"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/jack/status/20", false),
+         Some(("browser", "browser_status"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/jack/with_replies", false),
+         Some(("browser", "browser_profile_tab"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/search", false),
+         Some(("browser", "browser_search"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/pic/enc/abc", false),
+         Some(("browser", "browser_pic"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/video/enc/abc", false),
+         Some(("browser", "browser_video"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/jack", true),
+         Some(("agent", "markdown"))
+      );
+      assert_eq!(
+         tracked_api_read(&Method::GET, "/administer", false),
+         Some(("browser", "browser_profile"))
+      );
+      // Skipped static/control/admin/account paths
+      for skip in [
+         "/",
+         "/css/style.css",
+         "/js/admin-stats.js",
+         "/favicon.ico",
+         "/admin/stats/api-reads",
+         "/search-pass",
+         "/search-pass/login",
+         "/donate",
+         "/about",
+         "/contact",
+         "/api",
+         "/api/ws",
+         "/.ddos-check",
+      ] {
+         assert_eq!(tracked_api_read(&Method::GET, skip, false), None, "{skip}");
+      }
+      assert_eq!(tracked_api_read(&Method::POST, "/jack", false), None);
    }
 }

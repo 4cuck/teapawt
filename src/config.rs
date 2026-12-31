@@ -118,6 +118,10 @@ pub struct Config {
    /// Turnstile in front of floods that drain the account pool.
    #[serde(default, rename = "antiDdos", alias = "scrape")]
    pub anti_ddos:           AntiDdosConfig,
+   /// Cloudflare API credentials and zone IDs for toggling edge Turnstile
+   /// (Managed Challenge) and syncing Search Pass whitelisted IPs.
+   #[serde(default)]
+   pub cloudflare:          CloudflareConfig,
    /// Where people reach the operator. Shown on `/contact`.
    #[serde(default)]
    pub contact:             ContactConfig,
@@ -567,6 +571,36 @@ pub struct AntiDdosConfig {
    /// turns it off.
    #[serde(default)]
    pub everyone:             bool,
+   /// Cloudflare Edge Turnstile (Managed Challenge) across every configured
+   /// Teapot domain, stopping scrapers at Cloudflare's edge before they reach
+   /// the origin. Search Pass holders and API keys bypass it.
+   #[serde(default, rename = "cloudflareTurnstile")]
+   pub cloudflare_turnstile: bool,
+}
+
+/// Cloudflare edge API settings for managing anti-scraping Turnstile rules and
+/// the `$teapot_pass_ips` bypass list across Teapot zones.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CloudflareConfig {
+   #[serde(default)]
+   pub email:           String,
+   #[serde(default, rename = "apiKey")]
+   pub api_key:         String,
+   #[serde(default, rename = "accountId")]
+   pub account_id:      String,
+   #[serde(default, rename = "passIpListId")]
+   pub pass_ip_list_id: String,
+   #[serde(default)]
+   pub zones:           Vec<String>,
+}
+
+impl CloudflareConfig {
+   #[must_use]
+   pub fn configured(&self) -> bool {
+      !self.email.trim().is_empty()
+         && !self.api_key.trim().is_empty()
+         && !self.zones.is_empty()
+   }
 }
 
 impl AntiDdosConfig {
@@ -591,6 +625,7 @@ impl Default for AntiDdosConfig {
          sustained_minutes:    crate::pressure::DEFAULT_SUSTAINED_MINUTES,
          flood_hold_minutes:   crate::pressure::DEFAULT_HOLD_MINUTES,
          everyone:             false,
+         cloudflare_turnstile: false,
       }
    }
 }
@@ -749,6 +784,11 @@ pub enum ResidentialProviderKind {
    /// {newyork}];sessttl.{mins}`.
    #[serde(alias = "dataimpulse")]
    DataImpulse,
+   /// Evomi residential SOCKS5 (`rp.evomi.com:1002`, or HTTP `:1000`).
+   /// Password: `{pass}_country-{us}[_region-{ny}|_city-{city}][_latency-{ms}]_hardsession-{10char}`
+   /// (when `sessionTtlMinutes == 0`), or `_session-{10char}_lifetime-{<=1440}`.
+   #[serde(alias = "evomi")]
+   Evomi,
 }
 
 impl ResidentialProviderKind {
@@ -761,6 +801,7 @@ impl ResidentialProviderKind {
          Self::BrightData => "brightdata",
          Self::GoProxy => "goproxy",
          Self::DataImpulse => "dataimpulse",
+         Self::Evomi => "evomi",
       }
    }
 
@@ -773,6 +814,7 @@ impl ResidentialProviderKind {
          Self::BrightData => "Bright Data",
          Self::GoProxy => "GoProxy",
          Self::DataImpulse => "DataImpulse",
+         Self::Evomi => "Evomi",
       }
    }
 
@@ -785,6 +827,7 @@ impl ResidentialProviderKind {
          "brightdata" | "bright_data" | "bright-data" | "brd" => Some(Self::BrightData),
          "goproxy" | "go_proxy" | "go-proxy" | "glorycloud" => Some(Self::GoProxy),
          "dataimpulse" | "data_impulse" | "data-impulse" => Some(Self::DataImpulse),
+         "evomi" => Some(Self::Evomi),
          _ => None,
       }
    }
@@ -807,6 +850,9 @@ impl ResidentialProviderKind {
          // DataImpulse Help Center documents max `sessttl.1440` (24 hours;
          // older parameter docs say 120, so providers may clamp lower).
          Self::DataImpulse => 24 * 60,
+         // Evomi `_hardsession-` keeps the IP indefinitely while online; when
+         // `sessionTtlMinutes` is explicitly >0 it maps to `_session-..._lifetime-<=1440`.
+         Self::Evomi => 0,
       }
    }
 
@@ -820,6 +866,7 @@ impl ResidentialProviderKind {
          Self::BrightData => "alphanumeric -session-<id> last, unlimited while active (5m idle)",
          Self::GoProxy => "-session-<id>-time-<mins>, up to 60m sticky",
          Self::DataImpulse => "sticky ports 10000-20000 (port = session) + sessttl.1440 (24h max)",
+         Self::Evomi => "SOCKS5 rp.evomi.com:1002 _hardsession-<id> (unlimited) or _session-<id>_lifetime-<mins> (24h max)",
       }
    }
 }
@@ -855,6 +902,28 @@ pub struct ResidentialProxyProviderConfig {
    /// active).
    #[serde(default, rename = "sessionTtlMinutes")]
    pub session_ttl_minutes: u32,
+   /// Optional Evomi max-latency filter in milliseconds (`_latency-<ms>`,
+   /// e.g. `50`). Only used for Core `evomi` providers when `latencyEnabled`
+   /// is true; omitted when disabled, `None`, `0`, `_extended-1`, or on
+   /// Evomi Premium (`_mode-quality`).
+   #[serde(default, rename = "latencyMs", skip_serializing_if = "Option::is_none")]
+   pub latency_ms:          Option<u32>,
+   /// Whether to append `_latency-<ms>` to Evomi Core credentials.
+   /// Keeping `latencyMs` while turning this off toggles `_latency-` cleanly
+   /// without erasing the configured millisecond threshold.
+   #[serde(default = "default_true", rename = "latencyEnabled")]
+   pub latency_enabled:     bool,
+}
+
+impl ResidentialProxyProviderConfig {
+   #[must_use]
+   pub fn is_evomi_premium(&self) -> bool {
+      self.kind == ResidentialProviderKind::Evomi
+         && (self.id.eq_ignore_ascii_case("evomi_premium")
+            || self.id.eq_ignore_ascii_case("evomi-premium")
+            || self.host.to_ascii_lowercase().contains("premium-residential")
+            || self.password.contains("_mode-"))
+   }
 }
 
 fn default_us_country() -> String {
@@ -878,8 +947,14 @@ impl std::fmt::Debug for ResidentialProxyProviderConfig {
          .field("state", &self.state)
          .field("city", &self.city)
          .field("session_ttl_minutes", &self.session_ttl_minutes)
+         .field("latency_ms", &self.latency_ms)
+         .field("latency_enabled", &self.latency_enabled)
          .finish()
    }
+}
+
+pub const fn default_taper_after_searches() -> u32 {
+   100
 }
 
 /// `[residentialProxies]` configuration section.
@@ -888,12 +963,32 @@ impl std::fmt::Debug for ResidentialProxyProviderConfig {
 /// View accounts, media, and scripts continue using the SOCKS5 pool.
 /// Changes made on `/admin/stats/proxies` are stored in Postgres and take
 /// precedence over the file until reset.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ResidentialProxiesConfig {
    #[serde(default)]
-   pub enabled:   bool,
+   pub enabled:              bool,
+   /// When `enabled` is true, keep each account's creation proxy provider &
+   /// sticky session (`signup.proxy` / `proxies.txt` exit) instead of
+   /// switching to a random provider.
+   #[serde(default = "default_true", rename = "maintainSignupIp")]
+   pub maintain_signup_ip:   bool,
+   /// Taper search accounts off residential proxies onto the SOCKS5 pool after
+   /// completing this many total searches (`0` = disabled). Default is `100`.
+   #[serde(default = "default_taper_after_searches", rename = "taperAfterSearches")]
+   pub taper_after_searches: u32,
    #[serde(default)]
-   pub providers: Vec<ResidentialProxyProviderConfig>,
+   pub providers:            Vec<ResidentialProxyProviderConfig>,
+}
+
+impl Default for ResidentialProxiesConfig {
+   fn default() -> Self {
+      Self {
+         enabled:              false,
+         maintain_signup_ip:   true,
+         taper_after_searches: default_taper_after_searches(),
+         providers:            Vec::new(),
+      }
+   }
 }
 
 fn default_grok_client_id() -> String {
@@ -2296,7 +2391,14 @@ mod tests {
       // The example ships the search-only pool off, with Proxyrack disabled.
       let example: Config = toml::from_str(include_str!("../config/teapot.example.toml")).unwrap();
       assert!(!example.residential_proxies.enabled);
+      assert_eq!(example.residential_proxies.taper_after_searches, 100);
       assert!(example.residential_proxies.providers.is_empty());
+
+      let omitted: ResidentialProxiesConfig = toml::from_str("enabled = true\n").unwrap();
+      assert_eq!(omitted.taper_after_searches, 100);
+      let off: ResidentialProxiesConfig =
+         toml::from_str("enabled = true\ntaperAfterSearches = 0\n").unwrap();
+      assert_eq!(off.taper_after_searches, 0);
 
       assert_eq!(
          ResidentialProviderKind::Proxyrack.default_max_ttl_minutes(),
@@ -2323,12 +2425,20 @@ mod tests {
          24 * 60
       );
       assert_eq!(
+         ResidentialProviderKind::Evomi.default_max_ttl_minutes(),
+         0
+      );
+      assert_eq!(
          ResidentialProviderKind::parse("iproyal_reseller"),
          Some(ResidentialProviderKind::IproyalReseller)
       );
       assert_eq!(
          ResidentialProviderKind::parse("brd"),
          Some(ResidentialProviderKind::BrightData)
+      );
+      assert_eq!(
+         ResidentialProviderKind::parse("evomi"),
+         Some(ResidentialProviderKind::Evomi)
       );
 
       // The kind strings used in config files and the admin editor all parse.
@@ -2339,6 +2449,7 @@ mod tests {
          ("brightdata", ResidentialProviderKind::BrightData),
          ("goproxy", ResidentialProviderKind::GoProxy),
          ("dataimpulse", ResidentialProviderKind::DataImpulse),
+         ("evomi", ResidentialProviderKind::Evomi),
       ] {
          let parsed: ResidentialProxiesConfig = toml::from_str(&format!(
             "enabled = true\n[[providers]]\nid = \"x\"\nname = \"x\"\nkind = \"{raw}\"\nhost = \

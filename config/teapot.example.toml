@@ -376,6 +376,8 @@ maxMovesPerHour = 30
 # /admin/stats/proxies, where passwords are never displayed).
 [residentialProxies]
 enabled = false
+maintainSignupIp = true
+taperAfterSearches = 100
 providers = [ ]
 
 # [[residentialProxies.providers]]
@@ -469,6 +471,33 @@ providers = [ ]
 # state = "newyork"
 # sessionTtlMinutes = 1440
 
+# [[residentialProxies.providers]]
+# id = "evomi"
+# name = "Evomi Residential"
+# kind = "evomi"
+# enabled = true
+# host = "rp.evomi.com"
+# port = 1002
+# username = ""
+# password = ""
+# country = "us"
+# latencyMs = 50
+# latencyEnabled = true
+# sessionTtlMinutes = 0
+
+# [[residentialProxies.providers]]
+# id = "evomi-premium"
+# name = "Evomi Premium Residential"
+# kind = "evomi"
+# enabled = true
+# host = "premium-residential.evomi.com"
+# port = 1002
+# username = ""
+# password = "<base_pass>_mode-quality"
+# country = "us"
+# latencyEnabled = false
+# sessionTtlMinutes = 0
+
 # Grok Plus linking. Imported Grok Plus / SuperGrok cookie exports (an x.ai
 # `sso` session) are attached to a healthy, non-suspended X search account over
 # that account's residential exit, using the Google Chrome browser profile.
@@ -533,10 +562,22 @@ sustainedPercent = 3
 sustainedMinutes = 5
 floodHoldMinutes = 15
 everyone = false
+cloudflareTurnstile = false
 blockedAsns = [ ]
 watchedCountries = [ ]
 surgePerMinute = 300
 passMinutes = 60
+
+# Optional Cloudflare edge anti-scraping Turnstile (Managed Challenge) and
+# `$teapot_pass_ips` bypass list management across your Teapot zones.
+# Toggled live on /admin/stats/antiddos without restarting. Leave empty to keep
+# Cloudflare API management disabled. Keep credentials in the gitignored config only.
+[cloudflare]
+email = ""
+apiKey = ""
+accountId = ""
+passIpListId = ""
+zones = [ ]
 
 # Buys X accounts when the search pools run low, from a seller that speaks the
 # "Twitter Seller API v1" (wallet, stock, idempotent orders). Leave both empty

@@ -820,6 +820,7 @@ struct RequestSpec<'a> {
    header_wait:   Duration,
    headers_by:    Deadline,
    body_deadline: Deadline,
+   total_timeout: Duration,
 }
 
 impl RequestSpec<'_> {
@@ -1558,14 +1559,18 @@ impl HttpClient {
       replay: Replay,
    ) -> Result<Response> {
       let start = Deadline::now();
-      let total = self.purpose.timeout();
+      let base_total = self.purpose.timeout();
       let header_wait = header_deadline
          .unwrap_or(match self.purpose {
             Purpose::Api | Purpose::App => API_HEADER_DEADLINE,
             Purpose::Media => MEDIA_HEADER_DEADLINE,
-            Purpose::Script => total,
-         })
-         .min(total);
+            Purpose::Script => base_total,
+         });
+      let total = match header_deadline {
+         Some(custom) if custom > base_total => custom.saturating_add(Duration::from_secs(4)),
+         _ => base_total,
+      };
+      let header_wait = header_wait.min(total);
       // A second copy of the request does no harm: its verb says so, or the
       // caller does for a POST that only reads.
       let safe = is_idempotent(&method) || replay == Replay::ReadOnly;
@@ -1586,6 +1591,7 @@ impl HttpClient {
          header_wait,
          headers_by: start + budget.min(total),
          body_deadline: start + total,
+         total_timeout: total,
       };
       timeout_at(spec.headers_by, self.send_routed(spec, via, allow_retry))
          .await
@@ -2124,6 +2130,7 @@ fn send_koon<'a>(
    };
    let options = RequestOptions {
       headers: request_headers(purpose, headers),
+      timeout: Some(spec.total_timeout),
       ..RequestOptions::default()
    };
    client.send_streaming(spec.method.clone(), spec.uri, body, options)
@@ -4740,5 +4747,25 @@ mod tests {
          1,
          "single-attempt POST must never retry after a connection error"
       );
+   }
+
+   #[tokio::test]
+   async fn explicit_header_deadline_above_request_timeout_is_not_clipped() {
+      let uri = delayed_server(vec![REQUEST_TIMEOUT + Duration::from_millis(500)]).await;
+      let client = HttpClient::new("", "", Purpose::Api);
+      let body = client
+         .post_once_on_with_deadline(
+            &uri,
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            None,
+            Some(REQUEST_TIMEOUT + Duration::from_secs(3)),
+         )
+         .await
+         .unwrap()
+         .text()
+         .await
+         .unwrap();
+      assert_eq!(body, "0");
    }
 }

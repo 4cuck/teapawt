@@ -477,12 +477,17 @@ pub struct ListData {
    pub description:          Option<String>,
    pub member_count:         i32,
    pub subscriber_count:     i32,
+   #[serde(default, deserialize_with = "endpoint_types::deser_optional_i64")]
+   pub created_at:           Option<i64>,
+   pub mode:                 Option<String>,
+   pub accessibility:        Option<String>,
    #[serde(default)]
    pub facepile_urls:        Vec<String>,
    #[serde(default)]
    pub followers_context:    String,
    #[serde(default)]
    pub members_context:      String,
+   #[serde(alias = "owner_results")]
    pub user_results:         Option<NestedResult<UserData>>,
    #[serde(default, deserialize_with = "deser_banner_url")]
    pub banner_url:           Option<String>,

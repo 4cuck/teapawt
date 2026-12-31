@@ -158,6 +158,32 @@ const READS: &[ReadRoute] = &[
       get(followers)
    }),
    ("friends", "/api/users/{username}/friends", || get(friends)),
+   ("user_lists", "/api/users/{username}/lists", || {
+      get(user_lists)
+   }),
+   ("user_lists_by_id", "/api/users/id/{id}/lists", || {
+      get(user_lists_by_id)
+   }),
+   (
+      "list_memberships",
+      "/api/users/{username}/list_memberships",
+      || get(list_memberships),
+   ),
+   (
+      "list_memberships_by_id",
+      "/api/users/id/{id}/list_memberships",
+      || get(list_memberships_by_id),
+   ),
+   ("list_search", "/api/lists/search", || get(list_search)),
+   ("list_by_id", "/api/lists/id/{id}", || get(list_by_id)),
+   (
+      "list_by_slug",
+      "/api/lists/by_slug/{username}/{slug}",
+      || get(list_by_slug),
+   ),
+   ("list_members", "/api/lists/{id}/members", || {
+      get(list_members)
+   }),
    ("list_tweets", "/api/lists/{id}/tweets", || get(list_tweets)),
    ("community_tweets", "/api/communities/{id}/tweets", || {
       get(community_tweets)
@@ -215,10 +241,15 @@ pub(super) fn owns(path: &str) -> bool {
    matches!(
       segments.as_slice(),
       ["openapi.json" | "search" | "tweets" | "explore" | "timeline" | "ws"]
-         | ["lists" | "communities", _, "tweets"]
+         | ["lists", "search"]
+         | ["lists", "id", _]
+         | ["lists", "by_slug", _, _]
+         | ["lists", _, "tweets" | "members"]
+         | ["communities", _, "tweets"]
          | ["communities", "search"]
          | ["explore" | "timeline" | "trending" | "users", _]
          | ["users", "id", _]
+         | ["users", "id", _, "lists" | "list_memberships"]
          | [
             "users",
             _,
@@ -230,11 +261,57 @@ pub(super) fn owns(path: &str) -> bool {
                | "following"
                | "followers"
                | "friends"
+               | "lists"
+               | "list_memberships"
          ]
          | ["users", _, "following", "ids"]
          | ["tweets", _]
          | ["tweets", _, "retweeters" | "replies"]
    )
+}
+
+/// Map a concrete `/api/...` request path to its canonical operation name from
+/// [`READS`], or `None` for non-read paths (`/api`, `/api/ws`, `/api/openapi.json`,
+/// or non-API routes).
+#[must_use]
+pub(super) fn read_op_for_path(path: &str) -> Option<&'static str> {
+   let rest = path.strip_prefix("/api/")?;
+   let segments: Vec<&str> = rest.split('/').collect();
+   match segments.as_slice() {
+      ["search"] => Some("search"),
+      ["tweets"] => Some("tweets"),
+      ["tweets", _] => Some("tweet"),
+      ["tweets", _, "replies"] => Some("replies"),
+      ["tweets", _, "retweeters"] => Some("retweeters"),
+      ["users", _] => Some("user"),
+      ["users", "id", _] => Some("user_by_id"),
+      ["users", "id", _, "lists"] => Some("user_lists_by_id"),
+      ["users", "id", _, "list_memberships"] => Some("list_memberships_by_id"),
+      ["users", _, "tweets"] => Some("user_tweets"),
+      ["users", _, "with_replies"] => Some("user_with_replies"),
+      ["users", _, "reposts"] => Some("user_reposts"),
+      ["users", _, "about"] => Some("about"),
+      ["users", _, "recommendations"] => Some("recommendations"),
+      ["users", _, "following"] => Some("following"),
+      ["users", _, "following", "ids"] => Some("following_ids"),
+      ["users", _, "followers"] => Some("followers"),
+      ["users", _, "friends"] => Some("friends"),
+      ["users", _, "lists"] => Some("user_lists"),
+      ["users", _, "list_memberships"] => Some("list_memberships"),
+      ["lists", "search"] => Some("list_search"),
+      ["lists", "id", _] => Some("list_by_id"),
+      ["lists", "by_slug", _, _] => Some("list_by_slug"),
+      ["lists", _, "members"] => Some("list_members"),
+      ["lists", _, "tweets"] => Some("list_tweets"),
+      ["communities", _, "tweets"] => Some("community_tweets"),
+      ["communities", "search"] => Some("community_search"),
+      ["explore"] => Some("explore_tabs"),
+      ["explore", _] => Some("explore"),
+      ["trending", _] => Some("trending"),
+      ["timeline"] => Some("timeline_sections"),
+      ["timeline", _] => Some("timeline"),
+      _ => None,
+   }
 }
 
 /// The id guard's refusal for one of these paths, in this API's shape.
@@ -1144,6 +1221,200 @@ async fn list_tweets(
       .fetch_answer(&key, None, good, || state.api.get_list_tweets(id, after))
       .await?;
    Ok(posts_body(&state, timeline, &tweets, &users, after))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListSearchParams {
+   q:      Option<String>,
+   count:  Option<u32>,
+   cursor: Option<String>,
+}
+
+/// Public list keyword search routed through Android's `SearchTimelineQuery`
+/// (`timeline_type: "Lists"`) across suspended view accounts. Uses `Pass`
+/// (no search-pass query quota consumed).
+async fn list_search(
+   _: Pass,
+   State(state): State<AppState>,
+   ApiQuery(params): ApiQuery<ListSearchParams>,
+) -> Reply {
+   let text = params.q.as_deref().unwrap_or("").trim();
+   if text.is_empty() {
+      return Err(Refusal::invalid("q is required."));
+   }
+   if text.chars().count() > MAX_QUERY {
+      return Err(Refusal::invalid("q is longer than 512 characters."));
+   }
+   if text.bytes().any(|byte| byte.is_ascii_control()) {
+      return Err(Refusal::invalid("q is not a usable query."));
+   }
+   let count = bounded_count(params.count, 20, 100)?;
+   let after = cursor(params.cursor.as_deref())?;
+   let result =
+      helpers::get_cached_search_lists_count(&state, SearchSource::Live, text, after, count)
+         .await?;
+   let empty = result.page.content.is_empty();
+   let next = result.page.bottom.filter(|_| !empty);
+   Ok(json_ok(&Page::new(
+      result.page.content.iter().map(list_row).collect(),
+      next,
+      after,
+   )))
+}
+
+async fn list_by_id(_: Pass, State(state): State<AppState>, Segment(id): Segment) -> Reply {
+   let id = numeric_id(&id, "a list")?;
+   let key = store_keys::list_meta(id);
+   let list = state
+      .store
+      .fetch_answer(&key, None, GoodFor::Seconds(FIRST_PAGE_FOR), || {
+         state.api.get_list(id)
+      })
+      .await?;
+   Ok(json_ok(&One {
+      data: list_row(&list),
+   }))
+}
+
+fn validate_slug(raw: &str) -> Checked<&str> {
+   let slug = raw.trim();
+   if (1..=100).contains(&slug.len())
+      && slug
+         .bytes()
+         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+   {
+      Ok(slug)
+   } else {
+      Err(Refusal::invalid("slug is not a valid list slug."))
+   }
+}
+
+async fn list_by_slug(
+   _: Pass,
+   State(state): State<AppState>,
+   path: Result<Path<(String, String)>, axum::extract::rejection::PathRejection>,
+) -> Reply {
+   let Path((raw_user, raw_slug)) =
+      path.map_err(|_| Refusal::invalid("That path is not usable."))?;
+   let username = handle(&raw_user)?;
+   let slug = validate_slug(&raw_slug)?;
+   let key = store_keys::list_slug(username, slug);
+   let list = state
+      .store
+      .fetch_answer(&key, None, GoodFor::Seconds(FIRST_PAGE_FOR), || {
+         state.api.get_list_by_slug(username, slug)
+      })
+      .await?;
+   Ok(json_ok(&One {
+      data: list_row(&list),
+   }))
+}
+
+async fn list_members(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(id): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let id = numeric_id(&id, "a list")?;
+   let fields = params.account_fields()?;
+   let after = params.cursor()?;
+   let count = bounded_count(params.count, 20, 100)?;
+   let key = store_keys::list_members_count(id, count, after);
+   let good = GoodFor::Seconds(if after.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let found = state
+      .store
+      .fetch_answer(&key, None, good, || {
+         state.api.get_list_members_count(id, after, count)
+      })
+      .await?;
+   Ok(json_ok(&accounts_page(&state, found, &fields, after)))
+}
+
+async fn user_lists(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(username): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let name = handle(&username)?;
+   let uid = helpers::user_id(&state, name).await?;
+   serve_user_lists(&state, &uid, &params, false).await
+}
+
+async fn user_lists_by_id(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(id): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let uid = numeric_id(&id, "a user")?;
+   serve_user_lists(&state, uid, &params, false).await
+}
+
+async fn list_memberships(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(username): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let name = handle(&username)?;
+   let uid = helpers::user_id(&state, name).await?;
+   serve_user_lists(&state, &uid, &params, true).await
+}
+
+async fn list_memberships_by_id(
+   _: Pass,
+   State(state): State<AppState>,
+   Segment(id): Segment,
+   ApiQuery(params): ApiQuery<PageParams>,
+) -> Reply {
+   let uid = numeric_id(&id, "a user")?;
+   serve_user_lists(&state, uid, &params, true).await
+}
+
+async fn serve_user_lists(
+   state: &AppState,
+   user_id: &str,
+   params: &PageParams,
+   memberships: bool,
+) -> Reply {
+   let count = bounded_count(params.count, 20, 100)?;
+   let after = params.cursor()?;
+   let key = if memberships {
+      store_keys::list_memberships(user_id, count, after)
+   } else {
+      store_keys::user_lists(user_id, count, after)
+   };
+   let good = GoodFor::Seconds(if after.is_some() {
+      LATER_PAGE_FOR
+   } else {
+      FIRST_PAGE_FOR
+   });
+   let found = state
+      .store
+      .fetch_answer(&key, helpers::numeric_owner(user_id), good, || async {
+         if memberships {
+            state
+               .api
+               .get_user_list_memberships(user_id, after, count)
+               .await
+         } else {
+            state.api.get_user_lists(user_id, after, count).await
+         }
+      })
+      .await?;
+   let empty = found.content.is_empty();
+   let next = accounts_cursor(found.bottom, usize::from(!empty));
+   Ok(json_ok(&Page::new(
+      found.content.iter().map(list_row).collect(),
+      next,
+      after,
+   )))
 }
 
 async fn community_tweets(
@@ -2469,27 +2740,72 @@ fn poll_of(poll: &Poll) -> Option<PollOut> {
 }
 
 #[derive(Serialize)]
+struct ListOwnerRow<'a> {
+   user_id:         &'a str,
+   username:        &'a str,
+   #[serde(skip_serializing_if = "empty_ref")]
+   name:            &'a str,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   verified:        Option<bool>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   verified_type:   Option<&'static str>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   followers_count: Option<i64>,
+}
+
+#[derive(Serialize)]
 struct ListRow<'a> {
-   id:          &'a str,
-   name:        &'a str,
+   id:               &'a str,
+   list_id:          &'a str,
+   name:             &'a str,
    #[serde(skip_serializing_if = "empty_ref")]
-   description: &'a str,
+   description:      &'a str,
    #[serde(skip_serializing_if = "empty_ref")]
-   username:    &'a str,
+   username:         &'a str,
    #[serde(skip_serializing_if = "zero_i32")]
-   members:     i32,
+   members:          i32,
    #[serde(skip_serializing_if = "zero_i32")]
-   subscribers: i32,
+   subscribers:      i32,
+   member_count:     i32,
+   subscriber_count: i32,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   created_at:       Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   is_private:       Option<bool>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   owner:            Option<ListOwnerRow<'a>>,
 }
 
 fn list_row(list: &List) -> ListRow<'_> {
+   let created_at = list
+      .created_at
+      .and_then(|ms| time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok())
+      .and_then(|dt| stamp(Some(dt)));
+   let owner = (!list.user_id.is_empty() || !list.username.is_empty()).then(|| {
+      let verified_type = list.owner_verified.and_then(verified_label);
+      let verified = list.owner_verified.map(|v| v != VerifiedType::None);
+      ListOwnerRow {
+         user_id: &list.user_id,
+         username: &list.username,
+         name: &list.owner_name,
+         verified,
+         verified_type,
+         followers_count: list.owner_followers,
+      }
+   });
    ListRow {
-      id:          &list.id,
-      name:        &list.name,
+      id: &list.id,
+      list_id: &list.id,
+      name: &list.name,
       description: &list.description,
-      username:    &list.username,
-      members:     list.members,
+      username: &list.username,
+      members: list.members,
       subscribers: list.subscribers,
+      member_count: list.members,
+      subscriber_count: list.subscribers,
+      created_at,
+      is_private: list.is_private,
+      owner,
    }
 }
 
@@ -3112,15 +3428,26 @@ mod tests {
    #[test]
    fn a_list_row_leaves_out_what_is_empty() {
       let row = ListRow {
-         id:          "1",
-         name:        "name",
-         description: "",
-         username:    "",
-         members:     0,
-         subscribers: 2,
+         id:               "1",
+         list_id:          "1",
+         name:             "name",
+         description:      "",
+         username:         "",
+         members:          0,
+         subscribers:      2,
+         member_count:     0,
+         subscriber_count: 2,
+         created_at:       None,
+         is_private:       None,
+         owner:            None,
       };
       let value = serde_json::to_value(row).unwrap();
       assert!(value.get("description").is_none());
+      assert!(value.get("created_at").is_none());
+      assert!(value.get("owner").is_none());
+      assert_eq!(value["list_id"], "1");
+      assert_eq!(value["member_count"], 0);
+      assert_eq!(value["subscriber_count"], 2);
       assert_eq!(value["subscribers"], 2);
    }
 
@@ -3198,6 +3525,15 @@ mod tests {
          "/api/users/jack/following/ids",
          "/api/users/jack/followers",
          "/api/users/jack/friends",
+         "/api/users/jack/lists",
+         "/api/users/id/12/lists",
+         "/api/users/jack/list_memberships",
+         "/api/users/id/12/list_memberships",
+         "/api/lists/search",
+         "/api/lists/id/98584248",
+         "/api/lists/by_slug/radikon/news",
+         "/api/lists/98584248/members",
+         "/api/lists/98584248/tweets",
          "/api/tweets",
          "/api/tweets/20",
          "/api/tweets/20/replies",
@@ -3782,5 +4118,26 @@ mod tests {
             assert!(html.contains("WebSocket search is paused for everyone"));
          }
       }
+   }
+
+   #[test]
+   fn every_read_route_maps_back_to_its_canonical_op() {
+      for &(op, pattern, _) in READS {
+         let concrete = pattern
+            .replace("{id}", "12345")
+            .replace("{username}", "jack")
+            .replace("{slug}", "rust-devs")
+            .replace("{tab}", "for-you")
+            .replace("{section}", "tech");
+         assert_eq!(
+            read_op_for_path(&concrete),
+            Some(op),
+            "pattern={pattern} concrete={concrete}"
+         );
+      }
+      assert_eq!(read_op_for_path("/api"), None);
+      assert_eq!(read_op_for_path("/api/ws"), None);
+      assert_eq!(read_op_for_path("/api/openapi.json"), None);
+      assert_eq!(read_op_for_path("/api/v1/statuses/123"), None);
    }
 }

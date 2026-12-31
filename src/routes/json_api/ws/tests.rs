@@ -164,11 +164,12 @@ impl Fixture {
          "/api/ws",
          get(move |uri: Uri, headers: HeaderMap, ws: Upgrade| {
             let endpoint = Endpoint {
-               passes:    Arc::clone(&passes),
-               gate:      gate.clone(),
-               admission: Arc::clone(&admission),
-               stats:     None,
-               origin:    ORIGIN.to_owned(),
+               passes:     Arc::clone(&passes),
+               gate:       gate.clone(),
+               admission:  Arc::clone(&admission),
+               stats:      None,
+               pass_reads: None,
+               origin:     ORIGIN.to_owned(),
             };
             let reads = reads.clone();
             let client = budget::client_from(ip.parse().unwrap(), &headers, &[]);
@@ -776,5 +777,270 @@ async fn slow_calls_allow_heartbeat_and_are_bounded_by_capacity_and_http_deadlin
    assert_eq!(
       ask(&mut client, json!({"op":"tweet","id":"20"})).await["status"],
       200
+   );
+}
+
+fn write_masked_frame(buf: &mut Vec<u8>, fin: bool, rsv1: bool, opcode: u8, payload: &[u8]) {
+   buf.push((u8::from(fin) << 7) | (u8::from(rsv1) << 6) | (opcode & 0x0F));
+   let mask = [0x37_u8, 0xFA, 0x21, 0x3D];
+   if payload.len() <= 125 {
+      buf.push(0x80 | u8::try_from(payload.len()).unwrap());
+   } else {
+      buf.push(0x80 | 126);
+      buf.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+   }
+   buf.extend_from_slice(&mask);
+   for (idx, byte) in payload.iter().enumerate() {
+      buf.push(*byte ^ mask[idx & 3]);
+   }
+}
+
+async fn read_server_frame(stream: &mut TcpStream) -> (bool, bool, u8, Vec<u8>) {
+   let mut head = [0_u8; 2];
+   timeout(Duration::from_secs(3), stream.read_exact(&mut head))
+      .await
+      .unwrap()
+      .unwrap();
+   let fin = (head[0] & 0x80) != 0;
+   let rsv1 = (head[0] & 0x40) != 0;
+   let opcode = head[0] & 0x0F;
+   assert_eq!(head[1] & 0x80, 0, "server frames must be unmasked");
+   let len7 = head[1] & 0x7F;
+   let len = match len7 {
+      0..=125 => usize::from(len7),
+      126 => {
+         let mut ext = [0_u8; 2];
+         stream.read_exact(&mut ext).await.unwrap();
+         usize::from(u16::from_be_bytes(ext))
+      },
+      127 => {
+         let mut ext = [0_u8; 8];
+         stream.read_exact(&mut ext).await.unwrap();
+         usize::try_from(u64::from_be_bytes(ext)).unwrap()
+      },
+      _ => unreachable!(),
+   };
+   let mut payload = vec![0_u8; len];
+   if len > 0 {
+      timeout(Duration::from_secs(3), stream.read_exact(&mut payload))
+         .await
+         .unwrap()
+         .unwrap();
+   }
+   (fin, rsv1, opcode, payload)
+}
+
+async fn connect_raw_deflate(url: &str, api_key: &str, ext_header: &str) -> (TcpStream, String) {
+   let addr = url
+      .strip_prefix("ws://")
+      .unwrap()
+      .strip_suffix("/api/ws")
+      .unwrap();
+   let mut stream = TcpStream::connect(addr).await.unwrap();
+   let key = BASE64.encode(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+   let req = format!(
+      "GET /api/ws HTTP/1.1\r\n\
+       Host: {addr}\r\n\
+       Upgrade: websocket\r\n\
+       Connection: Upgrade\r\n\
+       Sec-WebSocket-Key: {key}\r\n\
+       Sec-WebSocket-Version: 13\r\n\
+       Sec-WebSocket-Extensions: {ext_header}\r\n\
+       X-Api-Key: {api_key}\r\n\r\n"
+   );
+   stream.write_all(req.as_bytes()).await.unwrap();
+   let mut resp = Vec::new();
+   let mut byte = [0_u8; 1];
+   while !resp.ends_with(b"\r\n\r\n") {
+      timeout(Duration::from_secs(3), stream.read_exact(&mut byte))
+         .await
+         .unwrap()
+         .unwrap();
+      resp.push(byte[0]);
+   }
+   let header_text = String::from_utf8(resp).unwrap();
+   assert!(
+      header_text.starts_with("HTTP/1.1 101 "),
+      "expected 101: {header_text}"
+   );
+   let expected_accept = accept_header(key.as_bytes()).to_str().unwrap().to_owned();
+   assert!(header_text.to_ascii_lowercase().contains(&format!(
+      "sec-websocket-accept: {}",
+      expected_accept.to_ascii_lowercase()
+   )));
+   (stream, header_text)
+}
+
+#[tokio::test]
+async fn per_message_compress_option_supports_gzip_deflate_and_zstd() {
+   use std::io::Read as _;
+
+   let api = Fixture::new(UNLISTED).await;
+   let mut client = api.connect(&[("x-api-key", &api.key)]).await.unwrap();
+   let query = "weather_with_enough_repeated_characters_to_compress_well_weather_weather";
+
+   for algo in ["gzip", "deflate", "zstd"] {
+      send(
+         &mut client,
+         json!({
+            "op": "community_search",
+            "q": query,
+            "f": "latest",
+            "compress": algo,
+            "request_id": algo,
+         }),
+      )
+      .await;
+      let Wire::Binary(bytes) = receive(&mut client).await else {
+         panic!("expected binary frame for {algo}");
+      };
+      let decoded = match algo {
+         "gzip" => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(&bytes[..])
+               .read_to_end(&mut out)
+               .unwrap();
+            out
+         },
+         "deflate" => {
+            let mut out = Vec::new();
+            flate2::read::DeflateDecoder::new(&bytes[..])
+               .read_to_end(&mut out)
+               .unwrap();
+            out
+         },
+         "zstd" => zstd::stream::decode_all(&bytes[..]).unwrap(),
+         _ => unreachable!(),
+      };
+      let answer: Value = serde_json::from_slice(&decoded).unwrap();
+      assert_eq!(answer["status"], 200);
+      assert_eq!(answer["request_id"], algo);
+      assert_eq!(answer["body"]["path"], "/api/communities/search");
+      // `compress` must never be forwarded into the internal query string.
+      assert_eq!(
+         answer["body"]["query"],
+         json!({"q": query, "f": "latest"})
+      );
+   }
+
+   let plain = ask(
+      &mut client,
+      json!({"op": "tweet", "id": "20", "compress": "none", "request_id": "p1"}),
+   )
+   .await;
+   assert_eq!(plain["status"], 200);
+   assert_eq!(plain["request_id"], "p1");
+
+   let invalid = ask(
+      &mut client,
+      json!({"op": "tweet", "id": "20", "compress": "brotli", "request_id": "bad"}),
+   )
+   .await;
+   assert_eq!(invalid["status"], 400);
+   assert_eq!(invalid["request_id"], "bad");
+   assert_eq!(invalid["body"]["errors"][0]["code"], "invalid");
+}
+
+#[tokio::test]
+async fn rfc7692_permessage_deflate_negotiates_compresses_and_guards_bombs() {
+   let api = Fixture::new(UNLISTED).await;
+
+   // Unsupported server_max_window_bits (< 15) declines extension and falls back to plain WS.
+   let (mut plain_stream, plain_hdrs) = connect_raw_deflate(
+      &api.url,
+      &api.key,
+      "permessage-deflate; server_max_window_bits=9",
+   )
+   .await;
+   assert!(
+      !plain_hdrs
+         .to_ascii_lowercase()
+         .contains("sec-websocket-extensions:"),
+      "expected no extension header: {plain_hdrs}"
+   );
+   drop(plain_stream.shutdown().await);
+
+   // Standard browser/client offer negotiates stateless permessage-deflate.
+   let (mut stream, hdrs) = connect_raw_deflate(
+      &api.url,
+      &api.key,
+      "permessage-deflate; server_max_window_bits=10, permessage-deflate; client_max_window_bits",
+   )
+   .await;
+   let lower = hdrs.to_ascii_lowercase();
+   assert!(
+      lower.contains(&format!("sec-websocket-extensions: {DEFLATE_EXTENSION}")),
+      "missing negotiated extension: {hdrs}"
+   );
+   assert!(lower.contains("cache-control: private, no-store"));
+
+   // Send a fragmented compressed text frame (`RSV1=1` on first fragment only) whose answer
+   // exceeds DEFLATE_THRESHOLD so the server returns an RSV1=1 compressed text frame.
+   let long_q = "rust_async_websocket_compression_repeated_repeated_repeated_repeated";
+   let req_json = json!({
+      "op": "community_search",
+      "q": long_q,
+      "f": "latest",
+      "user.fields": "verified,followers,following,posts,bio,location",
+      "request_id": "deflate-1"
+   })
+   .to_string();
+   let req_deflated = deflate_permessage(req_json.as_bytes()).unwrap();
+   let split = req_deflated.len() / 2;
+   let mut wire = Vec::new();
+   write_masked_frame(&mut wire, false, true, 0x01, &req_deflated[..split]);
+   // Interleave a control Ping right between fragments per RFC 6455 §5.4.
+   write_masked_frame(&mut wire, true, false, 0x09, b"hb");
+   write_masked_frame(&mut wire, true, false, 0x00, &req_deflated[split..]);
+   stream.write_all(&wire).await.unwrap();
+
+   let (fin, rsv1, op, payload) = read_server_frame(&mut stream).await;
+   assert!(fin && !rsv1 && op == 0x0A && payload == b"hb");
+
+   let (fin, rsv1, op, comp_payload) = read_server_frame(&mut stream).await;
+   assert!(fin && op == 0x01);
+   assert!(rsv1, "expected RSV1=1 compressed text frame");
+   let raw_bytes = inflate_permessage(&comp_payload, MAX_RESPONSE).unwrap();
+   assert!(
+      comp_payload.len() < raw_bytes.len(),
+      "expected compressed {} < plain {}",
+      comp_payload.len(),
+      raw_bytes.len()
+   );
+   let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+   assert_eq!(parsed["status"], 200);
+   assert_eq!(parsed["request_id"], "deflate-1");
+   assert_eq!(parsed["body"]["query"]["q"], long_q);
+
+   // Explicit `"compress": "zstd"` inside a permessage-deflate socket keeps RSV1=0
+   // so the payload is never double-compressed.
+   let zstd_req = json!({
+      "op": "community_search",
+      "q": long_q,
+      "compress": "zstd",
+      "request_id": "zstd-1"
+   })
+   .to_string();
+   let mut zframe = Vec::new();
+   write_masked_frame(&mut zframe, true, false, 0x01, zstd_req.as_bytes());
+   stream.write_all(&zframe).await.unwrap();
+   let (fin, rsv1, op, zbytes) = read_server_frame(&mut stream).await;
+   assert!(fin && !rsv1 && op == 0x02);
+   let zval: Value = serde_json::from_slice(&zstd::stream::decode_all(&zbytes[..]).unwrap()).unwrap();
+   assert_eq!(zval["status"], 200);
+   assert_eq!(zval["request_id"], "zstd-1");
+
+   // Decompression bomb (> MAX_REQUEST decompressed bytes from small wire frame) closes with 1009.
+   let bomb_plain = vec![b'a'; MAX_REQUEST + 512];
+   let bomb_comp = deflate_permessage(&bomb_plain).unwrap();
+   assert!(bomb_comp.len() < 1024);
+   let mut bframe = Vec::new();
+   write_masked_frame(&mut bframe, true, true, 0x01, &bomb_comp);
+   stream.write_all(&bframe).await.unwrap();
+   let (fin, _rsv1, op, close_payload) = read_server_frame(&mut stream).await;
+   assert!(fin && op == 0x08 && close_payload.len() >= 2);
+   assert_eq!(
+      u16::from_be_bytes([close_payload[0], close_payload[1]]),
+      close_code::SIZE
    );
 }

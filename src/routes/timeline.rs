@@ -1408,6 +1408,7 @@ async fn user_search(
 
    match search_result {
       Ok(helpers::SearchPage { page, notice }) => {
+         let notice = notice.map(|n| n.for_browser(crate::api::budget::has_search_pass()));
          let (mut tweets, cursor) = extract_timeline(page);
          if notice.is_none() {
             helpers::enrich_tweet_groups(&state, &mut tweets).await;

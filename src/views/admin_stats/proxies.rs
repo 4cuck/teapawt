@@ -16,13 +16,43 @@ use crate::residential_proxies::{
    ProviderHealth,
 };
 
-const KINDS: [(&str, &str); 6] = [
+const KINDS: [(&str, &str); 7] = [
    ("proxyrack", "Proxyrack"),
    ("iproyal", "IPRoyal"),
    ("iproyal_reseller", "IPRoyal Reseller"),
    ("brightdata", "Bright Data"),
    ("goproxy", "GoProxy"),
    ("dataimpulse", "DataImpulse"),
+   ("evomi", "Evomi"),
+];
+
+const PROXY_COUNTRIES: &[(&str, &str)] = &[
+   ("US", "United States (US)"),
+   ("CA", "Canada (CA)"),
+   ("GB", "United Kingdom (GB)"),
+   ("DE", "Germany (DE)"),
+   ("FR", "France (FR)"),
+   ("NL", "Netherlands (NL)"),
+   ("AU", "Australia (AU)"),
+   ("JP", "Japan (JP)"),
+   ("SG", "Singapore (SG)"),
+   ("BR", "Brazil (BR)"),
+   ("MX", "Mexico (MX)"),
+   ("PL", "Poland (PL)"),
+   ("ES", "Spain (ES)"),
+   ("IT", "Italy (IT)"),
+   ("SE", "Sweden (SE)"),
+   ("FI", "Finland (FI)"),
+   ("CH", "Switzerland (CH)"),
+   ("IE", "Ireland (IE)"),
+   ("NO", "Norway (NO)"),
+   ("DK", "Denmark (DK)"),
+   ("AT", "Austria (AT)"),
+   ("BE", "Belgium (BE)"),
+   ("IN", "India (IN)"),
+   ("HK", "Hong Kong (HK)"),
+   ("KR", "South Korea (KR)"),
+   ("UA", "Ukraine (UA)"),
 ];
 
 /// The Residential proxies page.
@@ -76,11 +106,26 @@ fn content(panel: &Panel, now: i64) -> Markup {
                } @else {
                   span class="admin-badge admin-badge--neutral" { "Residential proxies off" }
                }
+               @if panel.enabled && panel.maintain_signup_ip {
+                  span class="admin-badge admin-badge--ok" { "Keep signup IP on" }
+               }
+               @if panel.enabled && panel.taper_after_searches > 0 {
+                  span class="admin-badge admin-badge--neutral" {
+                     "Taper off after " (panel.taper_after_searches) " searches"
+                  }
+               } @else if panel.enabled {
+                  span class="admin-badge admin-badge--neutral" { "Taper off: disabled" }
+               }
                span class="admin-badge admin-badge--neutral" {
                   (panel.active_providers) " active provider(s)"
                }
                span class="admin-badge admin-badge--neutral" {
                   (panel.assigned_accounts) " account(s) assigned"
+               }
+               @if panel.tapered_accounts > 0 {
+                  span class="admin-badge admin-badge--neutral" {
+                     (panel.tapered_accounts) " tapered (SOCKS5)"
+                  }
                }
                @if panel.total_suspensions > 0 {
                   span class="admin-badge admin-badge--warn" {
@@ -120,7 +165,11 @@ fn summary_card(panel: &Panel) -> Markup {
                dt { "Search routing" }
                dd {
                   @if panel.enabled {
-                     "Search accounts use their assigned residential provider; everything else uses SOCKS5"
+                     @if panel.maintain_signup_ip {
+                        "Accounts keep their creation IP & sticky session (when matching), else a random active residential provider; everything else uses SOCKS5"
+                     } @else {
+                        "Search accounts use a randomly assigned residential provider; everything else uses SOCKS5"
+                     }
                   } @else {
                      "Off — search uses the SOCKS5 pool"
                   }
@@ -133,6 +182,16 @@ fn summary_card(panel: &Panel) -> Markup {
             div {
                dt { "Accounts assigned" }
                dd { (panel.assigned_accounts) }
+            }
+            div {
+               dt { "Taper off to SOCKS5" }
+               dd {
+                  @if panel.taper_after_searches > 0 {
+                     "After " (panel.taper_after_searches) " searches (" (panel.tapered_accounts) " tapered)"
+                  } @else {
+                     "Off — keep on residential"
+                  }
+               }
             }
             div {
                dt { "Searches via residential" }
@@ -190,6 +249,13 @@ fn health_table(panel: &Panel) -> Markup {
                            br;
                            span class="admin-hint" {
                               (provider.kind_label) " · " (provider.host) ":" (provider.port)
+                              @if let Some(latency_ms) = provider.latency_ms {
+                                 @if provider.latency_enabled {
+                                    " · latency ≤" (latency_ms) "ms"
+                                 } @else {
+                                    " · latency " (latency_ms) "ms (off)"
+                                 }
+                              }
                            }
                            @if provider.kicked {
                               br;
@@ -297,7 +363,21 @@ fn provider_row(provider: &ProviderHealth) -> Markup {
                   autocomplete="new-password";
                span class="autobuy-hint" { "Never shown. Leave blank to keep the stored password." }
             }
-            (text_field("country", "Country", &provider.country, "Always US for the best response times."))
+            label class="autobuy-field" {
+               span class="autobuy-label" { "Target country" }
+               @let cur_cc = provider.country.trim().to_ascii_uppercase();
+               select data-field="country" {
+                  @for (code, label) in PROXY_COUNTRIES {
+                     option value=(code) selected[cur_cc == *code || (cur_cc.is_empty() && *code == "US")] {
+                        (label)
+                     }
+                  }
+                  @if !cur_cc.is_empty() && !PROXY_COUNTRIES.iter().any(|(c, _)| *c == cur_cc) {
+                     option value=(cur_cc) selected { (cur_cc) }
+                  }
+               }
+               span class="autobuy-hint" { "Target exit country for this residential provider (e.g. US, CA, GB). Leave state/city blank when switching away from US." }
+            }
             (text_field("state", "State / region", &provider.state, "e.g. newyork (US only)."))
             (text_field("city", "City", &provider.city, "Used when no state is set, e.g. NewYork."))
             (number_field(
@@ -306,6 +386,16 @@ fn provider_row(provider: &ProviderHealth) -> Markup {
                &provider.session_ttl_minutes.to_string(),
                "Sessions are generated at the provider maximum unless shortened here.",
             ))
+            (number_field(
+               "latency_ms",
+               "Max latency ms (Evomi Core)",
+               &provider.latency_ms.map_or(String::new(), |ms| ms.to_string()),
+               "Evomi Core Residential _latency-<ms> threshold (e.g. 50). Ignored when the checkbox below is off; cannot combine with _extended-1 or Premium (_mode-quality).",
+            ))
+            label class="autobuy-check" {
+               input type="checkbox" data-field="latency_enabled" checked[provider.latency_enabled];
+               span { strong { "Enable _latency- filter" } " — uncheck to turn off _latency- without erasing the ms value." }
+            }
          }
          div class="autobuy-actions" {
             button class="admin-btn" type="button" data-provider-remove { "Remove provider" }
@@ -330,6 +420,8 @@ fn blank_row() -> ProviderHealth {
       state:                        "newyork".to_owned(),
       city:                         String::new(),
       session_ttl_minutes:          0,
+      latency_ms:                   None,
+      latency_enabled:              false,
       effective_ttl_minutes:        0,
       retention:                    String::new(),
       status:                       "disabled".to_owned(),
@@ -366,8 +458,30 @@ fn settings_form(panel: &Panel) -> Markup {
                   " — when off, search accounts use the SOCKS5 pool and no provider is assigned."
                }
             }
+            label class="autobuy-check" for="proxies-maintain-signup" {
+               input id="proxies-maintain-signup" type="checkbox" data-proxies="maintain_signup_ip" checked[panel.maintain_signup_ip];
+               span {
+                  strong { "Maintain signup IP & session" }
+                  " — when enabled, accounts keep the exact proxy provider + sticky session (or proxies.txt exit) used to create them instead of switching to a random provider."
+               }
+            }
+            label class="autobuy-field" for="proxies-taper" {
+               span class="autobuy-label" { "Taper off to SOCKS5 after searches (0 = off)" }
+               input
+                  id="proxies-taper"
+                  type="number"
+                  min="0"
+                  max="100000"
+                  step="1"
+                  inputmode="numeric"
+                  data-proxies="taper_after_searches"
+                  value=(panel.taper_after_searches);
+               span class="autobuy-hint" {
+                  "Once a search account finishes this many total searches, it tapers off residential proxies onto the SOCKS5 pool so residential bandwidth is saved for newer accounts (default 100, 0 = disabled)."
+               }
+            }
             p class="autobuy-hint" {
-               "Proxyrack stays disabled unless you enable it here (its sessions never include udp=true). New search accounts pick a random enabled provider and get a fresh session at that provider's maximum lifetime (IPRoyal 7d, IPRoyal Reseller 7d, Proxyrack 300m, GoProxy 60m, DataImpulse 24h, Bright Data unlimited while active), always targeting the US / New York."
+               "Proxyrack stays disabled unless you enable it here (its sessions never include udp=true). New search accounts pick a matching signup provider or a random enabled provider and get a sticky session at that provider's maximum lifetime (Evomi SOCKS5 hardsession unlimited / 24h TTL, IPRoyal 7d, IPRoyal Reseller 7d, Proxyrack 300m, GoProxy 60m, DataImpulse 24h, Bright Data unlimited while active), always targeting the US."
             }
             div id="provider-rows" {
                @for provider in &panel.providers {
@@ -424,6 +538,11 @@ mod tests {
       assert!(markup.contains("Provider health &amp; response times"));
       assert!(markup.contains("data-provider-kick=\"iproyal\""));
       assert!(markup.contains("data-field=\"password\""));
+      assert!(markup.contains("data-field=\"latency_ms\""));
+      assert!(markup.contains("data-field=\"latency_enabled\""));
+      assert!(markup.contains("data-proxies=\"maintain_signup_ip\""));
+      assert!(markup.contains("data-proxies=\"taper_after_searches\""));
+      assert!(markup.contains("Taper off after 100 searches"));
       // The stored password is never rendered.
       assert!(!markup.contains("basepass"));
    }

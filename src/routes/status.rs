@@ -1059,10 +1059,22 @@ async fn quotes(
    let results = match lookup {
       helpers::PostSearch::Cached(page) => Ok(page),
       helpers::PostSearch::Miss(fetch) => {
-         if let Err(response) = charge() {
-            return Ok(response);
+         match charge() {
+            Ok(crate::search_gate::SearchSource::Degraded)
+               if source != crate::search_gate::SearchSource::Degraded =>
+            {
+               helpers::get_cached_search(
+                  &state,
+                  crate::search_gate::SearchSource::Degraded,
+                  &search_query,
+                  query.cursor.as_deref(),
+                  "Latest",
+               )
+               .await
+            },
+            Ok(_) => fetch.await,
+            Err(response) => return Ok(response),
          }
-         fetch.await
       },
    };
    let helpers::SearchPage {
@@ -1078,6 +1090,7 @@ async fn quotes(
          ));
       },
    };
+   let notice = notice.map(|n| n.for_browser(crate::api::budget::has_search_pass()));
 
    let mut groups = timeline.content;
    let empty = groups.iter().all(Vec::is_empty);

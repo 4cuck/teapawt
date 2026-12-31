@@ -62,6 +62,11 @@ fn content(panel: &Panel, now: i64) -> Markup {
                   span class="admin-badge admin-badge--neutral" { "Anti-DDoS off" }
                }
                span id="gate-state" class=(tone_badge(panel.tone)) { (panel.state) }
+               @if panel.settings.cloudflare_turnstile {
+                  span id="gate-cf-badge" class="admin-badge admin-badge--warn" { "CF Edge Turnstile on" }
+               } @else {
+                  span id="gate-cf-badge" class="admin-badge admin-badge--neutral" { "CF Edge Turnstile off" }
+               }
             }
             div class="admin-stats-toolbar-meta" {
                p class="admin-stats-updated" {
@@ -71,6 +76,29 @@ fn content(panel: &Panel, now: i64) -> Markup {
                   span class="admin-stats-live-dot" {}
                   span { "Auto " }
                   span id="stats-countdown" { "30s" }
+               }
+               @if panel.cloudflare.configured {
+                  button
+                     id="gate-cf-toggle"
+                     class=(if panel.settings.cloudflare_turnstile { "admin-btn admin-btn--primary" } else { "admin-btn" })
+                     type="button"
+                     data-cf-next=(if panel.settings.cloudflare_turnstile { "false" } else { "true" })
+                     title="Turns Cloudflare Edge Managed Challenge (Turnstile) on or off across every Teapot domain immediately without restarting. Search Pass holders and API keys remain exempt."
+                  {
+                     @if panel.settings.cloudflare_turnstile {
+                        "Turn off CF Turnstile"
+                     } @else {
+                        "Turn on CF Turnstile"
+                     }
+                  }
+                  button
+                     id="gate-cf-sync-ips"
+                     class="admin-btn"
+                     type="button"
+                     title="Sync active Search Pass whitelisted IPs to Cloudflare's $teapot_pass_ips bypass list."
+                  {
+                     "Sync Pass IPs"
+                  }
                }
                button
                   id="gate-lift"
@@ -147,6 +175,22 @@ fn status_card(panel: &Panel, now: i64) -> Markup {
                dd { (status.blocked_networks) " / " (status.watched_countries) }
             }
             div {
+               dt { "Cloudflare edge" }
+               dd {
+                  @if !panel.cloudflare.configured {
+                     "Not configured"
+                  } @else if panel.settings.cloudflare_turnstile {
+                     "On (" (panel.cloudflare.zones_synced) "/" (panel.cloudflare.zones_total) " zones"
+                     @if panel.cloudflare.pass_ips_synced > 0 {
+                        ", " (panel.cloudflare.pass_ips_synced) " pass IPs"
+                     }
+                     ")"
+                  } @else {
+                     "Off (" (panel.cloudflare.zones_synced) "/" (panel.cloudflare.zones_total) " zones)"
+                  }
+               }
+            }
+            div {
                dt { "Settings from" }
                dd {
                   @if let Some(at) = panel.saved_at {
@@ -155,6 +199,11 @@ fn status_card(panel: &Panel, now: i64) -> Markup {
                      "Configuration file"
                   }
                }
+            }
+         }
+         @if let Some(err) = &panel.cloudflare.last_error {
+            p class="admin-gate-detail" {
+               "Last Cloudflare sync error: " (err)
             }
          }
       }
@@ -288,6 +337,12 @@ fn settings_form(panel: &Panel) -> Markup {
       details id="gate-settings" class="admin-details" open {
          summary { (summary(settings)) }
          div class="autobuy-form" {
+            (switch(
+               "cloudflare_turnstile",
+               (settings.cloudflare_turnstile, file.cloudflare_turnstile),
+               "Cloudflare Edge Turnstile (anti-scraping across all domains)",
+               "challenges scrapers at Cloudflare's edge before they hit the origin. Search Pass cookies, API keys (tpk_*), and whitelisted IPs bypass it; forged bypass credentials are challenged on origin.",
+            ))
             (switch(
                "enabled",
                (settings.enabled, file.enabled),

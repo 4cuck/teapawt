@@ -2512,6 +2512,8 @@ dependencies = [
  "futures-util",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "koon-core",
  "lru",
  "maud",

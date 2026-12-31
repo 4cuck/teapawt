@@ -14,6 +14,7 @@ use time::{
 mod account;
 mod ads;
 mod antiddos;
+mod api_reads;
 mod autobuy;
 mod fingerprints;
 mod grok;
@@ -37,6 +38,12 @@ pub(crate) use ads::{
    ads,
 };
 pub(crate) use antiddos::antiddos;
+pub(crate) use api_reads::{
+   API_READS_CSV_PATH,
+   API_READS_DATA_PATH,
+   API_READS_PATH,
+   api_reads,
+};
 pub(crate) use autobuy::autobuy;
 pub(crate) use fingerprints::fingerprints;
 pub(crate) use grok::grok as grok_accounts;
@@ -408,6 +415,7 @@ pub(crate) fn frame(
    let nav_ads = active == "ads";
    let nav_paygate = active == "paygate";
    let nav_antiddos = active == "antiddos";
+   let nav_api_reads = active == "api-reads";
    let nav_limits = active == "limits";
    let nav_maintenance = active == "maintenance";
    let nav_pacing = active == "pacing";
@@ -419,6 +427,9 @@ pub(crate) fn frame(
    let nav_out = active == "out";
    let nav_restrictions = active == "restrictions" || active == "account";
    let nav_fingerprints = active == "fingerprints";
+   let nav_workers = active == "workers";
+   let nav_workers_stats = active == "workers-stats";
+   let nav_workers_requests = active == "workers-requests";
    html! {
       (DOCTYPE)
       html lang="en" data-theme=(mode) {
@@ -427,11 +438,15 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=30";
-            script src="/js/admin-stats.js?v=47" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=31";
+            script src="/js/admin-stats.js?v=55" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
+            }
+            @if cfg!(local_ext) && (nav_workers || nav_workers_stats || nav_workers_requests) {
+               link rel="stylesheet" href="/admin/stats/workers/app.css?v=9";
+               script src="/admin/stats/workers/app.js?v=11" defer="" {}
             }
          }
          body data-theme=(mode) {
@@ -444,6 +459,11 @@ pub(crate) fn frame(
                   }
                   a href="/admin/stats" aria-current=[nav_overview.then_some("page")] { "Overview & pools" }
                   a href="/admin/stats/autobuy" aria-current=[nav_autobuy.then_some("page")] { "Account auto-buy" }
+                  @if cfg!(local_ext) {
+                     a href="/admin/stats/workers" aria-current=[nav_workers.then_some("page")] { "Workers" }
+                     a href="/admin/stats/workers/telemetry" aria-current=[nav_workers_stats.then_some("page")] { "Worker stats" }
+                     a href="/admin/stats/workers/requests" aria-current=[nav_workers_requests.then_some("page")] { "Request logs" }
+                  }
                   a href="/admin/stats/recent" aria-current=[nav_recent.then_some("page")] { "Recently imported" }
                   a href="/admin/stats/signups" aria-current=[nav_signups.then_some("page")] { "Registered accounts" }
                   a href="/admin/stats/ads" aria-current=[nav_ads.then_some("page")] { "Ads" }
@@ -455,6 +475,7 @@ pub(crate) fn frame(
                   a href="/admin/stats/keyboxes" aria-current=[nav_keyboxes.then_some("page")] { "Android keyboxes" }
                   a href="/admin/stats/version" aria-current=[nav_version.then_some("page")] { "App version" }
                   a href="/admin/stats/liveness" aria-current=[nav_liveness.then_some("page")] { "Liveness" }
+                  a href=(API_READS_PATH) aria-current=[nav_api_reads.then_some("page")] { "API reads" }
                   a href=(LIMITS_PATH) aria-current=[nav_limits.then_some("page")] { "Search limits" }
                   a href=(MAINTENANCE_PATH) aria-current=[nav_maintenance.then_some("page")] { "Search maintenance" }
                   a href="/admin/stats/out" aria-current=[nav_out.then_some("page")] { "Out / unverified" }
@@ -2349,11 +2370,12 @@ mod tests {
 
    fn sample_gate() -> GateStatus {
       GateStatus {
-         enabled:           true,
-         armed:             true,
-         automatic:         true,
-         everyone:          false,
-         checking_everyone: false,
+         enabled:              true,
+         armed:                true,
+         automatic:            true,
+         everyone:             false,
+         cloudflare_turnstile: false,
+         checking_everyone:    false,
          blocked_networks:  1,
          watched_countries: 1,
          surge_per_minute:  300,
@@ -2849,8 +2871,8 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=30"));
-      assert!(markup.contains("/js/admin-stats.js?v=47"));
+      assert!(markup.contains("/css/admin-stats.css?v=31"));
+      assert!(markup.contains("/js/admin-stats.js?v=55"));
       assert!(markup.contains("/admin/stats/search-limits#search-429s"));
       assert!(markup.contains("<a href=\"/admin/stats/search-limits\">Search limits</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));

@@ -578,6 +578,11 @@ async fn search_page(
    }
 
    let active_tab = search_tab(&params);
+   let free_suspended_tab = matches!(active_tab, "users" | "lists")
+      && matches!(
+         state.api.request_methods().send_as(),
+         crate::api::methods::SendAs::Android | crate::api::methods::SendAs::AndroidSearch
+      );
    let media_view = if active_tab == "media" {
       prefs.resolved_media_view(params.view.as_deref())
    } else {
@@ -591,11 +596,15 @@ async fn search_page(
          crate::config::SearchGateMode::AdminOnly if !state.passes.is_admin_request(&jar) => {
             return Ok(super::search_gate::maintenance(&state, &prefs, "/search"));
          },
-         crate::config::SearchGateMode::PassOnly if !state.passes.admits(&jar) => {
+         crate::config::SearchGateMode::PassOnly
+            if !free_suspended_tab && !state.passes.admits(&jar) =>
+         {
             return Ok(super::search_gate::pass_required(&state, &prefs, "/search"));
          },
          crate::config::SearchGateMode::BrowserMaintenance
-            if !access.maintenance_public_search && !crate::api::budget::has_search_pass() =>
+            if !free_suspended_tab
+               && !access.maintenance_public_search
+               && !crate::api::budget::has_search_pass() =>
          {
             return Ok(super::search_gate::paid_maintenance(
                &state, &prefs, "/search",
@@ -642,11 +651,12 @@ async fn search_page(
       };
       // Nothing has been searched for yet, so say what a search will show.
       // A Search Pass holder searches live and is not told otherwise.
+      // Users and lists tabs run live on suspended Android accounts.
       let content = search_view::with_notice(
          content,
-         access
-            .degraded_for(crate::api::budget::has_search_pass())
-            .then_some(search_view::SearchNotice::FreeSearch),
+         (!free_suspended_tab
+            && access.degraded_for(crate::api::budget::has_search_pass()))
+         .then_some(search_view::SearchNotice::FreeSearch),
       );
       let description = search_description("", &search_host(&state.config), active_tab);
       let markup = layout::PageLayout::new(&state.config, "Search", content)
@@ -658,22 +668,35 @@ async fn search_page(
 
    let fields = search_fields(&params);
    let resume = search_resume(&fields);
-   let source = match super::search_gate::admit(
-      &state,
-      &jar,
-      &prefs,
-      params.turnstile.as_deref(),
-      super::search_gate::Prompt {
-         endpoint,
-         resume: &resume,
-         action: "/search",
-         fields: &fields,
-      },
-   )
-   .await
-   {
-      Ok(source) => source,
-      Err(response) => return Ok(response),
+   let source = if free_suspended_tab {
+      // Users and Lists search run exclusively on suspended view accounts via
+      // Android SearchTimelineQuery, so free visitors stay open except during
+      // explicit AdminOnly maintenance.
+      let access = state.search_gate.access(None);
+      if access.mode == crate::config::SearchGateMode::AdminOnly
+         && !state.passes.is_admin_request(&jar)
+      {
+         return Ok(super::search_gate::maintenance(&state, &prefs, &resume));
+      }
+      crate::search_gate::SearchSource::Live
+   } else {
+      match super::search_gate::admit(
+         &state,
+         &jar,
+         &prefs,
+         params.turnstile.as_deref(),
+         super::search_gate::Prompt {
+            endpoint,
+            resume: &resume,
+            action: "/search",
+            fields: &fields,
+         },
+      )
+      .await
+      {
+         Ok(source) => source,
+         Err(response) => return Ok(response),
+      }
    };
 
    if active_tab == "lists" {
@@ -701,6 +724,7 @@ async fn search_page(
                newer_url.as_deref(),
                prefs.proxy_media,
             );
+            let notice = notice.map(|n| n.for_browser(crate::api::budget::has_search_pass()));
             let content = search_view::with_notice(content, notice);
             let title = format!("Search ({raw_q}) | Lists");
             let canonical = format!(
@@ -760,6 +784,7 @@ async fn search_page(
                newer_url.as_deref(),
                Some(&prefs),
             );
+            let notice = notice.map(|n| n.for_browser(crate::api::budget::has_search_pass()));
             let content = search_view::with_notice(content, notice);
             let title = format!("Search ({raw_q}) | Users");
             let canonical = format!(
@@ -858,6 +883,7 @@ async fn search_page(
                active_tab,
                media_view,
             );
+            let notice = notice.map(|n| n.for_browser(crate::api::budget::has_search_pass()));
             let content = search_view::with_notice(content, notice);
             let title = format!("Search ({raw_q})");
             let canonical = format!(

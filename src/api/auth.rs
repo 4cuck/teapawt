@@ -1354,6 +1354,9 @@ struct SessionSlot {
    /// turn is far off without reading their limits. Kept in sync by
    /// `write_limits`.
    search_turn:               AtomicU64,
+   /// Lock-free mirror of `limits.search_total_count` used to taper search
+   /// accounts off residential proxies onto SOCKS5 after N total searches.
+   search_total_count:        AtomicU64,
    /// Mutable rate-limit and verdict state for this account alone. Never held
    /// across `.await`.
    limits:                    std::sync::RwLock<SessionLimits>,
@@ -1386,6 +1389,7 @@ impl SessionSlot {
       let unavailable = limits.ct0_dead || limits.retired;
       let suspended = limits.suspended;
       let search_turn = limits.search_turn;
+      let search_total_count = limits.search_total_count;
       let unverified_since = Self::waiting_since(&limits, 0);
       Self {
          credentials: Arc::new(credentials),
@@ -1405,6 +1409,7 @@ impl SessionSlot {
          unavailable: AtomicBool::new(unavailable),
          suspended: AtomicBool::new(suspended),
          search_turn: AtomicU64::new(search_turn),
+         search_total_count: AtomicU64::new(search_total_count),
          limits: std::sync::RwLock::new(limits),
          search_empty_streak: AtomicU32::new(0),
          search_empty_total: AtomicU64::new(0),
@@ -1506,6 +1511,9 @@ impl SessionSlot {
          .store(lim.ct0_dead || lim.retired, Ordering::Relaxed);
       self.suspended.store(lim.suspended, Ordering::Relaxed);
       self.search_turn.store(lim.search_turn, Ordering::Relaxed);
+      self
+         .search_total_count
+         .store(lim.search_total_count, Ordering::Relaxed);
       let known = self.unverified_since.load(Ordering::Relaxed);
       let since = Self::waiting_since(lim, known);
       if since != known {
@@ -1569,11 +1577,15 @@ impl Drop for Parked<'_> {
 
 /// A session and the concurrency permit held for its request lifetime.
 pub struct SessionLease {
-   credentials: Arc<SessionCredentials>,
-   permit:      Option<OwnedSemaphorePermit>,
+   credentials:      Arc<SessionCredentials>,
+   permit:           Option<OwnedSemaphorePermit>,
    /// This lease decremented the endpoint's local remaining count.
-   metered:     AtomicBool,
-   freed:       Arc<Notify>,
+   metered:          AtomicBool,
+   /// Cumulative searches completed before this lease started (for taper-off).
+   pub(crate) prior_searches:   u64,
+   /// Set when this lease routed out via a residential proxy provider.
+   pub(crate) used_residential: AtomicBool,
+   freed:            Arc<Notify>,
 }
 
 impl Drop for SessionLease {
@@ -2025,6 +2037,7 @@ impl SessionPool {
       let mut by_id = roster_guard.by_id.clone();
       let base = roster_guard.slots.len();
       let mut new_slots = Vec::new();
+      let mut auto_verified = Vec::new();
       for session in sessions {
          if by_id.contains_key(&session.id) {
             continue;
@@ -2036,6 +2049,25 @@ impl SessionPool {
             AccountPool::SearchPass => lims.reserve_for_search_pass(),
             AccountPool::ViewPass => lims.reserve_for_view_pass(),
             AccountPool::View => {},
+         }
+         // Autoreg accounts already execute a real `SearchTimelineQuery` during
+         // onboarding (`first_search`). When that succeeded with results and no
+         // suspension, admit them verified immediately instead of making them
+         // wait on a duplicate `search_check` probe.
+         if pool.is_search()
+            && !lims.rejected
+            && !lims.suspended
+            && !lims.search_banned
+            && !lims.retired
+            && !lims.verified_op("SearchTimeline")
+            && !lims.refuses("SearchTimeline")
+            && creds
+               .signup
+               .as_deref()
+               .is_some_and(crate::types::Signup::passed_first_search)
+         {
+            lims.verify(super::endpoints::GRAPH_SEARCH_TIMELINE);
+            auto_verified.push(creds.id);
          }
          by_id.insert(creds.id, base + new_slots.len());
          new_slots.push(Arc::new(SessionSlot::new(
@@ -2052,6 +2084,10 @@ impl SessionPool {
             slots: slots.into(),
             by_id,
          });
+      }
+      drop(roster_guard);
+      for id in auto_verified {
+         self.persist_soon(id);
       }
       count
    }
@@ -3742,7 +3778,12 @@ impl SessionPool {
             if let Some(limits) = &edge_limits {
                limits.sent(usize::from(slot.exit.load(Ordering::Relaxed)), now_ms);
             }
-            return Ok(Self::lease(slot, permit, spent == Spend::Metered));
+            let prior_searches = if spec.is_search {
+               slot.search_total_count.load(Ordering::Relaxed).saturating_sub(1)
+            } else {
+               0
+            };
+            return Ok(Self::lease(slot, permit, spent == Spend::Metered, prior_searches));
          }
 
          if attempt + 1 == max_attempts {
@@ -3759,12 +3800,19 @@ impl SessionPool {
       Err(Miss::Busy)
    }
 
-   fn lease(slot: &SessionSlot, permit: OwnedSemaphorePermit, metered: bool) -> SessionLease {
+   fn lease(
+      slot: &SessionSlot,
+      permit: OwnedSemaphorePermit,
+      metered: bool,
+      prior_searches: u64,
+   ) -> SessionLease {
       SessionLease {
          credentials: Arc::clone(&slot.credentials),
-         permit:      Some(permit),
-         metered:     AtomicBool::new(metered),
-         freed:       Arc::clone(&slot.freed),
+         permit: Some(permit),
+         metered: AtomicBool::new(metered),
+         prior_searches,
+         used_residential: AtomicBool::new(false),
+         freed: Arc::clone(&slot.freed),
       }
    }
 
@@ -3838,6 +3886,7 @@ impl SessionPool {
       }
       if let Some(slot) = self.slot(session.id) {
          slot.write_limits(|lim| lim.refund_spend(api));
+         self.mark_dirty(session.id);
       }
    }
 
@@ -4369,7 +4418,7 @@ impl SessionPool {
 
    /// Cookie accounts, and ones created as the Android app, that still need a
    /// successful search for visitor admission.
-   pub(super) async fn search_audit_ids(&self, api: &str) -> Vec<i64> {
+   pub(crate) async fn search_audit_ids(&self, api: &str) -> Vec<i64> {
       let spec = ApiSpec::new(api);
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
       self
@@ -6252,7 +6301,12 @@ impl SessionPool {
             .store(u64::try_from(claim_now).unwrap_or(0), Ordering::Relaxed);
          self.mark_dirty(session_id);
       }
-      Ok(Self::lease(&slot, permit, false))
+      let prior_searches = if spec.is_search {
+         slot.search_total_count.load(Ordering::Relaxed).saturating_sub(1)
+      } else {
+         0
+      };
+      Ok(Self::lease(&slot, permit, false, prior_searches))
    }
 
    /// Take a specific session for a health probe the operator asked for.
@@ -6271,7 +6325,49 @@ impl SessionPool {
          .acquire_owned()
          .await
          .map_err(|_| Error::Internal("session request limiter closed".into()))?;
-      Ok(Self::lease(&slot, permit, false))
+      let prior_searches = slot.search_total_count.load(Ordering::Relaxed);
+      Ok(Self::lease(&slot, permit, false, prior_searches))
+   }
+
+   /// Cumulative `SearchTimeline` sends recorded for `session_id`.
+   pub(crate) fn search_total_count(&self, session_id: i64) -> u64 {
+      self
+         .slot(session_id)
+         .map_or(0, |slot| slot.search_total_count.load(Ordering::Relaxed))
+   }
+
+   /// Active search-pool accounts that have reached `threshold` searches and
+   /// have tapered off residential proxies onto SOCKS5.
+   pub(crate) fn count_tapered_search_accounts(&self, threshold: u32) -> usize {
+      if threshold == 0 {
+         return 0;
+      }
+      let cutoff = u64::from(threshold);
+      self
+         .slots()
+         .iter()
+         .filter(|slot| {
+            slot.search_only.load(Ordering::Relaxed)
+               && !slot.rejected.load(Ordering::Relaxed)
+               && !slot.unavailable.load(Ordering::Relaxed)
+               && !slot.suspended.load(Ordering::Relaxed)
+               && slot.search_total_count.load(Ordering::Relaxed) >= cutoff
+         })
+         .count()
+   }
+
+   #[cfg(test)]
+   pub(crate) fn note_search_for_tests(
+      &self,
+      session_id: i64,
+      pacing: &crate::config::SearchPacingConfig,
+   ) {
+      if let Some(slot) = self.slot(session_id) {
+         let turn = self.next_search_turn();
+         slot.write_limits(|lim| {
+            lim.record_search_send_at(time::OffsetDateTime::now_utc().unix_timestamp(), turn, pacing);
+         });
+      }
    }
 
    /// A specific cookie session's cookie header for fetching x.com's web app
@@ -12090,5 +12186,75 @@ mod tests {
       assert_eq!(moves.in_last_hour(8_200), 0);
       // A limit of none moves nothing.
       assert!(!moves.take(9_000, 0));
+   }
+
+   #[tokio::test]
+   async fn autoreg_accounts_that_passed_onboarding_first_search_auto_verify_on_import() {
+      use serde_json::json;
+
+      use crate::types::{
+         Session,
+         SessionKind,
+         Signup,
+      };
+
+      let passed: Signup = serde_json::from_value(json!({
+         "onboarding": {
+            "first_search_sent": true,
+            "first_search_results": 23,
+            "first_search_suspended": false
+         }
+      }))
+      .unwrap();
+      assert!(passed.passed_first_search());
+
+      let empty: Signup = serde_json::from_value(json!({
+         "onboarding": {
+            "first_search_sent": true,
+            "first_search_results": 0,
+            "first_search_suspended": false
+         }
+      }))
+      .unwrap();
+      assert!(!empty.passed_first_search());
+
+      let suspended: Signup = serde_json::from_value(json!({
+         "onboarding": {
+            "first_search_sent": true,
+            "first_search_results": 20,
+            "first_search_suspended": true
+         }
+      }))
+      .unwrap();
+      assert!(!suspended.passed_first_search());
+
+      let pool = SessionPool::empty(4);
+      let mk = |id: i64, signup: Option<Signup>| Session {
+         id,
+         username: format!("u{id}"),
+         kind: SessionKind::OAuth,
+         oauth_token: format!("{id}-tok"),
+         oauth_secret: "sec".to_owned(),
+         pool: "search-pass".to_owned(),
+         signup: signup.map(Box::new),
+         ..Session::default()
+      };
+      assert_eq!(
+         pool
+            .append_sessions(vec![
+               mk(1, Some(passed)),
+               mk(2, Some(empty)),
+               mk(3, Some(suspended)),
+               mk(4, None),
+            ])
+            .await,
+         4
+      );
+      let audit = pool
+         .search_audit_ids(super::super::endpoints::GRAPH_SEARCH_TIMELINE)
+         .await;
+      assert!(!audit.contains(&1), "account #1 should be auto-verified: {audit:?}");
+      assert!(audit.contains(&2), "account #2 should wait for search_check: {audit:?}");
+      assert!(audit.contains(&3), "account #3 should wait for search_check: {audit:?}");
    }
 }

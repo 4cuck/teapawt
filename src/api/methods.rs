@@ -355,6 +355,34 @@ pub const OPERATIONS: &[Operation] = &[
       PostWindow::Shared,
    ),
    op(
+      "ListSearch",
+      Group::Lists,
+      "List search (Android SearchTimelineQuery, suspended view accounts)",
+      Some(50),
+      PostWindow::Shared,
+   ),
+   op(
+      "PeopleSearch",
+      Group::Profiles,
+      "People search (Android SearchTimelineQuery, suspended view accounts)",
+      Some(50),
+      PostWindow::Shared,
+   ),
+   op(
+      "ListOwnerships",
+      Group::Lists,
+      "Lists owned by a user",
+      Some(500),
+      PostWindow::Shared,
+   ),
+   op(
+      "ListMemberships",
+      Group::Lists,
+      "Lists a user is a member of",
+      Some(500),
+      PostWindow::Shared,
+   ),
+   op(
       "CommunityQuery",
       Group::Communities,
       "Community header",
@@ -570,7 +598,9 @@ impl SendAs {
    pub fn covers(self, operation: &str) -> bool {
       match self {
          Self::Web => false,
-         Self::AndroidSearch => operation == "SearchTimeline",
+         Self::AndroidSearch => {
+            matches!(operation, "SearchTimeline" | "ListSearch" | "PeopleSearch")
+         },
          Self::Android => true,
       }
    }

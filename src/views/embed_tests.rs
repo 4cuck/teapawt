@@ -79,6 +79,7 @@ fn test_config() -> Config {
       ads:                 crate::config::AdsConfig::default(),
       page_store:          crate::config::PageStoreConfig::default(),
       anti_ddos:           crate::config::AntiDdosConfig::default(),
+      cloudflare:          crate::config::CloudflareConfig::default(),
       contact:             crate::config::ContactConfig::default(),
       autobuy:             crate::config::AutobuyConfig::default(),
       view_pacing:         Default::default(),

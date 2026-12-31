@@ -29,10 +29,9 @@ use crate::{
    },
 };
 
-/// The first page of the Top tab for `lol`, as the app sent it on 2026-12-24
-/// (12.54.2): the whole request URL. The search query id and features are
-/// unchanged from 12.54.1.
-const APP_SEARCH_URL: &str = "https://api.x.com/graphql/XuhTl7dWex5MKl7SrEotnQ/SearchTimelineQuery?variables=%7B%22query%22%3A%22lol%22%2C%22timeline_type%22%3A%22Top%22%2C%22query_source%22%3A%22typed_query%22%2C%22count%22%3A30%2C%22cursor%22%3Anull%2C%22autoplay_enabled%22%3Anull%2C%22context%22%3Anull%2C%22cards_platform%22%3Anull%2C%22include_cta%22%3Afalse%7D&features=%7B%22android_immersive_media_player_playlist_enabled%22%3Atrue%2C%22android_profile_dark_images_fetch_enabled%22%3Afalse%2C%22grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql%22%3Afalse%2C%22grok_translations_android_bio_auto_translation_is_enabled%22%3Afalse%2C%22grok_translations_community_note_auto_translation_is_enabled%22%3Atrue%2C%22grok_translations_community_note_translation_is_enabled%22%3Atrue%2C%22grok_translations_post_auto_translation_is_enabled%22%3Atrue%2C%22immersive_video_status_linkable_timestamps%22%3Atrue%2C%22media_upload_video_editor_v2_song_pill_enabled%22%3Afalse%2C%22subscriptions_feature_can_gift_premium%22%3Afalse%2C%22unified_cards_destination_url_params_enabled%22%3Atrue%2C%22x_android_conversation_quick_reply_bar_enabled%22%3Afalse%2C%22x_android_jetfuel_supplementary_frame_enabled%22%3Afalse%2C%22x_elections_post_context_enabled%22%3Atrue%2C%22x_lite_profile_work_experience_enabled%22%3Atrue%2C%22x_lite_quick_promote_analytics_banner_enabled%22%3Afalse%2C%22x_sports_post_context_enabled%22%3Atrue%7D";
+/// The first page of the Top tab for `lol`, matching 12.54.3 (`2026-12-30`
+/// capture): `media_upload_video_editor_v2_song_pill_enabled` is `true`.
+const APP_SEARCH_URL: &str = "https://api.x.com/graphql/XuhTl7dWex5MKl7SrEotnQ/SearchTimelineQuery?variables=%7B%22query%22%3A%22lol%22%2C%22timeline_type%22%3A%22Top%22%2C%22query_source%22%3A%22typed_query%22%2C%22count%22%3A30%2C%22cursor%22%3Anull%2C%22autoplay_enabled%22%3Anull%2C%22context%22%3Anull%2C%22cards_platform%22%3Anull%2C%22include_cta%22%3Afalse%7D&features=%7B%22android_immersive_media_player_playlist_enabled%22%3Atrue%2C%22android_profile_dark_images_fetch_enabled%22%3Afalse%2C%22grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql%22%3Afalse%2C%22grok_translations_android_bio_auto_translation_is_enabled%22%3Afalse%2C%22grok_translations_community_note_auto_translation_is_enabled%22%3Atrue%2C%22grok_translations_community_note_translation_is_enabled%22%3Atrue%2C%22grok_translations_post_auto_translation_is_enabled%22%3Atrue%2C%22immersive_video_status_linkable_timestamps%22%3Atrue%2C%22media_upload_video_editor_v2_song_pill_enabled%22%3Atrue%2C%22subscriptions_feature_can_gift_premium%22%3Afalse%2C%22unified_cards_destination_url_params_enabled%22%3Atrue%2C%22x_android_conversation_quick_reply_bar_enabled%22%3Afalse%2C%22x_android_jetfuel_supplementary_frame_enabled%22%3Afalse%2C%22x_elections_post_context_enabled%22%3Atrue%2C%22x_lite_profile_work_experience_enabled%22%3Atrue%2C%22x_lite_quick_promote_analytics_banner_enabled%22%3Afalse%2C%22x_sports_post_context_enabled%22%3Atrue%7D";
 
 /// The app's query for the web client's `name`.
 fn app(name: &str) -> &'static Query {
@@ -260,7 +259,7 @@ fn a_call_is_the_apps_where_the_choice_says_so() {
          assert_eq!(key_for(SendAs::Android, &endpoint), Some(query.key));
          assert_eq!(
             key_for(SendAs::AndroidSearch, &endpoint),
-            (name == "SearchTimeline").then_some(SEARCH_KEY)
+            matches!(name, "SearchTimeline" | "ListSearch" | "PeopleSearch").then_some(query.key)
          );
       }
    }
@@ -1082,6 +1081,52 @@ fn people_and_lists_are_read() {
    assert_eq!((list.members, list.subscribers), (12, 3));
    assert_eq!(list.username, "ada");
    assert_eq!(list.cover, "https://pbs.twimg.com/b.jpg");
+
+   // Android ListSearch and PeopleSearch honor count and are suspended-only.
+   let list_search = app("ListSearch");
+   let built = list_search
+      .request(r#"{"rawQuery":"doggo","count":100,"querySource":"typed_query"}"#)
+      .unwrap();
+   assert!(built.url.contains("XuhTl7dWex5MKl7SrEotnQ/SearchTimelineQuery"));
+   assert!(built.url.contains("%22timeline_type%22%3A%22Lists%22"));
+   assert!(built.url.contains("%22count%22%3A100"));
+   assert!(key_for(SendAs::AndroidSearch, endpoints::GRAPH_LIST_SEARCH).is_some());
+   assert!(key_for(SendAs::Android, endpoints::GRAPH_LIST_SEARCH).is_some());
+   let people_search = app("PeopleSearch");
+   let built_p = people_search
+      .request(r#"{"rawQuery":"banana","querySource":"typed_query"}"#)
+      .unwrap();
+   assert!(built_p.url.contains("XuhTl7dWex5MKl7SrEotnQ/SearchTimelineQuery"));
+   assert!(built_p.url.contains("%22timeline_type%22%3A%22People%22"));
+   assert!(key_for(SendAs::AndroidSearch, endpoints::GRAPH_PEOPLE_SEARCH).is_some());
+   assert!(key_for(SendAs::Android, endpoints::GRAPH_PEOPLE_SEARCH).is_some());
+   assert!(crate::types::is_suspended_only("ListSearch"));
+   assert!(crate::types::is_suspended_only("PeopleSearch"));
+
+   // Android ListMembers maps timeline_response -> members_timeline and honors count.
+   let list_members = app("ListMembers");
+   let built_m = list_members
+      .request(r#"{"listId":"98584248","count":100}"#)
+      .unwrap();
+   assert!(built_m.url.contains("R0z2txQXzCzKaGNbuLkZ-Q/ListMembersTimelineQuery"));
+   assert!(built_m.url.contains("%22rest_id%22%3A%2298584248%22"));
+   assert!(built_m.url.contains("%22count%22%3A100"));
+   let members_body = json!({
+      "data": {
+         "list": {
+            "rest_id": "98584248",
+            "timeline_response": entries(&[
+               entry("user-7", json!({"__typename": "TimelineUser", "display_type": "User", "user_results": person})),
+               cursor("cursor-bottom-0", "Bottom", "next-m")
+            ])
+         }
+      }
+   });
+   let parsed_m: crate::api::schema::ListMembersData = data(&web_answer(list_members, &serde_json::to_vec(&members_body).unwrap()).unwrap());
+   let mpage = parser::parse_list_members(&parsed_m);
+   assert_eq!(mpage.content.len(), 1);
+   assert_eq!(mpage.content[0].username, "ada");
+   assert_eq!(mpage.bottom.as_deref(), Some("next-m"));
 }
 
 /// `answer` as the app's `name` answers it, read as teapot reads the web

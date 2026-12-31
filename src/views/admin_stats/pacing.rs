@@ -14,15 +14,31 @@ use super::{
    minute_label,
 };
 use crate::{
-   api::methods::{
-      Group,
-      OPERATIONS,
-      Operation,
-      PostWindow,
-      RawSearches,
-      SHARED_POST_WINDOW,
-      SendAs,
-      Verb,
+   api::{
+      DEFAULT_NON_RESIDENTIAL_GAP_MS,
+      DEFAULT_RESIDENTIAL_GAP_MS,
+      DEFAULT_SEARCH_CHECK_NON_RESIDENTIAL_GAP_MS,
+      DEFAULT_SEARCH_CHECK_RESIDENTIAL_GAP_MS,
+      FILTER_SYNC_MAX_GAP_MS,
+      FilterSyncPanel,
+      SEARCH_CHECK_MAX_GAP_MS,
+      SearchCheckPanel,
+      describe_filter_sync,
+      describe_search_check,
+      filter_sync_tally,
+      format_gap_ms,
+      format_gap_secs_input,
+      search_check_tally,
+      methods::{
+         Group,
+         OPERATIONS,
+         Operation,
+         PostWindow,
+         RawSearches,
+         SHARED_POST_WINDOW,
+         SendAs,
+         Verb,
+      },
    },
    config::{
       SearchGateMode,
@@ -69,6 +85,8 @@ pub(crate) fn pacing(
    view_panel: &ViewPanel,
    methods: &MethodsPanel,
    refused: &RefusedPanel,
+   filter_sync: &FilterSyncPanel,
+   search_check: &SearchCheckPanel,
    search_gate: &SearchGateStatus,
 ) -> Markup {
    let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -76,9 +94,9 @@ pub(crate) fn pacing(
       header class="admin-page-header" {
          p class="admin-eyebrow" { "Operations / Pacing" }
          h1 { "Search & view-clean pacing, request mode & maintenance" }
-         p { "Switch SearchTimeline live between GET (50/15m, what X's web client sends), POST (50/15m), or GET with POST as the fallback (100/15m), choose a search/API maintenance mode, configure per-account pacing, UTC daily caps, and warm-up for both search and view-clean accounts, set how long an account X keeps refusing rests and whether it is moved to the other pool, and choose GET, POST or both for every other GraphQL query." }
+         p { "Switch SearchTimeline live between GET (50/15m, what X's web client sends), POST (50/15m), or GET with POST as the fallback (100/15m), choose a search/API maintenance mode, configure per-account pacing, UTC daily caps, and warm-up for both search and view-clean accounts, set how fast NSFW / search-safety filters and search verification run on residential vs other proxies, set how long an account X keeps refusing rests and whether it is moved to the other pool, and choose GET, POST or both for every other GraphQL query." }
       }
-      (content(panel, view_panel, methods, refused, search_gate, now))
+      (content(panel, view_panel, methods, refused, filter_sync, search_check, search_gate, now))
    })
 }
 
@@ -193,6 +211,8 @@ fn content(
    view_panel: &ViewPanel,
    methods: &MethodsPanel,
    refused: &RefusedPanel,
+   filter_sync: &FilterSyncPanel,
+   search_check: &SearchCheckPanel,
    search_gate: &SearchGateStatus,
    now: i64,
 ) -> Markup {
@@ -224,6 +244,12 @@ fn content(
                }
                span class="admin-badge admin-badge--neutral" {
                   (refused_accounts::tally(&refused.settings))
+               }
+               span class="admin-badge admin-badge--neutral" {
+                  (filter_sync_tally(filter_sync.settings))
+               }
+               span class="admin-badge admin-badge--neutral" {
+                  (search_check_tally(search_check.settings))
                }
             }
             div class="admin-stats-toolbar-meta" {
@@ -278,8 +304,356 @@ fn content(
             (view_status_card(view_panel, now))
             (view_settings_form(view_panel))
          }
+         (filter_sync_section(filter_sync))
+         (search_check_section(search_check))
          (super::refused::section(refused))
          (methods_section(methods))
+      }
+   }
+}
+
+fn filter_sync_section(panel: &FilterSyncPanel) -> Markup {
+   let settings = panel.settings;
+   let max_secs = FILTER_SYNC_MAX_GAP_MS / 1_000;
+   let resi_val = format_gap_secs_input(settings.residential_gap_ms);
+   let other_val = format_gap_secs_input(settings.non_residential_gap_ms);
+   let resi_presets: &[(u64, &str)] = &[
+      (0, "0s"),
+      (500, "0.5s"),
+      (1_000, "1s (default)"),
+      (2_000, "2s"),
+      (3_000, "3s"),
+      (5_000, "5s"),
+   ];
+   let other_presets: &[(u64, &str)] = &[
+      (1_000, "1s"),
+      (2_000, "2s"),
+      (3_000, "3s (default)"),
+      (5_000, "5s"),
+      (12_000, "12s"),
+   ];
+   html! {
+      section class="admin-section" aria-labelledby="filter-sync-section-title" {
+         div class="admin-section-heading" {
+            div {
+               h2 id="filter-sync-section-title" { "NSFW filter sync pacing" }
+               p { "How fast teapot clears display_sensitive_media and searchSafety on newly imported or pending accounts, and when resurrecting dead ct0 cookies." }
+            }
+         }
+         @if let Some(error) = panel.store_error.as_ref() {
+            p class="admin-notice admin-notice--warn" {
+               "Saved NSFW filter sync settings could not be read (" (error) "), so the site is running on the defaults (1s residential / 3s other)."
+            }
+         }
+         div class="admin-gate-card admin-gate-card--ok" {
+            div class="admin-gate-header" {
+               strong { "NSFW & search-safety clearing cadence" }
+               div class="admin-badge-row" {
+                  span class="admin-badge admin-badge--ok" {
+                     (filter_sync_tally(settings))
+                  }
+               }
+            }
+            p class="autobuy-headline" { (describe_filter_sync(settings)) }
+            dl class="admin-gate-facts" {
+               div {
+                  dt { "Pending accounts" }
+                  dd { (format_count(panel.pending as u64)) }
+               }
+               div {
+                  dt { "Residential proxy interval" }
+                  dd { (format_gap_ms(settings.residential_gap_ms)) }
+               }
+               div {
+                  dt { "Non-residential proxy interval" }
+                  dd { (format_gap_ms(settings.non_residential_gap_ms)) }
+               }
+               div {
+                  dt { "Settings from" }
+                  dd {
+                     @if let Some(at) = panel.saved_at {
+                        "Saved here, " (minute_label(at))
+                     } @else {
+                        "Compiled defaults ("
+                        (format_gap_ms(DEFAULT_RESIDENTIAL_GAP_MS))
+                        " / "
+                        (format_gap_ms(DEFAULT_NON_RESIDENTIAL_GAP_MS))
+                        ")"
+                     }
+                  }
+               }
+            }
+            div class="admin-action-buttons" {
+               button id="filter-sync-run" class="admin-btn" type="button" {
+                  "Run sync now"
+               }
+            }
+         }
+         details id="filter-sync-settings" class="admin-details" open {
+            summary {
+               "Settings — "
+               (format_gap_ms(settings.residential_gap_ms))
+               " residential · "
+               (format_gap_ms(settings.non_residential_gap_ms))
+               " other"
+            }
+            div class="autobuy-form" {
+               div class="autobuy-grid" {
+                  label class="autobuy-field" for="filter-sync-residential_secs" {
+                     span class="autobuy-label" { "Residential proxy interval (seconds)" }
+                     input
+                        id="filter-sync-residential_secs"
+                        type="number"
+                        min="0"
+                        max=(max_secs)
+                        step="0.1"
+                        inputmode="decimal"
+                        data-filter-sync="residential_secs"
+                        value=(resi_val);
+                     span class="autobuy-hint" {
+                        "Minimum time from one account's NSFW clear to the next when the account routes over a sticky residential proxy. Default: 1s."
+                     }
+                  }
+                  label class="autobuy-field" for="filter-sync-non_residential_secs" {
+                     span class="autobuy-label" { "Non-residential proxy interval (seconds)" }
+                     input
+                        id="filter-sync-non_residential_secs"
+                        type="number"
+                        min="0"
+                        max=(max_secs)
+                        step="0.1"
+                        inputmode="decimal"
+                        data-filter-sync="non_residential_secs"
+                        value=(other_val);
+                     span class="autobuy-hint" {
+                        "Minimum interval when the account uses SOCKS5, proxies.txt, or a view/tapered exit. Default: 3s."
+                     }
+                  }
+               }
+               div class="pacing-presets" {
+                  span class="pacing-presets-label" { "Residential presets" }
+                  div class="pacing-preset-row" {
+                     @for &(ms, label) in resi_presets {
+                        @let active = settings.residential_gap_ms == ms;
+                        button
+                           class=(if active { "admin-btn admin-btn--sm admin-btn--primary" } else { "admin-btn admin-btn--sm" })
+                           type="button"
+                           data-filter-sync-resi=(ms)
+                        {
+                           (label)
+                        }
+                     }
+                  }
+               }
+               div class="pacing-presets" {
+                  span class="pacing-presets-label" { "Other proxy presets" }
+                  div class="pacing-preset-row" {
+                     @for &(ms, label) in other_presets {
+                        @let active = settings.non_residential_gap_ms == ms;
+                        button
+                           class=(if active { "admin-btn admin-btn--sm admin-btn--primary" } else { "admin-btn admin-btn--sm" })
+                           type="button"
+                           data-filter-sync-other=(ms)
+                        {
+                           (label)
+                        }
+                     }
+                  }
+               }
+               div class="autobuy-actions" {
+                  button id="filter-sync-save" class="admin-btn admin-btn--primary" type="button" {
+                     "Save"
+                  }
+                  button id="filter-sync-discard" class="admin-btn" type="button" {
+                     "Discard changes"
+                  }
+                  button
+                     id="filter-sync-reset"
+                     class="admin-btn"
+                     type="button"
+                     disabled[panel.saved_at.is_none()]
+                  {
+                     "Reset to defaults (1s / 3s)"
+                  }
+                  span class="admin-hint" {
+                     "Saved intervals apply immediately (including to the current pass) and persist in Postgres across restarts."
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+fn search_check_section(panel: &SearchCheckPanel) -> Markup {
+   let settings = panel.settings;
+   let max_secs = SEARCH_CHECK_MAX_GAP_MS / 1_000;
+   let resi_val = format_gap_secs_input(settings.residential_gap_ms);
+   let other_val = format_gap_secs_input(settings.non_residential_gap_ms);
+   let resi_presets: &[(u64, &str)] = &[
+      (0, "0s"),
+      (500, "0.5s"),
+      (1_000, "1s (default)"),
+      (2_000, "2s"),
+      (3_000, "3s"),
+      (5_000, "5s"),
+   ];
+   let other_presets: &[(u64, &str)] = &[
+      (1_000, "1s"),
+      (2_000, "2s"),
+      (3_000, "3s (default)"),
+      (5_000, "5s"),
+      (15_000, "15s"),
+   ];
+   html! {
+      section class="admin-section" aria-labelledby="search-check-section-title" {
+         div class="admin-section-heading" {
+            div {
+               h2 id="search-check-section-title" { "Search verification pacing (search_check)" }
+               p { "How fast teapot runs the admission SearchTimeline probe on unverified search accounts (and recovers demoted ones). Newly created autoreg accounts that passed onboarding first_search enter verified immediately without waiting on this queue." }
+            }
+         }
+         @if let Some(error) = panel.store_error.as_ref() {
+            p class="admin-notice admin-notice--warn" {
+               "Saved search verification settings could not be read (" (error) "), so the site is running on the defaults (1s residential / 3s other)."
+            }
+         }
+         div class="admin-gate-card admin-gate-card--ok" {
+            div class="admin-gate-header" {
+               strong { "Search admission probe cadence" }
+               div class="admin-badge-row" {
+                  span class="admin-badge admin-badge--ok" {
+                     (search_check_tally(settings))
+                  }
+               }
+            }
+            p class="autobuy-headline" { (describe_search_check(settings)) }
+            dl class="admin-gate-facts" {
+               div {
+                  dt { "Unverified accounts waiting" }
+                  dd { (format_count(panel.pending as u64)) }
+               }
+               div {
+                  dt { "Residential proxy interval" }
+                  dd { (format_gap_ms(settings.residential_gap_ms)) }
+               }
+               div {
+                  dt { "Non-residential proxy interval" }
+                  dd { (format_gap_ms(settings.non_residential_gap_ms)) }
+               }
+               div {
+                  dt { "Settings from" }
+                  dd {
+                     @if let Some(at) = panel.saved_at {
+                        "Saved here, " (minute_label(at))
+                     } @else {
+                        "Compiled defaults ("
+                        (format_gap_ms(DEFAULT_SEARCH_CHECK_RESIDENTIAL_GAP_MS))
+                        " / "
+                        (format_gap_ms(DEFAULT_SEARCH_CHECK_NON_RESIDENTIAL_GAP_MS))
+                        ")"
+                     }
+                  }
+               }
+            }
+            div class="admin-action-buttons" {
+               button id="search-check-run" class="admin-btn" type="button" {
+                  "Run check now"
+               }
+            }
+         }
+         details id="search-check-settings" class="admin-details" open {
+            summary {
+               "Settings — "
+               (format_gap_ms(settings.residential_gap_ms))
+               " residential · "
+               (format_gap_ms(settings.non_residential_gap_ms))
+               " other"
+            }
+            div class="autobuy-form" {
+               div class="autobuy-grid" {
+                  label class="autobuy-field" for="search-check-residential_secs" {
+                     span class="autobuy-label" { "Residential proxy interval (seconds)" }
+                     input
+                        id="search-check-residential_secs"
+                        type="number"
+                        min="0"
+                        max=(max_secs)
+                        step="0.1"
+                        inputmode="decimal"
+                        data-search-check="residential_secs"
+                        value=(resi_val);
+                     span class="autobuy-hint" {
+                        "Minimum interval between SearchTimeline verification probes when the account routes over a sticky residential proxy. Default: 1s."
+                     }
+                  }
+                  label class="autobuy-field" for="search-check-non_residential_secs" {
+                     span class="autobuy-label" { "Non-residential proxy interval (seconds)" }
+                     input
+                        id="search-check-non_residential_secs"
+                        type="number"
+                        min="0"
+                        max=(max_secs)
+                        step="0.1"
+                        inputmode="decimal"
+                        data-search-check="non_residential_secs"
+                        value=(other_val);
+                     span class="autobuy-hint" {
+                        "Minimum interval when the account uses SOCKS5, proxies.txt, or a tapered exit. Default: 3s."
+                     }
+                  }
+               }
+               div class="pacing-presets" {
+                  span class="pacing-presets-label" { "Residential presets" }
+                  div class="pacing-preset-row" {
+                     @for &(ms, label) in resi_presets {
+                        @let active = settings.residential_gap_ms == ms;
+                        button
+                           class=(if active { "admin-btn admin-btn--sm admin-btn--primary" } else { "admin-btn admin-btn--sm" })
+                           type="button"
+                           data-search-check-resi=(ms)
+                        {
+                           (label)
+                        }
+                     }
+                  }
+               }
+               div class="pacing-presets" {
+                  span class="pacing-presets-label" { "Other proxy presets" }
+                  div class="pacing-preset-row" {
+                     @for &(ms, label) in other_presets {
+                        @let active = settings.non_residential_gap_ms == ms;
+                        button
+                           class=(if active { "admin-btn admin-btn--sm admin-btn--primary" } else { "admin-btn admin-btn--sm" })
+                           type="button"
+                           data-search-check-other=(ms)
+                        {
+                           (label)
+                        }
+                     }
+                  }
+               }
+               div class="autobuy-actions" {
+                  button id="search-check-save" class="admin-btn admin-btn--primary" type="button" {
+                     "Save"
+                  }
+                  button id="search-check-discard" class="admin-btn" type="button" {
+                     "Discard changes"
+                  }
+                  button
+                     id="search-check-reset"
+                     class="admin-btn"
+                     type="button"
+                     disabled[panel.saved_at.is_none()]
+                  {
+                     "Reset to defaults (1s / 3s)"
+                  }
+                  span class="admin-hint" {
+                     "Saved intervals apply immediately (including to the current pass) and persist in Postgres across restarts."
+                  }
+               }
+            }
+         }
       }
    }
 }
@@ -1621,6 +1995,8 @@ mod tests {
    async fn pacing_page_renders_disabled_by_default_and_links_in_sidebar() {
       let (controller, _, pool) = rig(MemStore::default());
       let view_controller = ViewPacing::for_tests(ViewSettings::default(), pool);
+      let filter_sync = crate::api::FilterSync::in_memory().panel(4);
+      let search_check = crate::api::SearchCheck::in_memory().panel(12);
       let gate = sample_gate(SearchGateMode::PassOnly);
       let markup = pacing(
          "black",
@@ -1628,6 +2004,8 @@ mod tests {
          &view_controller.panel(NOW),
          &default_methods(),
          &default_refused(),
+         &filter_sync,
+         &search_check,
          &gate,
       )
       .into_string();
@@ -1682,12 +2060,16 @@ mod tests {
          })
          .await
          .unwrap();
+      let filter_sync = crate::api::FilterSync::in_memory().panel(0);
+      let search_check = crate::api::SearchCheck::in_memory().panel(0);
       let gate = sample_gate(SearchGateMode::AdminOnly);
       let markup = content(
          &controller.panel(NOW),
          &view_controller.panel(NOW),
          &default_methods(),
          &default_refused(),
+         &filter_sync,
+         &search_check,
          &gate,
          NOW,
       )
@@ -1805,11 +2187,13 @@ mod tests {
          .iter()
          .filter(|operation| crate::types::is_suspended_only(operation.name))
          .count();
-      assert_eq!(always, 2);
+      assert_eq!(always, 4);
       assert_eq!(markup.matches(">always sent as GET<").count(), always);
       for name in [
          "GlobalCommunitiesPostSearchTimeline",
          "GlobalCommunitiesLatestPostSearchTimeline",
+         "ListSearch",
+         "PeopleSearch",
       ] {
          let row = &markup[markup.find(&format!("<code>{name}</code>")).unwrap()..];
          let row = &row[..row.find("</tr>").unwrap()];

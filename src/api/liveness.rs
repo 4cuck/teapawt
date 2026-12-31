@@ -53,7 +53,9 @@ const TICK: Duration = Duration::from_secs(30);
 /// The most accounts pinged in one tick, so a large pool does not burst.
 const MAX_PER_TICK: usize = 40;
 /// Minimum seconds between search-triggered cover bursts on the same account.
-const SEARCH_COVER_COOLDOWN: Duration = Duration::from_secs(20);
+const SEARCH_COVER_COOLDOWN: Duration = Duration::from_secs(6);
+/// Minimum seconds between pre-search typeahead bursts on the same account.
+const PRE_SEARCH_COOLDOWN: Duration = Duration::from_secs(6);
 /// How often a `signup` account fires a background Play Integrity attempt.
 const PI_INTERVAL: Duration = Duration::from_secs(240);
 
@@ -154,6 +156,7 @@ struct AccountJotState {
    seq:               u32,
    safety_checked:    bool,
    last_pi_at:        Option<Instant>,
+   last_pre_search:   Option<Instant>,
    last_search_cover: Option<Instant>,
 }
 
@@ -307,6 +310,7 @@ impl Liveness {
          seq:               0,
          safety_checked:    false,
          last_pi_at:        None,
+         last_pre_search:   None,
          last_search_cover: None,
       });
       // Reset session start if idle > 2h so sequence numbers stay realistic.
@@ -327,6 +331,7 @@ impl Liveness {
          seq:               0,
          safety_checked:    false,
          last_pi_at:        None,
+         last_pre_search:   None,
          last_search_cover: None,
       });
       if entry.safety_checked {
@@ -346,6 +351,7 @@ impl Liveness {
          seq:               0,
          safety_checked:    false,
          last_pi_at:        None,
+         last_pre_search:   None,
          last_search_cover: None,
       });
       if entry
@@ -359,6 +365,29 @@ impl Liveness {
       }
    }
 
+   fn claim_pre_search(&self, id: i64) -> bool {
+      let now = Instant::now();
+      let now_ms = now_unix_ms();
+      let mut states = self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let entry = states.entry(id).or_insert_with(|| AccountJotState {
+         start_ms:          now_ms,
+         seq:               0,
+         safety_checked:    false,
+         last_pi_at:        None,
+         last_pre_search:   None,
+         last_search_cover: None,
+      });
+      if entry
+         .last_pre_search
+         .is_some_and(|at| now.duration_since(at) < PRE_SEARCH_COOLDOWN)
+      {
+         false
+      } else {
+         entry.last_pre_search = Some(now);
+         true
+      }
+   }
+
    fn claim_pi_due(&self, id: i64) -> Option<usize> {
       let now = Instant::now();
       let now_ms = now_unix_ms();
@@ -368,6 +397,7 @@ impl Liveness {
          seq:               0,
          safety_checked:    false,
          last_pi_at:        None,
+         last_pre_search:   None,
          last_search_cover: None,
       });
       if entry
@@ -386,6 +416,15 @@ impl Liveness {
 fn now_unix_ms() -> i64 {
    i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
       .unwrap_or(0)
+}
+
+/// Whether to replay the two captured Play Integrity blobs to X's integrity
+/// endpoint as background liveness. Off unless `TEAPOT_LIVENESS_PI` is a truthy
+/// value (`1`/`true`/`yes`/`on`): see the call site in [`ApiClient::liveness_round`].
+fn pi_replay_enabled() -> bool {
+   std::env::var("TEAPOT_LIVENESS_PI").is_ok_and(|v| {
+      matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+   })
 }
 
 /// A tiny deterministic roll in `0..100` from an account id and a salt, so a
@@ -485,10 +524,37 @@ impl super::ApiClient {
       });
    }
 
-   /// Trigger asynchronous, non-blocking search-correlated cover traffic
-   /// (`searchSafetyReadonly`, `SearchTypeahead`, `fleets/v1/avatar_content`,
-   /// search-funnel `jot/client_event`, and occasional `GetPostById`) right
-   /// after a real search executes on `session_id`.
+   /// Send realistic pre-search cover traffic (`searchSafetyReadonly` on first
+   /// use and `SearchTypeahead`) on the account's own sticky exit right before
+   /// a non-paginated Android `SearchTimeline` executes.
+   pub(super) async fn pre_search_liveness(&self, session: &SessionLease, query: &str) {
+      if !self.sessions.is_search_session(session.id) || !self.liveness().claim_pre_search(session.id) {
+         return;
+      }
+      let _ = tokio::time::timeout(Duration::from_millis(900), async {
+         if self.liveness().take_safety_check_due(session.id)
+            && let Some(uid) = self.known_user_id(session.id).await
+         {
+            let url = android::safety_readonly_url(&uid);
+            self
+               .app_get_on_exit(session, &url, android::Form::Rest, false)
+               .await;
+         }
+         if let Some(term) = clean_typeahead_term(query) {
+            let ta_url = android::typeahead_url(&term);
+            self
+               .app_get_on_exit(session, &ta_url, android::Form::Get, false)
+               .await;
+            let jitter_ms = 140 + u64::from(roll(session.id, 0x33) % 120);
+            sleep(Duration::from_millis(jitter_ms)).await;
+         }
+      })
+      .await;
+   }
+
+   /// Trigger asynchronous, non-blocking post-search cover traffic
+   /// (`fleets/v1/avatar_content`, search-funnel `jot/client_event`, and
+   /// occasional `GetPostById`) right after a real search executes on `session_id`.
    pub(super) fn note_search_liveness(&self, session_id: i64, query: String, body_text: &str) {
       if !self.sessions.is_search_session(session_id) || !self.liveness().claim_search_cover(session_id) {
          return;
@@ -504,11 +570,6 @@ impl super::ApiClient {
          {
             let url = android::safety_readonly_url(&uid);
             api.app_get_on_exit(&session, &url, android::Form::Rest, false)
-               .await;
-         }
-         if let Some(term) = clean_typeahead_term(&query) {
-            let ta_url = android::typeahead_url(&term);
-            api.app_get_on_exit(&session, &ta_url, android::Form::Get, false)
                .await;
          }
          if !user_ids.is_empty() {
@@ -546,8 +607,16 @@ impl super::ApiClient {
          if roll(id, 0x11) < home_odds {
             self.liveness_home(&session).await;
          }
+         // Background Play Integrity replay is OFF by default: the pool only has
+         // two captured `GenerateAttestationTokenV2` blobs (12.54.2/3, Dec 24),
+         // and POSTing one of two static, now-stale attestation objects to X's
+         // integrity endpoint from thousands of accounts is a replay/farm tell
+         // that outweighs the realism. The per-account forged `x-attest-token`
+         // (keybox) already attests every app call. Set `TEAPOT_LIVENESS_PI=1`
+         // to restore the old behavior once fresh per-account tokens exist.
          let mut pi_attempted = None;
-         if session.signup.is_some()
+         if pi_replay_enabled()
+            && session.signup.is_some()
             && let Some(idx) = self.liveness().claim_pi_due(id)
          {
             pi_attempted = self.attempt_play_integrity(&session, PI_TOKENS[idx]).await;
@@ -562,7 +631,7 @@ impl super::ApiClient {
    }
 
    /// The ~30s badge poll, a plain app GET.
-   async fn liveness_badge(&self, session: &SessionLease) {
+   pub(super) async fn liveness_badge(&self, session: &SessionLease) {
       self.poll_badge(session, BADGE_URL).await;
    }
 

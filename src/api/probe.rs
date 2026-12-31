@@ -160,13 +160,16 @@ impl ApiClient {
             header::REFERER,
             header::HeaderValue::from_static("https://x.com/settings/content_you_see"),
          );
+         let (egress, using_residential) = self.egress_for_with_kind(&session);
+         let deadline = using_residential.then_some(std::time::Duration::from_secs(8));
          let response = self
             .client
-            .post_on(
+            .post_once_on_with_deadline(
                endpoints::ACCOUNT_SETTINGS_URL,
                &headers,
                Bytes::from_static(PROBE_SETTINGS_BODY.as_bytes()),
-               Some(&self.egress_for(&session)),
+               Some(&egress),
+               deadline,
             )
             .await?;
          let status = response.status();

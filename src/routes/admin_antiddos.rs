@@ -36,7 +36,10 @@ use axum::{
    },
 };
 use axum_extra::extract::CookieJar;
-use serde::Serialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 
 use super::import::{
    administrator,
@@ -71,6 +74,16 @@ trait Backend: Clone + Send + Sync + 'static {
    fn surging(&self, now: i64) -> Vec<String>;
    /// Stop asking every country held as surging. How many were held.
    fn clear_surges(&self, now: i64) -> usize;
+   /// Last known Cloudflare edge Turnstile status.
+   fn cloudflare_status(&self) -> crate::cloudflare::EdgeStatus;
+   /// Toggle the Cloudflare Edge Turnstile (Managed Challenge) rule across all
+   /// configured Teapot zones.
+   fn set_cloudflare_turnstile(
+      &self,
+      enabled: bool,
+   ) -> impl Future<Output = Result<usize, String>> + Send;
+   /// Sync active Search Pass whitelisted IPs to Cloudflare's `$teapot_pass_ips` list.
+   fn sync_cloudflare_pass_ips(&self) -> impl Future<Output = Result<usize, String>> + Send;
 }
 
 impl Backend for AppState {
@@ -97,6 +110,19 @@ impl Backend for AppState {
    fn clear_surges(&self, now: i64) -> usize {
       super::anti_ddos::clear_surges(now)
    }
+
+   fn cloudflare_status(&self) -> crate::cloudflare::EdgeStatus {
+      self.cloudflare.status()
+   }
+
+   async fn set_cloudflare_turnstile(&self, enabled: bool) -> Result<usize, String> {
+      self.cloudflare.set_turnstile_enabled(enabled).await
+   }
+
+   async fn sync_cloudflare_pass_ips(&self) -> Result<usize, String> {
+      let ips = self.passes.active_whitelisted_ips();
+      self.cloudflare.sync_pass_ips(&ips).await
+   }
 }
 
 pub(super) fn router() -> Router<AppState> {
@@ -108,6 +134,11 @@ fn routes<B: Backend>() -> Router<B> {
       .route("/admin/stats/antiddos", get(page::<B>))
       .route("/admin/stats/antiddos/data", get(data::<B>))
       .route("/admin/stats/antiddos/settings", post(save_settings::<B>))
+      .route("/admin/stats/antiddos/cloudflare", post(toggle_cloudflare::<B>))
+      .route(
+         "/admin/stats/antiddos/cloudflare/sync-ips",
+         post(sync_cloudflare_ips::<B>),
+      )
       .route("/admin/stats/antiddos/lift", post(lift::<B>))
       .route("/admin/stats/antiddos/reset", post(use_file::<B>))
 }
@@ -153,6 +184,7 @@ fn panel<B: Backend>(state: &B) -> Panel {
    let now = pressure::now();
    let mut panel = state.gate().panel(now);
    panel.surging = state.surging(now);
+   panel.cloudflare = state.cloudflare_status();
    panel
 }
 
@@ -232,9 +264,101 @@ async fn save_settings<B: Backend>(
       Ok(settings) => settings,
       Err(message) => return refused(StatusCode::BAD_REQUEST, message),
    };
-   match state.gate().save(settings.clone()).await {
-      Ok(lifted) => done(saved_message(&settings, lifted, state.gate().keys())),
-      Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   let lifted = match state.gate().save(settings.clone()).await {
+      Ok(lifted) => lifted,
+      Err(message) => return refused(StatusCode::SERVICE_UNAVAILABLE, message),
+   };
+   let mut message = saved_message(&settings, lifted, state.gate().keys());
+   if state.cloudflare_status().configured {
+      match state
+         .set_cloudflare_turnstile(settings.cloudflare_turnstile)
+         .await
+      {
+         Ok(zones) => {
+            let mode = if settings.cloudflare_turnstile {
+               "enabled"
+            } else {
+               "disabled"
+            };
+            message.push_str(&format!(
+               " Cloudflare Edge Turnstile {mode} across {zones} zone(s)."
+            ));
+         },
+         Err(err) => {
+            return refused(
+               StatusCode::BAD_GATEWAY,
+               format!("Settings saved locally, but Cloudflare sync failed: {err}"),
+            );
+         },
+      }
+   }
+   done(message)
+}
+
+#[derive(Deserialize)]
+struct CloudflareToggleInput {
+   enabled: bool,
+}
+
+async fn toggle_cloudflare<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   if !state.cloudflare_status().configured {
+      return refused(
+         StatusCode::BAD_REQUEST,
+         "Cloudflare credentials are not configured under [cloudflare] in teapot.toml.",
+      );
+   }
+   let Ok(body) = to_bytes(request.into_body(), MAX_JSON_BYTES).await else {
+      return refused(StatusCode::BAD_REQUEST, "Could not read request body.");
+   };
+   let Ok(input) = serde_json::from_slice::<CloudflareToggleInput>(&body) else {
+      return refused(StatusCode::BAD_REQUEST, "Expected JSON {\"enabled\": true|false}.");
+   };
+   if let Err(err) = state.gate().set_cloudflare_turnstile(input.enabled).await {
+      return refused(StatusCode::SERVICE_UNAVAILABLE, err);
+   }
+   match state.set_cloudflare_turnstile(input.enabled).await {
+      Ok(zones) => {
+         if input.enabled {
+            done(format!(
+               "Cloudflare Edge Turnstile turned ON across {zones} zone(s). Search Pass holders \
+                and API keys remain exempt."
+            ))
+         } else {
+            done(format!(
+               "Cloudflare Edge Turnstile turned OFF across {zones} zone(s)."
+            ))
+         }
+      },
+      Err(err) => refused(StatusCode::BAD_GATEWAY, err),
+   }
+}
+
+async fn sync_cloudflare_ips<B: Backend>(
+   State(state): State<B>,
+   jar: CookieJar,
+   request: Request,
+) -> Response {
+   if let Some(response) = turned_away(&state, &jar, request.headers()).await {
+      return response;
+   }
+   if !state.cloudflare_status().configured {
+      return refused(
+         StatusCode::BAD_REQUEST,
+         "Cloudflare credentials are not configured under [cloudflare] in teapot.toml.",
+      );
+   }
+   match state.sync_cloudflare_pass_ips().await {
+      Ok(count) => done(format!(
+         "Synced {count} active Search Pass whitelisted IP(s) to Cloudflare ($teapot_pass_ips)."
+      )),
+      Err(err) => refused(StatusCode::BAD_GATEWAY, err),
    }
 }
 
@@ -283,11 +407,21 @@ async fn use_file<B: Backend>(
       return response;
    }
    match state.gate().use_file().await {
-      Ok(true) => {
-         done("What was saved here is forgotten. The configuration file's settings are in force.")
-      },
-      Ok(false) => {
-         done("Nothing was saved here: the configuration file's settings were already in force.")
+      Ok(changed) => {
+         if state.cloudflare_status().configured {
+            let cf_on = state.gate().settings().cloudflare_turnstile;
+            if let Err(err) = state.set_cloudflare_turnstile(cf_on).await {
+               return refused(
+                  StatusCode::BAD_GATEWAY,
+                  format!("Reset to configuration file, but Cloudflare sync failed: {err}"),
+               );
+            }
+         }
+         if changed {
+            done("What was saved here is forgotten. The configuration file's settings are in force.")
+         } else {
+            done("Nothing was saved here: the configuration file's settings were already in force.")
+         }
       },
       Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
    }
@@ -365,6 +499,18 @@ mod tests {
          let held = surging.len();
          surging.clear();
          held
+      }
+
+      fn cloudflare_status(&self) -> crate::cloudflare::EdgeStatus {
+         crate::cloudflare::EdgeStatus::default()
+      }
+
+      async fn set_cloudflare_turnstile(&self, _: bool) -> Result<usize, String> {
+         Ok(0)
+      }
+
+      async fn sync_cloudflare_pass_ips(&self) -> Result<usize, String> {
+         Ok(0)
       }
    }
 

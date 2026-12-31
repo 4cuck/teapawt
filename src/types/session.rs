@@ -791,6 +791,12 @@ pub struct Signup {
    pub guest_token:  String,
    /// The brand of the keybox that attested the signup.
    pub keybox_brand: String,
+   /// The keybox record id that attested the signup (pinned for re-enrolment).
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub keybox_id:    Option<i64>,
+   /// The kind of keybox that attested the signup (`hardware` or `rkp`).
+   #[serde(default, skip_serializing_if = "String::is_empty")]
+   pub keybox_kind:  String,
    /// The rest of the record: the proxy it went through, the address it was
    /// made with, when, and whatever the tool has come to write since. Kept as
    /// it came, for [`crate::signups`] to tell what the accounts X suspends
@@ -849,6 +855,40 @@ pub struct SignupApp {
 }
 
 impl Signup {
+   /// Whether onboarding's `SearchTimelineQuery` (`first_search`) returned
+   /// real results without hitting the suspended-users gate. Such accounts
+   /// already proved they can search seconds before import and can enter the
+   /// search pool verified immediately without waiting on `search_check`.
+   #[must_use]
+   pub fn passed_first_search(&self) -> bool {
+      let Some(ob) = self
+         .rest
+         .get("onboarding")
+         .and_then(serde_json::Value::as_object)
+      else {
+         return false;
+      };
+      if ob
+         .get("first_search_suspended")
+         .and_then(serde_json::Value::as_bool)
+         == Some(true)
+      {
+         return false;
+      }
+      ob.get("first_search_results")
+         .and_then(serde_json::Value::as_u64)
+         .is_some_and(|n| n > 0)
+   }
+
+   /// Preferred residential `(provider, session)` recorded at signup, if any.
+   #[must_use]
+   pub fn proxy_hint(&self) -> Option<(&str, &str)> {
+      let proxy = self.rest.get("proxy")?.as_object()?;
+      let provider = proxy.get("provider")?.as_str()?.trim();
+      let session = proxy.get("session")?.as_str()?.trim();
+      (!provider.is_empty() && !session.is_empty()).then_some((provider, session))
+   }
+
    /// The `(version, build, version_code)` this account signed up under, read
    /// from `device.app` (falling back to the user-agent's `(<build>)` or
    /// `<versionCode>-r-01` when `app.build` was omitted).
@@ -1048,6 +1088,11 @@ pub struct SessionLimits {
    /// `SearchTimeline` calls made by this account on `search_day`.
    #[serde(default, skip_serializing_if = "is_zero_u32")]
    pub search_day_count:         u32,
+   /// Cumulative `SearchTimeline` sends made by this account across restarts.
+   /// Used to taper accounts off residential proxies onto SOCKS5 once they
+   /// finish `taperAfterSearches` searches.
+   #[serde(default, skip_serializing_if = "is_zero_u64")]
+   pub search_total_count:       u64,
    /// Unix timestamp (seconds) before which this account is paced between
    /// `SearchTimeline` calls.
    #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -1434,7 +1479,10 @@ pub(crate) fn is_suspended_closed_profile_op(name: &str) -> bool {
 pub(crate) fn is_suspended_only(name: &str) -> bool {
    matches!(
       name,
-      "GlobalCommunitiesPostSearchTimeline" | "GlobalCommunitiesLatestPostSearchTimeline"
+      "GlobalCommunitiesPostSearchTimeline"
+         | "GlobalCommunitiesLatestPostSearchTimeline"
+         | "ListSearch"
+         | "PeopleSearch"
    )
 }
 
@@ -2186,6 +2234,7 @@ impl SessionLimits {
          self.search_day_count = 0;
       }
       self.search_day_count = self.search_day_count.saturating_add(1);
+      self.search_total_count = self.search_total_count.saturating_add(1);
       if pacing.enabled && pacing.min_interval_secs > 0 {
          let wait = pacing.jittered_interval_secs(self.search_first_used, now);
          self.search_next_at = now.saturating_add(wait);
@@ -2194,6 +2243,9 @@ impl SessionLimits {
 
    /// Give back a local spend when the call never reached X's quota.
    pub(crate) fn refund_spend(&mut self, api: &str) {
+      if operation_name(api) == "SearchTimeline" {
+         self.search_total_count = self.search_total_count.saturating_sub(1);
+      }
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
       let Some(rate) = self.apis.get_mut(window_key(api)) else {
          return;
@@ -2342,6 +2394,7 @@ impl Session {
             search_first_used:        0,
             search_day:               0,
             search_day_count:         0,
+            search_total_count:       0,
             search_next_at:           0,
             search_turn:              0,
             view_first_used:          0,
@@ -3622,5 +3675,25 @@ mod tests {
       let once = limits.resting.clone();
       limits.fold_rests();
       assert_eq!(limits.resting, once);
+   }
+
+   #[test]
+   fn search_total_count_tracks_sends_and_search_refunds() {
+      let mut limits = SessionLimits::default();
+      let pacing = SearchPacingConfig::default();
+      limits.record_search_send_at(1_700_000_000, 1, &pacing);
+      limits.record_search_send_at(1_700_000_030, 2, &pacing);
+      assert_eq!(limits.search_total_count, 2);
+
+      // Non-search refund does not decrement search_total_count.
+      limits.refund_spend("x/TweetDetail");
+      assert_eq!(limits.search_total_count, 2);
+
+      // Search refund decrements cleanly without underflowing.
+      limits.refund_spend("ph2f/SearchTimeline");
+      assert_eq!(limits.search_total_count, 1);
+      limits.refund_spend("ph2f/SearchTimeline");
+      limits.refund_spend("ph2f/SearchTimeline");
+      assert_eq!(limits.search_total_count, 0);
    }
 }

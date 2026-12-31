@@ -1241,9 +1241,20 @@ pub(super) async fn get_cached_search_lists(
    query: &str,
    cursor: Option<&str>,
 ) -> Result<SearchPage<List>> {
-   let key = store_keys::search_lists(query, cursor);
+   get_cached_search_lists_count(state, source, query, cursor, 20).await
+}
+
+/// Search Twitter lists with an explicit page size (`count` 1..=100).
+pub(super) async fn get_cached_search_lists_count(
+   state: &AppState,
+   source: SearchSource,
+   query: &str,
+   cursor: Option<&str>,
+   count: u32,
+) -> Result<SearchPage<List>> {
+   let key = store_keys::search_lists_count(query, count, cursor);
    search_page(state, source, &key, cursor, || {
-      state.api.search_lists(query, cursor)
+      state.api.search_lists_count(query, cursor, count)
    })
    .await
 }
@@ -1449,6 +1460,14 @@ pub fn api_error_titled(config: &Config, err: &Error, generic: &str) -> Response
 }
 
 fn classify_error<'a>(err: &'a Error, generic: &'a str) -> (StatusCode, &'a str, &'a str) {
+   if matches!(err, Error::SearchCacheMiss) && crate::api::budget::has_search_pass() {
+      return (
+         StatusCode::SERVICE_UNAVAILABLE,
+         "Degraded search results unavailable",
+         "Your Search Pass live rate limit was reached and no cached or community results are \
+          available for this page right now. Try again shortly.",
+      );
+   }
    let (status, title, message) = err.presentation();
    if status == StatusCode::INTERNAL_SERVER_ERROR {
       (status, generic, message)

@@ -16,18 +16,36 @@
 
 use std::{
    collections::BTreeMap,
+   env,
    future::Future,
-   sync::atomic::{
-      AtomicBool,
-      Ordering,
+   sync::{
+      Arc,
+      PoisonError,
+      RwLock,
+      atomic::{
+         AtomicBool,
+         AtomicU64,
+         Ordering,
+      },
    },
    time::Duration,
 };
 
 use axum::http::header;
 use bytes::Bytes;
-use serde::Deserialize;
-use tokio::time::sleep;
+use serde::{
+   Deserialize,
+   Serialize,
+};
+use tokio::time::{
+   Instant,
+   sleep,
+   timeout,
+};
+use tokio_postgres::{
+   Client,
+   NoTls,
+};
 
 use super::{
    ApiClient,
@@ -62,11 +80,333 @@ const SEARCH_SAFETY_BODY: &str = r#"{"optInFiltering":false,"optInBlocking":fals
 /// changes, where the web client's form names what it has X send back too.
 const DISPLAY_SENSITIVE_FIELD: &str = "display_sensitive_media=true";
 
-/// Gap between two accounts, so a restart does not reach X as a burst. A
-/// settings write is a page-level action, not a read: one account every five
-/// seconds is about what a person changing their own settings produces, and
-/// twelve at once is a pattern no browser makes.
-const GAP: Duration = Duration::from_secs(12);
+/// Default gap between two accounts clearing NSFW / search-safety filters over
+/// a residential proxy (each account has its own sticky residential exit).
+pub const DEFAULT_RESIDENTIAL_GAP_MS: u64 = 1_000;
+/// Default gap between two accounts when not routing over a residential proxy
+/// (e.g. SOCKS5 / `proxies.txt` exits).
+pub const DEFAULT_NON_RESIDENTIAL_GAP_MS: u64 = 3_000;
+/// Upper bound on configurable filter-sync gaps (60 seconds).
+pub const FILTER_SYNC_MAX_GAP_MS: u64 = 60_000;
+
+const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
+const START_PATIENCE: Duration = Duration::from_secs(3);
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS filter_sync_settings (
+   id smallint PRIMARY KEY CHECK (id = 1),
+   residential_gap_ms bigint NOT NULL,
+   non_residential_gap_ms bigint NOT NULL,
+   updated_at bigint NOT NULL
+);
+";
+
+/// Live pacing settings for clearing NSFW / search-safety filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterSyncSettings {
+   pub residential_gap_ms:     u64,
+   pub non_residential_gap_ms: u64,
+}
+
+impl Default for FilterSyncSettings {
+   fn default() -> Self {
+      Self {
+         residential_gap_ms:     DEFAULT_RESIDENTIAL_GAP_MS,
+         non_residential_gap_ms: DEFAULT_NON_RESIDENTIAL_GAP_MS,
+      }
+   }
+}
+
+/// JSON payload accepted by `/admin/stats/pacing/filters/settings`.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct FilterSyncInput {
+   pub residential_gap_ms:     u64,
+   pub non_residential_gap_ms: u64,
+}
+
+impl FilterSyncInput {
+   pub fn validate(self) -> std::result::Result<FilterSyncSettings, String> {
+      if self.residential_gap_ms > FILTER_SYNC_MAX_GAP_MS {
+         return Err(format!(
+            "Residential proxy interval must be between 0 and {} seconds.",
+            FILTER_SYNC_MAX_GAP_MS / 1_000
+         ));
+      }
+      if self.non_residential_gap_ms > FILTER_SYNC_MAX_GAP_MS {
+         return Err(format!(
+            "Non-residential proxy interval must be between 0 and {} seconds.",
+            FILTER_SYNC_MAX_GAP_MS / 1_000
+         ));
+      }
+      Ok(FilterSyncSettings {
+         residential_gap_ms:     self.residential_gap_ms,
+         non_residential_gap_ms: self.non_residential_gap_ms,
+      })
+   }
+}
+
+/// Snapshot of NSFW filter sync pacing and queue depth for `/admin/stats/pacing`.
+#[derive(Clone, Debug, Serialize)]
+pub struct FilterSyncPanel {
+   pub settings:    FilterSyncSettings,
+   pub pending:     usize,
+   pub saved_at:    Option<i64>,
+   pub store_error: Option<String>,
+}
+
+/// Format a millisecond interval cleanly for UI text (e.g. `1000` -> `"1s"`,
+/// `500` -> `"0.5s"`, `0` -> `"0s"`).
+#[must_use]
+pub fn format_gap_ms(ms: u64) -> String {
+   format!("{}s", format_gap_secs_input(ms))
+}
+
+/// Format a millisecond interval as decimal seconds for form inputs (`1000` -> `"1"`).
+#[must_use]
+pub fn format_gap_secs_input(ms: u64) -> String {
+   if ms == 0 {
+      return "0".to_owned();
+   }
+   if ms.is_multiple_of(1_000) {
+      return (ms / 1_000).to_string();
+   }
+   let secs = ms as f64 / 1_000.0;
+   let formatted = format!("{secs:.2}");
+   formatted
+      .trim_end_matches('0')
+      .trim_end_matches('.')
+      .to_owned()
+}
+
+/// Human-readable one-liner describing saved NSFW filter sync settings.
+#[must_use]
+pub fn describe_filter_sync(settings: FilterSyncSettings) -> String {
+   format!(
+      "Residential proxies every {} · other proxies every {}.",
+      format_gap_ms(settings.residential_gap_ms),
+      format_gap_ms(settings.non_residential_gap_ms),
+   )
+}
+
+/// Short badge label for the `/admin/stats/pacing` toolbar.
+#[must_use]
+pub fn filter_sync_tally(settings: FilterSyncSettings) -> String {
+   format!(
+      "NSFW sync: {} resi · {} other",
+      format_gap_ms(settings.residential_gap_ms),
+      format_gap_ms(settings.non_residential_gap_ms),
+   )
+}
+
+/// Live, Postgres-persisted pacing settings for NSFW filter clearing.
+pub struct FilterSync {
+   residential_gap_ms:     AtomicU64,
+   non_residential_gap_ms: AtomicU64,
+   saved_at:               RwLock<Option<i64>>,
+   error:                  RwLock<Option<String>>,
+   unread:                 AtomicBool,
+   in_memory:              bool,
+   db:                     tokio::sync::Mutex<Option<Client>>,
+}
+
+impl FilterSync {
+   /// Build an in-memory instance for tests (defaults: 1s residential, 3s other).
+   #[must_use]
+   pub fn in_memory() -> Arc<Self> {
+      Arc::new(Self {
+         residential_gap_ms:     AtomicU64::new(DEFAULT_RESIDENTIAL_GAP_MS),
+         non_residential_gap_ms: AtomicU64::new(DEFAULT_NON_RESIDENTIAL_GAP_MS),
+         saved_at:               RwLock::new(None),
+         error:                  RwLock::new(None),
+         unread:                 AtomicBool::new(false),
+         in_memory:              true,
+         db:                     tokio::sync::Mutex::new(None),
+      })
+   }
+
+   /// Open with compiled defaults (`1s` residential / `3s` other) and lay any
+   /// saved Postgres override over them.
+   pub async fn open() -> Arc<Self> {
+      let this = Arc::new(Self {
+         residential_gap_ms:     AtomicU64::new(DEFAULT_RESIDENTIAL_GAP_MS),
+         non_residential_gap_ms: AtomicU64::new(DEFAULT_NON_RESIDENTIAL_GAP_MS),
+         saved_at:               RwLock::new(None),
+         error:                  RwLock::new(None),
+         unread:                 AtomicBool::new(false),
+         in_memory:              false,
+         db:                     tokio::sync::Mutex::new(None),
+      });
+      let _ = timeout(START_PATIENCE, this.restore()).await;
+      this
+   }
+
+   fn note_error(&self, message: String) {
+      *self.error.write().unwrap_or_else(PoisonError::into_inner) = Some(message);
+   }
+
+   async fn connect() -> std::result::Result<Client, tokio_postgres::Error> {
+      let url = env::var("TEAPOT_LIMITS_DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned());
+      let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+      tokio::spawn(async move {
+         if connection.await.is_err() {
+            tracing::warn!("postgres filter-sync settings connection closed");
+         }
+      });
+      client.batch_execute(SCHEMA).await?;
+      Ok(client)
+   }
+
+   async fn with<T>(
+      &self,
+      work: impl AsyncFnOnce(&Client) -> std::result::Result<T, tokio_postgres::Error>,
+   ) -> std::result::Result<T, String> {
+      let mut db = self.db.lock().await;
+      if db.as_ref().is_none_or(Client::is_closed) {
+         *db = Some(Self::connect().await.map_err(|err| err.to_string())?);
+      }
+      let Some(client) = db.as_ref() else {
+         return Err("postgres: no connection".to_owned());
+      };
+      work(client).await.map_err(|err| err.to_string())
+   }
+
+   #[must_use]
+   pub fn unread(&self) -> bool {
+      self.unread.load(Ordering::Relaxed)
+   }
+
+   pub async fn restore(&self) {
+      if self.in_memory {
+         return;
+      }
+      let read = self
+         .with(async |db| {
+            db.query_opt(
+               "SELECT residential_gap_ms, non_residential_gap_ms, updated_at \
+                FROM filter_sync_settings WHERE id = 1",
+               &[],
+            )
+            .await
+         })
+         .await;
+      match read {
+         Ok(Some(row)) => {
+            let resi: i64 = row.try_get(0).unwrap_or(DEFAULT_RESIDENTIAL_GAP_MS as i64);
+            let other: i64 = row.try_get(1).unwrap_or(DEFAULT_NON_RESIDENTIAL_GAP_MS as i64);
+            let updated: i64 = row.try_get(2).unwrap_or(0);
+            let resi = u64::try_from(resi.max(0))
+               .unwrap_or(DEFAULT_RESIDENTIAL_GAP_MS)
+               .min(FILTER_SYNC_MAX_GAP_MS);
+            let other = u64::try_from(other.max(0))
+               .unwrap_or(DEFAULT_NON_RESIDENTIAL_GAP_MS)
+               .min(FILTER_SYNC_MAX_GAP_MS);
+            self.residential_gap_ms.store(resi, Ordering::Relaxed);
+            self.non_residential_gap_ms.store(other, Ordering::Relaxed);
+            *self.saved_at.write().unwrap_or_else(PoisonError::into_inner) =
+               (updated > 0).then_some(updated);
+            *self.error.write().unwrap_or_else(PoisonError::into_inner) = None;
+            self.unread.store(false, Ordering::Relaxed);
+         },
+         Ok(None) => {
+            *self.error.write().unwrap_or_else(PoisonError::into_inner) = None;
+            self.unread.store(false, Ordering::Relaxed);
+         },
+         Err(err) => {
+            self.unread.store(true, Ordering::Relaxed);
+            self.note_error(err);
+         },
+      }
+   }
+
+   #[must_use]
+   pub fn settings(&self) -> FilterSyncSettings {
+      FilterSyncSettings {
+         residential_gap_ms:     self.residential_gap_ms.load(Ordering::Relaxed),
+         non_residential_gap_ms: self.non_residential_gap_ms.load(Ordering::Relaxed),
+      }
+   }
+
+   #[must_use]
+   pub fn gap(&self, is_residential: bool) -> Duration {
+      let ms = if is_residential {
+         self.residential_gap_ms.load(Ordering::Relaxed)
+      } else {
+         self.non_residential_gap_ms.load(Ordering::Relaxed)
+      };
+      Duration::from_millis(ms)
+   }
+
+   #[must_use]
+   pub fn panel(&self, pending: usize) -> FilterSyncPanel {
+      FilterSyncPanel {
+         settings:    self.settings(),
+         pending,
+         saved_at:    *self.saved_at.read().unwrap_or_else(PoisonError::into_inner),
+         store_error: self.error.read().unwrap_or_else(PoisonError::into_inner).clone(),
+      }
+   }
+
+   pub async fn save(&self, settings: FilterSyncSettings) -> std::result::Result<(), String> {
+      let now = time::OffsetDateTime::now_utc().unix_timestamp();
+      if !self.in_memory {
+         let resi = i64::try_from(settings.residential_gap_ms).unwrap_or(i64::MAX);
+         let other = i64::try_from(settings.non_residential_gap_ms).unwrap_or(i64::MAX);
+         self
+            .with(async |db| {
+               db.execute(
+                  "INSERT INTO filter_sync_settings \
+                   (id, residential_gap_ms, non_residential_gap_ms, updated_at) \
+                   VALUES (1, $1, $2, $3) \
+                   ON CONFLICT (id) DO UPDATE SET \
+                      residential_gap_ms = EXCLUDED.residential_gap_ms, \
+                      non_residential_gap_ms = EXCLUDED.non_residential_gap_ms, \
+                      updated_at = EXCLUDED.updated_at",
+                  &[&resi, &other, &now],
+               )
+               .await
+               .map(|_| ())
+            })
+            .await?;
+      }
+      self
+         .residential_gap_ms
+         .store(settings.residential_gap_ms, Ordering::Relaxed);
+      self
+         .non_residential_gap_ms
+         .store(settings.non_residential_gap_ms, Ordering::Relaxed);
+      *self.saved_at.write().unwrap_or_else(PoisonError::into_inner) = Some(now);
+      *self.error.write().unwrap_or_else(PoisonError::into_inner) = None;
+      self.unread.store(false, Ordering::Relaxed);
+      Ok(())
+   }
+
+   pub async fn reset(&self) -> std::result::Result<bool, String> {
+      let cleared = if self.in_memory {
+         self
+            .saved_at
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+      } else {
+         let rows = self
+            .with(async |db| {
+               db.execute("DELETE FROM filter_sync_settings WHERE id = 1", &[])
+                  .await
+            })
+            .await?;
+         rows > 0
+      };
+      self
+         .residential_gap_ms
+         .store(DEFAULT_RESIDENTIAL_GAP_MS, Ordering::Relaxed);
+      self
+         .non_residential_gap_ms
+         .store(DEFAULT_NON_RESIDENTIAL_GAP_MS, Ordering::Relaxed);
+      *self.saved_at.write().unwrap_or_else(PoisonError::into_inner) = None;
+      *self.error.write().unwrap_or_else(PoisonError::into_inner) = None;
+      self.unread.store(false, Ordering::Relaxed);
+      Ok(cleared)
+   }
+}
 
 /// What one resurrection did. The account holds a csrf token X accepts in
 /// every case this is returned for.
@@ -296,6 +636,40 @@ mod tests {
       assert!(!super::writes_as_app_for(false, false, SendAs::AndroidSearch));
       assert!(super::writes_as_app_for(false, true, SendAs::AndroidSearch));
       assert!(super::writes_as_app_for(false, false, SendAs::Android));
+   }
+
+   #[tokio::test]
+   async fn filter_sync_defaults_to_1s_residential_3s_other_and_validates() {
+      let fs = super::FilterSync::in_memory();
+      assert_eq!(fs.gap(true), std::time::Duration::from_secs(1));
+      assert_eq!(fs.gap(false), std::time::Duration::from_secs(3));
+      assert_eq!(super::format_gap_ms(1_000), "1s");
+      assert_eq!(super::format_gap_ms(500), "0.5s");
+      assert_eq!(super::format_gap_ms(0), "0s");
+
+      assert!(
+         super::FilterSyncInput {
+            residential_gap_ms:     super::FILTER_SYNC_MAX_GAP_MS + 1,
+            non_residential_gap_ms: 3_000,
+         }
+         .validate()
+         .is_err()
+      );
+      let valid = super::FilterSyncInput {
+         residential_gap_ms:     500,
+         non_residential_gap_ms: 2_000,
+      }
+      .validate()
+      .unwrap();
+      fs.save(valid).await.unwrap();
+      assert_eq!(fs.gap(true), std::time::Duration::from_millis(500));
+      assert_eq!(fs.gap(false), std::time::Duration::from_secs(2));
+      assert!(fs.panel(12).saved_at.is_some());
+
+      assert!(fs.reset().await.unwrap());
+      assert_eq!(fs.gap(true), std::time::Duration::from_secs(1));
+      assert_eq!(fs.gap(false), std::time::Duration::from_secs(3));
+      assert!(fs.panel(0).saved_at.is_none());
    }
 
    /// Both settings are turned off through X's Android app on a real account,
@@ -605,11 +979,21 @@ impl ApiClient {
       }
    }
 
+   /// Per-account pacing interval for filter clearing: shorter on residential
+   /// proxies (sticky IP per account), longer on shared/datacenter exits.
+   fn filter_sync_gap(&self, session_id: i64) -> Duration {
+      let is_residential = self.app_exit_with_kind(session_id).1;
+      self.filter_sync().gap(is_residential)
+   }
+
    /// Write the settings for one batch and report how it went.
    async fn run_settings_batch(&self, ids: &[i64], round: u32) -> BatchOutcome {
       let mut outcome = BatchOutcome::default();
       for &id in ids {
-         match self.clear_session_filters(id).await {
+         let started = Instant::now();
+         let res = self.clear_session_filters(id).await;
+         let no_session = matches!(res, Err(Error::NoSessions));
+         match res {
             Ok(true) => {
                self.sessions.mark_filters_cleared(id).await;
                outcome.ok += 1;
@@ -696,7 +1080,7 @@ impl ApiClient {
                   REFUSAL_MEMORY
                };
                if self.sessions.is_registered(id)
-                  && matches!(err, Error::AccountRefused | Error::AccountSettingsNotFound)
+                  && matches!(err, Error::AccountRefused)
                {
                   self
                      .sessions
@@ -719,7 +1103,11 @@ impl ApiClient {
                outcome.first_error.get_or_insert_with(|| err.to_string());
             },
          }
-         sleep(GAP).await;
+         if !no_session
+            && let Some(remaining) = self.filter_sync_gap(id).checked_sub(started.elapsed())
+         {
+            sleep(remaining).await;
+         }
       }
 
       // One line per batch rather than one per account: a batch where X refuses
@@ -1193,6 +1581,7 @@ impl ApiClient {
             if !client.sessions.is_ct0_dead(id) {
                continue;
             }
+            let started = Instant::now();
             // Each resurrection writes its own line. Only a failure is added
             // here, and the totals once the walk is over.
             match client.resurrect_ct0(id).await {
@@ -1205,7 +1594,9 @@ impl ApiClient {
                   tracing::info!(session_id = id, "could not resurrect ct0: {err}");
                },
             }
-            sleep(GAP).await;
+            if let Some(remaining) = client.filter_sync_gap(id).checked_sub(started.elapsed()) {
+               sleep(remaining).await;
+            }
          }
          tracing::info!(
             resurrected,

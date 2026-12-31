@@ -213,6 +213,15 @@ pub fn render_with_api_maintenance(
                a href="/api/openapi.json" { "OpenAPI" } "."
            }
            p {
+               strong { "Compression: " }
+               "Clients that offer " code { "Sec-WebSocket-Extensions: permessage-deflate" }
+               " automatically receive RFC 7692 compressed text frames ("
+               code { "server_no_context_takeover; client_no_context_takeover" }
+               "). Clients without RFC 7692 support (or preferring Zstandard) can also include "
+               code { "\"compress\": \"zstd\"" } ", " code { "\"gzip\"" } ", or " code { "\"deflate\"" }
+               " in any request object to receive that answer as a compressed binary frame containing the same JSON envelope."
+           }
+           p {
                "Keep reading while a request runs. The server sends a WebSocket Ping every 20 seconds and closes after 60 seconds without a Pong. Most libraries answer automatically. A Ping is not a result and does not extend the 45-second request deadline, including queue time."
            }
            p {

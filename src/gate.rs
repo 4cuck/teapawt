@@ -79,6 +79,8 @@ pub struct SettingsInput {
    pub enabled:              bool,
    pub automatic:            bool,
    pub everyone:             bool,
+   #[serde(default)]
+   pub cloudflare_turnstile: bool,
    pub flood_percent:        f64,
    pub flood_window_minutes: f64,
    pub flood_hold_minutes:   f64,
@@ -169,6 +171,7 @@ impl SettingsInput {
          enabled:              self.enabled,
          automatic:            self.automatic,
          everyone:             self.everyone,
+         cloudflare_turnstile: self.cloudflare_turnstile,
          flood_percent:        whole(self.flood_percent, 1, 100, "The flood share")?,
          flood_window_minutes: whole(
             self.flood_window_minutes,
@@ -399,8 +402,11 @@ pub struct GateStatus {
    /// Every visitor without a pass is being asked right now, either because
    /// the operator said so or because the flood verdict is up.
    pub checking_everyone: bool,
+   /// Whether Cloudflare Edge Turnstile (Managed Challenge) is toggled on
+   /// across Teapot's domains.
+   pub cloudflare_turnstile: bool,
    /// Networks asked on every page.
-   pub blocked_networks:  usize,
+   pub blocked_networks:     usize,
    /// Countries asked while their page rate surges.
    pub watched_countries: usize,
    pub surge_per_minute:  u32,
@@ -452,6 +458,8 @@ pub struct Panel {
    /// Watched countries held as surging right now. The routes fill this in:
    /// the page rates they are worked out from are theirs.
    pub surging:     Vec<String>,
+   /// Live Cloudflare Edge Turnstile sync state across configured zones.
+   pub cloudflare:  crate::cloudflare::EdgeStatus,
    pub tone:        Tone,
    /// A word or two for the badge.
    pub state:       String,
@@ -711,6 +719,7 @@ impl Gate {
          armed,
          automatic: settings.automatic,
          everyone: settings.everyone,
+         cloudflare_turnstile: settings.cloudflare_turnstile,
          checking_everyone: armed
             && (settings.everyone || (settings.automatic && pressure.flooding)),
          blocked_networks: settings.blocked_asns.len(),
@@ -746,6 +755,7 @@ impl Gate {
          store_error,
          keys: self.inner.keys,
          surging: Vec::new(),
+         cloudflare: crate::cloudflare::EdgeStatus::default(),
          tone,
          state: state.to_owned(),
          headline,
@@ -801,6 +811,14 @@ impl Gate {
          "Anti-DDoS settings changed by an operator"
       );
       Ok(self.apply(settings, Some(now)))
+   }
+
+   /// Toggle only `cloudflare_turnstile` while keeping all other Anti-DDoS
+   /// settings unchanged, and persist it to Postgres.
+   pub async fn set_cloudflare_turnstile(&self, enabled: bool) -> Result<(), String> {
+      let mut next = Settings::clone(&self.settings());
+      next.cloudflare_turnstile = enabled;
+      self.save(next).await.map(|_| ())
    }
 
    /// Forget what was saved on the page and go back to the configuration
@@ -911,6 +929,7 @@ pub(crate) mod tests {
          sustained_minutes:    5,
          flood_hold_minutes:   15,
          everyone:             false,
+         cloudflare_turnstile: false,
       }
    }
 
@@ -944,6 +963,7 @@ pub(crate) mod tests {
          enabled:              true,
          automatic:            true,
          everyone:             false,
+         cloudflare_turnstile: false,
          flood_percent:        99.0,
          flood_window_minutes: 15.0,
          flood_hold_minutes:   15.0,

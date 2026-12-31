@@ -63,6 +63,8 @@ trait Backend: Clone + Send + Sync + 'static {
    fn origin(&self) -> String;
    fn theme(&self, jar: &CookieJar) -> String;
    fn proxies(&self) -> &ResidentialProxies;
+   fn tapered_accounts(&self, threshold: u32) -> usize;
+   fn reconcile_signup_proxies(&self);
 }
 
 impl Backend for AppState {
@@ -80,6 +82,14 @@ impl Backend for AppState {
 
    fn proxies(&self) -> &ResidentialProxies {
       &self.residential_proxies
+   }
+
+   fn tapered_accounts(&self, threshold: u32) -> usize {
+      self.api.sessions.count_tapered_search_accounts(threshold)
+   }
+
+   fn reconcile_signup_proxies(&self) {
+      self.api.reconcile_residential_assignments();
    }
 }
 
@@ -133,7 +143,9 @@ async fn turned_away<B: Backend>(
 }
 
 fn panel<B: Backend>(state: &B) -> Panel {
-   state.proxies().panel()
+   let mut p = state.proxies().panel();
+   p.tapered_accounts = state.tapered_accounts(p.taper_after_searches);
+   p
 }
 
 async fn page<B: Backend>(State(state): State<B>, jar: CookieJar) -> Response {
@@ -180,11 +192,23 @@ async fn save_settings<B: Backend>(
       .iter()
       .filter(|provider| provider.enabled && !provider.host.is_empty())
       .count();
+   let maintain_signup = settings.maintain_signup_ip;
+   let taper_after = settings.taper_after_searches;
    match state.proxies().save(settings).await {
       Ok(()) => {
+         state.reconcile_signup_proxies();
+         let mode_note = if maintain_signup {
+            "accounts keep their signup proxy & sticky session when matching"
+         } else {
+            "new search accounts pick a random enabled provider"
+         };
+         let taper_note = if taper_after > 0 {
+            format!("taper off to SOCKS5 after {taper_after} searches")
+         } else {
+            "taper off disabled".to_owned()
+         };
          done(format!(
-            "Residential proxy settings saved. {active} provider(s) configured; new search \
-             accounts pick a random enabled provider."
+            "Residential proxy settings saved. {active} provider(s) configured; {mode_note}; {taper_note}."
          ))
       },
       Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
@@ -201,9 +225,11 @@ async fn use_file<B: Backend>(
    }
    match state.proxies().use_file().await {
       Ok(true) => {
+         state.reconcile_signup_proxies();
          done("What was saved here is forgotten. The configuration file's providers are in force.")
       },
       Ok(false) => {
+         state.reconcile_signup_proxies();
          done("Nothing was saved here: the configuration file's providers were already in force.")
       },
       Err(message) => refused(StatusCode::SERVICE_UNAVAILABLE, message),
@@ -249,6 +275,7 @@ async fn provider_action<B: Backend>(
       ))
    } else {
       state.proxies().restore_provider(&action.id);
+      state.reconcile_signup_proxies();
       done(format!("Provider {} returned to rotation.", action.id))
    }
 }
@@ -312,6 +339,12 @@ mod tests {
       fn proxies(&self) -> &ResidentialProxies {
          &self.proxies
       }
+
+      fn tapered_accounts(&self, _threshold: u32) -> usize {
+         0
+      }
+
+      fn reconcile_signup_proxies(&self) {}
    }
 
    struct Site {
@@ -471,6 +504,87 @@ mod tests {
       assert_eq!(settings.providers.len(), 1);
       assert_eq!(settings.providers[0].username, "newuser");
       assert_eq!(settings.providers[0].password, "basepass");
+
+      // Saving Evomi with latency_ms = 50 applies _latency-50 immediately.
+      let evomi_form = json!({
+         "enabled": true,
+         "providers": [{
+            "id": "evomi",
+            "name": "Evomi Residential",
+            "kind": "evomi",
+            "enabled": true,
+            "host": "rp.evomi.com",
+            "port": 1002,
+            "sticky_port_max": null,
+            "username": "evuser",
+            "password": "evpass",
+            "country": "US",
+            "state": "",
+            "city": "",
+            "session_ttl_minutes": 0,
+            "latency_ms": 50
+         }]
+      });
+      let response = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/proxies/settings",
+            Some(ADMIN),
+            ORIGIN,
+            &evomi_form.to_string(),
+         ))
+         .await
+         .unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      let ev_settings = site.proxies.settings();
+      assert_eq!(ev_settings.providers[0].latency_ms, Some(50));
+      let built_ev = crate::residential_proxies::build_proxy(&ev_settings.providers[0], "sess1234");
+      assert_eq!(
+         built_ev.password.as_deref(),
+         Some("evpass_country-us_latency-50_hardsession-sess1234")
+      );
+      assert!(
+         site.proxies
+            .panel()
+            .providers[0]
+            .latency_ms
+            == Some(50)
+      );
+
+      // Restore iproyal for the remaining kick/restore tests.
+      let response = site
+         .app
+         .clone()
+         .oneshot(call(
+            Method::POST,
+            "/admin/stats/proxies/settings",
+            Some(ADMIN),
+            ORIGIN,
+            &json!({
+               "enabled": true,
+               "providers": [{
+                  "id": "iproyal",
+                  "name": "IPRoyal Residential",
+                  "kind": "iproyal",
+                  "enabled": true,
+                  "host": "geo.iproyal.com",
+                  "port": 12321,
+                  "sticky_port_max": null,
+                  "username": "newuser",
+                  "password": "basepass",
+                  "country": "US",
+                  "state": "newyork",
+                  "city": "",
+                  "session_ttl_minutes": 0
+               }]
+            })
+            .to_string(),
+         ))
+         .await
+         .unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
 
       // Kick and restore.
       let response = site

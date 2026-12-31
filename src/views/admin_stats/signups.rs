@@ -125,7 +125,16 @@ pub(crate) fn signups(
                @if let Some((dimension, value)) = query.filter_label() {
                   div class="admin-notice admin-notice--warn admin-batch-banner" {
                      div { strong { (dimension) ": " (value) } }
-                     a class="admin-btn admin-btn--sm" href=(SIGNUPS_PATH) { "Show all" }
+                     div class="admin-action-buttons" {
+                        @if query.filter.as_ref().is_some_and(|(k, _)| *k == "seed") {
+                           @let restr_uri = format!(
+                              "/admin/stats/restrictions?seed={}",
+                              form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+                           );
+                           a class="admin-btn admin-btn--sm" href=(restr_uri) { "Restrictions log →" }
+                        }
+                        a class="admin-btn admin-btn--sm" href=(SIGNUPS_PATH) { "Show all" }
+                     }
                   }
                }
                (totals(&overall(rows)))
@@ -383,6 +392,7 @@ pub(super) fn how_it_was_created(row: &SignupRow) -> Markup {
                   (fact("Device ID", id("/device/deviceId")))
                   (fact("Client UUID", id("/device/clientUuid")))
                   (fact("Trusted ID", id("/device/trustedDeviceId")))
+                  (fact("Seed", shared("seed")))
                }
             }
          }

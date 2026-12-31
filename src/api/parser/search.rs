@@ -1,17 +1,20 @@
 use super::user::parse_user_object;
 use crate::{
    api::schema::{
+      Instruction,
       InstructionType,
       ListData,
       ListMembersData,
       RetweetersData,
       SearchTimelineData,
+      UserListsData,
    },
    types::{
       List,
       PaginatedResult,
       Query,
       User,
+      VerifiedType,
    },
 };
 
@@ -65,15 +68,47 @@ pub fn parse_list(raw: &ListData) -> List {
    let subscribers = raw.subscriber_count;
 
    // Extract user info from nested user_results
-   let owner = raw
+   let raw_owner = raw
       .user_results
       .as_ref()
-      .and_then(|nr| nr.result.as_ref())
-      .and_then(|user_data| parse_user_object(user_data).ok());
-   let (user_id, username) = owner
+      .and_then(|nr| nr.result.as_deref());
+   let owner = raw_owner.and_then(|user_data| parse_user_object(user_data).ok());
+   let has_owner_ver = raw_owner.is_some_and(|u| {
+      u.is_blue_verified.is_some()
+         || u.verification
+            .as_ref()
+            .and_then(|v| v.verified_type.as_deref())
+            .is_some()
+         || u.legacy
+            .as_ref()
+            .and_then(|l| l.verified_type.as_deref())
+            .is_some()
+   });
+   let has_owner_followers = raw_owner.is_some_and(|u| {
+      u.relationship_counts
+         .as_ref()
+         .and_then(|r| r.followers)
+         .is_some()
+         || u.legacy.is_some()
+   });
+   let (user_id, username, owner_name, owner_verified, owner_followers) = owner
       .as_ref()
-      .map(|user| (user.id.clone(), user.username.clone()))
-      .unwrap_or_default();
+      .map(|user| {
+         (
+            user.id.clone(),
+            user.username.clone(),
+            user.fullname.clone(),
+            has_owner_ver.then_some(user.verified_type),
+            has_owner_followers.then_some(user.followers),
+         )
+      })
+      .unwrap_or((String::new(), String::new(), String::new(), None, None));
+
+   let is_private = match raw.mode.as_deref().or(raw.accessibility.as_deref()) {
+      Some(m) if m.eq_ignore_ascii_case("private") => Some(true),
+      Some(m) if m.eq_ignore_ascii_case("public") => Some(false),
+      _ => None,
+   };
 
    let banner = raw
       .custom_banner_media
@@ -100,6 +135,11 @@ pub fn parse_list(raw: &ListData) -> List {
       name,
       user_id,
       username,
+      owner_name,
+      owner_verified,
+      owner_followers,
+      created_at: raw.created_at,
+      is_private,
       description,
       members,
       subscribers,
@@ -118,35 +158,50 @@ fn push_list(lists: &mut Vec<List>, raw: &ListData) {
    }
 }
 
-/// Parse the Lists tab of search (`product=Lists`).
-///
-/// Hits arrive as a module (`list-search-*` with `items`), and a single list
-/// can also sit directly on the entry.
-pub fn parse_list_search(data: &SearchTimelineData) -> PaginatedResult<List> {
-   let raw_instructions = data.instructions();
-
+fn parse_lists_from_instructions(raw_instructions: &[Instruction]) -> PaginatedResult<List> {
    let mut lists = Vec::new();
    let mut bottom_cursor = None;
 
    for instruction in raw_instructions {
-      if instruction.instruction_type != Some(InstructionType::TimelineAddEntries) {
-         continue;
-      }
+      match instruction.instruction_type {
+         Some(InstructionType::TimelineAddEntries) => {
+            for entry in instruction.entries.as_deref().unwrap_or_default() {
+               let entry_id = entry.entry_id_str();
 
-      for entry in instruction.entries.as_deref().unwrap_or_default() {
-         let entry_id = entry.entry_id_str();
-
-         if let Some(list) = entry.list_result() {
-            push_list(&mut lists, list);
-         }
-         for item in entry.items() {
-            if let Some(list) = item.list_result() {
-               push_list(&mut lists, list);
+               if let Some(list) = entry.list_result() {
+                  push_list(&mut lists, list);
+               }
+               for item in entry.items() {
+                  if let Some(list) = item.list_result() {
+                     push_list(&mut lists, list);
+                  }
+               }
+               if entry_id.starts_with("cursor-bottom-") {
+                  bottom_cursor = entry.cursor_value().map(str::to_owned);
+               }
             }
-         }
-         if entry_id.starts_with("cursor-bottom-") {
-            bottom_cursor = entry.cursor_value().map(str::to_owned);
-         }
+         },
+         Some(InstructionType::TimelineAddToModule) => {
+            for item in instruction.module_items.as_deref().unwrap_or_default() {
+               if let Some(list) = item.list_result() {
+                  push_list(&mut lists, list);
+               }
+            }
+         },
+         Some(InstructionType::TimelineReplaceEntry) => {
+            if let Some(entry) = instruction.entry.as_ref() {
+               let target = instruction
+                  .entry_id_to_replace
+                  .as_deref()
+                  .unwrap_or_else(|| entry.entry_id_str());
+               if target.starts_with("cursor-bottom-")
+                  || entry.entry_id_str().starts_with("cursor-bottom-")
+               {
+                  bottom_cursor = entry.cursor_value().map(str::to_owned);
+               }
+            }
+         },
+         _ => {},
       }
    }
 
@@ -157,6 +212,20 @@ pub fn parse_list_search(data: &SearchTimelineData) -> PaginatedResult<List> {
       beginning: false,
       query:     Query::default(),
    }
+}
+
+/// Parse the Lists tab of search (`product=Lists`).
+///
+/// Hits arrive as a module (`list-search-*` with `items`), on page 2+ as
+/// `TimelineAddToModule` (`moduleItems`), and a single list can also sit
+/// directly on the entry.
+pub fn parse_list_search(data: &SearchTimelineData) -> PaginatedResult<List> {
+   parse_lists_from_instructions(data.instructions())
+}
+
+/// Parse `ListOwnerships` / `ListMemberships` responses (both web and Android).
+pub fn parse_user_lists(data: &UserListsData) -> PaginatedResult<List> {
+   parse_lists_from_instructions(data.instructions())
 }
 
 /// Parse list members from API response.
@@ -306,5 +375,113 @@ mod tests {
          "https://pbs.twimg.com/profile_images/2/b_normal.jpg".to_owned(),
       ]);
       assert_eq!(page.bottom.as_deref(), Some("next"));
+   }
+
+   #[test]
+   fn list_search_reads_page2_timeline_add_to_module() {
+      let raw = r#"{
+         "search_by_raw_query": {
+            "search_timeline": {
+               "timeline": {
+                  "instructions": [
+                     {
+                        "type": "TimelineAddToModule",
+                        "moduleEntryId": "list-search-0",
+                        "moduleItems": [{
+                           "entryId": "list-search-0-list-99",
+                           "item": {
+                              "content": {
+                                 "list": {
+                                    "rest_id": "99",
+                                    "name": "Rust Devs",
+                                    "accessibility": "Public",
+                                    "member_count": 50,
+                                    "subscriber_count": 120,
+                                    "owner_results": {
+                                       "result": {
+                                          "rest_id": "12",
+                                          "core": { "screen_name": "ferris", "name": "Ferris" }
+                                       }
+                                    }
+                                 }
+                              }
+                           }
+                        }]
+                     },
+                     {
+                        "type": "TimelineAddEntries",
+                        "entries": [{
+                           "entryId": "cursor-bottom-2",
+                           "content": { "value": "cursor-p3" }
+                        }]
+                     }
+                  ]
+               }
+            }
+         }
+      }"#;
+      let data: SearchTimelineData = serde_json::from_str(raw).unwrap();
+      let page = parse_list_search(&data);
+      assert_eq!(page.content.len(), 1);
+      assert_eq!(page.content[0].id, "99");
+      assert_eq!(page.content[0].is_private, Some(false));
+      assert_eq!(page.content[0].owner_name, "Ferris");
+      assert_eq!(page.content[0].owner_verified, None);
+      assert_eq!(page.content[0].owner_followers, None);
+      assert_eq!(page.bottom.as_deref(), Some("cursor-p3"));
+   }
+
+   #[test]
+   fn user_lists_reads_web_ownerships_with_created_at_and_owner_meta() {
+      let raw = r#"{
+         "user": {
+            "result": {
+               "timeline": {
+                  "timeline": {
+                     "instructions": [{
+                        "type": "TimelineAddEntries",
+                        "entries": [{
+                           "entryId": "list-10",
+                           "content": {
+                              "itemContent": {
+                                 "list": {
+                                    "id_str": "10",
+                                    "name": "AI",
+                                    "mode": "Private",
+                                    "created_at": 1664970050000,
+                                    "member_count": 5,
+                                    "subscriber_count": 42,
+                                    "user_results": {
+                                       "result": {
+                                          "rest_id": "77",
+                                          "is_blue_verified": true,
+                                          "core": { "screen_name": "bob", "name": "Bob" },
+                                          "relationship_counts": { "followers": 9001 }
+                                       }
+                                    }
+                                 }
+                              }
+                           }
+                        }, {
+                           "entryId": "cursor-bottom-1",
+                           "content": { "value": "0|end" }
+                        }]
+                     }]
+                  }
+               }
+            }
+         }
+      }"#;
+      let data: UserListsData = serde_json::from_str(raw).unwrap();
+      let page = parse_user_lists(&data);
+      assert_eq!(page.content.len(), 1);
+      let list = &page.content[0];
+      assert_eq!(list.id, "10");
+      assert_eq!(list.is_private, Some(true));
+      assert_eq!(list.created_at, Some(1664970050000));
+      assert_eq!(list.owner_name, "Bob");
+      assert_eq!(list.owner_verified, Some(VerifiedType::Blue));
+      assert_eq!(list.owner_followers, Some(9001));
+      assert_eq!(page.bottom.as_deref(), Some("0|end"));
    }
 }

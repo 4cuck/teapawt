@@ -188,6 +188,9 @@ pub const QUERIES: &[Query] = &[
    query!("Retweeters", "xC0oThkwZyKXHL1b7ZeWUw", "RepostersTimelineQuery", 50, false, true, TIMELINE_FEATURES, reposters_variables, reposters_answer),
    query!("TweetEditHistory", "0KyBenyIFjl1yIqe_Iogag", "EditHistoryTimeline", 500, false, true, TIMELINE_FEATURES, history_variables, history_answer),
    query!("GenericTimelineById", "BnGNMnsVtA6J1BAt1dJhxQ", "TimelineByIdQuery", 500, false, true, TIMELINE_FEATURES, by_id_variables, by_id_answer),
+   query!("ListSearch", "XuhTl7dWex5MKl7SrEotnQ", "SearchTimelineQuery", 50, false, true, TIMELINE_FEATURES, list_search_variables, search_answer),
+   query!("PeopleSearch", "XuhTl7dWex5MKl7SrEotnQ", "SearchTimelineQuery", 50, false, true, TIMELINE_FEATURES, people_search_variables, search_answer),
+   query!("ListMembers", "R0z2txQXzCzKaGNbuLkZ-Q", "ListMembersTimelineQuery", 500, false, true, TIMELINE_FEATURES, list_members_variables, list_members_answer),
    query!("HomeTimeline", "PlIRo2Nl0HWgoadQEW0hTQ", "HomeTimeline", 500, true, false, TIMELINE_FEATURES, section_variables, section_answer),
 ];
 
@@ -201,20 +204,20 @@ pub const HOME_KEY: &str = QUERIES[QUERIES.len() - 1].key;
 /// The key of the app's search, the first of [`QUERIES`].
 pub const SEARCH_KEY: &str = QUERIES[0].key;
 
-/// The flags `SearchTimelineQuery` carries on 12.54.2, read from the app on
-/// 2026-12-24. Kept apart from [`TIMELINE_FEATURES`] so search — the policed
-/// endpoint X retires query ids and gates fastest — can be matched to a capture
-/// without touching the profile timelines.
-const SEARCH_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":false,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
+/// The flags `SearchTimelineQuery` carries on 12.54.3, read from the app on
+/// 2026-12-30 (`PCAPdroid_30_Dec_08_13_50.pcap`). Kept apart from
+/// [`TIMELINE_FEATURES`] so search — the policed endpoint X retires query ids
+/// and gates fastest — can be matched to a capture without touching the profile
+/// timelines.
+const SEARCH_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
 
 /// The flags of a query for posts in a timeline, as the phone sent them on
-/// 2026-12-24 (12.54.2). On this release the profile timelines carry the same
-/// set as search — `media_upload_video_editor_v2_song_pill_enabled` is now
-/// `true` and `x_android_jetfuel_supplementary_frame_enabled` is present — so
-/// this equals [`SEARCH_FEATURES`]; the two are kept apart for the next release
-/// where they may diverge again.
+/// 2026-12-24..30 (12.54.2/3). On this release the profile timelines carry the
+/// same set as search (`media_upload_video_editor_v2_song_pill_enabled` is
+/// `true` and `x_android_jetfuel_supplementary_frame_enabled` is present); the
+/// two are kept apart for the next release where they may diverge again.
 const TIMELINE_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
-const POSTS_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":false,"subscriptions_feature_can_gift_premium":false,"x_android_conversation_quick_reply_bar_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
+const POSTS_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"x_android_conversation_quick_reply_bar_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
 const USER_FEATURES: &str = r#"{"android_profile_dark_images_fetch_enabled":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"immersive_video_status_linkable_timestamps":true,"subscriptions_feature_can_gift_premium":false,"x_lite_profile_work_experience_enabled":true}"#;
 /// Those of [`USER_FEATURES`] and one the recording does not have, left off.
 const HANDLE_FEATURES: &str = r#"{"android_profile_dark_images_fetch_enabled":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"immersive_video_status_linkable_timestamps":true,"subscriptions_feature_can_gift_premium":false,"x_lite_profile_redirect_enabled":false,"x_lite_profile_work_experience_enabled":true}"#;
@@ -288,12 +291,12 @@ pub fn profile() -> BrowserProfile {
 // ── The phone ───────────────────────────────────────────────────────────
 
 /// The app marketing version compiled in, used until an operator override is
-/// loaded. Read from the app on 2026-12-24.
-const DEFAULT_VERSION: &str = "12.54.2-prod.01";
+/// loaded. Read from the app on 2026-12-27.
+const DEFAULT_VERSION: &str = "12.54.3-prod.01";
 /// The `(versionCode-revision)` build that goes with [`DEFAULT_VERSION`].
-const DEFAULT_BUILD: &str = "312542001-r-01";
+const DEFAULT_BUILD: &str = "312543001-r-01";
 /// The bare version code, the attestation client-data's `versionNumber`.
-const DEFAULT_VERSION_CODE: &str = "312542001";
+const DEFAULT_VERSION_CODE: &str = "312543001";
 
 /// The X Android app version accounts present: the marketing version in the
 /// user agent, its `(versionCode-revision)` build, and the bare version code
@@ -1023,6 +1026,49 @@ fn search_variables(asked: &Value) -> Option<String> {
    ]))
 }
 
+/// Android `SearchTimelineQuery` for Lists search, honoring the caller's
+/// `count` (1..=100; X returns up to ~99 lists per page).
+fn list_search_variables(asked: &Value) -> Option<String> {
+   typed_search_variables(asked, "Lists")
+}
+
+/// Android `SearchTimelineQuery` for People search (`f=users`).
+fn people_search_variables(asked: &Value) -> Option<String> {
+   typed_search_variables(asked, "People")
+}
+
+fn typed_search_variables(asked: &Value, timeline_type: &'static str) -> Option<String> {
+   let count = given(asked, "count")
+      .and_then(|v| v.as_u64())
+      .map_or(30_u64, |c| c.clamp(1, 100));
+   Some(object(&[
+      ("query", given(asked, "rawQuery")?),
+      ("timeline_type", timeline_type.into()),
+      ("query_source", given(asked, "querySource").unwrap_or_else(|| "typed_query".into())),
+      ("count", count.into()),
+      ("cursor", asked["cursor"].clone()),
+      ("autoplay_enabled", Value::Null),
+      ("context", Value::Null),
+      ("cards_platform", Value::Null),
+      ("include_cta", false.into()),
+   ]))
+}
+
+fn list_members_variables(asked: &Value) -> Option<String> {
+   let list_id = given(asked, "listId").or_else(|| given(asked, "rest_id"))?;
+   let count = given(asked, "count")
+      .and_then(|v| v.as_u64())
+      .map_or(20_u64, |c| c.clamp(1, 100));
+   Some(object(&[
+      ("rest_id", list_id),
+      ("count", count.into()),
+      ("cursor", asked["cursor"].clone()),
+      ("autoplay_enabled", Value::Null),
+      ("context", Value::Null),
+      ("cards_platform", Value::Null),
+   ]))
+}
+
 fn user_variables(asked: &Value) -> Option<String> {
    Some(object(&[
       ("rest_id", given(asked, "rest_id")?),
@@ -1286,6 +1332,15 @@ fn history_answer(data: &mut Object) {
 fn by_id_answer(data: &mut Object) {
    if let Some(response) = object_in(data, "timeline") {
       web_timeline(response);
+   }
+}
+
+fn list_members_answer(data: &mut Object) {
+   if let Some(list) = object_in(data, "list") {
+      rename(list, &[("timeline_response", "members_timeline")]);
+      if let Some(response) = object_in(list, "members_timeline") {
+         web_timeline(response);
+      }
    }
 }
 
