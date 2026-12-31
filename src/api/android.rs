@@ -217,7 +217,7 @@ const SEARCH_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabl
 /// `true` and `x_android_jetfuel_supplementary_frame_enabled` is present); the
 /// two are kept apart for the next release where they may diverge again.
 const TIMELINE_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
-const POSTS_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"x_android_conversation_quick_reply_bar_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
+const POSTS_FEATURES: &str = r#"{"android_immersive_media_player_playlist_enabled":true,"android_profile_dark_images_fetch_enabled":false,"grok_edit_with_grok_button_under_post_include_grok_image_annotation_in_graphql":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"grok_translations_community_note_auto_translation_is_enabled":true,"grok_translations_community_note_translation_is_enabled":true,"grok_translations_post_auto_translation_is_enabled":true,"immersive_video_status_linkable_timestamps":true,"media_upload_video_editor_v2_song_pill_enabled":true,"subscriptions_feature_can_gift_premium":false,"unified_cards_destination_url_params_enabled":true,"x_android_conversation_quick_reply_bar_enabled":false,"x_android_jetfuel_supplementary_frame_enabled":false,"x_elections_post_context_enabled":true,"x_lite_profile_work_experience_enabled":true,"x_lite_quick_promote_analytics_banner_enabled":false,"x_sports_post_context_enabled":true}"#;
 const USER_FEATURES: &str = r#"{"android_profile_dark_images_fetch_enabled":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"immersive_video_status_linkable_timestamps":true,"subscriptions_feature_can_gift_premium":false,"x_lite_profile_work_experience_enabled":true}"#;
 /// Those of [`USER_FEATURES`] and one the recording does not have, left off.
 const HANDLE_FEATURES: &str = r#"{"android_profile_dark_images_fetch_enabled":false,"grok_translations_android_bio_auto_translation_is_enabled":false,"immersive_video_status_linkable_timestamps":true,"subscriptions_feature_can_gift_premium":false,"x_lite_profile_redirect_enabled":false,"x_lite_profile_work_experience_enabled":true}"#;
@@ -291,12 +291,12 @@ pub fn profile() -> BrowserProfile {
 // ── The phone ───────────────────────────────────────────────────────────
 
 /// The app marketing version compiled in, used until an operator override is
-/// loaded. Read from the app on 2026-12-27.
-const DEFAULT_VERSION: &str = "12.54.3-prod.01";
+/// loaded. Read from the app on 2026-12-31.
+const DEFAULT_VERSION: &str = "12.54.4-prod.01";
 /// The `(versionCode-revision)` build that goes with [`DEFAULT_VERSION`].
-const DEFAULT_BUILD: &str = "312543001-r-01";
+const DEFAULT_BUILD: &str = "312544001-r-01";
 /// The bare version code, the attestation client-data's `versionNumber`.
-const DEFAULT_VERSION_CODE: &str = "312543001";
+const DEFAULT_VERSION_CODE: &str = "312544001";
 
 /// The X Android app version accounts present: the marketing version in the
 /// user agent, its `(versionCode-revision)` build, and the bare version code
@@ -629,19 +629,23 @@ pub fn finish_plain_headers(headers: &mut HeaderMap) {
    );
 }
 
-/// `headers` with the `x-attest-signature` of the body they go with, where the
-/// app has it: ahead of the guest token and what signs the account in.
+/// `headers` with the `x-attest-signature` of the body they go with, where
+/// 12.54.4 sends it: immediately after `authorization` and before
+/// `content-encoding` / `accept-encoding`.
 #[must_use]
 pub fn attested(headers: &HeaderMap, signature: HeaderValue) -> HeaderMap {
    let mut out = HeaderMap::with_capacity(headers.len() + 1);
    let mut signature = Some(signature);
    for (name, value) in headers {
-      if (name == "x-guest-token" || name == header::AUTHORIZATION)
-         && let Some(signature) = signature.take()
-      {
-         out.insert("x-attest-signature", signature);
-      }
       out.append(name.clone(), value.clone());
+      if name == header::AUTHORIZATION
+         && let Some(sig) = signature.take()
+      {
+         out.insert("x-attest-signature", sig);
+      }
+   }
+   if let Some(sig) = signature {
+      out.insert("x-attest-signature", sig);
    }
    out
 }
