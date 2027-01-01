@@ -16,12 +16,13 @@ use crate::{
    api::attestation::Brand,
    keyboxes::{
       KeyboxPanel,
+      KeyboxQuery,
       KeyboxRow,
    },
 };
 
 /// The Android keyboxes page.
-pub(crate) fn keyboxes(theme: &str, panel: &KeyboxPanel) -> Markup {
+pub(crate) fn keyboxes(theme: &str, panel: &KeyboxPanel, query: &KeyboxQuery) -> Markup {
    let now = time::OffsetDateTime::now_utc().unix_timestamp();
    frame(theme, "Android keyboxes", "keyboxes", None, html! {
       header class="admin-page-header" {
@@ -45,7 +46,7 @@ pub(crate) fn keyboxes(theme: &str, panel: &KeyboxPanel) -> Markup {
             "zero enabled keyboxes it is omitted, which X still answers today."
          }
       }
-      (content(panel, now))
+      (content(panel, query, now))
    })
 }
 
@@ -83,7 +84,7 @@ fn expiry_label(row: &KeyboxRow) -> String {
    }
 }
 
-fn content(panel: &KeyboxPanel, now: i64) -> Markup {
+fn content(panel: &KeyboxPanel, query: &KeyboxQuery, now: i64) -> Markup {
    html! {
       div id="stats-keyboxes" class="admin-stats-content" {
          div class="admin-stats-toolbar" {
@@ -106,6 +107,9 @@ fn content(panel: &KeyboxPanel, now: i64) -> Markup {
                @if panel.disabled > 0 {
                   span class="admin-badge admin-badge--neutral" { (panel.disabled) " disabled" }
                }
+               @if panel.refused > 0 {
+                  span class="admin-badge admin-badge--bad" { (panel.refused) " refused" }
+               }
                @if panel.expired > 0 {
                   span class="admin-badge admin-badge--bad" { (panel.expired) " expired" }
                }
@@ -124,6 +128,30 @@ fn content(panel: &KeyboxPanel, now: i64) -> Markup {
                }
             }
          }
+         @if !panel.brands.is_empty() {
+            div class="admin-badge-row" {
+               @let all_q = KeyboxQuery { brand: None, page: 1, ..query.clone() };
+               a class=(if query.brand.is_none() { "admin-badge admin-badge--ok" } else { "admin-badge admin-badge--neutral" })
+                 href=(all_q.to_uri("/admin/stats/keyboxes", Some(1))) {
+                  "All brands (" (panel.total) ")"
+               }
+               @for bs in &panel.brands {
+                  @let active = query.brand.as_deref() == Some(bs.brand.as_str());
+                  @let bq = KeyboxQuery { brand: Some(bs.brand.clone()), page: 1, ..query.clone() };
+                  @let cls = if active {
+                     "admin-badge admin-badge--ok"
+                  } else if bs.usable > 0 {
+                     "admin-badge admin-badge--neutral"
+                  } else {
+                     "admin-badge admin-badge--warn"
+                  };
+                  a class=(cls) href=(bq.to_uri("/admin/stats/keyboxes", Some(1)))
+                    title=(format!("{} hardware · {} RKP", bs.hardware, bs.rkp)) {
+                     (bs.label) ": " (bs.usable) "/" (bs.total)
+                  }
+               }
+            }
+         }
          p id="keyboxes-status" class="admin-notice" role="status" hidden {}
          @if let Some(error) = &panel.store_error {
             p class="admin-notice admin-notice--warn" {
@@ -139,12 +167,12 @@ fn content(panel: &KeyboxPanel, now: i64) -> Markup {
             }
          }
          (submit_card())
-         (keyboxes_table(panel))
+         (keyboxes_table(panel, query))
       }
    }
 }
 
-/// The submit form: pick a brand, paste a keybox XML.
+/// The submit form: pick a brand, paste a keybox XML, or upload files/folder/archive in chunks.
 fn submit_card() -> Markup {
    html! {
       section class="admin-stats-panel" id="keybox-submit" {
@@ -154,9 +182,9 @@ fn submit_card() -> Markup {
             code { "AndroidAttestation" }
             " keybox XML (an EC private key and its certificate chain). Leave the brand on "
             strong { "Auto-detect" }
-            " to inspect the XML automatically, or pick a specific brand override. The XML holds a "
-            "private key and is never shown again after submit; the leaf's expiry and Google "
-            "revocation status are detected automatically."
+            " to inspect the XML and certificate DER automatically, or pick a specific brand override. "
+            "The XML holds a private key and is never shown again after submit; the leaf's expiry "
+            "and Google revocation status are detected automatically."
          }
          div class="admin-field-grid" {
             label class="admin-filter-field" {
@@ -171,7 +199,7 @@ fn submit_card() -> Markup {
          }
          label class="admin-filter-field" {
             "Keybox XML"
-            textarea id="keybox-xml" data-keybox="xml" rows="8" spellcheck="false"
+            textarea id="keybox-xml" data-keybox="xml" rows="6" spellcheck="false"
                autocapitalize="off" autocomplete="off"
                placeholder="<?xml version=\"1.0\"?><AndroidAttestation>…</AndroidAttestation>" {}
          }
@@ -179,25 +207,41 @@ fn submit_card() -> Markup {
             button class="admin-btn admin-btn--primary" type="button" data-keybox-submit { "Submit keybox" }
          }
          hr style="border:none;border-top:1px solid var(--admin-border);margin:16px 0 12px;";
-         h3 style="margin:0 0 4px;" { "Bulk upload" }
+         h3 style="margin:0 0 4px;" { "Bulk upload (files, folder, or archive)" }
          p class="admin-hint" {
-            "Add many at once: pick any number of keybox "
-            code { ".xml" }
-            " files (a file packed with several "
-            code { "<Keybox>" }
-            " blocks is split automatically). The chosen brand above applies to all, or leave it on "
-            strong { "Auto-detect" }
-            ". Up to 512 MB per upload."
+            "Supports multi-file selection, an entire folder (even 100k+ files — streamed in safe "
+            "400-file batches with live progress), or a single compressed archive ("
+            code { ".tar" } ", " code { ".tar.gz" } ", " code { ".tgz" } ", " code { ".tar.zst" }
+            " up to 3 GB). Tip: for 150k+ keyboxes, packing with "
+            code { "tar -czf keyboxes.tar.gz Folder/" }
+            " uploads in one fast request."
          }
          div class="admin-field-grid" {
             label class="admin-filter-field" {
-               "Keybox files"
+               "Keybox files (.xml)"
                input id="keybox-files" type="file" multiple
                   accept=".xml,.txt,text/xml,application/xml" {}
             }
+            label class="admin-filter-field" {
+               "Or entire keybox folder"
+               input id="keybox-folder" type="file" webkitdirectory directory multiple {}
+            }
+            label class="admin-filter-field" {
+               "Or compressed archive (.tar / .tar.gz / .tar.zst)"
+               input id="keybox-archive" type="file"
+                  accept=".tar,.gz,.tgz,.zst,.xml,application/x-tar,application/gzip,application/zstd" {}
+            }
          }
          div class="admin-action-buttons" {
-            button class="admin-btn admin-btn--primary" type="button" data-keybox-bulk { "Upload selected files" }
+            button class="admin-btn admin-btn--primary" type="button" data-keybox-bulk {
+               "Upload selected files / folder"
+            }
+            button class="admin-btn admin-btn--primary" type="button" data-keybox-archive {
+               "Upload archive"
+            }
+            button class="admin-btn admin-btn--danger" type="button" data-keybox-cancel hidden {
+               "Cancel upload"
+            }
             span id="keybox-files-count" class="admin-hint" {}
          }
       }
@@ -260,16 +304,138 @@ fn keybox_row(row: &KeyboxRow) -> Markup {
    }
 }
 
-fn keyboxes_table(panel: &KeyboxPanel) -> Markup {
+fn pagination_bar(panel: &KeyboxPanel, query: &KeyboxQuery) -> Markup {
+   let shown = panel.keyboxes.len();
+   let start = if shown == 0 {
+      0
+   } else {
+      (panel.page - 1) * panel.per_page + 1
+   };
+   let end = if shown == 0 { 0 } else { start + shown - 1 };
+
+   html! {
+      div class="admin-pagination-bar" {
+         div class="admin-result-summary" {
+            @if panel.total_filtered == 0 {
+               span { "0 matching keyboxes" }
+            } @else {
+               span {
+                  "Showing " (start) "–" (end) " of " (panel.total_filtered) " keybox"
+                  @if panel.total_filtered != 1 { "es" }
+               }
+               span class="admin-cursor-tag" {
+                  "Page " (panel.page) " / " (panel.total_pages)
+               }
+            }
+         }
+         @if panel.total_pages > 1 {
+            div class="admin-pagination-links" {
+               @if panel.page > 1 {
+                  a class="admin-pagination" href=(query.to_uri("/admin/stats/keyboxes", Some(1))) {
+                     "« First"
+                  }
+                  a class="admin-pagination" href=(query.to_uri("/admin/stats/keyboxes", Some(panel.page - 1))) {
+                     "← Previous"
+                  }
+               }
+               @if panel.page < panel.total_pages {
+                  a class="admin-pagination" href=(query.to_uri("/admin/stats/keyboxes", Some(panel.page + 1))) {
+                     "Next →"
+                  }
+                  a class="admin-pagination" href=(query.to_uri("/admin/stats/keyboxes", Some(panel.total_pages))) {
+                     "Last »"
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+fn keyboxes_table(panel: &KeyboxPanel, query: &KeyboxQuery) -> Markup {
+   let sel_brand = query.brand.as_deref().unwrap_or("");
+   let sel_kind = query.kind.as_deref().unwrap_or("");
+   let sel_status = query.status.as_deref().unwrap_or("");
+   let sel_q = query.q.as_deref().unwrap_or("");
+
    html! {
       section class="admin-stats-panel" {
          h2 { "Submitted keyboxes" }
          p class="admin-hint" {
             "A keybox is used only while it is enabled, unexpired, and not on Google's attestation "
-            "revocation list. Accounts are spread across the usable keyboxes by id, so each account "
-            "attests through a stable one. Disable takes a keybox out of use without forgetting it; "
-            "Delete removes it and its key."
+            "revocation list. Accounts are spread across the usable keyboxes, so each account "
+            "attests cleanly without scanning or rendering the whole pool."
          }
+         form id="keybox-filters" class="admin-filter-form" method="get" action="/admin/stats/keyboxes" {
+            label class="admin-filter-field" {
+               "Brand"
+               select name="brand" id="keybox-filter-brand" {
+                  option value="" selected[sel_brand.is_empty()] { "All brands" }
+                  @for b in Brand::ALL {
+                     option value=(b.as_str()) selected[sel_brand == b.as_str()] { (b.label()) }
+                  }
+               }
+            }
+            label class="admin-filter-field" {
+               "Kind"
+               select name="kind" id="keybox-filter-kind" {
+                  option value="" selected[sel_kind.is_empty()] { "All kinds" }
+                  option value="hardware" selected[sel_kind == "hardware"] { "Hardware" }
+                  option value="rkp" selected[sel_kind == "rkp"] { "RKP" }
+               }
+            }
+            label class="admin-filter-field" {
+               "Status"
+               select name="status" id="keybox-filter-status" {
+                  option value="" selected[sel_status.is_empty()] { "All statuses" }
+                  option value="active" selected[sel_status == "active"] { "Active (usable)" }
+                  option value="disabled" selected[sel_status == "disabled"] { "Disabled" }
+                  option value="expired" selected[sel_status == "expired"] { "Expired" }
+                  option value="revoked" selected[sel_status == "revoked"] { "Revoked" }
+                  option value="refused" selected[sel_status == "refused"] { "Refused by X" }
+               }
+            }
+            label class="admin-filter-field" {
+               "Serial / ID"
+               input type="search" name="q" id="keybox-filter-q" value=(sel_q)
+                  placeholder="hex serial or id" {}
+            }
+            label class="admin-filter-field" {
+               "Per page"
+               select name="per_page" id="keybox-filter-per-page" {
+                  @for pp in [50_usize, 100, 200] {
+                     option value=(pp) selected[panel.per_page == pp] { (pp) }
+                  }
+               }
+            }
+            div class="admin-action-buttons" {
+               button class="admin-btn admin-btn--primary" type="submit" { "Filter" }
+               a class="admin-btn" href="/admin/stats/keyboxes" { "Reset" }
+            }
+         }
+         div class="admin-action-buttons"
+             data-keybox-filtered-count=(panel.total_filtered)
+             data-keybox-brand=(sel_brand)
+             data-keybox-kind=(sel_kind)
+             data-keybox-status=(sel_status)
+             data-keybox-q=(sel_q) {
+            button class="admin-btn" type="button" data-keybox-bulk-action="enable" {
+               "Enable matching (" (panel.total_filtered) ")"
+            }
+            button class="admin-btn" type="button" data-keybox-bulk-action="disable" {
+               "Disable matching (" (panel.total_filtered) ")"
+            }
+            button class="admin-btn" type="button" data-keybox-bulk-action="reset" {
+               "Reset cooldowns"
+            }
+            button class="admin-btn admin-btn--danger" type="button" data-keybox-bulk-action="prune_dead" {
+               "Prune expired/revoked/refused"
+            }
+            button class="admin-btn admin-btn--danger" type="button" data-keybox-bulk-action="delete" {
+               "Delete matching (" (panel.total_filtered) ")"
+            }
+         }
+         (pagination_bar(panel, query))
          div class="admin-table-wrap" {
             table class="admin-table" {
                thead {
@@ -288,16 +454,21 @@ fn keyboxes_table(panel: &KeyboxPanel) -> Markup {
                   @if panel.keyboxes.is_empty() {
                      tr {
                         td colspan="5" {
-                           "No keyboxes submitted yet. Paste one above to give every Android account "
-                           "a valid "
-                           code { "x-attest-token" }
-                           "."
+                           @if panel.total == 0 {
+                              "No keyboxes submitted yet. Paste one above to give every Android account "
+                              "a valid "
+                              code { "x-attest-token" }
+                              "."
+                           } @else {
+                              "No keyboxes match the current filter."
+                           }
                         }
                      }
                   }
                }
             }
          }
+         (pagination_bar(panel, query))
       }
    }
 }
@@ -308,16 +479,22 @@ mod tests {
 
    fn sample_panel() -> KeyboxPanel {
       KeyboxPanel {
-         store_error:  None,
-         total:        2,
-         usable:       1,
-         hardware:     0,
-         rkp:          2,
-         autoreg_only: 0,
-         expired:      1,
-         revoked:      0,
-         disabled:     0,
-         keyboxes:     vec![
+         store_error:    None,
+         total:          2,
+         usable:         1,
+         hardware:       0,
+         rkp:            2,
+         autoreg_only:   0,
+         expired:        1,
+         revoked:        0,
+         disabled:       0,
+         refused:        0,
+         page:           1,
+         per_page:       50,
+         total_filtered: 2,
+         total_pages:    1,
+         brands:         vec![],
+         keyboxes:       vec![
             KeyboxRow {
                id:                      11,
                brand:                   "oneplus".to_owned(),
@@ -368,7 +545,7 @@ mod tests {
 
    #[test]
    fn keyboxes_page_renders_form_rows_and_sidebar_link() {
-      let markup = keyboxes("black", &sample_panel()).into_string();
+      let markup = keyboxes("black", &sample_panel(), &KeyboxQuery::default()).into_string();
       assert!(markup.contains("data-page=\"keyboxes\""));
       assert!(markup.contains("id=\"stats-keyboxes\""));
       assert!(
@@ -383,6 +560,9 @@ mod tests {
       assert!(markup.contains("value=\"xiaomi\""));
       assert!(markup.contains("value=\"motorola\""));
       assert!(markup.contains("data-keybox-submit"));
+      assert!(markup.contains("id=\"keybox-folder\""));
+      assert!(markup.contains("id=\"keybox-archive\""));
+      assert!(markup.contains("data-keybox-bulk-action=\"prune_dead\""));
       // The rows carry enable/disable and delete controls.
       assert!(markup.contains("data-keybox-disable=\"11\""));
       assert!(markup.contains("data-keybox-delete=\"11\""));
@@ -396,18 +576,24 @@ mod tests {
    #[test]
    fn an_empty_panel_recommends_submitting_a_keybox() {
       let panel = KeyboxPanel {
-         store_error:  None,
-         total:        0,
-         usable:       0,
-         hardware:     0,
-         rkp:          0,
-         autoreg_only: 0,
-         expired:      0,
-         revoked:      0,
-         disabled:     0,
-         keyboxes:     Vec::new(),
+         store_error:    None,
+         total:          0,
+         usable:         0,
+         hardware:       0,
+         rkp:            0,
+         autoreg_only:   0,
+         expired:        0,
+         revoked:        0,
+         disabled:       0,
+         refused:        0,
+         page:           1,
+         per_page:       50,
+         total_filtered: 0,
+         total_pages:    1,
+         brands:         vec![],
+         keyboxes:       Vec::new(),
       };
-      let markup = keyboxes("black", &panel).into_string();
+      let markup = keyboxes("black", &panel, &KeyboxQuery::default()).into_string();
       assert!(markup.contains("No usable keybox"));
       assert!(markup.contains("submit a keybox"));
       assert!(markup.contains("No keyboxes submitted yet"));

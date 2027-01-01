@@ -176,12 +176,52 @@ impl Brand {
          }
       }
       if let Ok(kb) = Keybox::parse(xml) {
+         if let Some(detected) = kb.detect_brand_in_certs() {
+            return (detected, true);
+         }
          let fp = kb.fingerprint();
          let b = u8::from_str_radix(fp.get(..2).unwrap_or("00"), 16).unwrap_or(0);
          let choices = [Self::Google, Self::OnePlus, Self::Xiaomi, Self::Samsung];
          return (choices[(b as usize) % choices.len()], false);
       }
       (Self::Google, false)
+   }
+
+   /// Fast brand detection using an already-parsed [`Keybox`] (avoids re-parsing
+   /// the PEM/DER certificate chain during large bulk imports).
+   #[must_use]
+   pub fn detect_from_parsed(kb: &Keybox, xml: &str) -> (Self, bool) {
+      let lower = xml.to_ascii_lowercase();
+      let explicit: &[(&str, Self)] = &[
+         ("samsung", Self::Samsung),
+         ("knox", Self::Samsung),
+         ("xiaomi", Self::Xiaomi),
+         ("poco", Self::Xiaomi),
+         ("redmi", Self::Xiaomi),
+         ("miui", Self::Xiaomi),
+         ("oneplus", Self::OnePlus),
+         ("oppo", Self::Oppo),
+         ("realme", Self::Realme),
+         ("motorola", Self::Motorola),
+         ("nothing", Self::Nothing),
+         ("vivo", Self::Vivo),
+         ("iqoo", Self::Vivo),
+         ("honor", Self::Honor),
+         ("asus", Self::Asus),
+         ("pixel", Self::Google),
+      ];
+      for (needle, brand) in explicit {
+         if lower.contains(needle) {
+            return (*brand, true);
+         }
+      }
+      if let Some(detected) = kb.detect_brand_in_certs() {
+         return (detected, true);
+      }
+      let fp = kb.fingerprint();
+      let b = u8::from_str_radix(fp.get(..2).unwrap_or("00"), 16).unwrap_or(0);
+      let choices = [Self::Google, Self::OnePlus, Self::Xiaomi, Self::Samsung];
+      (choices[(b as usize) % choices.len()], false)
    }
 
    /// `Build.MANUFACTURER`, as the app puts it in the user agent.
@@ -586,6 +626,42 @@ impl Keybox {
    #[must_use]
    pub fn fingerprint(&self) -> String {
       self.serials.first().cloned().unwrap_or_default()
+   }
+
+   /// Inspect decoded DER certificate bytes (e.g., Google AttestationIdBrand or
+   /// provisioning metadata) for an OEM brand identifier when the outer XML text
+   /// does not mention it in plaintext.
+   #[must_use]
+   pub fn detect_brand_in_certs(&self) -> Option<Brand> {
+      let needles: &[(&[u8], Brand)] = &[
+         (b"samsung", Brand::Samsung),
+         (b"xiaomi", Brand::Xiaomi),
+         (b"redmi", Brand::Xiaomi),
+         (b"poco", Brand::Xiaomi),
+         (b"oneplus", Brand::OnePlus),
+         (b"oppo", Brand::Oppo),
+         (b"realme", Brand::Realme),
+         (b"motorola", Brand::Motorola),
+         (b"nothing", Brand::Nothing),
+         (b"vivo", Brand::Vivo),
+         (b"honor", Brand::Honor),
+         (b"asus", Brand::Asus),
+         (b"google", Brand::Google),
+      ];
+      // Check leaf first (skip Google issuer names by checking non-Google brands before Google,
+      // and only match `google` when no OEM brand appeared in leaf extensions).
+      if let Some(leaf) = self.certs.first() {
+         let low: Vec<u8> = leaf.iter().map(u8::to_ascii_lowercase).collect();
+         for (pat, brand) in needles {
+            if *brand != Brand::Google && low.windows(pat.len()).any(|w| w == *pat) {
+               return Some(*brand);
+            }
+         }
+         if low.windows(b"pixel".len()).any(|w| w == b"pixel") {
+            return Some(Brand::Google);
+         }
+      }
+      None
    }
 
    /// Forge a fresh P-256 key attested for `challenge`, and the variables for

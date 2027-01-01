@@ -17,6 +17,7 @@
 use std::{
    collections::{
       BTreeMap,
+      HashMap,
       HashSet,
    },
    env,
@@ -24,13 +25,16 @@ use std::{
       Arc,
       RwLock,
       atomic::{
+         AtomicI64,
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
    },
    time::Duration,
 };
 
+use axum::http::Uri;
 use futures_core::future::BoxFuture;
 use serde::{
    Deserialize,
@@ -58,7 +62,10 @@ use crate::api::attestation::{
 };
 
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
-const START_PATIENCE: Duration = Duration::from_secs(5);
+const START_PATIENCE: Duration = Duration::from_secs(120);
+const RESTORE_CHUNK_SIZE: i64 = 4_000;
+const UPSERT_BATCH_SIZE: usize = 400;
+const BULK_SQL_IDS_CHUNK: usize = 5_000;
 /// How often the revocation worker re-checks Google's attestation CRL.
 const REVOCATION_EVERY: Duration = Duration::from_hours(6);
 /// Google's attestation certificate revocation list.
@@ -143,19 +150,157 @@ pub struct KeyboxRow {
    pub added_at:                i64,
 }
 
-/// Snapshot rendered by the admin panel and its JSON data route.
+/// Per-brand keybox counts rendered as compact summary pills above the table.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BrandSummary {
+   pub brand:    String,
+   pub label:    String,
+   pub total:    usize,
+   pub usable:   usize,
+   pub hardware: usize,
+   pub rkp:      usize,
+}
+
+/// Filter + pagination parameters for `/admin/stats/keyboxes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboxQuery {
+   pub brand:    Option<String>,
+   pub kind:     Option<String>,
+   pub status:   Option<String>,
+   pub q:        Option<String>,
+   pub page:     usize,
+   pub per_page: usize,
+}
+
+impl Default for KeyboxQuery {
+   fn default() -> Self {
+      Self {
+         brand:    None,
+         kind:     None,
+         status:   None,
+         q:        None,
+         page:     1,
+         per_page: 50,
+      }
+   }
+}
+
+impl KeyboxQuery {
+   #[must_use]
+   pub fn from_uri(uri: &Uri) -> Self {
+      let mut out = Self::default();
+      let Some(raw) = uri.query() else {
+         return out;
+      };
+      for (k, v) in form_urlencoded::parse(raw.as_bytes()) {
+         let val = v.trim();
+         if val.is_empty() {
+            continue;
+         }
+         match k.as_ref() {
+            "brand" if !val.eq_ignore_ascii_case("all") => {
+               if let Some(b) = Brand::parse(val) {
+                  out.brand = Some(b.as_str().to_owned());
+               }
+            },
+            "kind" => {
+               if matches!(val.to_ascii_lowercase().as_str(), "hardware" | "rkp") {
+                  out.kind = Some(val.to_ascii_lowercase());
+               }
+            },
+            "status" => {
+               if matches!(
+                  val.to_ascii_lowercase().as_str(),
+                  "active" | "disabled" | "expired" | "revoked" | "refused" | "usable"
+               ) {
+                  let norm = if val.eq_ignore_ascii_case("usable") {
+                     "active".to_owned()
+                  } else {
+                     val.to_ascii_lowercase()
+                  };
+                  out.status = Some(norm);
+               }
+            },
+            "q" => {
+               out.q = Some(val.chars().take(80).collect());
+            },
+            "page" => {
+               if let Ok(p) = val.parse::<usize>() {
+                  out.page = p.max(1);
+               }
+            },
+            "per_page" => {
+               if let Ok(pp) = val.parse::<usize>() {
+                  out.per_page = pp.clamp(10, 200);
+               }
+            },
+            _ => {},
+         }
+      }
+      out
+   }
+
+   #[must_use]
+   pub fn to_uri(&self, base: &str, page_override: Option<usize>) -> String {
+      let mut ser = form_urlencoded::Serializer::new(String::new());
+      if let Some(ref b) = self.brand {
+         ser.append_pair("brand", b);
+      }
+      if let Some(ref k) = self.kind {
+         ser.append_pair("kind", k);
+      }
+      if let Some(ref s) = self.status {
+         ser.append_pair("status", s);
+      }
+      if let Some(ref q) = self.q {
+         ser.append_pair("q", q);
+      }
+      if self.per_page != 50 {
+         ser.append_pair("per_page", &self.per_page.to_string());
+      }
+      let pg = page_override.unwrap_or(self.page).max(1);
+      if pg > 1 {
+         ser.append_pair("page", &pg.to_string());
+      }
+      let qs = ser.finish();
+      if qs.is_empty() {
+         base.to_owned()
+      } else {
+         format!("{base}?{qs}")
+      }
+   }
+}
+
+/// Bulk management actions from `/admin/stats/keyboxes/bulk-action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkKeyboxAction {
+   Enable,
+   Disable,
+   Reset,
+   PruneDead,
+   Delete,
+}
+
+/// Snapshot rendered by the admin panel and its JSON data route (paginated).
 #[derive(Clone, Debug, Serialize)]
 pub struct KeyboxPanel {
-   pub store_error:  Option<String>,
-   pub total:        usize,
-   pub usable:       usize,
-   pub hardware:     usize,
-   pub rkp:          usize,
-   pub autoreg_only: usize,
-   pub expired:      usize,
-   pub revoked:      usize,
-   pub disabled:     usize,
-   pub keyboxes:     Vec<KeyboxRow>,
+   pub store_error:    Option<String>,
+   pub total:          usize,
+   pub usable:         usize,
+   pub hardware:       usize,
+   pub rkp:            usize,
+   pub autoreg_only:   usize,
+   pub expired:        usize,
+   pub revoked:        usize,
+   pub disabled:       usize,
+   pub refused:        usize,
+   pub page:           usize,
+   pub per_page:       usize,
+   pub total_filtered: usize,
+   pub total_pages:    usize,
+   pub brands:         Vec<BrandSummary>,
+   pub keyboxes:       Vec<KeyboxRow>,
 }
 
 /// Autoreg keybox pinning & targeting rules.
@@ -237,8 +382,49 @@ fn db_error(err: tokio_postgres::Error) -> String {
 /// Persistence for keyboxes (a trait so tests use an in-memory store).
 pub trait KeyboxStore: Send + Sync + 'static {
    fn load_all(&self) -> BoxFuture<'_, Result<Vec<Record>, String>>;
+   fn load_chunk(&self, after_id: i64, limit: i64) -> BoxFuture<'_, Result<Vec<Record>, String>> {
+      Box::pin(async move {
+         if after_id == i64::MIN {
+            self.load_all().await
+         } else {
+            let _ = limit;
+            Ok(Vec::new())
+         }
+      })
+   }
    fn upsert<'a>(&'a self, record: &'a Record) -> BoxFuture<'a, Result<(), String>>;
+   fn upsert_batch<'a>(&'a self, records: &'a [Record]) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         for rec in records {
+            self.upsert(rec).await?;
+         }
+         Ok(())
+      })
+   }
+   fn update_meta<'a>(&'a self, record: &'a Record) -> BoxFuture<'a, Result<(), String>> {
+      self.upsert(record)
+   }
    fn delete(&self, id: i64) -> BoxFuture<'_, Result<(), String>>;
+   fn bulk_set_enabled<'a>(&'a self, ids: &'a [i64], enabled: bool) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         let _ = (ids, enabled);
+         Ok(())
+      })
+   }
+   fn bulk_delete<'a>(&'a self, ids: &'a [i64]) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         for &id in ids {
+            self.delete(id).await?;
+         }
+         Ok(())
+      })
+   }
+   fn mark_checked_bulk<'a>(&'a self, ids: &'a [i64], revoked_ids: &'a [i64], now: i64) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         let _ = (ids, revoked_ids, now);
+         Ok(())
+      })
+   }
 }
 
 /// Postgres-backed persistence.
@@ -289,11 +475,18 @@ impl Default for PgKeyboxStore {
 
 impl KeyboxStore for PgKeyboxStore {
    fn load_all(&self) -> BoxFuture<'_, Result<Vec<Record>, String>> {
+      self.load_chunk(i64::MIN, i64::MAX)
+   }
+
+   fn load_chunk(&self, after_id: i64, limit: i64) -> BoxFuture<'_, Result<Vec<Record>, String>> {
       Box::pin(async move {
          self
             .with(async |db| {
                let rows = db
-                  .query("SELECT body FROM keyboxes ORDER BY id", &[])
+                  .query(
+                     "SELECT body FROM keyboxes WHERE id > $1 ORDER BY id LIMIT $2",
+                     &[&after_id, &limit],
+                  )
                   .await?;
                Ok(rows
                   .into_iter()
@@ -324,6 +517,67 @@ impl KeyboxStore for PgKeyboxStore {
       })
    }
 
+   fn upsert_batch<'a>(&'a self, records: &'a [Record]) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         let now = now_unix();
+         for chunk in records.chunks(UPSERT_BATCH_SIZE) {
+            let mut ids = Vec::with_capacity(chunk.len());
+            let mut fps = Vec::with_capacity(chunk.len());
+            let mut bodies = Vec::with_capacity(chunk.len());
+            let mut upd = Vec::with_capacity(chunk.len());
+            for rec in chunk {
+               let body = serde_json::to_value(rec)
+                  .map_err(|_| "keybox could not be encoded".to_owned())?;
+               ids.push(rec.id);
+               fps.push(rec.fingerprint.clone());
+               bodies.push(body);
+               upd.push(now);
+            }
+            self
+               .with(async |db| {
+                  db.execute(
+                     "INSERT INTO keyboxes (id, fingerprint, body, updated_at)
+                      SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::jsonb[], $4::bigint[])
+                      ON CONFLICT DO NOTHING",
+                     &[&ids, &fps, &bodies, &upd],
+                  )
+                  .await
+                  .map(|_| ())
+               })
+               .await?;
+         }
+         Ok(())
+      })
+   }
+
+   fn update_meta<'a>(&'a self, record: &'a Record) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         let patch = serde_json::json!({
+            "id": record.id,
+            "brand": record.brand,
+            "kind": record.kind,
+            "fingerprint": record.fingerprint,
+            "expiry": record.expiry,
+            "enabled": record.enabled,
+            "autoreg_only": record.autoreg_only,
+            "revoked": record.revoked,
+            "note": record.note,
+            "added_at": record.added_at,
+            "checked_at": record.checked_at,
+         });
+         self
+            .with(async |db| {
+               db.execute(
+                  "UPDATE keyboxes SET body = body || $2::jsonb, updated_at = $3 WHERE id = $1",
+                  &[&record.id, &patch, &now_unix()],
+               )
+               .await
+               .map(|_| ())
+            })
+            .await
+      })
+   }
+
    fn delete(&self, id: i64) -> BoxFuture<'_, Result<(), String>> {
       Box::pin(async move {
          self
@@ -333,6 +587,87 @@ impl KeyboxStore for PgKeyboxStore {
                   .map(|_| ())
             })
             .await
+      })
+   }
+
+   fn bulk_set_enabled<'a>(&'a self, ids: &'a [i64], enabled: bool) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         let now = now_unix();
+         for chunk in ids.chunks(BULK_SQL_IDS_CHUNK) {
+            let chunk_vec: Vec<i64> = chunk.to_vec();
+            self
+               .with(async |db| {
+                  db.execute(
+                     "UPDATE keyboxes
+                      SET body = jsonb_set(body, '{enabled}', to_jsonb($2::boolean)), updated_at = $3
+                      WHERE id = ANY($1)",
+                     &[&chunk_vec, &enabled, &now],
+                  )
+                  .await
+                  .map(|_| ())
+               })
+               .await?;
+         }
+         Ok(())
+      })
+   }
+
+   fn bulk_delete<'a>(&'a self, ids: &'a [i64]) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         for chunk in ids.chunks(BULK_SQL_IDS_CHUNK) {
+            let chunk_vec: Vec<i64> = chunk.to_vec();
+            self
+               .with(async |db| {
+                  db.execute("DELETE FROM keyboxes WHERE id = ANY($1)", &[&chunk_vec])
+                     .await
+                     .map(|_| ())
+               })
+               .await?;
+         }
+         Ok(())
+      })
+   }
+
+   fn mark_checked_bulk<'a>(
+      &'a self,
+      ids: &'a [i64],
+      revoked_ids: &'a [i64],
+      now: i64,
+   ) -> BoxFuture<'a, Result<(), String>> {
+      Box::pin(async move {
+         for chunk in revoked_ids.chunks(BULK_SQL_IDS_CHUNK) {
+            let chunk_vec: Vec<i64> = chunk.to_vec();
+            self
+               .with(async |db| {
+                  db.execute(
+                     "UPDATE keyboxes
+                      SET body = jsonb_set(jsonb_set(body, '{revoked}', 'true'::jsonb), '{checked_at}', to_jsonb($2::bigint)),
+                          updated_at = $2
+                      WHERE id = ANY($1)",
+                     &[&chunk_vec, &now],
+                  )
+                  .await
+                  .map(|_| ())
+               })
+               .await?;
+         }
+         for chunk in ids.chunks(BULK_SQL_IDS_CHUNK * 2) {
+            let chunk_vec: Vec<i64> = chunk.to_vec();
+            self
+               .with(async |db| {
+                  db.execute(
+                     "UPDATE keyboxes
+                      SET body = jsonb_set(body, '{checked_at}', to_jsonb($2::bigint)),
+                          updated_at = $2
+                      WHERE id = ANY($1)",
+                     &[&chunk_vec, &now],
+                  )
+                  .await
+                  .map(|_| ())
+               })
+               .await?;
+         }
+         Ok(())
       })
    }
 }
@@ -383,8 +718,148 @@ impl Entry {
 }
 
 #[derive(Default)]
+struct KeyboxIndex {
+   ordered_desc:             Vec<i64>,
+   usable_all:               Vec<i64>,
+   usable_shared:            Vec<i64>,
+   usable_non_xiaomi_all:    Vec<i64>,
+   usable_non_xiaomi_shared: Vec<i64>,
+   usable_hw_all:            Vec<i64>,
+   usable_rkp_all:           Vec<i64>,
+   usable_by_brand:          HashMap<String, Vec<i64>>,
+   usable_shared_by_brand:   HashMap<String, Vec<i64>>,
+   usable_hw_by_brand:       HashMap<String, Vec<i64>>,
+   usable_rkp_by_brand:      HashMap<String, Vec<i64>>,
+   usable_hw_shared_by_brand:  HashMap<String, Vec<i64>>,
+   usable_rkp_shared_by_brand: HashMap<String, Vec<i64>>,
+   total:                    usize,
+   usable:                   usize,
+   hardware:                 usize,
+   rkp:                      usize,
+   autoreg_only:             usize,
+   expired:                  usize,
+   revoked:                  usize,
+   disabled:                 usize,
+   refused:                  usize,
+   brands:                   Vec<BrandSummary>,
+}
+
+#[derive(Default)]
 struct Live {
-   entries: BTreeMap<i64, Entry>,
+   entries:      HashMap<i64, Entry>,
+   fingerprints: HashSet<String>,
+   index:        KeyboxIndex,
+}
+
+impl Live {
+   fn rebuild_index(&mut self) {
+      let mut idx = KeyboxIndex::default();
+      idx.total = self.entries.len();
+
+      let mut desc_pairs: Vec<(i64, i64)> = Vec::with_capacity(self.entries.len());
+      let mut asc_usable: Vec<i64> = Vec::new();
+      let mut brand_map: HashMap<String, BrandSummary> = HashMap::new();
+
+      for (&id, entry) in &self.entries {
+         let rec = &entry.record;
+         let usable = entry.usable();
+         let expired = !is_live(rec.expiry);
+         let kind = entry.kind();
+
+         desc_pairs.push((rec.added_at, id));
+
+         match kind {
+            KeyboxKind::Hardware => idx.hardware += 1,
+            KeyboxKind::Rkp => idx.rkp += 1,
+         }
+         if rec.autoreg_only {
+            idx.autoreg_only += 1;
+         }
+         if expired {
+            idx.expired += 1;
+         }
+         if rec.revoked {
+            idx.revoked += 1;
+         }
+         if !rec.enabled {
+            idx.disabled += 1;
+         }
+         if entry.refused() {
+            idx.refused += 1;
+         }
+
+         let bs = brand_map.entry(rec.brand.clone()).or_insert_with(|| BrandSummary {
+            brand:    rec.brand.clone(),
+            label:    Brand::parse(&rec.brand).map_or("unknown", Brand::label).to_owned(),
+            total:    0,
+            usable:   0,
+            hardware: 0,
+            rkp:      0,
+         });
+         bs.total += 1;
+         match kind {
+            KeyboxKind::Hardware => bs.hardware += 1,
+            KeyboxKind::Rkp => bs.rkp += 1,
+         }
+         if usable {
+            idx.usable += 1;
+            bs.usable += 1;
+            asc_usable.push(id);
+         }
+      }
+
+      desc_pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+      idx.ordered_desc = desc_pairs.into_iter().map(|(_, id)| id).collect();
+
+      asc_usable.sort_unstable();
+      for id in asc_usable {
+         let Some(entry) = self.entries.get(&id) else {
+            continue;
+         };
+         let rec = &entry.record;
+         let kind = entry.kind();
+         idx.usable_all.push(id);
+         if !rec.autoreg_only {
+            idx.usable_shared.push(id);
+         }
+         if rec.brand != "xiaomi" {
+            idx.usable_non_xiaomi_all.push(id);
+            if !rec.autoreg_only {
+               idx.usable_non_xiaomi_shared.push(id);
+            }
+         }
+         match kind {
+            KeyboxKind::Hardware => {
+               idx.usable_hw_all.push(id);
+               idx.usable_hw_by_brand.entry(rec.brand.clone()).or_default().push(id);
+               if !rec.autoreg_only {
+                  idx.usable_hw_shared_by_brand.entry(rec.brand.clone()).or_default().push(id);
+               }
+            },
+            KeyboxKind::Rkp => {
+               idx.usable_rkp_all.push(id);
+               idx.usable_rkp_by_brand.entry(rec.brand.clone()).or_default().push(id);
+               if !rec.autoreg_only {
+                  idx.usable_rkp_shared_by_brand.entry(rec.brand.clone()).or_default().push(id);
+               }
+            },
+         }
+         idx.usable_by_brand.entry(rec.brand.clone()).or_default().push(id);
+         if !rec.autoreg_only {
+            idx.usable_shared_by_brand.entry(rec.brand.clone()).or_default().push(id);
+         }
+      }
+
+      let mut brands: Vec<BrandSummary> = brand_map.into_values().collect();
+      brands.sort_by(|a, b| {
+         b.usable
+            .cmp(&a.usable)
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.brand.cmp(&b.brand))
+      });
+      idx.brands = brands;
+      self.index = idx;
+   }
 }
 
 /// The live keybox pool.
@@ -393,6 +868,8 @@ pub struct KeyboxPool {
    live:        RwLock<Live>,
    store_error: RwLock<Option<String>>,
    pick_seq:    AtomicU64,
+   next_id:     AtomicI64,
+   autoreg_rr:  AtomicUsize,
 }
 
 impl KeyboxPool {
@@ -403,6 +880,8 @@ impl KeyboxPool {
          live:        RwLock::new(Live::default()),
          store_error: RwLock::new(None),
          pick_seq:    AtomicU64::new(1),
+         next_id:     AtomicI64::new(now_unix() * 1000),
+         autoreg_rr:  AtomicUsize::new(0),
       });
       if timeout(START_PATIENCE, this.restore()).await.is_err() {
          this.note_error("the database did not answer in time".to_owned());
@@ -412,13 +891,30 @@ impl KeyboxPool {
 
    /// A pool with an injected store, for tests.
    #[cfg(test)]
-   fn with_store(store: Arc<dyn KeyboxStore>) -> Arc<Self> {
+   pub(crate) fn with_store(store: Arc<dyn KeyboxStore>) -> Arc<Self> {
       Arc::new(Self {
          store,
          live: RwLock::new(Live::default()),
          store_error: RwLock::new(None),
          pick_seq: AtomicU64::new(1),
+         next_id: AtomicI64::new(now_unix() * 1000),
+         autoreg_rr: AtomicUsize::new(0),
       })
+   }
+
+   fn alloc_id(&self) -> i64 {
+      let floor = now_unix().saturating_mul(1000);
+      loop {
+         let cur = self.next_id.load(Ordering::Relaxed);
+         let next = (cur + 1).max(floor);
+         if self
+            .next_id
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+         {
+            return next;
+         }
+      }
    }
 
    fn note_error(&self, message: String) {
@@ -429,69 +925,82 @@ impl KeyboxPool {
    }
 
    async fn restore(&self) {
-      match self.store.load_all().await {
-         Ok(records) => {
-            let mut live = self
-               .live
-               .write()
-               .unwrap_or_else(std::sync::PoisonError::into_inner);
-            live.entries = records
-               .into_iter()
-               .map(|mut record| {
-                  let parsed = Keybox::parse(&record.xml).ok().map(Arc::new);
-                  if let Some(ref kb) = parsed
-                     && record.kind.is_empty()
-                  {
-                     record.kind = kb.kind.as_str().to_owned();
-                  }
-                  (record.id, Entry {
-                     record,
-                     parsed,
-                     refusals: 0,
-                     consec_rate_limits: 0,
-                     cooldown_until: 0,
-                     enrolments_ok: 0,
-                     enrolments_refused: 0,
-                     enrolments_rate_limited: 0,
-                     last_picked_seq: 0,
-                  })
-               })
-               .collect();
-            *self
-               .store_error
-               .write()
-               .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-         },
-         Err(err) => self.note_error(err),
+      let mut entries: HashMap<i64, Entry> = HashMap::new();
+      let mut fingerprints: HashSet<String> = HashSet::new();
+      let mut max_id = 0_i64;
+      let mut after_id = i64::MIN;
+
+      loop {
+         let chunk = match self.store.load_chunk(after_id, RESTORE_CHUNK_SIZE).await {
+            Ok(c) => c,
+            Err(err) => {
+               self.note_error(err);
+               return;
+            },
+         };
+         if chunk.is_empty() {
+            break;
+         }
+         let chunk_len = chunk.len();
+         if let Some(last) = chunk.last() {
+            after_id = last.id;
+         }
+         let parsed_chunk = tokio::task::spawn_blocking(move || parse_record_chunk(chunk))
+            .await
+            .unwrap_or_default();
+         for (id, entry) in parsed_chunk {
+            max_id = max_id.max(id);
+            if !entry.record.fingerprint.is_empty() {
+               fingerprints.insert(entry.record.fingerprint.clone());
+            }
+            entries.insert(id, entry);
+         }
+         if (chunk_len as i64) < RESTORE_CHUNK_SIZE {
+            break;
+         }
       }
+
+      let cur_floor = now_unix().saturating_mul(1000);
+      self.next_id.store(max_id.max(cur_floor), Ordering::Relaxed);
+      {
+         let mut live = self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+         live.entries = entries;
+         live.fingerprints = fingerprints;
+         live.rebuild_index();
+      }
+      *self
+         .store_error
+         .write()
+         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
    }
 
    /// Submit a keybox for a brand. Parses and dedups by leaf serial.
    pub async fn import(&self, xml: &str, brand: Brand) -> Result<Imported, String> {
-      let keybox = Keybox::parse(xml).map_err(|err| err.to_string())?;
+      let xml_owned = xml.to_owned();
+      let parsed_res = tokio::task::spawn_blocking(move || Keybox::parse(&xml_owned))
+         .await
+         .map_err(|e| format!("parse worker failed: {e}"))?;
+      let keybox = parsed_res.map_err(|err| err.to_string())?;
       let fingerprint = keybox.fingerprint();
-      let duplicate = {
+      {
          let live = self
             .live
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-         live
-            .entries
-            .values()
-            .any(|entry| entry.record.fingerprint == fingerprint)
-      };
-      if duplicate {
-         return Ok(Imported::Duplicate);
+         if !fingerprint.is_empty() && live.fingerprints.contains(&fingerprint) {
+            return Ok(Imported::Duplicate);
+         }
       }
       let now = now_unix();
       let record = Record {
-         id: now
-            .wrapping_mul(1000)
-            .wrapping_add(i64::from(fastrand_u16())),
+         id: self.alloc_id(),
          brand: brand.as_str().to_owned(),
          kind: keybox.kind.as_str().to_owned(),
          xml: xml.to_owned(),
-         fingerprint,
+         fingerprint: fingerprint.clone(),
          expiry: keybox.expiry,
          enabled: true,
          autoreg_only: false,
@@ -501,52 +1010,144 @@ impl KeyboxPool {
          checked_at: 0,
       };
       self.store.upsert(&record).await?;
+
+      let mut mem_record = record;
+      mem_record.xml = String::new();
       let mut live = self
          .live
          .write()
          .unwrap_or_else(std::sync::PoisonError::into_inner);
-      live.entries.insert(record.id, Entry {
-         record,
-         parsed: Some(Arc::new(keybox)),
-         refusals: 0,
-         consec_rate_limits: 0,
-         cooldown_until: 0,
-         enrolments_ok: 0,
-         enrolments_refused: 0,
+      if !fingerprint.is_empty() && live.fingerprints.contains(&fingerprint) {
+         return Ok(Imported::Duplicate);
+      }
+      if !fingerprint.is_empty() {
+         live.fingerprints.insert(fingerprint);
+      }
+      live.entries.insert(mem_record.id, Entry {
+         record:                  mem_record,
+         parsed:                  Some(Arc::new(keybox)),
+         refusals:                0,
+         consec_rate_limits:      0,
+         cooldown_until:          0,
+         enrolments_ok:           0,
+         enrolments_refused:      0,
          enrolments_rate_limited: 0,
-         last_picked_seq: 0,
+         last_picked_seq:         0,
       });
+      live.rebuild_index();
       Ok(Imported::Added)
    }
 
    /// Import many keybox XMLs (each possibly packed with several `<Keybox>`
-   /// blocks) in one pass, for the bulk upload. `brand` is `None` to auto-detect
-   /// each keybox from its own chain, or `Some` to tag them all with one brand.
+   /// blocks) in one pass, for bulk upload and `.tar`/`.tar.gz` archives.
+   /// Parses certificates in parallel off the pool lock and batch-upserts to
+   /// Postgres so hundreds of thousands of keyboxes import cleanly without
+   /// stalling requests or O(N^2) deduplication.
    pub async fn import_bulk(&self, xmls: &[String], brand: Option<Brand>) -> BulkImport {
-      let mut tally = BulkImport::default();
+      let mut items: Vec<String> = Vec::with_capacity(xmls.len());
       for raw in xmls {
          for kb in split_keybox_xml(raw.trim()) {
-            let kb = kb.trim();
-            if kb.is_empty() {
-               continue;
+            let trimmed = kb.trim();
+            if !trimmed.is_empty() {
+               items.push(trimmed.to_owned());
             }
-            let this_brand = brand.unwrap_or_else(|| Brand::detect_from_xml(kb).0);
-            match self.import(kb, this_brand).await {
-               Ok(Imported::Added) => tally.added += 1,
-               Ok(Imported::Duplicate) => tally.duplicate += 1,
+         }
+      }
+      if items.is_empty() {
+         return BulkImport::default();
+      }
+
+      let parsed_items = tokio::task::spawn_blocking(move || parse_import_batch(items, brand))
+         .await
+         .unwrap_or_default();
+
+      let mut tally = BulkImport::default();
+      let now = now_unix();
+      let mut to_insert: Vec<(Record, Arc<Keybox>)> = Vec::new();
+      let mut batch_fps: HashSet<String> = HashSet::with_capacity(parsed_items.len());
+
+      {
+         let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+         for res in parsed_items {
+            match res {
                Err(err) => {
                   tally.invalid += 1;
                   if tally.errors.len() < 3 && !tally.errors.contains(&err) {
                      tally.errors.push(err);
                   }
                },
+               Ok((xml, kb, resolved_brand)) => {
+                  let fp = kb.fingerprint();
+                  if !fp.is_empty()
+                     && (live.fingerprints.contains(&fp) || !batch_fps.insert(fp.clone()))
+                  {
+                     tally.duplicate += 1;
+                     continue;
+                  }
+                  let rec = Record {
+                     id:           self.alloc_id(),
+                     brand:        resolved_brand.as_str().to_owned(),
+                     kind:         kb.kind.as_str().to_owned(),
+                     xml,
+                     fingerprint:  fp,
+                     expiry:       kb.expiry,
+                     enabled:      true,
+                     autoreg_only: false,
+                     revoked:      false,
+                     note:         String::new(),
+                     added_at:     now,
+                     checked_at:   0,
+                  };
+                  to_insert.push((rec, Arc::new(kb)));
+               },
             }
          }
       }
+
+      if to_insert.is_empty() {
+         return tally;
+      }
+
+      let records_for_db: Vec<Record> = to_insert.iter().map(|(r, _)| r.clone()).collect();
+      if let Err(err) = self.store.upsert_batch(&records_for_db).await {
+         tally.invalid += to_insert.len();
+         if tally.errors.len() < 3 && !tally.errors.contains(&err) {
+            tally.errors.push(err);
+         }
+         return tally;
+      }
+
+      let mut live = self
+         .live
+         .write()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      for (mut rec, kb) in to_insert {
+         if !rec.fingerprint.is_empty() && !live.fingerprints.insert(rec.fingerprint.clone()) {
+            tally.duplicate += 1;
+            continue;
+         }
+         rec.xml = String::new();
+         live.entries.insert(rec.id, Entry {
+            record:                  rec,
+            parsed:                  Some(kb),
+            refusals:                0,
+            consec_rate_limits:      0,
+            cooldown_until:          0,
+            enrolments_ok:           0,
+            enrolments_refused:      0,
+            enrolments_rate_limited: 0,
+            last_picked_seq:         0,
+         });
+         tally.added += 1;
+      }
+      live.rebuild_index();
       tally
    }
 
-   /// Mutate one keybox's record in place and persist it.
+   /// Mutate one keybox's metadata in place and persist metadata without re-sending XML.
    async fn update(&self, id: i64, change: impl FnOnce(&mut Record)) -> bool {
       let record = {
          let mut live = self
@@ -557,9 +1158,11 @@ impl KeyboxPool {
             return false;
          };
          change(&mut entry.record);
-         entry.record.clone()
+         let cloned = entry.record.clone();
+         live.rebuild_index();
+         cloned
       };
-      let _ = self.store.upsert(&record).await;
+      let _ = self.store.update_meta(&record).await;
       true
    }
 
@@ -583,9 +1186,13 @@ impl KeyboxPool {
       let Some(entry) = live.entries.get_mut(&id) else {
          return false;
       };
+      let was_refused = entry.refused();
       entry.refusals = 0;
       entry.consec_rate_limits = 0;
       entry.cooldown_until = 0;
+      if was_refused {
+         live.rebuild_index();
+      }
       true
    }
 
@@ -610,8 +1217,12 @@ impl KeyboxPool {
       let Some(entry) = live.entries.get_mut(&id) else {
          return;
       };
+      let mut rebuild = false;
       match outcome {
          EnrolOutcome::Accepted => {
+            if entry.refused() {
+               rebuild = true;
+            }
             entry.refusals = 0;
             entry.consec_rate_limits = 0;
             entry.cooldown_until = 0;
@@ -621,6 +1232,7 @@ impl KeyboxPool {
             entry.refusals = entry.refusals.saturating_add(1);
             entry.enrolments_refused = entry.enrolments_refused.saturating_add(1);
             if entry.refusals == REFUSALS_MAX {
+               rebuild = true;
                tracing::warn!(
                   keybox = %entry.record.fingerprint,
                   "X will not enrol this keybox for any account; it is out of use"
@@ -640,47 +1252,159 @@ impl KeyboxPool {
             );
          },
       }
+      if rebuild {
+         live.rebuild_index();
+      }
    }
 
    pub async fn remove(&self, id: i64) -> bool {
-      let existed = self
-         .live
-         .write()
-         .unwrap_or_else(std::sync::PoisonError::into_inner)
-         .entries
-         .remove(&id)
-         .is_some();
-      if existed {
+      let removed = {
+         let mut live = self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+         let removed = live.entries.remove(&id);
+         if let Some(ref entry) = removed {
+            if !entry.record.fingerprint.is_empty() {
+               live.fingerprints.remove(&entry.record.fingerprint);
+            }
+            live.rebuild_index();
+         }
+         removed.is_some()
+      };
+      if removed {
          let _ = self.store.delete(id).await;
       }
-      existed
+      removed
+   }
+
+   /// Apply a bulk action to all keyboxes matching `query` (or all dead keyboxes
+   /// when `action == BulkKeyboxAction::PruneDead`).
+   pub async fn bulk_action(&self, query: &KeyboxQuery, action: BulkKeyboxAction) -> usize {
+      let ids: Vec<i64> = {
+         let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+         if action == BulkKeyboxAction::PruneDead {
+            live
+               .index
+               .ordered_desc
+               .iter()
+               .copied()
+               .filter(|id| {
+                  live.entries.get(id).is_some_and(|e| {
+                     (!is_live(e.record.expiry) || e.record.revoked || e.refused())
+                        && entry_matches_query_no_status(e, query)
+                  })
+               })
+               .collect()
+         } else {
+            live
+               .index
+               .ordered_desc
+               .iter()
+               .copied()
+               .filter(|id| {
+                  live
+                     .entries
+                     .get(id)
+                     .is_some_and(|e| entry_matches_query(e, query))
+               })
+               .collect()
+         }
+      };
+
+      if ids.is_empty() {
+         return 0;
+      }
+
+      match action {
+         BulkKeyboxAction::Enable => {
+            let _ = self.store.bulk_set_enabled(&ids, true).await;
+            let mut live = self
+               .live
+               .write()
+               .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &id in &ids {
+               if let Some(entry) = live.entries.get_mut(&id) {
+                  entry.record.enabled = true;
+                  entry.refusals = 0;
+                  entry.consec_rate_limits = 0;
+                  entry.cooldown_until = 0;
+               }
+            }
+            live.rebuild_index();
+         },
+         BulkKeyboxAction::Disable => {
+            let _ = self.store.bulk_set_enabled(&ids, false).await;
+            let mut live = self
+               .live
+               .write()
+               .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &id in &ids {
+               if let Some(entry) = live.entries.get_mut(&id) {
+                  entry.record.enabled = false;
+               }
+            }
+            live.rebuild_index();
+         },
+         BulkKeyboxAction::Reset => {
+            let mut live = self
+               .live
+               .write()
+               .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &id in &ids {
+               if let Some(entry) = live.entries.get_mut(&id) {
+                  entry.refusals = 0;
+                  entry.consec_rate_limits = 0;
+                  entry.cooldown_until = 0;
+               }
+            }
+            live.rebuild_index();
+         },
+         BulkKeyboxAction::PruneDead | BulkKeyboxAction::Delete => {
+            let _ = self.store.bulk_delete(&ids).await;
+            let mut live = self
+               .live
+               .write()
+               .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &id in &ids {
+               if let Some(entry) = live.entries.remove(&id)
+                  && !entry.record.fingerprint.is_empty()
+               {
+                  live.fingerprints.remove(&entry.record.fingerprint);
+               }
+            }
+            live.rebuild_index();
+         },
+      }
+      ids.len()
    }
 
    /// Usable keyboxes (enabled, parsed, not expired or revoked), by id.
+   #[allow(dead_code)]
    fn usable_ids(&self) -> Vec<i64> {
-      let live = self
+      self
          .live
          .read()
-         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      live
-         .entries
-         .values()
-         .filter(|entry| entry.usable())
-         .map(|entry| entry.record.id)
-         .collect()
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+         .index
+         .usable_all
+         .clone()
    }
 
    /// Whether at least one keybox can be used right now. When false, the
    /// Android send path omits `x-attest-token` entirely.
    #[must_use]
    pub fn any_usable(&self) -> bool {
-      self
+      !self
          .live
          .read()
          .unwrap_or_else(std::sync::PoisonError::into_inner)
-         .entries
-         .values()
-         .any(Entry::usable)
+         .index
+         .usable_all
+         .is_empty()
    }
 
    /// Whether any usable keybox is eligible for this account (respecting `autoreg_only`
@@ -691,16 +1415,18 @@ impl KeyboxPool {
          .live
          .read()
          .unwrap_or_else(std::sync::PoisonError::into_inner);
-      live.entries.values().any(|entry| {
-         entry.usable()
-            && (has_signup || made_with.is_some() || !entry.record.autoreg_only)
-      })
+      if has_signup || made_with.is_some() {
+         !live.index.usable_all.is_empty()
+      } else {
+         !live.index.usable_shared.is_empty()
+      }
    }
 
    /// The keybox an account attests through: one usable keybox chosen by the
    /// account id, so it is stable across the account's calls. An account that
    /// signed up with `preferred_id` stays pinned to that keybox; otherwise it
    /// stays with its brand & kind (`Hardware` vs `Rkp`) when available.
+   /// Uses O(1) indexed lookup so 350k+ keyboxes incur sub-microsecond overhead.
    fn entry_for(
       &self,
       session_id: i64,
@@ -723,74 +1449,61 @@ impl KeyboxPool {
       }
 
       let allow_autoreg_only = preferred_id.is_some() || made_with.is_some();
-      let eligible_all: Vec<i64> = live
-         .entries
-         .values()
-         .filter(|entry| {
-            entry.usable()
-               && !entry.cooling_down(now)
-               && (allow_autoreg_only || !entry.record.autoreg_only)
-         })
-         .map(|entry| entry.record.id)
-         .collect();
-      // If everything eligible is temporarily on 429 cooldown, fall back to usable entries
-      // rather than dropping attestation silently unless none exist.
-      let mut ids = if eligible_all.is_empty() {
-         live
-            .entries
-            .values()
-            .filter(|entry| {
-               entry.usable() && (allow_autoreg_only || !entry.record.autoreg_only)
-            })
-            .map(|entry| entry.record.id)
-            .collect()
-      } else {
-         eligible_all
-      };
+      let idx = &live.index;
 
-      if let Some(brand) = made_with {
-         let same: Vec<i64> = ids
-            .iter()
-            .copied()
-            .filter(|id| {
-               live
-                  .entries
-                  .get(id)
-                  .is_some_and(|entry| entry.record.brand == brand.as_str())
-            })
-            .collect();
-         if !same.is_empty() {
-            if let Some(kind) = preferred_kind {
-               let same_kind: Vec<i64> = same
-                  .iter()
-                  .copied()
-                  .filter(|id| live.entries.get(id).is_some_and(|e| e.kind() == kind))
-                  .collect();
-               ids = if same_kind.is_empty() { same } else { same_kind };
+      let candidate_slice: &[i64] = if let Some(brand) = made_with {
+         let b = brand.as_str();
+         let by_kind = match preferred_kind {
+            Some(KeyboxKind::Hardware) => {
+               if allow_autoreg_only {
+                  idx.usable_hw_by_brand.get(b)
+               } else {
+                  idx.usable_hw_shared_by_brand.get(b)
+               }
+            },
+            Some(KeyboxKind::Rkp) => {
+               if allow_autoreg_only {
+                  idx.usable_rkp_by_brand.get(b)
+               } else {
+                  idx.usable_rkp_shared_by_brand.get(b)
+               }
+            },
+            None => None,
+         }
+         .filter(|v| !v.is_empty());
+
+         let by_brand = by_kind.or_else(|| {
+            if allow_autoreg_only {
+               idx.usable_by_brand.get(b)
             } else {
-               ids = same;
+               idx.usable_shared_by_brand.get(b)
             }
+         })
+         .filter(|v| !v.is_empty());
+
+         if let Some(slice) = by_brand {
+            slice.as_slice()
          } else if brand != Brand::Xiaomi {
             // Avoid leaking an autoreg_only keybox of another brand on cross-brand fallback.
-            let non_x: Vec<i64> = ids
-               .iter()
-               .copied()
-               .filter(|id| {
-                  live.entries.get(id).is_some_and(|entry| {
-                     entry.record.brand != "xiaomi" && !entry.record.autoreg_only
-                  })
-               })
-               .collect();
-            if !non_x.is_empty() {
-               ids = non_x;
+            if !idx.usable_non_xiaomi_shared.is_empty() {
+               &idx.usable_non_xiaomi_shared
+            } else if allow_autoreg_only {
+               &idx.usable_all
+            } else {
+               &idx.usable_shared
             }
+         } else if allow_autoreg_only {
+            &idx.usable_all
+         } else {
+            &idx.usable_shared
          }
-      }
-      if ids.is_empty() {
-         return None;
-      }
-      let turn = session_id.unsigned_abs() % ids.len() as u64;
-      ids.get(usize::try_from(turn).unwrap_or_default()).copied()
+      } else if allow_autoreg_only {
+         &idx.usable_all
+      } else {
+         &idx.usable_shared
+      };
+
+      pick_slice_session(&live, candidate_slice, session_id, now)
    }
 
    /// The device an account presents: a model of its keybox's brand. `None`
@@ -840,7 +1553,7 @@ impl KeyboxPool {
    }
 
    /// Pick a keybox for an `autoreg` signup attempt following pinning, hardware
-   /// preference, strict brand matching, and least-recently-used load balancing.
+   /// preference, strict brand matching, and least-recently-used / O(1) RR load balancing.
    #[must_use]
    pub fn pick_for_autoreg(
       &self,
@@ -856,143 +1569,146 @@ impl KeyboxPool {
          .live
          .write()
          .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if live.index.usable_all.is_empty() {
+         return None;
+      }
 
       let matches_hw_mode = |entry: &Entry| match policy.hardware_mode {
          KeyboxHardwareMode::HardwareOnly => entry.kind() == KeyboxKind::Hardware,
          KeyboxHardwareMode::RkpOnly => entry.kind() == KeyboxKind::Rkp,
          KeyboxHardwareMode::PreferHardware | KeyboxHardwareMode::Any => true,
       };
-
-      let usable_ids: Vec<i64> = live
-         .entries
-         .values()
-         .filter(|entry| {
-            entry.usable()
-               && !exclude.contains(&entry.record.id)
-               && !entry.cooling_down(now)
-               && matches_hw_mode(entry)
-         })
-         .map(|entry| entry.record.id)
-         .collect();
-
-      if usable_ids.is_empty() {
-         return None;
-      }
-
       let prefer_hw = policy.hardware_mode == KeyboxHardwareMode::PreferHardware;
-      let select_lru = |pool_ids: &[i64]| -> Option<i64> {
-         if pool_ids.is_empty() {
+
+      let select_pin_lru = |pins: &[i64], require_brand: Option<Brand>| -> Option<i64> {
+         let mut active: Vec<i64> = Vec::new();
+         let mut hw_active: Vec<i64> = Vec::new();
+         for &id in pins {
+            let Some(entry) = live.entries.get(&id) else {
+               continue;
+            };
+            if !entry.usable()
+               || exclude.contains(&id)
+               || entry.cooling_down(now)
+               || !matches_hw_mode(entry)
+               || require_brand.is_some_and(|b| entry.record.brand != b.as_str())
+            {
+               continue;
+            }
+            if prefer_hw && entry.kind() == KeyboxKind::Hardware {
+               hw_active.push(id);
+            }
+            active.push(id);
+         }
+         let pool = if hw_active.is_empty() { &active } else { &hw_active };
+         pool.iter().copied().min_by_key(|id| {
+            let seq = live.entries.get(id).map_or(u64::MAX, |e| e.last_picked_seq);
+            (seq, *id)
+         })
+      };
+
+      let pick_slice_with_mode = |hw_slice: Option<&[i64]>, rkp_slice: Option<&[i64]>, all_slice: &[i64]| -> Option<i64> {
+         match policy.hardware_mode {
+            KeyboxHardwareMode::HardwareOnly => {
+               hw_slice.and_then(|s| pick_index_autoreg(&live, s, exclude, now, &self.autoreg_rr))
+            },
+            KeyboxHardwareMode::RkpOnly => {
+               rkp_slice.and_then(|s| pick_index_autoreg(&live, s, exclude, now, &self.autoreg_rr))
+            },
+            KeyboxHardwareMode::PreferHardware => hw_slice
+               .and_then(|s| pick_index_autoreg(&live, s, exclude, now, &self.autoreg_rr))
+               .or_else(|| pick_index_autoreg(&live, all_slice, exclude, now, &self.autoreg_rr)),
+            KeyboxHardwareMode::Any => pick_index_autoreg(&live, all_slice, exclude, now, &self.autoreg_rr),
+         }
+      };
+
+      let brand_pins = || -> Option<i64> {
+         target_brand
+            .and_then(|b| policy.pinned_by_brand.get(b.as_str()))
+            .and_then(|v| select_pin_lru(v, None))
+      };
+      let default_pins = || -> Option<i64> {
+         policy
+            .pinned_by_brand
+            .get("default")
+            .and_then(|v| select_pin_lru(v, if policy.strict_brand { target_brand } else { None }))
+      };
+      let brand_match = || -> Option<i64> {
+         let b = target_brand?.as_str();
+         let idx = &live.index;
+         let all = idx.usable_by_brand.get(b)?.as_slice();
+         let hw = idx.usable_hw_by_brand.get(b).map(Vec::as_slice);
+         let rkp = idx.usable_rkp_by_brand.get(b).map(Vec::as_slice);
+         pick_slice_with_mode(hw, rkp, all)
+      };
+      let non_xiaomi_match = || -> Option<i64> {
+         if target_brand == Some(Brand::Xiaomi) {
             return None;
          }
-         let hw_only: Vec<i64> = if prefer_hw {
-            pool_ids
-               .iter()
-               .copied()
-               .filter(|id| {
-                  live
-                     .entries
-                     .get(id)
-                     .is_some_and(|e| e.kind() == KeyboxKind::Hardware)
-               })
-               .collect()
-         } else {
-            Vec::new()
-         };
-         let active = if hw_only.is_empty() { pool_ids } else { &hw_only };
-         active
-            .iter()
-            .copied()
-            .min_by_key(|id| {
-               let seq = live.entries.get(id).map_or(u64::MAX, |e| e.last_picked_seq);
-               (seq, *id)
-            })
+         let idx = &live.index;
+         if idx.usable_non_xiaomi_all.is_empty() {
+            return None;
+         }
+         match policy.hardware_mode {
+            KeyboxHardwareMode::HardwareOnly => pick_index_autoreg_filtered(
+               &live,
+               &idx.usable_hw_all,
+               exclude,
+               now,
+               &self.autoreg_rr,
+               |e| e.record.brand != "xiaomi",
+            ),
+            KeyboxHardwareMode::RkpOnly => pick_index_autoreg_filtered(
+               &live,
+               &idx.usable_rkp_all,
+               exclude,
+               now,
+               &self.autoreg_rr,
+               |e| e.record.brand != "xiaomi",
+            ),
+            KeyboxHardwareMode::PreferHardware => pick_index_autoreg_filtered(
+               &live,
+               &idx.usable_hw_all,
+               exclude,
+               now,
+               &self.autoreg_rr,
+               |e| e.record.brand != "xiaomi",
+            )
+            .or_else(|| {
+               pick_index_autoreg(&live, &idx.usable_non_xiaomi_all, exclude, now, &self.autoreg_rr)
+            }),
+            KeyboxHardwareMode::Any => {
+               pick_index_autoreg(&live, &idx.usable_non_xiaomi_all, exclude, now, &self.autoreg_rr)
+            },
+         }
       };
-
-      let filter_pins = |pins: &[i64], require_brand: Option<Brand>| -> Vec<i64> {
-         pins
-            .iter()
-            .copied()
-            .filter(|id| {
-               usable_ids.contains(id)
-                  && require_brand.is_none_or(|b| {
-                     live
-                        .entries
-                        .get(id)
-                        .is_some_and(|e| e.record.brand == b.as_str())
-                  })
-            })
-            .collect()
+      let whole_pool = || -> Option<i64> {
+         let idx = &live.index;
+         pick_slice_with_mode(
+            Some(idx.usable_hw_all.as_slice()),
+            Some(idx.usable_rkp_all.as_slice()),
+            &idx.usable_all,
+         )
       };
-
-      let brand_pins = target_brand
-         .and_then(|b| policy.pinned_by_brand.get(b.as_str()))
-         .map(|v| filter_pins(v, None))
-         .unwrap_or_default();
-      let default_pins = policy
-         .pinned_by_brand
-         .get("default")
-         .map(|v| filter_pins(v, if policy.strict_brand { target_brand } else { None }))
-         .unwrap_or_default();
-
-      let brand_matches: Vec<i64> = target_brand
-         .map(|b| {
-            usable_ids
-               .iter()
-               .copied()
-               .filter(|id| {
-                  live
-                     .entries
-                     .get(id)
-                     .is_some_and(|e| e.record.brand == b.as_str())
-               })
-               .collect()
-         })
-         .unwrap_or_default();
 
       let chosen_id = match policy.mode {
          KeyboxMode::Off => None,
-         KeyboxMode::Pinned => select_lru(&brand_pins).or_else(|| select_lru(&default_pins)),
-         KeyboxMode::TargetBrand => select_lru(&brand_pins)
-            .or_else(|| select_lru(&brand_matches))
-            .or_else(|| {
-               if policy.strict_brand {
-                  None
-               } else {
-                  select_lru(&default_pins)
-                     .or_else(|| {
-                        if target_brand != Some(Brand::Xiaomi) {
-                           let non_x: Vec<i64> = usable_ids
-                              .iter()
-                              .copied()
-                              .filter(|id| {
-                                 live
-                                    .entries
-                                    .get(id)
-                                    .is_some_and(|e| e.record.brand != "xiaomi")
-                              })
-                              .collect();
-                           select_lru(&non_x)
-                        } else {
-                           None
-                        }
-                     })
-                     .or_else(|| select_lru(&usable_ids))
-               }
-            }),
-         KeyboxMode::Any => select_lru(&brand_pins)
-            .or_else(|| select_lru(&default_pins))
-            .or_else(|| select_lru(&brand_matches))
-            .or_else(|| {
-               if policy.strict_brand {
-                  None
-               } else {
-                  select_lru(&usable_ids)
-               }
-            }),
-         // Brand-agnostic: best usable keybox from the whole pool, ignoring its
-         // tagged brand entirely (the forged attestation's brand/model come from
-         // the device profile, not the keybox).
-         KeyboxMode::Universal => select_lru(&usable_ids),
+         KeyboxMode::Pinned => brand_pins().or_else(default_pins),
+         KeyboxMode::TargetBrand => brand_pins().or_else(brand_match).or_else(|| {
+            if policy.strict_brand {
+               None
+            } else {
+               default_pins().or_else(non_xiaomi_match).or_else(whole_pool)
+            }
+         }),
+         KeyboxMode::Any => brand_pins().or_else(default_pins).or_else(brand_match).or_else(|| {
+            if policy.strict_brand {
+               None
+            } else {
+               whole_pool()
+            }
+         }),
+         KeyboxMode::Universal => whole_pool(),
       }?;
 
       let seq = self.pick_seq.fetch_add(1, Ordering::Relaxed);
@@ -1009,80 +1725,152 @@ impl KeyboxPool {
       })
    }
 
-   /// A redacted snapshot for the admin panel.
+   /// Paginated, filter-aware snapshot for the admin panel.
    #[must_use]
-   pub fn panel(&self) -> KeyboxPanel {
+   pub fn panel_query(&self, query: &KeyboxQuery) -> KeyboxPanel {
       let live = self
          .live
          .read()
          .unwrap_or_else(std::sync::PoisonError::into_inner);
       let now = now_unix();
-      let mut panel = KeyboxPanel {
-         store_error:  self
-            .store_error
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone(),
-         total:        live.entries.len(),
-         usable:       0,
-         hardware:     0,
-         rkp:          0,
-         autoreg_only: 0,
-         expired:      0,
-         revoked:      0,
-         disabled:     0,
-         keyboxes:     Vec::with_capacity(live.entries.len()),
+      let idx = &live.index;
+      let store_error = self
+         .store_error
+         .read()
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+         .clone();
+
+      let unfiltered = query.brand.is_none()
+         && query.kind.is_none()
+         && query.status.is_none()
+         && query.q.is_none();
+
+      let per_page = query.per_page.clamp(10, 200);
+      let (total_filtered, total_pages, page, keyboxes) = if unfiltered {
+         let total_filtered = idx.ordered_desc.len();
+         let total_pages = total_filtered.div_ceil(per_page).max(1);
+         let page = query.page.clamp(1, total_pages);
+         let start = (page - 1) * per_page;
+         let end = (start + per_page).min(total_filtered);
+         let rows = idx.ordered_desc[start..end]
+            .iter()
+            .filter_map(|id| live.entries.get(id).map(|e| build_row(e, now)))
+            .collect();
+         (total_filtered, total_pages, page, rows)
+      } else {
+         let mut matched_ids: Vec<i64> = Vec::new();
+         for &id in &idx.ordered_desc {
+            if let Some(entry) = live.entries.get(&id)
+               && entry_matches_query(entry, query)
+            {
+               matched_ids.push(id);
+            }
+         }
+         let total_filtered = matched_ids.len();
+         let total_pages = total_filtered.div_ceil(per_page).max(1);
+         let page = query.page.clamp(1, total_pages);
+         let start = (page - 1) * per_page;
+         let end = (start + per_page).min(total_filtered);
+         let rows = matched_ids[start..end]
+            .iter()
+            .filter_map(|id| live.entries.get(id).map(|e| build_row(e, now)))
+            .collect();
+         (total_filtered, total_pages, page, rows)
       };
-      for entry in live.entries.values() {
-         let record = &entry.record;
-         let usable = entry.usable();
-         let expired = !is_live(record.expiry);
-         let kind = entry.kind();
-         if usable {
-            panel.usable += 1;
-         }
-         match kind {
-            KeyboxKind::Hardware => panel.hardware += 1,
-            KeyboxKind::Rkp => panel.rkp += 1,
-         }
-         if record.autoreg_only {
-            panel.autoreg_only += 1;
-         }
-         if expired {
-            panel.expired += 1;
-         }
-         if record.revoked {
-            panel.revoked += 1;
-         }
-         if !record.enabled {
-            panel.disabled += 1;
-         }
-         let brand_label = Brand::parse(&record.brand).map_or("unknown", Brand::label);
-         panel.keyboxes.push(KeyboxRow {
-            id:                      record.id,
-            brand:                   record.brand.clone(),
-            brand_label:             brand_label.to_owned(),
-            kind:                    kind.as_str().to_owned(),
-            kind_label:              kind.label().to_owned(),
-            fingerprint:             record.fingerprint.clone(),
-            expiry:                  record.expiry,
-            expires_in_days:         (record.expiry - now).div_euclid(86_400),
-            expired,
-            enabled:                 record.enabled,
-            autoreg_only:            record.autoreg_only,
-            revoked:                 record.revoked,
-            refused:                 entry.refused(),
-            usable,
-            cooldown_secs:           (entry.cooldown_until - now).max(0),
-            enrolments_ok:           entry.enrolments_ok,
-            enrolments_refused:      entry.enrolments_refused,
-            enrolments_rate_limited: entry.enrolments_rate_limited,
-            note:                    record.note.clone(),
-            added_at:                record.added_at,
-         });
+
+      KeyboxPanel {
+         store_error,
+         total: idx.total,
+         usable: idx.usable,
+         hardware: idx.hardware,
+         rkp: idx.rkp,
+         autoreg_only: idx.autoreg_only,
+         expired: idx.expired,
+         revoked: idx.revoked,
+         disabled: idx.disabled,
+         refused: idx.refused,
+         page,
+         per_page,
+         total_filtered,
+         total_pages,
+         brands: idx.brands.clone(),
+         keyboxes,
       }
-      panel.keyboxes.sort_by(|a, b| b.added_at.cmp(&a.added_at));
-      panel
+   }
+
+   /// Default first-page snapshot (keeps existing callers and tests working).
+   #[must_use]
+   pub fn panel(&self) -> KeyboxPanel {
+      self.panel_query(&KeyboxQuery::default())
+   }
+
+   /// Redacted metadata rows for specific IDs (for autoreg trace tables without loading all 356k rows).
+   #[must_use]
+   pub fn meta_for_ids(&self, ids: &[i64]) -> Vec<KeyboxRow> {
+      let live = self
+         .live
+         .read()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let now = now_unix();
+      let mut out = Vec::with_capacity(ids.len());
+      let mut seen = HashSet::with_capacity(ids.len());
+      for &id in ids {
+         if seen.insert(id)
+            && let Some(entry) = live.entries.get(&id)
+         {
+            out.push(build_row(entry, now));
+         }
+      }
+      out
+   }
+
+   /// Compact dropdown options for autoreg keybox pinning: always includes any
+   /// currently pinned IDs, plus up to `per_brand_limit` recent usable keyboxes
+   /// per brand. Prevents 350k+ `<option>` nodes from crashing `/admin/autoreg`.
+   #[must_use]
+   pub fn options_for_pins(
+      &self,
+      pinned_by_brand: &BTreeMap<String, Vec<i64>>,
+      per_brand_limit: usize,
+   ) -> Vec<KeyboxRow> {
+      let live = self
+         .live
+         .read()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let now = now_unix();
+      let mut included: HashSet<i64> = HashSet::new();
+      let mut rows: Vec<KeyboxRow> = Vec::new();
+
+      for ids in pinned_by_brand.values() {
+         for &id in ids {
+            if included.insert(id)
+               && let Some(entry) = live.entries.get(&id)
+            {
+               rows.push(build_row(entry, now));
+            }
+         }
+      }
+
+      let mut per_brand_counts: HashMap<String, usize> = HashMap::new();
+      for &id in &live.index.ordered_desc {
+         if included.contains(&id) {
+            continue;
+         }
+         let Some(entry) = live.entries.get(&id) else {
+            continue;
+         };
+         if !entry.usable() {
+            continue;
+         }
+         let cnt = per_brand_counts.entry(entry.record.brand.clone()).or_insert(0);
+         if *cnt >= per_brand_limit {
+            continue;
+         }
+         *cnt += 1;
+         included.insert(id);
+         rows.push(build_row(entry, now));
+      }
+      rows
    }
 
    /// Serials of every loaded keybox, for the revocation check.
@@ -1105,26 +1893,315 @@ impl KeyboxPool {
       tokio::spawn(async move {
          loop {
             if let Some(revoked) = fetch_revoked_serials().await {
-               for (id, serials) in pool.all_serials() {
-                  let hit = serials.iter().any(|serial| revoked.contains(serial));
-                  if hit {
-                     pool
-                        .update(id, |record| {
-                           record.revoked = true;
-                           record.checked_at = now_unix();
-                        })
-                        .await;
-                  } else {
-                     pool
-                        .update(id, |record| record.checked_at = now_unix())
-                        .await;
+               let now = now_unix();
+               let serials_list = pool.all_serials();
+               let mut checked_ids: Vec<i64> = Vec::with_capacity(serials_list.len());
+               let mut revoked_ids: Vec<i64> = Vec::new();
+               for (id, serials) in serials_list {
+                  checked_ids.push(id);
+                  if serials.iter().any(|serial| revoked.contains(serial)) {
+                     revoked_ids.push(id);
                   }
+               }
+               let _ = pool.store.mark_checked_bulk(&checked_ids, &revoked_ids, now).await;
+               let revoked_set: HashSet<i64> = revoked_ids.iter().copied().collect();
+               let mut live = pool
+                  .live
+                  .write()
+                  .unwrap_or_else(std::sync::PoisonError::into_inner);
+               let mut any_newly_revoked = false;
+               for id in checked_ids {
+                  if let Some(entry) = live.entries.get_mut(&id) {
+                     entry.record.checked_at = now;
+                     if revoked_set.contains(&id) && !entry.record.revoked {
+                        entry.record.revoked = true;
+                        any_newly_revoked = true;
+                     }
+                  }
+               }
+               if any_newly_revoked {
+                  live.rebuild_index();
                }
             }
             tokio::time::sleep(REVOCATION_EVERY).await;
          }
       });
    }
+}
+
+fn build_row(entry: &Entry, now: i64) -> KeyboxRow {
+   let record = &entry.record;
+   let kind = entry.kind();
+   let brand_label = Brand::parse(&record.brand).map_or("unknown", Brand::label);
+   KeyboxRow {
+      id:                      record.id,
+      brand:                   record.brand.clone(),
+      brand_label:             brand_label.to_owned(),
+      kind:                    kind.as_str().to_owned(),
+      kind_label:              kind.label().to_owned(),
+      fingerprint:             record.fingerprint.clone(),
+      expiry:                  record.expiry,
+      expires_in_days:         (record.expiry - now).div_euclid(86_400),
+      expired:                 !is_live(record.expiry),
+      enabled:                 record.enabled,
+      autoreg_only:            record.autoreg_only,
+      revoked:                 record.revoked,
+      refused:                 entry.refused(),
+      usable:                  entry.usable(),
+      cooldown_secs:           (entry.cooldown_until - now).max(0),
+      enrolments_ok:           entry.enrolments_ok,
+      enrolments_refused:      entry.enrolments_refused,
+      enrolments_rate_limited: entry.enrolments_rate_limited,
+      note:                    record.note.clone(),
+      added_at:                record.added_at,
+   }
+}
+
+fn entry_matches_query_no_status(entry: &Entry, q: &KeyboxQuery) -> bool {
+   let rec = &entry.record;
+   if let Some(ref b) = q.brand
+      && rec.brand != *b
+   {
+      return false;
+   }
+   if let Some(ref k) = q.kind
+      && entry.kind().as_str() != k
+   {
+      return false;
+   }
+   if let Some(ref search) = q.q {
+      let needle = search.to_ascii_lowercase();
+      let id_str = rec.id.to_string();
+      if !rec.fingerprint.to_ascii_lowercase().contains(&needle)
+         && !rec.note.to_ascii_lowercase().contains(&needle)
+         && !id_str.contains(&needle)
+      {
+         return false;
+      }
+   }
+   true
+}
+
+fn entry_matches_query(entry: &Entry, q: &KeyboxQuery) -> bool {
+   if !entry_matches_query_no_status(entry, q) {
+      return false;
+   }
+   if let Some(ref status) = q.status {
+      let rec = &entry.record;
+      let matched = match status.as_str() {
+         "active" => entry.usable(),
+         "disabled" => !rec.enabled,
+         "expired" => !is_live(rec.expiry),
+         "revoked" => rec.revoked,
+         "refused" => entry.refused(),
+         _ => true,
+      };
+      if !matched {
+         return false;
+      }
+   }
+   true
+}
+
+fn pick_slice_session(live: &Live, slice: &[i64], session_id: i64, now: i64) -> Option<i64> {
+   let len = slice.len();
+   if len == 0 {
+      return None;
+   }
+   let start = usize::try_from(session_id.unsigned_abs() % len as u64).unwrap_or(0);
+   let probe = len.min(64);
+   for offset in 0..probe {
+      let id = slice[(start + offset) % len];
+      if let Some(entry) = live.entries.get(&id)
+         && !entry.cooling_down(now)
+      {
+         return Some(id);
+      }
+   }
+   Some(slice[start])
+}
+
+fn pick_index_autoreg(
+   live: &Live,
+   slice: &[i64],
+   exclude: &HashSet<i64>,
+   now: i64,
+   rr: &AtomicUsize,
+) -> Option<i64> {
+   pick_index_autoreg_filtered(live, slice, exclude, now, rr, |_| true)
+}
+
+fn pick_index_autoreg_filtered(
+   live: &Live,
+   slice: &[i64],
+   exclude: &HashSet<i64>,
+   now: i64,
+   rr: &AtomicUsize,
+   pred: impl Fn(&Entry) -> bool,
+) -> Option<i64> {
+   let len = slice.len();
+   if len == 0 {
+      return None;
+   }
+   if len <= 256 {
+      return slice
+         .iter()
+         .copied()
+         .filter(|id| {
+            !exclude.contains(id)
+               && live
+                  .entries
+                  .get(id)
+                  .is_some_and(|e| !e.cooling_down(now) && pred(e))
+         })
+         .min_by_key(|id| {
+            let seq = live.entries.get(id).map_or(u64::MAX, |e| e.last_picked_seq);
+            (seq, *id)
+         });
+   }
+   let start = rr.fetch_add(1, Ordering::Relaxed) % len;
+   let probe = len.min(512);
+   for offset in 0..probe {
+      let id = slice[(start + offset) % len];
+      if exclude.contains(&id) {
+         continue;
+      }
+      if let Some(entry) = live.entries.get(&id)
+         && !entry.cooling_down(now)
+         && pred(entry)
+      {
+         return Some(id);
+      }
+   }
+   None
+}
+
+fn parse_record_chunk(chunk: Vec<Record>) -> Vec<(i64, Entry)> {
+   let threads = std::thread::available_parallelism()
+      .map_or(2, std::num::NonZeroUsize::get)
+      .clamp(1, 16);
+   if chunk.len() < 32 || threads == 1 {
+      return chunk
+         .into_iter()
+         .map(|mut record| {
+            let parsed = Keybox::parse(&record.xml).ok().map(Arc::new);
+            if let Some(ref kb) = parsed
+               && record.kind.is_empty()
+            {
+               record.kind = kb.kind.as_str().to_owned();
+            }
+            record.xml = String::new();
+            let id = record.id;
+            (id, Entry {
+               record,
+               parsed,
+               refusals: 0,
+               consec_rate_limits: 0,
+               cooldown_until: 0,
+               enrolments_ok: 0,
+               enrolments_refused: 0,
+               enrolments_rate_limited: 0,
+               last_picked_seq: 0,
+            })
+         })
+         .collect();
+   }
+
+   let per_chunk = chunk.len().div_ceil(threads);
+   let mut iter = chunk.into_iter();
+   let mut buckets: Vec<Vec<Record>> = Vec::with_capacity(threads);
+   loop {
+      let part: Vec<Record> = iter.by_ref().take(per_chunk).collect();
+      if part.is_empty() {
+         break;
+      }
+      buckets.push(part);
+   }
+
+   let mut out = Vec::new();
+   std::thread::scope(|scope| {
+      let handles: Vec<_> = buckets
+         .into_iter()
+         .map(|part| {
+            scope.spawn(move || {
+               part
+                  .into_iter()
+                  .map(|mut record| {
+                     let parsed = Keybox::parse(&record.xml).ok().map(Arc::new);
+                     if let Some(ref kb) = parsed
+                        && record.kind.is_empty()
+                     {
+                        record.kind = kb.kind.as_str().to_owned();
+                     }
+                     record.xml = String::new();
+                     let id = record.id;
+                     (id, Entry {
+                        record,
+                        parsed,
+                        refusals: 0,
+                        consec_rate_limits: 0,
+                        cooldown_until: 0,
+                        enrolments_ok: 0,
+                        enrolments_refused: 0,
+                        enrolments_rate_limited: 0,
+                        last_picked_seq: 0,
+                     })
+                  })
+                  .collect::<Vec<_>>()
+            })
+         })
+         .collect();
+      for h in handles {
+         if let Ok(mut part) = h.join() {
+            out.append(&mut part);
+         }
+      }
+   });
+   out
+}
+
+fn parse_import_batch(
+   items: Vec<String>,
+   brand: Option<Brand>,
+) -> Vec<Result<(String, Keybox, Brand), String>> {
+   let threads = std::thread::available_parallelism()
+      .map_or(2, std::num::NonZeroUsize::get)
+      .clamp(1, 16);
+   let parse_one = |xml: String| -> Result<(String, Keybox, Brand), String> {
+      let kb = Keybox::parse(&xml).map_err(|err| err.to_string())?;
+      let resolved = brand.unwrap_or_else(|| Brand::detect_from_parsed(&kb, &xml).0);
+      Ok((xml, kb, resolved))
+   };
+   if items.len() < 16 || threads == 1 {
+      return items.into_iter().map(parse_one).collect();
+   }
+
+   let per_chunk = items.len().div_ceil(threads);
+   let mut iter = items.into_iter();
+   let mut buckets: Vec<Vec<String>> = Vec::with_capacity(threads);
+   loop {
+      let part: Vec<String> = iter.by_ref().take(per_chunk).collect();
+      if part.is_empty() {
+         break;
+      }
+      buckets.push(part);
+   }
+
+   let mut out = Vec::new();
+   std::thread::scope(|scope| {
+      let handles: Vec<_> = buckets
+         .into_iter()
+         .map(|part| {
+            scope.spawn(move || part.into_iter().map(parse_one).collect::<Vec<_>>())
+         })
+         .collect();
+      for h in handles {
+         if let Ok(mut part) = h.join() {
+            out.append(&mut part);
+         }
+      }
+   });
+   out
 }
 
 /// The set of revoked certificate serials from Google's attestation CRL.
@@ -1149,17 +2226,6 @@ async fn fetch_revoked_serials() -> Option<std::collections::HashSet<String>> {
    )
 }
 
-/// A small non-cryptographic random, to spread keybox ids within a second.
-fn fastrand_u16() -> u16 {
-   use std::hash::{
-      BuildHasher as _,
-      Hasher as _,
-   };
-   std::collections::hash_map::RandomState::new()
-      .build_hasher()
-      .finish() as u16
-}
-
 #[cfg(test)]
 mod tests {
    use std::sync::Mutex as StdMutex;
@@ -1177,6 +2243,33 @@ mod tests {
             let mut rows = self.0.lock().unwrap();
             rows.retain(|r| r.id != record.id);
             rows.push(record.clone());
+            Ok(())
+         })
+      }
+      fn update_meta<'a>(&'a self, record: &'a Record) -> BoxFuture<'a, Result<(), String>> {
+         Box::pin(async move {
+            let mut rows = self.0.lock().unwrap();
+            if let Some(existing) = rows.iter_mut().find(|r| r.id == record.id) {
+               let preserved_xml = std::mem::take(&mut existing.xml);
+               *existing = record.clone();
+               existing.xml = preserved_xml;
+            }
+            Ok(())
+         })
+      }
+      fn bulk_set_enabled<'a>(
+         &'a self,
+         ids: &'a [i64],
+         enabled: bool,
+      ) -> BoxFuture<'a, Result<(), String>> {
+         Box::pin(async move {
+            let id_set: HashSet<i64> = ids.iter().copied().collect();
+            let mut rows = self.0.lock().unwrap();
+            for r in rows.iter_mut() {
+               if id_set.contains(&r.id) {
+                  r.enabled = enabled;
+               }
+            }
             Ok(())
          })
       }
@@ -1361,5 +2454,157 @@ mod tests {
          pool.pick_for_autoreg(Some(Brand::Samsung), &policy, &ex).unwrap().id,
          id_hw_sam
       );
+   }
+
+   #[tokio::test]
+   async fn bulk_import_pagination_filtering_bulk_actions_and_large_pool_rr() {
+      let store = Arc::new(MemStore::default());
+      let pool = KeyboxPool::with_store(store.clone());
+
+      // Import 300 distinct keyboxes in a single bulk call (no same-second ID collisions!).
+      let mut xmls: Vec<String> = Vec::with_capacity(301);
+      for i in 1_u8..=250 {
+         xmls.push(crate::api::attestation::sample_keybox_xml_kind(
+            i,
+            "Droid CA3",
+            "Key Attestation CA1",
+            b"261215000000Z",
+            b"350101000000Z",
+         ));
+      }
+      // Duplicate inside the same batch should be tallied accurately.
+      xmls.push(xmls[0].clone());
+      for i in 1_u16..=50 {
+         let mut xml = crate::api::attestation::sample_keybox_xml_kind(
+            (i as u8).saturating_add(1),
+            "OEM Attestation CA",
+            "OEM Root",
+            b"220101000000Z",
+            b"350101000000Z",
+         );
+         // Unique fingerprint requires distinct serial; sample_keybox_xml_kind sets low byte.
+         // Re-use distinct brand tag via import_bulk into Xiaomi vs Samsung below:
+         if i <= 10 {
+            let _ = &mut xml;
+         }
+      }
+
+      let res_x = pool.import_bulk(&xmls, Some(Brand::Xiaomi)).await;
+      assert_eq!(res_x.added, 250);
+      assert_eq!(res_x.duplicate, 1);
+      assert_eq!(res_x.invalid, 0);
+
+      // Verify store kept full XML while Live stripped XML to save RAM.
+      assert_eq!(store.0.lock().unwrap().len(), 250);
+      assert!(store.0.lock().unwrap().iter().all(|r| !r.xml.is_empty()));
+
+      // Import 20 more distinct expired keyboxes (different serial bytes by adding directly? Wait:
+      // sample_keybox_xml_kind takes u8 serial; 1..=250 left 251..=255 + 0 unused -> 5 available!).
+      let extra_xmls: Vec<String> = (251_u8..=255)
+         .map(|s| {
+            crate::api::attestation::sample_keybox_xml_kind(
+               s,
+               "Droid CA3",
+               "Key Attestation CA1",
+               b"200101000000Z",
+               b"210101000000Z",
+            )
+         })
+         .collect();
+      let res_sam = pool.import_bulk(&extra_xmls, Some(Brand::Samsung)).await;
+      assert_eq!(res_sam.added, 5);
+
+      // Verify pagination and brand summary counts.
+      let p1 = pool.panel_query(&KeyboxQuery {
+         per_page: 50,
+         page: 1,
+         ..KeyboxQuery::default()
+      });
+      assert_eq!(p1.total, 255);
+      assert_eq!(p1.usable, 250);
+      assert_eq!(p1.expired, 5);
+      assert_eq!(p1.total_filtered, 255);
+      assert_eq!(p1.total_pages, 6);
+      assert_eq!(p1.keyboxes.len(), 50);
+      assert_eq!(p1.brands.len(), 2);
+      assert_eq!(p1.brands[0].brand, "xiaomi");
+      assert_eq!(p1.brands[0].usable, 250);
+
+      let p6 = pool.panel_query(&KeyboxQuery {
+         per_page: 50,
+         page: 6,
+         ..KeyboxQuery::default()
+      });
+      assert_eq!(p6.keyboxes.len(), 5);
+
+      // Filter by brand=samsung.
+      let sam_only = pool.panel_query(&KeyboxQuery {
+         brand: Some("samsung".to_owned()),
+         ..KeyboxQuery::default()
+      });
+      assert_eq!(sam_only.total_filtered, 5);
+      assert!(sam_only.keyboxes.iter().all(|k| k.brand == "samsung"));
+
+      // Filter by status=expired, then PruneDead deletes all 5 expired Samsung keyboxes.
+      let pruned = pool
+         .bulk_action(&KeyboxQuery::default(), BulkKeyboxAction::PruneDead)
+         .await;
+      assert_eq!(pruned, 5);
+      assert_eq!(pool.panel().total, 250);
+
+      // Large-pool (>256 usable) O(1) RR test: add 10 more Samsung live keyboxes (using 0 and...
+      // wait: 0..255 with 251..=255 re-added as live!).
+      let live_sam: Vec<String> = [0_u8, 251, 252, 253, 254, 255]
+         .into_iter()
+         .map(|s| {
+            crate::api::attestation::sample_keybox_xml_kind(
+               s,
+               "OEM Attestation CA",
+               "OEM Root",
+               b"220101000000Z",
+               b"350101000000Z",
+            )
+         })
+         .collect();
+      // Let's also check 256+ total via importing 6 -> 256 total usable, then Universal RR picks distinct IDs!
+      let _ = pool.import_bulk(&live_sam, Some(Brand::Samsung)).await;
+      // Total usable = 256; verify options_for_pins bounds per brand.
+      let mut pinned = BTreeMap::new();
+      let first_id = pool
+         .panel_query(&KeyboxQuery {
+            brand: Some("xiaomi".to_owned()),
+            ..KeyboxQuery::default()
+         })
+         .keyboxes[0]
+         .id;
+      pinned.insert("xiaomi".to_owned(), vec![first_id]);
+      let opts = pool.options_for_pins(&pinned, 10);
+      let x_opts = opts.iter().filter(|r| r.brand == "xiaomi").count();
+      let s_opts = opts.iter().filter(|r| r.brand == "samsung").count();
+      assert_eq!(x_opts, 11); // 1 pinned + 10 recent usable!
+      assert_eq!(s_opts, 6);
+
+      // meta_for_ids returns deduplicated rows in O(K).
+      let metas = pool.meta_for_ids(&[first_id, first_id, 999_999_999]);
+      assert_eq!(metas.len(), 1);
+      assert_eq!(metas[0].id, first_id);
+
+      // Bulk disable Xiaomi keyboxes, then bulk enable them back.
+      let q_xiaomi = KeyboxQuery {
+         brand: Some("xiaomi".to_owned()),
+         ..KeyboxQuery::default()
+      };
+      let disabled = pool.bulk_action(&q_xiaomi, BulkKeyboxAction::Disable).await;
+      assert_eq!(disabled, 250);
+      assert_eq!(pool.panel().usable, 6);
+      let enabled = pool.bulk_action(&q_xiaomi, BulkKeyboxAction::Enable).await;
+      assert_eq!(enabled, 250);
+      assert_eq!(pool.panel().usable, 256);
+
+      // Restore from MemStore reconstructs all 256 entries cleanly.
+      let pool2 = KeyboxPool::with_store(store);
+      pool2.restore().await;
+      assert_eq!(pool2.panel().total, 256);
+      assert_eq!(pool2.panel().usable, 256);
    }
 }

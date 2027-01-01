@@ -155,7 +155,7 @@
     return Boolean(
       active instanceof Element &&
       active.matches('input, select, textarea') &&
-      active.closest('#keybox-submit')
+      active.closest('#keybox-submit, #keybox-filters')
     );
   }
 
@@ -2068,11 +2068,12 @@
 
   // A JSON post to an administrator action. Rejects with the server's own
   // sentence when it gave one.
-  async function postJson(path, body) {
+  async function postJson(path, body, signal) {
     const response = await fetch(path, {
       method: 'POST',
       credentials: 'same-origin',
       cache: 'no-store',
+      signal,
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json'
@@ -3565,14 +3566,20 @@
     return document.getElementById('keyboxes-status') || document.getElementById('stats-status');
   }
 
+  let keyboxAbort = null;
+
+  function keyboxActionButtons() {
+    return Array.from(document.querySelectorAll(
+      '[data-keybox-submit], [data-keybox-bulk], [data-keybox-archive], [data-keybox-bulk-action], [data-keybox-enable], [data-keybox-disable], [data-keybox-role], [data-keybox-reset], [data-keybox-delete]'
+    ));
+  }
+
   // One keybox action at a time. `keepDraft` carries a keybox still being
   // pasted across the reload an action on another keybox causes.
   async function runKeyboxAction(pending, path, body, fallback, keepDraft) {
     if (keyboxBusy) return;
     keyboxBusy = true;
-    const buttons = Array.from(document.querySelectorAll(
-      '[data-keybox-submit], [data-keybox-enable], [data-keybox-disable], [data-keybox-role], [data-keybox-reset], [data-keybox-delete]'
-    ));
+    const buttons = keyboxActionButtons();
     const wasDisabled = buttons.map((button) => button.disabled);
     for (const button of buttons) {
       button.disabled = true;
@@ -3629,44 +3636,267 @@
     );
   }
 
-  // Bulk upload: read every selected .xml file in the browser and post them as
-  // one array. The brand select applies to all (or Auto-detect per keybox).
+  function collectSelectedKeyboxFiles() {
+    const filesInput = document.getElementById('keybox-files');
+    const folderInput = document.getElementById('keybox-folder');
+    const picked = [];
+    if (filesInput && filesInput.files) {
+      for (const f of filesInput.files) picked.push(f);
+    }
+    if (folderInput && folderInput.files) {
+      for (const f of folderInput.files) {
+        const name = (f.name || '').toLowerCase();
+        if (name.endsWith('.xml') || name.endsWith('.txt')) {
+          picked.push(f);
+        }
+      }
+    }
+    return picked;
+  }
+
+  // Chunked bulk upload: slice up to 400 files / ~2.5 MB per HTTP POST so
+  // uploading 150k-350k files from a browser never runs out of memory or hits
+  // proxy/request timeouts, with live progress and a Cancel button.
   async function handleKeyboxBulk() {
-    const input = document.getElementById('keybox-files');
-    const files = input && input.files ? Array.from(input.files) : [];
+    if (keyboxBusy) return;
+    const files = collectSelectedKeyboxFiles();
     if (!files.length) {
-      setStatusBanner(keyboxBanner(), 'Choose one or more keybox .xml files first.', 'error');
+      setStatusBanner(keyboxBanner(), 'Choose keybox .xml files or a folder first.', 'error');
       return;
     }
     const brand = document.getElementById('keybox-brand')?.value || 'auto';
-    setStatusBanner(keyboxBanner(), 'Reading ' + files.length + ' file(s)...', 'warn');
-    let xmls;
+    const buttons = keyboxActionButtons();
+    const cancelBtn = document.querySelector('[data-keybox-cancel]');
+    keyboxBusy = true;
+    keyboxAbort = new AbortController();
+    for (const b of buttons) b.disabled = true;
+    if (cancelBtn) cancelBtn.hidden = false;
+    syncCountdownText();
+
+    const MAX_FILES_PER_BATCH = 400;
+    const MAX_BYTES_PER_BATCH = 2.5 * 1024 * 1024;
+    let idx = 0;
+    let batchNum = 0;
+    let totalAdded = 0;
+    let totalDup = 0;
+    let totalInvalid = 0;
+    let emptyFiles = 0;
+    const startedMs = Date.now();
+    let cancelled = false;
+
     try {
-      xmls = await Promise.all(files.map((file) => file.text()));
+      while (idx < files.length) {
+        if (keyboxAbort.signal.aborted) {
+          cancelled = true;
+          break;
+        }
+        const batchFiles = [];
+        let batchBytes = 0;
+        while (idx < files.length && batchFiles.length < MAX_FILES_PER_BATCH) {
+          const f = files[idx];
+          if (batchFiles.length > 0 && batchBytes + (f.size || 0) > MAX_BYTES_PER_BATCH) {
+            break;
+          }
+          batchFiles.push(f);
+          batchBytes += f.size || 0;
+          idx++;
+        }
+        batchNum++;
+
+        const texts = await Promise.all(batchFiles.map((f) => f.text()));
+        const xmls = texts.filter((t) => t && t.trim());
+        emptyFiles += texts.length - xmls.length;
+
+        const elapsedSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
+        const rate = Math.round(idx / elapsedSec);
+        const etaSec = rate > 0 ? Math.round((files.length - idx) / rate) : 0;
+        setStatusBanner(
+          keyboxBanner(),
+          `Uploading batch ${batchNum}: ${idx.toLocaleString()} / ${files.length.toLocaleString()} files ` +
+            `(${totalAdded.toLocaleString()} added, ${totalDup.toLocaleString()} dup, ${totalInvalid.toLocaleString()} invalid · ` +
+            `${rate}/s, ~${etaSec}s left)...`,
+          'warn'
+        );
+
+        if (xmls.length > 0) {
+          const res = await postJson(
+            '/admin/stats/keyboxes/submit-bulk',
+            { brand, xmls },
+            keyboxAbort.signal
+          );
+          if (res && typeof res.added === 'number') totalAdded += res.added;
+          if (res && typeof res.duplicate === 'number') totalDup += res.duplicate;
+          if (res && typeof res.invalid === 'number') totalInvalid += res.invalid;
+        }
+      }
+
+      const finalMsg =
+        `${cancelled ? 'Upload cancelled after' : 'Import complete:'} ${idx.toLocaleString()} / ${files.length.toLocaleString()} file(s) — ` +
+        `${totalAdded.toLocaleString()} added, ${totalDup.toLocaleString()} duplicate, ${totalInvalid.toLocaleString()} invalid` +
+        (emptyFiles ? `, ${emptyFiles.toLocaleString()} empty.` : '.');
+      await refreshMain(window.location.href);
+      setStatusBanner(keyboxBanner(), finalMsg, cancelled ? 'warn' : 'ok');
     } catch (error) {
-      setStatusBanner(keyboxBanner(), 'Could not read the selected files.', 'error');
+      if (error && error.name === 'AbortError') {
+        await refreshMain(window.location.href);
+        setStatusBanner(
+          keyboxBanner(),
+          `Upload cancelled at ${idx.toLocaleString()} / ${files.length.toLocaleString()} files (${totalAdded.toLocaleString()} added, ${totalDup.toLocaleString()} dup).`,
+          'warn'
+        );
+      } else {
+        const message = error instanceof Error ? error.message : 'Bulk upload failed.';
+        setStatusBanner(
+          keyboxBanner(),
+          `${message} (Progress before failure: ${totalAdded.toLocaleString()} added, ${totalDup.toLocaleString()} dup.)`,
+          'error'
+        );
+        for (const b of buttons) {
+          if (b.isConnected) b.disabled = false;
+        }
+      }
+    } finally {
+      keyboxAbort = null;
+      keyboxBusy = false;
+      const curCancel = document.querySelector('[data-keybox-cancel]');
+      if (curCancel) curCancel.hidden = true;
+      syncCountdownText();
+    }
+  }
+
+  async function handleKeyboxArchive() {
+    if (keyboxBusy) return;
+    const input = document.getElementById('keybox-archive');
+    const file = input && input.files && input.files[0];
+    if (!file) {
+      setStatusBanner(keyboxBanner(), 'Choose a .tar, .tar.gz, .tgz, .tar.zst, or .xml archive first.', 'error');
       return;
     }
-    xmls = xmls.filter((text) => text && text.trim());
-    if (!xmls.length) {
-      setStatusBanner(keyboxBanner(), 'The selected files were empty.', 'error');
-      return;
+    const brand = document.getElementById('keybox-brand')?.value || 'auto';
+    const buttons = keyboxActionButtons();
+    const cancelBtn = document.querySelector('[data-keybox-cancel]');
+    keyboxBusy = true;
+    keyboxAbort = new AbortController();
+    for (const b of buttons) b.disabled = true;
+    if (cancelBtn) cancelBtn.hidden = false;
+    syncCountdownText();
+
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    setStatusBanner(
+      keyboxBanner(),
+      `Uploading and importing ${file.name} (${sizeMb} MB) — large archives may take 1–3 minutes...`,
+      'warn'
+    );
+
+    try {
+      const response = await fetch(
+        '/admin/stats/keyboxes/submit-archive?brand=' + encodeURIComponent(brand),
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: keyboxAbort.signal,
+          headers: { 'Accept': 'application/json' },
+          body: file
+        }
+      );
+      if (!response.ok) {
+        let msg = '';
+        try {
+          msg = (await response.text()).trim();
+        } catch {
+          // ignore
+        }
+        throw new Error(msg && !msg.startsWith('<') ? msg : `Archive upload failed (HTTP ${response.status}).`);
+      }
+      const result = await response.json();
+      const message = result && typeof result.message === 'string' ? result.message : 'Archive imported.';
+      await refreshMain(window.location.href);
+      setStatusBanner(keyboxBanner(), message, 'ok');
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        setStatusBanner(keyboxBanner(), 'Archive upload cancelled.', 'warn');
+      } else {
+        const message = error instanceof Error ? error.message : 'Archive upload failed.';
+        setStatusBanner(keyboxBanner(), message, 'error');
+      }
+      for (const b of buttons) {
+        if (b.isConnected) b.disabled = false;
+      }
+    } finally {
+      keyboxAbort = null;
+      keyboxBusy = false;
+      const curCancel = document.querySelector('[data-keybox-cancel]');
+      if (curCancel) curCancel.hidden = true;
+      syncCountdownText();
     }
+  }
+
+  function handleKeyboxCancel() {
+    if (keyboxAbort) {
+      keyboxAbort.abort();
+    }
+  }
+
+  function handleKeyboxBulkAction(action, triggerBtn) {
+    const holder = triggerBtn.closest('[data-keybox-filtered-count]');
+    const filteredCount = Number(holder?.dataset.keyboxFilteredCount || '0');
+    const brand = holder?.dataset.keyboxBrand || '';
+    const kind = holder?.dataset.keyboxKind || '';
+    const status = holder?.dataset.keyboxStatus || '';
+    const q = holder?.dataset.keyboxQ || '';
+
+    if (action === 'delete') {
+      if (!filteredCount) {
+        setStatusBanner(keyboxBanner(), 'No matching keyboxes to delete.', 'warn');
+        return;
+      }
+      if (!window.confirm(`Delete all ${filteredCount.toLocaleString()} matching keybox(es) and their private keys? This cannot be undone.`)) {
+        return;
+      }
+    } else if (action === 'prune_dead') {
+      if (!window.confirm('Delete all expired, revoked, and permanently refused keyboxes matching the active brand/search filter?')) {
+        return;
+      }
+    }
+
+    const label = {
+      enable: 'Enabling matching keyboxes...',
+      disable: 'Disabling matching keyboxes...',
+      reset: 'Resetting cooldowns on matching keyboxes...',
+      prune_dead: 'Pruning dead keyboxes...',
+      delete: `Deleting ${filteredCount.toLocaleString()} matching keyboxes...`
+    }[action] || 'Applying bulk action...';
+
     void runKeyboxAction(
-      'Importing ' + xmls.length + ' keybox file(s)...',
-      '/admin/stats/keyboxes/submit-bulk',
-      { brand, xmls },
-      'Keyboxes imported.',
-      false
+      label,
+      '/admin/stats/keyboxes/bulk-action',
+      {
+        action,
+        brand: brand || null,
+        kind: kind || null,
+        status: status || null,
+        q: q || null
+      },
+      'Bulk keybox action completed.',
+      true
     );
   }
 
   function updateKeyboxFileCount() {
-    const input = document.getElementById('keybox-files');
     const label = document.getElementById('keybox-files-count');
-    if (!input || !label) return;
-    const n = input.files ? input.files.length : 0;
-    label.textContent = n ? n + ' file(s) selected' : '';
+    if (!label) return;
+    const files = collectSelectedKeyboxFiles();
+    const archInput = document.getElementById('keybox-archive');
+    const arch = archInput && archInput.files && archInput.files[0];
+    const parts = [];
+    if (files.length) {
+      parts.push(`${files.length.toLocaleString()} XML/TXT file(s) ready`);
+    }
+    if (arch) {
+      parts.push(`Archive: ${arch.name} (${(arch.size / (1024 * 1024)).toFixed(1)} MB)`);
+    }
+    label.textContent = parts.join(' · ');
   }
 
   // ── X Android app version (/admin/stats/version) ─────────────────────
@@ -4219,7 +4449,10 @@
   document.addEventListener('input', noteGateEdit);
   document.addEventListener('change', noteGateEdit);
   document.addEventListener('change', (event) => {
-    if (event.target && event.target.id === 'keybox-files') updateKeyboxFileCount();
+    const id = event.target && event.target.id;
+    if (id === 'keybox-files' || id === 'keybox-folder' || id === 'keybox-archive') {
+      updateKeyboxFileCount();
+    }
   });
 
   document.addEventListener('focusin', syncCountdownText);
@@ -4946,6 +5179,25 @@
     if (target.closest('[data-keybox-bulk]')) {
       event.preventDefault();
       void handleKeyboxBulk();
+      return;
+    }
+
+    if (target.closest('[data-keybox-archive]')) {
+      event.preventDefault();
+      void handleKeyboxArchive();
+      return;
+    }
+
+    if (target.closest('[data-keybox-cancel]')) {
+      event.preventDefault();
+      handleKeyboxCancel();
+      return;
+    }
+
+    const keyboxBulkAction = target.closest('[data-keybox-bulk-action]');
+    if (keyboxBulkAction) {
+      event.preventDefault();
+      handleKeyboxBulkAction(keyboxBulkAction.dataset.keyboxBulkAction, keyboxBulkAction);
       return;
     }
 
