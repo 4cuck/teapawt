@@ -62,8 +62,8 @@ use crate::api::attestation::{
 };
 
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
-const START_PATIENCE: Duration = Duration::from_secs(120);
-const RESTORE_CHUNK_SIZE: i64 = 4_000;
+const START_PATIENCE: Duration = Duration::from_secs(300);
+const RESTORE_CHUNK_SIZE: i64 = 8_000;
 const UPSERT_BATCH_SIZE: usize = 400;
 const BULK_SQL_IDS_CHUNK: usize = 5_000;
 /// How often the revocation worker re-checks Google's attestation CRL.
@@ -925,10 +925,12 @@ impl KeyboxPool {
    }
 
    async fn restore(&self) {
+      let started = std::time::Instant::now();
       let mut entries: HashMap<i64, Entry> = HashMap::new();
       let mut fingerprints: HashSet<String> = HashSet::new();
       let mut max_id = 0_i64;
       let mut after_id = i64::MIN;
+      let mut next_log = 100_000_usize;
 
       loop {
          let chunk = match self.store.load_chunk(after_id, RESTORE_CHUNK_SIZE).await {
@@ -955,6 +957,10 @@ impl KeyboxPool {
             }
             entries.insert(id, entry);
          }
+         if entries.len() >= next_log {
+            tracing::info!(loaded = entries.len(), elapsed_secs = started.elapsed().as_secs(), "restoring keybox pool");
+            next_log = entries.len() + 100_000;
+         }
          if (chunk_len as i64) < RESTORE_CHUNK_SIZE {
             break;
          }
@@ -962,6 +968,7 @@ impl KeyboxPool {
 
       let cur_floor = now_unix().saturating_mul(1000);
       self.next_id.store(max_id.max(cur_floor), Ordering::Relaxed);
+      let loaded_count = entries.len();
       {
          let mut live = self
             .live
@@ -970,6 +977,13 @@ impl KeyboxPool {
          live.entries = entries;
          live.fingerprints = fingerprints;
          live.rebuild_index();
+      }
+      if loaded_count > 0 {
+         tracing::info!(
+            keyboxes = loaded_count,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "keybox pool ready"
+         );
       }
       *self
          .store_error
@@ -1873,54 +1887,54 @@ impl KeyboxPool {
       rows
    }
 
-   /// Serials of every loaded keybox, for the revocation check.
-   fn all_serials(&self) -> Vec<(i64, Vec<String>)> {
-      let live = self
-         .live
-         .read()
-         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      live
-         .entries
-         .values()
-         .filter_map(|entry| Some((entry.record.id, entry.parsed.as_ref()?.serials.clone())))
-         .collect()
-   }
-
    /// Fetch Google's revocation list and mark any keybox whose certificate is
-   /// on it. Spawned on startup and every [`REVOCATION_EVERY`].
+   /// on it. Spawned on startup and every [`REVOCATION_EVERY`]. Checks under a
+   /// read lock without allocating serial vectors across 1M+ entries, and only
+   /// persists newly-revoked rows to Postgres (avoiding millions of TOAST writes).
    pub fn spawn_revocation_worker(self: &Arc<Self>) {
       let pool = Arc::clone(self);
       tokio::spawn(async move {
          loop {
             if let Some(revoked) = fetch_revoked_serials().await {
                let now = now_unix();
-               let serials_list = pool.all_serials();
-               let mut checked_ids: Vec<i64> = Vec::with_capacity(serials_list.len());
-               let mut revoked_ids: Vec<i64> = Vec::new();
-               for (id, serials) in serials_list {
-                  checked_ids.push(id);
-                  if serials.iter().any(|serial| revoked.contains(serial)) {
-                     revoked_ids.push(id);
-                  }
-               }
-               let _ = pool.store.mark_checked_bulk(&checked_ids, &revoked_ids, now).await;
-               let revoked_set: HashSet<i64> = revoked_ids.iter().copied().collect();
-               let mut live = pool
-                  .live
-                  .write()
-                  .unwrap_or_else(std::sync::PoisonError::into_inner);
-               let mut any_newly_revoked = false;
-               for id in checked_ids {
-                  if let Some(entry) = live.entries.get_mut(&id) {
-                     entry.record.checked_at = now;
-                     if revoked_set.contains(&id) && !entry.record.revoked {
+               let newly_revoked: Vec<i64> = {
+                  let live = pool
+                     .live
+                     .read()
+                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                  live
+                     .entries
+                     .values()
+                     .filter_map(|entry| {
+                        if entry.record.revoked {
+                           return None;
+                        }
+                        let kb = entry.parsed.as_ref()?;
+                        if kb.serials.iter().any(|serial| revoked.contains(serial)) {
+                           Some(entry.record.id)
+                        } else {
+                           None
+                        }
+                     })
+                     .collect()
+               };
+               if !newly_revoked.is_empty() {
+                  let _ = pool
+                     .store
+                     .mark_checked_bulk(&newly_revoked, &newly_revoked, now)
+                     .await;
+                  let mut live = pool
+                     .live
+                     .write()
+                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                  for &id in &newly_revoked {
+                     if let Some(entry) = live.entries.get_mut(&id) {
                         entry.record.revoked = true;
-                        any_newly_revoked = true;
+                        entry.record.checked_at = now;
                      }
                   }
-               }
-               if any_newly_revoked {
                   live.rebuild_index();
+                  tracing::warn!(count = newly_revoked.len(), "marked newly revoked keyboxes from Google CRL");
                }
             }
             tokio::time::sleep(REVOCATION_EVERY).await;

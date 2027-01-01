@@ -563,6 +563,8 @@ pub struct OperationPool {
    pub busy:      usize,
    /// Free, but kept for a call already parked on it.
    pub held:      usize,
+   /// Waiting out a normal search/view inter-request pacing cooldown.
+   pub pacing:    usize,
    /// Sitting out a bare 429.
    pub resting:   usize,
    /// Window used up until X resets it.
@@ -1074,6 +1076,7 @@ struct PoolCount {
    free:    usize,
    busy:    usize,
    held:    usize,
+   pacing:  usize,
    resting: usize,
    spent:   usize,
    out:     usize,
@@ -2474,6 +2477,7 @@ impl SessionPool {
                      free = count.free,
                      mid_call = count.busy,
                      held = count.held,
+                     pacing = count.pacing,
                      resting = count.resting,
                      spent = count.spent,
                      out = count.out,
@@ -2801,11 +2805,12 @@ impl SessionPool {
          || (!spec.is_search && lim.search_only)
       {
          &mut count.out
-      } else if is_resting
-         || (spec.is_search && lim.search_interval_waiting_at(now, &pacing))
+      } else if is_resting {
+         &mut count.resting
+      } else if (spec.is_search && lim.search_interval_waiting_at(now, &pacing))
          || (is_view_clean_op && lim.view_interval_waiting_at(now, &view_pacing))
       {
-         &mut count.resting
+         &mut count.pacing
       } else if is_blocked
          || (spec.is_search && lim.search_daily_capped_at(now, &pacing))
          || (is_view_clean_op && lim.view_daily_capped_at(now, &view_pacing))
@@ -2954,6 +2959,7 @@ impl SessionPool {
             free: count.free,
             busy: count.busy,
             held: count.held,
+            pacing: count.pacing,
             resting: count.resting,
             spent: count.spent,
             out: count.out,
@@ -3293,14 +3299,20 @@ impl SessionPool {
             self.count_slot(&mut count, slot, &lim, spec, other, now);
          }
       }
+      let pacing_suffix = if count.pacing > 0 {
+         format!(", {} pacing", count.pacing)
+      } else {
+         String::new()
+      };
       format!(
          "{} accounts: {} free, {} mid-call, {} held for parked calls, {} resting after a bare \
-          429, {} spent, {} out; {} calls parked",
+          429{}, {} spent, {} out; {} calls parked",
          spec.op_name,
          count.free,
          count.busy,
          count.held,
          count.resting,
+         pacing_suffix,
          count.spent,
          count.out,
          self.waiting.load(Ordering::Relaxed),

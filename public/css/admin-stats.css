@@ -62,6 +62,7 @@
   --bar-free: #10b981;
   --bar-busy: #3b82f6;
   --bar-held: #06b6d4;
+  --bar-pacing: #8b5cf6;
   --bar-resting: #f59e0b;
   --bar-spent: #f97316;
   --bar-out: #c24b5d;
@@ -142,6 +143,7 @@ html:has([data-theme="light"]),
   --bar-free: #10b981;
   --bar-busy: #2563eb;
   --bar-held: #0891b2;
+  --bar-pacing: #7c3aed;
   --bar-resting: #d97706;
   --bar-spent: #ea580c;
   --bar-out: #c54456;
@@ -1306,6 +1308,10 @@ button:disabled,
   fill: var(--bar-held);
 }
 
+.admin-bar-fill--pacing {
+  fill: var(--bar-pacing);
+}
+
 .admin-bar-fill--resting {
   fill: var(--bar-resting);
 }
@@ -1386,6 +1392,7 @@ button:disabled,
 .admin-legend-swatch--free { background: var(--bar-free); }
 .admin-legend-swatch--busy { background: var(--bar-busy); }
 .admin-legend-swatch--held { background: var(--bar-held); }
+.admin-legend-swatch--pacing { background: var(--bar-pacing); }
 .admin-legend-swatch--resting { background: var(--bar-resting); }
 .admin-legend-swatch--spent { background: var(--bar-spent); }
 .admin-legend-swatch--out { background: var(--bar-out); }

@@ -11,6 +11,7 @@ use maud::{
 use super::{
    frame,
    minute_label,
+   minute_label_text,
 };
 use crate::{
    api::attestation::Brand,
@@ -280,7 +281,7 @@ fn keybox_row(row: &KeyboxRow) -> Markup {
                span class="admin-badge admin-badge--warn" { (row.cooldown_secs) "s" }
             }
          }
-         td title=(minute_label(row.expiry)) { (expiry_label(row)) }
+         td title=(minute_label_text(row.expiry)) { (expiry_label(row)) }
          td { (minute_label(row.added_at)) }
          td {
             div class="admin-action-buttons" {
@@ -567,8 +568,10 @@ mod tests {
       assert!(markup.contains("data-keybox-disable=\"11\""));
       assert!(markup.contains("data-keybox-delete=\"11\""));
       assert!(markup.contains("serial 8a39be66f74c4f23ab1698bb719c8a5e"));
-      // The expired row shows an expired badge.
+      // The expired row shows an expired badge and plain-text title (no nested <time> HTML).
       assert!(markup.contains("expired"));
+      assert!(!markup.contains("title=\"<time"));
+      assert!(markup.contains("\">in 42 days</td>"));
       // The raw keybox XML is never rendered.
       assert!(!markup.contains("PRIVATE KEY"));
    }

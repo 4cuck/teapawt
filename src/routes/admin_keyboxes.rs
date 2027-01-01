@@ -71,7 +71,7 @@ const MAX_BULK_BYTES: usize = 512 * 1024 * 1024;
 /// directly to a temp file so memory stays minimal.
 const MAX_ARCHIVE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 /// Number of extracted XML files imported per batch.
-const ARCHIVE_IMPORT_BATCH: usize = 1_500;
+const ARCHIVE_IMPORT_BATCH: usize = 5_000;
 
 trait Backend: Clone + Send + Sync + 'static {
    fn administrator(&self, jar: &CookieJar) -> impl Future<Output = bool> + Send;

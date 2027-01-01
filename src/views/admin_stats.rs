@@ -370,6 +370,22 @@ pub(crate) fn minute_label(minute: i64) -> Markup {
    OffsetDateTime::from_unix_timestamp(minute).map_or_else(|_| html! { "Unknown time" }, timestamp)
 }
 
+/// Plain-text UTC timestamp for HTML `title` attributes (never embeds `<time>` markup).
+pub(crate) fn minute_label_text(minute: i64) -> String {
+   OffsetDateTime::from_unix_timestamp(minute).map_or_else(
+      |_| "Unknown time".to_owned(),
+      |instant| {
+         format!(
+            "{} {:02}:{:02}:{:02} UTC",
+            instant.date(),
+            instant.hour(),
+            instant.minute(),
+            instant.second()
+         )
+      },
+   )
+}
+
 fn axis_time_label(unix: i64, include_date: bool) -> String {
    let Ok(instant) = OffsetDateTime::from_unix_timestamp(unix) else {
       return String::new();
@@ -438,8 +454,8 @@ pub(crate) fn frame(
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="robots" content="noindex, nofollow";
             title { (title) " · Teapot administration" }
-            link rel="stylesheet" href="/css/admin-stats.css?v=31";
-            script src="/js/admin-stats.js?v=55" defer="" {}
+            link rel="stylesheet" href="/css/admin-stats.css?v=32";
+            script src="/js/admin-stats.js?v=56" defer="" {}
             @if nav_fingerprints {
                link rel="stylesheet" href="/css/admin-captures.css?v=1";
                script src="/js/admin-captures.js?v=3" defer="" {}
@@ -1774,6 +1790,7 @@ fn pools_section(
                         span { i class="admin-legend-swatch admin-legend-swatch--free" {} "Free" }
                         span { i class="admin-legend-swatch admin-legend-swatch--busy" {} "Mid-call" }
                         span { i class="admin-legend-swatch admin-legend-swatch--held" {} "Held" }
+                        span { i class="admin-legend-swatch admin-legend-swatch--pacing" {} "Pacing (interval)" }
                         span { i class="admin-legend-swatch admin-legend-swatch--resting" {} "Resting (429)" }
                         span { i class="admin-legend-swatch admin-legend-swatch--spent" {} "Window spent" }
                         a class="admin-legend-link" href="/admin/stats/out" title="Inspect all Out / unverified accounts" {
@@ -1789,6 +1806,7 @@ fn pools_section(
                         th scope="col" { "Slot utilization" }
                         th scope="col" { "Free" }
                         th scope="col" { "Mid-call" }
+                        th scope="col" { "Pacing" }
                         th scope="col" { "Resting" }
                         th scope="col" { "Spent" }
                         th scope="col" { "Out" }
@@ -1813,6 +1831,7 @@ fn operation_row(op: &OperationPool) -> Markup {
       (op.free, "admin-bar-fill--free"),
       (op.busy, "admin-bar-fill--busy"),
       (op.held, "admin-bar-fill--held"),
+      (op.pacing, "admin-bar-fill--pacing"),
       (op.resting, "admin-bar-fill--resting"),
       (op.spent, "admin-bar-fill--spent"),
    ];
@@ -1871,6 +1890,7 @@ fn operation_row(op: &OperationPool) -> Markup {
          }
          td { (op.free) }
          td { (op.busy + op.held) }
+         td { (op.pacing) }
          td { (op.resting) }
          td { (op.spent) }
          td {
@@ -2819,6 +2839,7 @@ mod tests {
          free:      4100,
          busy:      80,
          held:      0,
+         pacing:    0,
          resting:   0,
          spent:     10,
          out:       714,
@@ -2871,8 +2892,8 @@ mod tests {
 
       let markup = page("light", Some(&dashboard), WEEK_MINUTES).into_string();
       assert!(markup.contains("data-theme=\"light\""));
-      assert!(markup.contains("/css/admin-stats.css?v=31"));
-      assert!(markup.contains("/js/admin-stats.js?v=55"));
+      assert!(markup.contains("/css/admin-stats.css?v=32"));
+      assert!(markup.contains("/js/admin-stats.js?v=56"));
       assert!(markup.contains("/admin/stats/search-limits#search-429s"));
       assert!(markup.contains("<a href=\"/admin/stats/search-limits\">Search limits</a>"));
       assert!(markup.contains("<a href=\"/admin/stats/recent\">Recently imported</a>"));
