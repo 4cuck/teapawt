@@ -360,7 +360,7 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
             div {
                h2 id="shop-buy-title" { "Buy Android Accounts" }
                p class="pass-hint" {
-                  "Origin: Personal / Autoreg (self-registered) · Age / Rest: " (page.age_summary) " · Live credentials verified right before delivery."
+                  "Origin / Происхождение: Personal / Autoreg (Личный / Авторег, self-registered) · Rest / Отлега: " (page.age_summary) " · Live credentials verified right before delivery."
                }
             }
             span class="pass-tag" { (active_price_str) " active · " (susp_price_str) " suspended" }
@@ -741,8 +741,8 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
                   dd class="pass-hint" { (page.reserve_email_count) " email · " (page.reserve_sms_count) " SMS" }
                }
                div {
-                  dt { "Origin & Rest (Отлега)" }
-                  dd { "Personal / Autoreg" }
+                  dt { "Origin & Rest / Происхождение и отлега" }
+                  dd { "Personal / Autoreg (Личный / Авторег)" }
                   dd class="pass-hint" { (page.age_summary) " · 0 followers" }
                }
                div {
@@ -886,7 +886,7 @@ mod tests {
          reserve_count:                 17,
          reserve_email_count:           10,
          reserve_sms_count:             7,
-         age_summary:                   "Newly created (0h-12h)",
+         age_summary:                   "Newly created (0h-12h) / Свежерег (отлега 0h-12h)",
          methods:                       &methods,
          account:                 Some(&acct),
          new_account_number:      Some("1234567890123456"),
@@ -904,8 +904,8 @@ mod tests {
       assert!(html.contains("30 email · 12 SMS"));
       assert!(html.contains("19 ready"));
       assert!(html.contains("17 held"));
-      assert!(html.contains("Personal / Autoreg"));
-      assert!(html.contains("Newly created (0h-12h)"));
+      assert!(html.contains("Personal / Autoreg (Личный / Авторег)"));
+      assert!(html.contains("Newly created (0h-12h) / Свежерег (отлега 0h-12h)"));
       assert!(html.contains("name=\"contact\" value=\"email\""));
       assert!(html.contains("name=\"contact\" value=\"sms\""));
       assert!(html.contains("1234 5678 9012 3456"));

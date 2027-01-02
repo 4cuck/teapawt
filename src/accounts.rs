@@ -226,12 +226,12 @@ impl Stats {
          - self.sold
    }
 
-   /// Human-readable rest/age window for accounts currently in `selling` /
-   /// `selling-suspended`, formatted cleanly for the storefront & Lolzteam feed.
+   /// Raw age/rest window string (e.g. `0m-11h`) for accounts currently in
+   /// `selling` / `selling-suspended`.
    #[must_use]
-   pub fn selling_age_summary(self, now_secs: i64) -> String {
+   pub fn selling_age_window(self, now_secs: i64) -> String {
       if self.selling_min_imported_at <= 0 || self.selling_max_imported_at <= 0 {
-         return "Newly created (0-24h)".to_owned();
+         return "0-24h".to_owned();
       }
       let newest_age = (now_secs - self.selling_max_imported_at).max(0);
       let oldest_age = (now_secs - self.selling_min_imported_at).max(newest_age);
@@ -251,11 +251,15 @@ impl Stats {
       };
       let lo = fmt_dur(newest_age);
       let hi = fmt_dur(oldest_age);
-      if lo == hi {
-         format!("Newly created ({hi})")
-      } else {
-         format!("Newly created ({lo}-{hi})")
-      }
+      if lo == hi { hi } else { format!("{lo}-{hi}") }
+   }
+
+   /// Human-readable rest/age window for accounts currently in `selling` /
+   /// `selling-suspended`, formatted cleanly in English and Russian.
+   #[must_use]
+   pub fn selling_age_summary(self, now_secs: i64) -> String {
+      let win = self.selling_age_window(now_secs);
+      format!("Newly created ({win}) / Свежерег (отлега {win})")
    }
 }
 

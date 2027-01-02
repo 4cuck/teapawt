@@ -1177,7 +1177,7 @@ fn build_lolz_feed_json(
    let mut lines = Vec::new();
    if stats.selling > 0 {
       lines.push(format!(
-         "✓ X (Twitter) Active Android Account — ${} USD (in stock: {} pcs. | Email: {}, SMS: {})",
+         "✓ X (Twitter) Active Android Account / Активный Android-аккаунт — ${} USD (in stock / в наличии: {} pcs. / шт. | Email: {}, SMS: {})",
          usd_decimal(active_cents),
          stats.selling,
          stats.selling_email,
@@ -1186,7 +1186,7 @@ fn build_lolz_feed_json(
    }
    if stats.selling_suspended > 0 {
       lines.push(format!(
-         "✓ X (Twitter) Suspended Android Account — ${} USD (in stock: {} pcs. | Email: {}, SMS: {})",
+         "✓ X (Twitter) Suspended Android Account / Заблокированный Android-аккаунт — ${} USD (in stock / в наличии: {} pcs. / шт. | Email: {}, SMS: {})",
          usd_decimal(susp_cents),
          stats.selling_suspended,
          stats.selling_suspended_email,
@@ -1194,20 +1194,20 @@ fn build_lolz_feed_json(
       ));
    }
    if lines.is_empty() {
-      lines.push("• Currently out of stock (0 pcs.) — check https://nitter.cf/accounts or contact Telegram @let0w0".to_owned());
+      lines.push("• Currently out of stock (0 pcs.) / Нет в наличии (0 шт.) — https://nitter.cf/accounts | Telegram: @let0w0".to_owned());
    }
-   lines.push("• Origin (Происхождение): Personal / Autoreg (Личный / Авторег, self-registered)".to_owned());
-   lines.push(format!("• Rest / Age (Отлега): {age_summary}"));
-   lines.push("• Export: username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies + JSON".to_owned());
-   lines.push(format!("Updated: {updated}"));
+   lines.push("• Origin / Происхождение: Personal / Autoreg (Личный / Авторег, self-registered / собственная регистрация)".to_owned());
+   lines.push(format!("• Rest / Age / Отлега: {age_summary}"));
+   lines.push("• Export / Формат: username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies + JSON".to_owned());
+   lines.push(format!("Updated / Обновлено: {updated}"));
 
    let rules = format!(
-      "1. Origin: Personal / Autoreg (self-registered via our open-source Android autoreg).\n\
-       2. Rest / Age: {age_summary} (0 followers, empty profiles).\n\
-       3. Pre-sale validation: Every account's credentials are checked live right before delivery.\n\
-       4. High-risk digital goods: Once delivered, zero guarantees and zero refunds.\n\
-       5. Lolzteam Guarantor / Safe Deal accepted; instant auto-buy also at https://nitter.cf/accounts (Stripe, Crypto, LZT).\n\
-       6. Support is Telegram-only: {} (do not email).",
+      "1. Origin / Происхождение: Personal / Autoreg (Личный / Авторег, self-registered via our open-source Android autoreg / собственная регистрация).\n\
+       2. Rest / Age / Отлега: {age_summary} (0 followers, empty profiles / пустые профили, 0 подписчиков).\n\
+       3. Pre-sale check / Проверка: Live credentials checked right before delivery / Валидность проверяется перед самой выдачей.\n\
+       4. Policy / Гарантии: High-risk digital goods — zero guarantees and zero refunds after delivery / Гарантий и возвратов после выдачи нет.\n\
+       5. Payment / Оплата: Lolzteam Guarantor / Safe Deal accepted; instant auto-buy at https://nitter.cf/accounts (Stripe, Crypto, LZT) / Гарант Lolzteam принимается.\n\
+       6. Support / Поддержка: Telegram only / Только Telegram: {} (do not email / на почту не писать).",
       view::TELEGRAM_SUPPORT_URL
    );
 
@@ -1982,11 +1982,12 @@ mod tests {
       let payload = build_lolz_feed_json(stats, 20, 1, now);
       let assortment = payload["assortment"].as_str().unwrap();
       let rules = payload["rules"].as_str().unwrap();
-      assert!(assortment.contains("in stock: 364 pcs."));
+      assert!(assortment.contains("in stock / в наличии: 364 pcs. / шт."));
       assert!(!assortment.contains("Suspended Android Account"));
       assert!(assortment.contains("Personal / Autoreg"));
-      assert!(assortment.contains("Updated: "));
-      assert!(rules.contains("Origin: Personal / Autoreg"));
+      assert!(assortment.contains("Личный / Авторег"));
+      assert!(assortment.contains("Updated / Обновлено: "));
+      assert!(rules.contains("Origin / Происхождение: Personal / Autoreg"));
       assert!(rules.contains("https://t.me/let0w0"));
    }
 }
