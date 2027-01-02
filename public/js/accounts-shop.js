@@ -13,20 +13,47 @@
   var balBtn = document.getElementById('shop-balance-btn');
   var balTerms = document.getElementById('shop-balance-terms');
   var poolRadios = document.querySelectorAll('input[name="pool"]');
+  var contactRadios = document.querySelectorAll('input[name="contact"]');
+  var anyCountEl = document.getElementById('shop-contact-any-count');
+  var emailCountEl = document.getElementById('shop-contact-email-count');
+  var smsCountEl = document.getElementById('shop-contact-sms-count');
 
   function selectedPoolConfig() {
     var activeRadio = document.querySelector('input[name="pool"]:checked');
-    if (activeRadio) {
-      return {
-        unit: Number(activeRadio.dataset.unitCents || 20),
-        max: Math.max(1, Number(activeRadio.dataset.maxStock || 1)),
-        stock: Number(activeRadio.dataset.stock || 0)
-      };
+    var allStock = activeRadio ? Number(activeRadio.dataset.stock || 0) : Number((qtyInput && qtyInput.max) || 0);
+    var emailStock = activeRadio ? Number(activeRadio.dataset.emailStock || 0) : allStock;
+    var smsStock = activeRadio ? Number(activeRadio.dataset.smsStock || 0) : 0;
+
+    if (anyCountEl) anyCountEl.textContent = String(allStock);
+    if (emailCountEl) emailCountEl.textContent = String(emailStock);
+    if (smsCountEl) smsCountEl.textContent = String(smsStock);
+
+    contactRadios.forEach(function (cr) {
+      if (cr.value === 'email') cr.disabled = emailStock <= 0;
+      else if (cr.value === 'sms') cr.disabled = smsStock <= 0;
+      else cr.disabled = allStock <= 0;
+    });
+
+    var contactRadio = document.querySelector('input[name="contact"]:checked');
+    if (contactRadio && contactRadio.disabled) {
+      var anyRadio = document.querySelector('input[name="contact"][value="any"]');
+      if (anyRadio) {
+        anyRadio.checked = true;
+        contactRadio = anyRadio;
+      }
     }
+    var contactKind = contactRadio ? contactRadio.value : 'any';
+    var stock = contactKind === 'email' ? emailStock : contactKind === 'sms' ? smsStock : allStock;
+    var maxCap = activeRadio ? Number(activeRadio.dataset.maxStock || 500) : 500;
+    var max = Math.max(1, Math.min(maxCap, stock > 0 ? stock : 1));
+    var unit = activeRadio
+      ? Number(activeRadio.dataset.unitCents || 20)
+      : Number((qtyInput && qtyInput.dataset.unitCents) || 20);
+
     return {
-      unit: Number((qtyInput && qtyInput.dataset.unitCents) || 20),
-      max: Number((qtyInput && qtyInput.max) || 500),
-      stock: Number((qtyInput && qtyInput.max) || 0)
+      unit: unit,
+      max: max,
+      stock: stock
     };
   }
 
@@ -35,7 +62,7 @@
     var cfg = selectedPoolConfig();
     qtyInput.max = String(cfg.max);
     if (maxLabel) {
-      maxLabel.textContent = 'Quantity (max ' + cfg.stock + ' in selected pool)';
+      maxLabel.textContent = 'Quantity (max ' + cfg.stock + ' matching filter)';
     }
     var min = Number(qtyInput.min || 1);
     var q = Math.floor(Number(qtyInput.value) || 1);
@@ -51,7 +78,7 @@
     }
     if (balBtn) {
       var bal = Number(balBtn.dataset.balanceCents || 0);
-      balBtn.disabled = bal < cents;
+      balBtn.disabled = cfg.stock <= 0 || bal < cents;
       if (balTerms) {
         balTerms.textContent =
           bal >= cents
@@ -69,6 +96,9 @@
     qtyInput.addEventListener('input', updateTotal);
     qtyInput.addEventListener('change', updateTotal);
     poolRadios.forEach(function (r) {
+      r.addEventListener('change', updateTotal);
+    });
+    contactRadios.forEach(function (r) {
       r.addEventListener('change', updateTotal);
     });
     document.querySelectorAll('.shop-preset-btn').forEach(function (btn) {

@@ -66,6 +66,7 @@ use crate::{
       SESSION_COOKIE,
       SESSION_DAYS,
       SalePoolKind,
+      ShopContactKind,
       ShopError,
       format_usd_cents,
       usd_decimal,
@@ -263,8 +264,14 @@ async fn shop_page(
       unit_cents: state.account_shop.price_cents(),
       suspended_unit_cents: state.account_shop.suspended_price_cents(),
       selling_count: stats.selling,
+      selling_email_count: stats.selling_email,
+      selling_sms_count: stats.selling_phone,
       selling_suspended_count: stats.selling_suspended,
+      selling_suspended_email_count: stats.selling_suspended_email,
+      selling_suspended_sms_count: stats.selling_suspended_phone,
       reserve_count: stats.reserve,
+      reserve_email_count: stats.reserve_email,
+      reserve_sms_count: stats.reserve_phone,
       methods: &methods,
       account: account.as_ref(),
       new_account_number: new_num.as_deref(),
@@ -436,6 +443,8 @@ struct BuyForm {
    provider:        String,
    #[serde(default = "default_pool_kind")]
    pool:            String,
+   #[serde(default = "default_contact_kind")]
+   contact:         String,
    #[serde(default = "default_qty")]
    quantity:        i32,
    #[serde(default)]
@@ -444,6 +453,10 @@ struct BuyForm {
 
 fn default_pool_kind() -> String {
    "selling".to_owned()
+}
+
+fn default_contact_kind() -> String {
+   "any".to_owned()
 }
 
 const fn default_qty() -> i32 {
@@ -470,6 +483,7 @@ async fn buy(
    let ip = client_ip(&state, &headers, Some(addr));
    let provider = form.provider.trim();
    let sale_pool = SalePoolKind::parse(&form.pool);
+   let contact = ShopContactKind::parse(&form.contact);
    let include_details = truthy_flag(form.include_details.as_deref());
    let origin = current_origin(state.config.url_prefix());
 
@@ -479,7 +493,7 @@ async fn buy(
       };
       return match state
          .account_shop
-         .buy_with_balance(acct_id, sale_pool, form.quantity, include_details, &origin, &ip)
+         .buy_with_balance(acct_id, sale_pool, contact, form.quantity, include_details, &origin, &ip)
          .await
       {
          Ok(view_data) => see(&format!("/accounts/return?order={}", view_data.order.id)),
@@ -526,6 +540,7 @@ async fn buy(
          account_id,
          provider,
          sale_pool,
+         contact,
          form.quantity,
          include_details,
          &origin,
@@ -1107,16 +1122,22 @@ async fn api_stock(State(state): State<AppState>) -> Response {
       "ok": true,
       "selling": {
          "count": stats.selling,
+         "email_count": stats.selling_email,
+         "sms_count": stats.selling_phone,
          "price_cents": active_cents,
          "price_usd": usd_decimal(active_cents),
       },
       "selling_suspended": {
          "count": stats.selling_suspended,
+         "email_count": stats.selling_suspended_email,
+         "sms_count": stats.selling_suspended_phone,
          "price_cents": susp_cents,
          "price_usd": usd_decimal(susp_cents),
       },
       "reserve": {
          "count": stats.reserve,
+         "email_count": stats.reserve_email,
+         "sms_count": stats.reserve_phone,
       },
       "format": "username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies",
       "policy": {
@@ -1151,6 +1172,7 @@ async fn api_account(State(state): State<AppState>, headers: HeaderMap) -> Respo
             "order_id": v.order.id,
             "kind": v.order.order_kind,
             "pool": v.order.pool_kind,
+            "contact": v.order.contact_kind,
             "provider": v.order.provider,
             "quantity": v.order.quantity,
             "delivered_count": v.order.delivered_count,
@@ -1166,6 +1188,8 @@ async fn api_account(State(state): State<AppState>, headers: HeaderMap) -> Respo
 struct ApiBuyRequest {
    #[serde(default = "default_pool_kind")]
    pool:            String,
+   #[serde(default = "default_contact_kind")]
+   contact:         String,
    #[serde(default = "default_qty")]
    quantity:        i32,
    #[serde(default)]
@@ -1186,16 +1210,17 @@ async fn api_buy(
       return api_error(
          StatusCode::BAD_REQUEST,
          "invalid_json",
-         "Expected JSON {\"pool\":\"selling\"|\"selling-suspended\",\"quantity\":1..500,\"include_details\":false}.",
+         "Expected JSON {\"pool\":\"selling\"|\"selling-suspended\",\"contact\":\"any\"|\"email\"|\"sms\",\"quantity\":1..500,\"include_details\":false}.",
       );
    };
    let ip = client_ip(&state, &headers, Some(addr));
    let origin = current_origin(state.config.url_prefix());
    let sale_pool = SalePoolKind::parse(&req.pool);
+   let contact = ShopContactKind::parse(&req.contact);
 
    let view_data = match state
       .account_shop
-      .buy_with_balance(acct_id, sale_pool, req.quantity, req.include_details, &origin, &ip)
+      .buy_with_balance(acct_id, sale_pool, contact, req.quantity, req.include_details, &origin, &ip)
       .await
    {
       Ok(v) => v,
@@ -1256,6 +1281,7 @@ async fn api_buy(
       "ok": true,
       "order_id": view_data.order.id,
       "pool": view_data.order.pool_kind,
+      "contact": view_data.order.contact_kind,
       "status": view_data.order.status,
       "requested": view_data.order.quantity,
       "delivered_count": view_data.order.delivered_count,
@@ -1313,6 +1339,7 @@ async fn api_order(
       "order_id": view_data.order.id,
       "kind": view_data.order.order_kind,
       "pool": view_data.order.pool_kind,
+      "contact": view_data.order.contact_kind,
       "status": view_data.order.status,
       "quantity": view_data.order.quantity,
       "delivered_count": view_data.order.delivered_count,

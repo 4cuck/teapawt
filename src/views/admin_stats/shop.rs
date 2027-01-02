@@ -64,17 +64,17 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
          div class="admin-kpi admin-stats-metric admin-kpi--search admin-stats-metric--search" {
             dt { "For sale (active)" }
             dd { (format_with_commas(page.stats.selling)) }
-            dd class="admin-stats-note" { "Available for purchase · excluded from scraping" }
+            dd class="admin-stats-note" { (page.stats.selling_email) " email · " (page.stats.selling_phone) " SMS" }
          }
          div class="admin-kpi admin-stats-metric admin-kpi--warn admin-stats-metric--warn" {
             dt { "For sale (suspended)" }
             dd { (format_with_commas(page.stats.selling_suspended)) }
-            dd class="admin-stats-note" { "Suspended inventory (" (format_usd_cents(page.suspended_unit_cents)) "/ea)" }
+            dd class="admin-stats-note" { (page.stats.selling_suspended_email) " email · " (page.stats.selling_suspended_phone) " SMS" }
          }
          div class="admin-kpi admin-stats-metric" {
             dt { "Reserve pool (untouched)" }
             dd { (format_with_commas(page.stats.reserve)) }
-            dd class="admin-stats-note" { "Never used for anything · full creds + cookies kept" }
+            dd class="admin-stats-note" { (page.stats.reserve_email) " email · " (page.stats.reserve_phone) " SMS" }
          }
          div class="admin-kpi admin-stats-metric admin-kpi--ok admin-stats-metric--ok" {
             dt { "Sold & delivered" }
@@ -236,7 +236,7 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
                         tr {
                            td { code { (o.id) } }
                            td {
-                              @if o.is_topup() { "topup" } @else { (o.pool_kind) }
+                              @if o.is_topup() { "topup" } @else { (o.pool_kind) " (" (o.contact_kind) ")" }
                            }
                            td { "#" (o.account_id) }
                            td { (o.provider) }

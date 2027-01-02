@@ -3617,3 +3617,39 @@ html:has(body > .embed-video) body {
   line-height: 1.45;
   color: var(--text);
 }
+.shop-contact-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.shop-contact-label {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--muted);
+}
+.shop-contact-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg_color);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.shop-contact-pill:has(:checked) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg_color));
+}
+.shop-contact-pill:has(:disabled) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.shop-contact-pill input {
+  margin: 0;
+  accent-color: var(--accent);
+}

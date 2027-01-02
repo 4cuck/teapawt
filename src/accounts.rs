@@ -172,6 +172,14 @@ pub struct AccountStore {
 type CachedStats = Option<(Instant, Stats)>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ContactFilter {
+   #[default]
+   Any,
+   Email,
+   Sms,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
    pub total:                     i64,
    pub search:                    i64,
@@ -180,8 +188,14 @@ pub struct Stats {
    pub view_clean:                i64,
    pub view_pass:                 i64,
    pub reserve:                   i64,
+   pub reserve_email:             i64,
+   pub reserve_phone:             i64,
    pub selling:                   i64,
+   pub selling_email:             i64,
+   pub selling_phone:             i64,
    pub selling_suspended:         i64,
+   pub selling_suspended_email:   i64,
+   pub selling_suspended_phone:   i64,
    pub sold:                      i64,
    #[serde(skip)]
    pub selling_claimed:           i64,
@@ -1496,9 +1510,40 @@ impl AccountStore {
                    count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_claimed'),
                    count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_dead'),
                    count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'),
-                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_suspended_claimed')
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_suspended_claimed'),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'reserve'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                              OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'reserve'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                              OR COALESCE(v.phone, '') <> '')
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                              OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                              OR COALESCE(v.phone, '') <> '')
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                              OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                              OR COALESCE(v.phone, '') <> '')
+                   )
                 FROM account_sessions s
-                LEFT JOIN session_limits l ON l.id = s.id",
+                LEFT JOIN session_limits l ON l.id = s.id
+                LEFT JOIN account_vault v ON v.account_id = s.id",
                &[],
             )
             .await
@@ -1518,6 +1563,12 @@ impl AccountStore {
          let selling_dead: i64 = row.try_get(12).map_err(db_error)?;
          let selling_suspended: i64 = row.try_get(13).map_err(db_error)?;
          let selling_suspended_claimed: i64 = row.try_get(14).map_err(db_error)?;
+         let reserve_email: i64 = row.try_get(15).map_err(db_error)?;
+         let reserve_phone: i64 = row.try_get(16).map_err(db_error)?;
+         let selling_email: i64 = row.try_get(17).map_err(db_error)?;
+         let selling_phone: i64 = row.try_get(18).map_err(db_error)?;
+         let selling_suspended_email: i64 = row.try_get(19).map_err(db_error)?;
+         let selling_suspended_phone: i64 = row.try_get(20).map_err(db_error)?;
          let operational = total
             - reserve
             - selling
@@ -1535,8 +1586,14 @@ impl AccountStore {
             view_clean,
             view_pass,
             reserve,
+            reserve_email,
+            reserve_phone,
             selling,
+            selling_email,
+            selling_phone,
             selling_suspended,
+            selling_suspended_email,
+            selling_suspended_phone,
             sold,
             selling_claimed,
             selling_suspended_claimed,
@@ -1549,17 +1606,48 @@ impl AccountStore {
             .query_one(
                "SELECT
                    count(*),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'search'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'search-pass'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'view-pass'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'reserve'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'sold'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling_claimed'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling_dead'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling-suspended'),
-                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling_suspended_claimed')
-                FROM account_sessions",
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'search'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'search-pass'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'view-pass'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'reserve'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'sold'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_claimed'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_dead'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_suspended_claimed'),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'reserve'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                              OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'reserve'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                              OR COALESCE(v.phone, '') <> '')
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                              OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                              OR COALESCE(v.phone, '') <> '')
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                              OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))
+                   ),
+                   count(*) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'
+                         AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                              OR COALESCE(v.phone, '') <> '')
+                   )
+                FROM account_sessions s
+                LEFT JOIN account_vault v ON v.account_id = s.id",
                &[],
             )
             .await
@@ -1575,6 +1663,12 @@ impl AccountStore {
          let selling_dead: i64 = row.try_get(8).map_err(db_error)?;
          let selling_suspended: i64 = row.try_get(9).map_err(db_error)?;
          let selling_suspended_claimed: i64 = row.try_get(10).map_err(db_error)?;
+         let reserve_email: i64 = row.try_get(11).map_err(db_error)?;
+         let reserve_phone: i64 = row.try_get(12).map_err(db_error)?;
+         let selling_email: i64 = row.try_get(13).map_err(db_error)?;
+         let selling_phone: i64 = row.try_get(14).map_err(db_error)?;
+         let selling_suspended_email: i64 = row.try_get(15).map_err(db_error)?;
+         let selling_suspended_phone: i64 = row.try_get(16).map_err(db_error)?;
          let operational = total
             - reserve
             - selling
@@ -1592,8 +1686,14 @@ impl AccountStore {
             view_clean: view,
             view_pass,
             reserve,
+            reserve_email,
+            reserve_phone,
             selling,
+            selling_email,
+            selling_phone,
             selling_suspended,
+            selling_suspended_email,
+            selling_suspended_phone,
             sold,
             selling_claimed,
             selling_suspended_claimed,
@@ -1636,29 +1736,44 @@ impl AccountStore {
    }
 
    /// Atomically claim the oldest unsold `selling` or `selling-suspended`
-   /// account for pre-sale credential checking and delivery.
-   pub async fn claim_selling_candidate_for(
+   /// account matching `contact` (`Any`, `Email`, or `Sms`) for pre-sale
+   /// credential checking and delivery.
+   pub async fn claim_selling_candidate_filtered(
       &self,
       pool: AccountPool,
+      contact: ContactFilter,
    ) -> Result<Option<SellingCandidate>> {
       let (source_pool, claim_pool) = match pool {
          AccountPool::SellingSuspended => (SELLING_SUSPENDED, SELLING_SUSPENDED_CLAIMED),
          _ => (SELLING, SELLING_CLAIMED),
       };
+      let contact_clause = match contact {
+         ContactFilter::Any => "",
+         ContactFilter::Email => {
+            " AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'email'
+                   OR (COALESCE(v.email, '') <> '' AND COALESCE(v.phone, '') = ''))"
+         },
+         ContactFilter::Sms => {
+            " AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
+                   OR COALESCE(v.phone, '') <> '')"
+         },
+      };
+      let sql = format!(
+         "SELECT s.id, s.body
+          FROM account_sessions s
+          LEFT JOIN account_vault v ON v.account_id = s.id
+          WHERE lower(COALESCE(s.body->>'pool', '')) = $1
+          {contact_clause}
+          ORDER BY s.ordinal ASC
+          LIMIT 1
+          FOR UPDATE OF s SKIP LOCKED"
+      );
       let mut client = self.client.lock().await;
       let tx = client.transaction().await.map_err(db_error)?;
       lock(&tx).await?;
       require_migration(&tx).await?;
       let Some(row) = tx
-         .query_opt(
-            "SELECT id, body
-             FROM account_sessions
-             WHERE lower(COALESCE(body->>'pool', '')) = $1
-             ORDER BY ordinal ASC
-             LIMIT 1
-             FOR UPDATE SKIP LOCKED",
-            &[&source_pool],
-         )
+         .query_opt(&sql, &[&source_pool])
          .await
          .map_err(db_error)?
       else {
@@ -1680,6 +1795,14 @@ impl AccountStore {
       tx.commit().await.map_err(db_error)?;
       self.invalidate_stats_cache();
       Ok(Some(candidate))
+   }
+
+   pub async fn claim_selling_candidate_for(
+      &self,
+      pool: AccountPool,
+   ) -> Result<Option<SellingCandidate>> {
+      self.claim_selling_candidate_filtered(pool, ContactFilter::Any)
+         .await
    }
 
    pub async fn claim_selling_candidate(&self) -> Result<Option<SellingCandidate>> {

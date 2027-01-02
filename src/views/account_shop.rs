@@ -26,12 +26,18 @@ use crate::{
 pub const TELEGRAM_SUPPORT_URL: &str = "https://t.me/let0w0";
 
 pub struct ShopPage<'a> {
-   pub unit_cents:              i64,
-   pub suspended_unit_cents:    i64,
-   pub selling_count:           i64,
-   pub selling_suspended_count: i64,
-   pub reserve_count:           i64,
-   pub methods:                 &'a Methods,
+   pub unit_cents:                    i64,
+   pub suspended_unit_cents:          i64,
+   pub selling_count:                 i64,
+   pub selling_email_count:           i64,
+   pub selling_sms_count:             i64,
+   pub selling_suspended_count:       i64,
+   pub selling_suspended_email_count: i64,
+   pub selling_suspended_sms_count:   i64,
+   pub reserve_count:                 i64,
+   pub reserve_email_count:           i64,
+   pub reserve_sms_count:             i64,
+   pub methods:                       &'a Methods,
    pub account:                 Option<&'a ShopAccountInfo>,
    pub new_account_number:      Option<&'a str>,
    pub new_api_key:             Option<&'a str>,
@@ -376,10 +382,14 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
                         disabled[page.selling_count == 0]
                         data-unit-cents=(page.unit_cents)
                         data-max-stock=(active_max)
-                        data-stock=(page.selling_count);
+                        data-stock=(page.selling_count)
+                        data-email-stock=(page.selling_email_count)
+                        data-sms-stock=(page.selling_sms_count);
                      div {
                         strong { "Active Android Pool · " (active_price_str) " / each" }
-                        span class="pass-hint" { (page.selling_count) " ready · checked unlocked & not suspended before delivery" }
+                        span class="pass-hint" {
+                           (page.selling_count) " ready (" (page.selling_email_count) " email · " (page.selling_sms_count) " SMS) · checked unlocked & not suspended"
+                        }
                      }
                   }
                   label class="shop-pool-choice" {
@@ -391,10 +401,43 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
                         disabled[page.selling_suspended_count == 0]
                         data-unit-cents=(page.suspended_unit_cents)
                         data-max-stock=(susp_max)
-                        data-stock=(page.selling_suspended_count);
+                        data-stock=(page.selling_suspended_count)
+                        data-email-stock=(page.selling_suspended_email_count)
+                        data-sms-stock=(page.selling_suspended_sms_count);
                      div {
                         strong { "Suspended Android Pool · " (susp_price_str) " / each" }
-                        span class="pass-hint" { (page.selling_suspended_count) " ready · suspended accounts with checked OAuth/cookie credentials" }
+                        span class="pass-hint" {
+                           (page.selling_suspended_count) " ready (" (page.selling_suspended_email_count) " email · " (page.selling_suspended_sms_count) " SMS) · suspended accounts with checked credentials"
+                        }
+                     }
+                  }
+               }
+               div class="shop-contact-row" role="radiogroup" aria-label="Signup verification type" {
+                  span class="shop-contact-label" { "Created with:" }
+                  label class="shop-contact-pill" {
+                     input type="radio" name="contact" value="any" checked;
+                     span {
+                        "Any ("
+                        span id="shop-contact-any-count" { (initial_stock) }
+                        ")"
+                     }
+                  }
+                  label class="shop-contact-pill" {
+                     @let init_email = if default_to_suspended { page.selling_suspended_email_count } else { page.selling_email_count };
+                     input type="radio" name="contact" value="email" disabled[init_email == 0];
+                     span {
+                        "Email ("
+                        span id="shop-contact-email-count" { (init_email) }
+                        ")"
+                     }
+                  }
+                  label class="shop-contact-pill" {
+                     @let init_sms = if default_to_suspended { page.selling_suspended_sms_count } else { page.selling_sms_count };
+                     input type="radio" name="contact" value="sms" disabled[init_sms == 0];
+                     span {
+                        "SMS ("
+                        span id="shop-contact-sms-count" { (init_sms) }
+                        ")"
                      }
                   }
                }
@@ -541,7 +584,7 @@ fn api_keys_and_docs_card(page: &ShopPage<'_>) -> Markup {
                "GET  /accounts/api/stock\n\n"
                "# Authenticated (Authorization: Bearer <16-digit-account-or-sak_key>  OR  X-Account-Number: ...)\n"
                "GET  /accounts/api/account\n"
-               "POST /accounts/api/buy       {\"pool\":\"selling\",\"quantity\":5,\"include_details\":false}\n"
+               "POST /accounts/api/buy       {\"pool\":\"selling\",\"contact\":\"any\",\"quantity\":5,\"include_details\":false}\n"
                "GET  /accounts/api/orders/{order_id}?include_details=1\n"
                "POST /accounts/api/topup     {\"provider\":\"paygate_crypto\",\"amount_usd\":\"10.00\"}"
             }
@@ -579,7 +622,7 @@ fn delivery_block(order: &ShopOrder, deliveries: &[crate::account_shop::Delivere
                      SalePoolKind::Active => "active",
                      SalePoolKind::Suspended => "suspended",
                   };
-                  span class="pass-tag" { (pool_label) }
+                  span class="pass-tag" { (pool_label) " · " (order.contact_kind) }
                   " · "
                   strong { (order.delivered_count) " / " (order.quantity) " delivered" }
                   " · "
@@ -684,14 +727,17 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
                div {
                   dt { "For sale (active)" }
                   dd { (page.selling_count) " ready" }
+                  dd class="pass-hint" { (page.selling_email_count) " email · " (page.selling_sms_count) " SMS" }
                }
                div {
                   dt { "For sale (suspended)" }
                   dd { (page.selling_suspended_count) " ready" }
+                  dd class="pass-hint" { (page.selling_suspended_email_count) " email · " (page.selling_suspended_sms_count) " SMS" }
                }
                div {
                   dt { "Reserve pool (untouched)" }
                   dd { (page.reserve_count) " held" }
+                  dd class="pass-hint" { (page.reserve_email_count) " email · " (page.reserve_sms_count) " SMS" }
                }
                div {
                   dt { "Support (Telegram only)" }
@@ -717,7 +763,7 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
             " — do NOT email."
          }
       }
-      script src="/js/accounts-shop.js?v=3" defer="" {}
+      script src="/js/accounts-shop.js?v=4" defer="" {}
    }
 }
 
@@ -784,7 +830,7 @@ pub fn render_return(page: &ReturnPage<'_>) -> Markup {
             },
          }
       }
-      script src="/js/accounts-shop.js?v=3" defer="" {}
+      script src="/js/accounts-shop.js?v=4" defer="" {}
    }
 }
 
@@ -823,12 +869,18 @@ mod tests {
          keys:          Vec::new(),
       };
       let html = render_shop(&ShopPage {
-         unit_cents:              20,
-         suspended_unit_cents:    1,
-         selling_count:           42,
-         selling_suspended_count: 19,
-         reserve_count:           17,
-         methods:                 &methods,
+         unit_cents:                    20,
+         suspended_unit_cents:          1,
+         selling_count:                 42,
+         selling_email_count:           30,
+         selling_sms_count:             12,
+         selling_suspended_count:       19,
+         selling_suspended_email_count: 15,
+         selling_suspended_sms_count:   4,
+         reserve_count:                 17,
+         reserve_email_count:           10,
+         reserve_sms_count:             7,
+         methods:                       &methods,
          account:                 Some(&acct),
          new_account_number:      Some("1234567890123456"),
          new_api_key:             None,
@@ -842,8 +894,11 @@ mod tests {
       assert!(html.contains("$0.01"));
       assert!(html.contains("$1000.00"));
       assert!(html.contains("42 ready"));
+      assert!(html.contains("30 email · 12 SMS"));
       assert!(html.contains("19 ready"));
       assert!(html.contains("17 held"));
+      assert!(html.contains("name=\"contact\" value=\"email\""));
+      assert!(html.contains("name=\"contact\" value=\"sms\""));
       assert!(html.contains("1234 5678 9012 3456"));
       assert!(html.contains("username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies"));
       assert!(html.contains("ZERO guarantees and ZERO refunds no matter WHAT"));

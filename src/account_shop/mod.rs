@@ -49,6 +49,8 @@ pub use self::secret::{
 use crate::{
    accounts::{
       AccountStore,
+      ContactFilter,
+      Stats,
       VaultRecord,
    },
    api::{
@@ -130,6 +132,7 @@ CREATE TABLE IF NOT EXISTS shop_orders (
    provider text NOT NULL,
    order_kind text NOT NULL DEFAULT 'purchase',
    pool_kind text NOT NULL DEFAULT 'selling',
+   contact_kind text NOT NULL DEFAULT 'any',
    quantity integer NOT NULL CHECK (quantity > 0),
    unit_cents bigint NOT NULL CHECK (unit_cents > 0),
    cents bigint NOT NULL CHECK (cents > 0),
@@ -146,6 +149,7 @@ CREATE TABLE IF NOT EXISTS shop_orders (
    note text NOT NULL DEFAULT ''
 );
 ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS pool_kind text NOT NULL DEFAULT 'selling';
+ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS contact_kind text NOT NULL DEFAULT 'any';
 ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS order_kind text NOT NULL DEFAULT 'purchase';
 ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS include_details boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS shop_orders_payment
@@ -285,6 +289,55 @@ impl SalePoolKind {
    }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ShopContactKind {
+   #[default]
+   Any,
+   Email,
+   Sms,
+}
+
+impl ShopContactKind {
+   #[must_use]
+   pub fn parse(raw: &str) -> Self {
+      match raw.trim().to_ascii_lowercase().as_str() {
+         "email" | "mail" => Self::Email,
+         "sms" | "phone" => Self::Sms,
+         _ => Self::Any,
+      }
+   }
+
+   #[must_use]
+   pub const fn as_str(self) -> &'static str {
+      match self {
+         Self::Any => "any",
+         Self::Email => "email",
+         Self::Sms => "sms",
+      }
+   }
+
+   #[must_use]
+   pub const fn filter(self) -> ContactFilter {
+      match self {
+         Self::Any => ContactFilter::Any,
+         Self::Email => ContactFilter::Email,
+         Self::Sms => ContactFilter::Sms,
+      }
+   }
+
+   #[must_use]
+   pub const fn available(self, stats: &Stats, pool: SalePoolKind) -> i64 {
+      match (pool, self) {
+         (SalePoolKind::Active, Self::Any) => stats.selling,
+         (SalePoolKind::Active, Self::Email) => stats.selling_email,
+         (SalePoolKind::Active, Self::Sms) => stats.selling_phone,
+         (SalePoolKind::Suspended, Self::Any) => stats.selling_suspended,
+         (SalePoolKind::Suspended, Self::Email) => stats.selling_suspended_email,
+         (SalePoolKind::Suspended, Self::Sms) => stats.selling_suspended_phone,
+      }
+   }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ShopApiKeyInfo {
    pub label:      String,
@@ -305,6 +358,7 @@ pub struct ShopOrder {
    pub provider:        String,
    pub order_kind:      String,
    pub pool_kind:       String,
+   pub contact_kind:    String,
    pub quantity:        i32,
    pub unit_cents:      i64,
    pub cents:           i64,
@@ -869,6 +923,7 @@ impl AccountShop {
       account_id: i64,
       provider: &str,
       pool: SalePoolKind,
+      contact: ShopContactKind,
       quantity: i32,
       include_details: bool,
       origin: &str,
@@ -888,10 +943,7 @@ impl AccountShop {
          .stats()
          .await
          .map_err(|e| ShopError::Message(e.to_string()))?;
-      let available = match pool {
-         SalePoolKind::Active => stats.selling,
-         SalePoolKind::Suspended => stats.selling_suspended,
-      };
+      let available = contact.available(&stats, pool);
       if available < i64::from(quantity) {
          return Err(ShopError::InsufficientStock { available });
       }
@@ -908,17 +960,19 @@ impl AccountShop {
       let claim_hash = secret::digest(&claim);
       let created_at = now();
       let pool_kind = pool.as_str();
+      let contact_kind = contact.as_str();
       self.with(async |db| {
          db.execute(
             "INSERT INTO shop_orders (
-                id, account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
-                include_details, origin, claim_hash, created_at
-             ) VALUES ($1, $2, $3, 'purchase', $4, $5, $6, $7, $8, $9, $10, $11)",
+                id, account_id, provider, order_kind, pool_kind, contact_kind, quantity,
+                unit_cents, cents, include_details, origin, claim_hash, created_at
+             ) VALUES ($1, $2, $3, 'purchase', $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             &[
                &id,
                &account_id,
                &provider,
                &pool_kind,
+               &contact_kind,
                &quantity,
                &unit_cents,
                &cents,
@@ -942,6 +996,7 @@ impl AccountShop {
       &self,
       account_id: i64,
       pool: SalePoolKind,
+      contact: ShopContactKind,
       quantity: i32,
       include_details: bool,
       origin: &str,
@@ -958,10 +1013,7 @@ impl AccountShop {
          .stats()
          .await
          .map_err(|e| ShopError::Message(e.to_string()))?;
-      let available = match pool {
-         SalePoolKind::Active => stats.selling,
-         SalePoolKind::Suspended => stats.selling_suspended,
-      };
+      let available = contact.available(&stats, pool);
       if available < i64::from(quantity) {
          return Err(ShopError::InsufficientStock { available });
       }
@@ -973,6 +1025,7 @@ impl AccountShop {
       let claim_hash = secret::digest(&claim);
       let created_at = now();
       let pool_kind = pool.as_str();
+      let contact_kind = contact.as_str();
 
       self.with(async |db| {
          let tx = db.transaction().await?;
@@ -999,13 +1052,15 @@ impl AccountShop {
          .await?;
          tx.execute(
             "INSERT INTO shop_orders (
-                id, account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
-                include_details, origin, claim_hash, status, provider_ref, created_at, paid_at
-             ) VALUES ($1, $2, 'balance', 'purchase', $3, $4, $5, $6, $7, $8, $9, 'paid', $1, $10, $10)",
+                id, account_id, provider, order_kind, pool_kind, contact_kind, quantity,
+                unit_cents, cents, include_details, origin, claim_hash, status, provider_ref,
+                created_at, paid_at
+             ) VALUES ($1, $2, 'balance', 'purchase', $3, $4, $5, $6, $7, $8, $9, $10, 'paid', $1, $11, $11)",
             &[
                &id,
                &account_id,
                &pool_kind,
+               &contact_kind,
                &quantity,
                &unit_cents,
                &cents,
@@ -1219,9 +1274,9 @@ impl AccountShop {
          .with(async |db| {
             Ok(db
                .query_opt(
-                  "SELECT account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
-                          include_details, checkout_ref, status, delivered_count, created_at,
-                          paid_at, fulfilled_at, note
+                  "SELECT account_id, provider, order_kind, pool_kind, contact_kind, quantity,
+                          unit_cents, cents, include_details, checkout_ref, status, delivered_count,
+                          created_at, paid_at, fulfilled_at, note
                    FROM shop_orders WHERE id = $1",
                   &[&id],
                )
@@ -1309,13 +1364,22 @@ impl AccountShop {
       let _guard = lock.lock().await;
       let now_ts = now();
 
-      let (account_id, order_kind, pool_kind_str, quantity, unit_cents, already_delivered, already_fulfilled) =
+      let (
+         account_id,
+         order_kind,
+         pool_kind_str,
+         contact_kind_str,
+         quantity,
+         unit_cents,
+         already_delivered,
+         already_fulfilled,
+      ) =
          self.with(async |db| {
             let tx = db.transaction().await?;
             let Some(row) = tx
                .query_opt(
-                  "SELECT account_id, provider, order_kind, pool_kind, cents, quantity, unit_cents,
-                          status, delivered_count, fulfilled_at
+                  "SELECT account_id, provider, order_kind, pool_kind, contact_kind, cents,
+                          quantity, unit_cents, status, delivered_count, fulfilled_at
                    FROM shop_orders WHERE id = $1 FOR UPDATE",
                   &[&order_id],
                )
@@ -1327,12 +1391,13 @@ impl AccountShop {
             let db_provider: String = row.get(1);
             let order_kind: String = row.get(2);
             let pool_kind: String = row.get(3);
-            let owed: i64 = row.get(4);
-            let qty: i32 = row.get(5);
-            let unit_c: i64 = row.get(6);
-            let status: String = row.get(7);
-            let delivered: i32 = row.get(8);
-            let fulfilled_at: i64 = row.get(9);
+            let contact_kind: String = row.get(4);
+            let owed: i64 = row.get(5);
+            let qty: i32 = row.get(6);
+            let unit_c: i64 = row.get(7);
+            let status: String = row.get(8);
+            let delivered: i32 = row.get(9);
+            let fulfilled_at: i64 = row.get(10);
             if db_provider != provider {
                return Err(ShopError::Message("provider mismatch".into()));
             }
@@ -1355,7 +1420,7 @@ impl AccountShop {
                   )
                   .await?;
                   tx.commit().await?;
-                  return Ok((acct_id, order_kind, pool_kind, qty, unit_c, 1, true));
+                  return Ok((acct_id, order_kind, pool_kind, contact_kind, qty, unit_c, 1, true));
                }
                tx.execute(
                   "UPDATE shop_orders
@@ -1371,6 +1436,7 @@ impl AccountShop {
                acct_id,
                order_kind,
                pool_kind,
+               contact_kind,
                qty,
                unit_c,
                delivered,
@@ -1389,6 +1455,7 @@ impl AccountShop {
       let sale_pool = SalePoolKind::parse(&pool_kind_str);
       let target_pool = sale_pool.account_pool();
       let allow_suspended = matches!(sale_pool, SalePoolKind::Suspended);
+      let contact_filter = ShopContactKind::parse(&contact_kind_str).filter();
 
       let mut delivered = already_delivered;
       let mut transient_rounds = 0_u32;
@@ -1400,7 +1467,11 @@ impl AccountShop {
             .min(8);
          let mut claimed = Vec::with_capacity(batch_target);
          for _ in 0..batch_target {
-            match self.accounts.claim_selling_candidate_for(target_pool).await {
+            match self
+               .accounts
+               .claim_selling_candidate_filtered(target_pool, contact_filter)
+               .await
+            {
                Ok(Some(c)) => claimed.push(c),
                Ok(None) => {
                   stock_exhausted = true;
@@ -1615,8 +1686,8 @@ impl AccountShop {
          .with(async |db| {
             let rows = db
                .query(
-                  "SELECT id, account_id, provider, order_kind, pool_kind, quantity, unit_cents,
-                          cents, include_details, checkout_ref, status, delivered_count,
+                  "SELECT id, account_id, provider, order_kind, pool_kind, contact_kind, quantity,
+                          unit_cents, cents, include_details, checkout_ref, status, delivered_count,
                           created_at, paid_at, fulfilled_at, note
                    FROM shop_orders
                    WHERE account_id = $1
@@ -1698,8 +1769,8 @@ impl AccountShop {
       self.with(async |db| {
          let rows = db
             .query(
-               "SELECT id, account_id, provider, order_kind, pool_kind, quantity, unit_cents,
-                       cents, include_details, checkout_ref, status, delivered_count,
+               "SELECT id, account_id, provider, order_kind, pool_kind, contact_kind, quantity,
+                       unit_cents, cents, include_details, checkout_ref, status, delivered_count,
                        created_at, paid_at, fulfilled_at, note
                 FROM shop_orders
                 ORDER BY created_at DESC
@@ -1788,8 +1859,8 @@ impl AccountShop {
          .with(async |db| {
             let rows = db
                .query(
-                  "SELECT id, account_id, provider, order_kind, pool_kind, quantity, unit_cents,
-                          cents, include_details, checkout_ref, status, delivered_count,
+                  "SELECT id, account_id, provider, order_kind, pool_kind, contact_kind, quantity,
+                          unit_cents, cents, include_details, checkout_ref, status, delivered_count,
                           created_at, paid_at, fulfilled_at, note
                    FROM shop_orders
                    WHERE status = 'pending' AND provider IN ('stripe', 'lzt') AND created_at > $1
@@ -1819,37 +1890,14 @@ impl AccountShop {
 }
 
 fn parse_order_row(id: String, row: &tokio_postgres::Row) -> ShopOrder {
-   let status: &str = row.get(9);
+   let status: &str = row.get(10);
    ShopOrder {
       id,
       account_id: row.get(0),
       provider: row.get(1),
       order_kind: row.get(2),
       pool_kind: row.get(3),
-      quantity: row.get(4),
-      unit_cents: row.get(5),
-      cents: row.get(6),
-      include_details: row.get(7),
-      checkout_ref: row.get(8),
-      status: status.to_owned(),
-      paid: status != "pending",
-      delivered_count: row.get(10),
-      created_at: row.get(11),
-      paid_at: row.get(12),
-      fulfilled_at: row.get(13),
-      note: row.get(14),
-   }
-}
-
-fn parse_full_order_row(row: &tokio_postgres::Row) -> ShopOrder {
-   let id: String = row.get(0);
-   let status: &str = row.get(10);
-   ShopOrder {
-      id,
-      account_id: row.get(1),
-      provider: row.get(2),
-      order_kind: row.get(3),
-      pool_kind: row.get(4),
+      contact_kind: row.get(4),
       quantity: row.get(5),
       unit_cents: row.get(6),
       cents: row.get(7),
@@ -1862,6 +1910,31 @@ fn parse_full_order_row(row: &tokio_postgres::Row) -> ShopOrder {
       paid_at: row.get(13),
       fulfilled_at: row.get(14),
       note: row.get(15),
+   }
+}
+
+fn parse_full_order_row(row: &tokio_postgres::Row) -> ShopOrder {
+   let id: String = row.get(0);
+   let status: &str = row.get(11);
+   ShopOrder {
+      id,
+      account_id: row.get(1),
+      provider: row.get(2),
+      order_kind: row.get(3),
+      pool_kind: row.get(4),
+      contact_kind: row.get(5),
+      quantity: row.get(6),
+      unit_cents: row.get(7),
+      cents: row.get(8),
+      include_details: row.get(9),
+      checkout_ref: row.get(10),
+      status: status.to_owned(),
+      paid: status != "pending",
+      delivered_count: row.get(12),
+      created_at: row.get(13),
+      paid_at: row.get(14),
+      fulfilled_at: row.get(15),
+      note: row.get(16),
    }
 }
 
@@ -1947,4 +2020,31 @@ async fn stripe_shop_paid(
       return Ok(None);
    }
    Ok(payload["amount_total"].as_i64())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn contact_kind_parses_and_reads_matching_stock() {
+      assert_eq!(ShopContactKind::parse("email"), ShopContactKind::Email);
+      assert_eq!(ShopContactKind::parse("SMS"), ShopContactKind::Sms);
+      assert_eq!(ShopContactKind::parse("phone"), ShopContactKind::Sms);
+      assert_eq!(ShopContactKind::parse(""), ShopContactKind::Any);
+
+      let stats = Stats {
+         selling:                 10,
+         selling_email:           7,
+         selling_phone:           3,
+         selling_suspended:       5,
+         selling_suspended_email: 4,
+         selling_suspended_phone: 1,
+         ..Stats::default()
+      };
+      assert_eq!(ShopContactKind::Any.available(&stats, SalePoolKind::Active), 10);
+      assert_eq!(ShopContactKind::Email.available(&stats, SalePoolKind::Active), 7);
+      assert_eq!(ShopContactKind::Sms.available(&stats, SalePoolKind::Active), 3);
+      assert_eq!(ShopContactKind::Sms.available(&stats, SalePoolKind::Suspended), 1);
+   }
 }
