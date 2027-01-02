@@ -44,7 +44,10 @@ use axum_extra::extract::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use time::Duration;
+use time::{
+   Duration,
+   OffsetDateTime,
+};
 
 use super::{
    admin_stats::forbidden_html,
@@ -107,6 +110,8 @@ pub fn router() -> Router<AppState> {
       .route("/accounts/order/{order_id}/download", get(download_order))
       .route("/accounts/paygate/callback", get(paygate_callback))
       .route("/accounts/lzt/callback", post(lzt_callback))
+      .route("/accounts/lolz.json", get(lolz_feed))
+      .route("/accounts/api/lolz", get(lolz_feed))
       .route("/accounts/api/stock", get(api_stock))
       .route("/accounts/api/account", get(api_account))
       .route("/accounts/api/buy", post(api_buy))
@@ -260,6 +265,7 @@ async fn shop_page(
       .filter(|k| account_shop::secret::valid_api_key(k))
       .map(str::to_owned);
    let methods = methods_for(&state);
+   let age_summary = stats.selling_age_summary(OffsetDateTime::now_utc().unix_timestamp());
    let page = view::ShopPage {
       unit_cents: state.account_shop.price_cents(),
       suspended_unit_cents: state.account_shop.suspended_price_cents(),
@@ -272,6 +278,7 @@ async fn shop_page(
       reserve_count: stats.reserve,
       reserve_email_count: stats.reserve_email,
       reserve_sms_count: stats.reserve_phone,
+      age_summary: &age_summary,
       methods: &methods,
       account: account.as_ref(),
       new_account_number: new_num.as_deref(),
@@ -1118,8 +1125,11 @@ async fn api_stock(State(state): State<AppState>) -> Response {
    let stats = state.accounts.stats().await.unwrap_or_default();
    let active_cents = state.account_shop.price_cents();
    let susp_cents = state.account_shop.suspended_price_cents();
+   let age_summary = stats.selling_age_summary(OffsetDateTime::now_utc().unix_timestamp());
    private(Json(serde_json::json!({
       "ok": true,
+      "origin": "Personal / Autoreg (self-registered)",
+      "age": age_summary,
       "selling": {
          "count": stats.selling,
          "email_count": stats.selling_email,
@@ -1147,6 +1157,72 @@ async fn api_stock(State(state): State<AppState>) -> Response {
          "telegram_support": view::TELEGRAM_SUPPORT_URL,
       }
    })).into_response())
+}
+
+fn build_lolz_feed_json(
+   stats: crate::accounts::Stats,
+   active_cents: i64,
+   susp_cents: i64,
+   now: OffsetDateTime,
+) -> Value {
+   let age_summary = stats.selling_age_summary(now.unix_timestamp());
+   let updated = format!(
+      "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+      now.year(),
+      u8::from(now.month()),
+      now.day(),
+      now.hour(),
+      now.minute()
+   );
+   let mut lines = Vec::new();
+   if stats.selling > 0 {
+      lines.push(format!(
+         "✓ X (Twitter) Active Android Account — ${} USD (in stock: {} pcs. | Email: {}, SMS: {})",
+         usd_decimal(active_cents),
+         stats.selling,
+         stats.selling_email,
+         stats.selling_phone
+      ));
+   }
+   if stats.selling_suspended > 0 {
+      lines.push(format!(
+         "✓ X (Twitter) Suspended Android Account — ${} USD (in stock: {} pcs. | Email: {}, SMS: {})",
+         usd_decimal(susp_cents),
+         stats.selling_suspended,
+         stats.selling_suspended_email,
+         stats.selling_suspended_phone
+      ));
+   }
+   if lines.is_empty() {
+      lines.push("• Currently out of stock (0 pcs.) — check https://nitter.cf/accounts or contact Telegram @let0w0".to_owned());
+   }
+   lines.push("• Origin (Происхождение): Personal / Autoreg (Личный / Авторег, self-registered)".to_owned());
+   lines.push(format!("• Rest / Age (Отлега): {age_summary}"));
+   lines.push("• Export: username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies + JSON".to_owned());
+   lines.push(format!("Updated: {updated}"));
+
+   let rules = format!(
+      "1. Origin: Personal / Autoreg (self-registered via our open-source Android autoreg).\n\
+       2. Rest / Age: {age_summary} (0 followers, empty profiles).\n\
+       3. Pre-sale validation: Every account's credentials are checked live right before delivery.\n\
+       4. High-risk digital goods: Once delivered, zero guarantees and zero refunds.\n\
+       5. Lolzteam Guarantor / Safe Deal accepted; instant auto-buy also at https://nitter.cf/accounts (Stripe, Crypto, LZT).\n\
+       6. Support is Telegram-only: {} (do not email).",
+      view::TELEGRAM_SUPPORT_URL
+   );
+
+   serde_json::json!({
+      "assortment": lines.join("\n"),
+      "rules": rules,
+   })
+}
+
+async fn lolz_feed(State(state): State<AppState>) -> Response {
+   let stats = state.accounts.stats().await.unwrap_or_default();
+   let active_cents = state.account_shop.price_cents();
+   let susp_cents = state.account_shop.suspended_price_cents();
+   let payload = build_lolz_feed_json(stats, active_cents, susp_cents, OffsetDateTime::now_utc());
+   private(Json(payload).into_response())
 }
 
 async fn api_account(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1893,5 +1969,24 @@ mod tests {
             .unwrap();
          assert_eq!(resp.status(), StatusCode::OK, "blocked by snowflake_guard: {uri}");
       }
+   }
+
+   #[test]
+   fn lolz_feed_contains_plain_text_assortment_and_rules_without_out_of_stock_items() {
+      let mut stats = crate::accounts::Stats::default();
+      stats.selling = 364;
+      stats.selling_email = 364;
+      stats.selling_min_imported_at = 1_798_880_000;
+      stats.selling_max_imported_at = 1_798_883_600;
+      let now = OffsetDateTime::from_unix_timestamp(1_798_887_200).unwrap();
+      let payload = build_lolz_feed_json(stats, 20, 1, now);
+      let assortment = payload["assortment"].as_str().unwrap();
+      let rules = payload["rules"].as_str().unwrap();
+      assert!(assortment.contains("in stock: 364 pcs."));
+      assert!(!assortment.contains("Suspended Android Account"));
+      assert!(assortment.contains("Personal / Autoreg"));
+      assert!(assortment.contains("Updated: "));
+      assert!(rules.contains("Origin: Personal / Autoreg"));
+      assert!(rules.contains("https://t.me/let0w0"));
    }
 }

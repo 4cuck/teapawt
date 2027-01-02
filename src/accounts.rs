@@ -203,6 +203,10 @@ pub struct Stats {
    pub selling_suspended_claimed: i64,
    #[serde(skip)]
    pub selling_dead:              i64,
+   #[serde(skip)]
+   pub selling_min_imported_at:   i64,
+   #[serde(skip)]
+   pub selling_max_imported_at:   i64,
    pub ct0_dead:                  i64,
    pub rejected:                  i64,
 }
@@ -220,6 +224,38 @@ impl Stats {
          - self.selling_suspended_claimed
          - self.selling_dead
          - self.sold
+   }
+
+   /// Human-readable rest/age window for accounts currently in `selling` /
+   /// `selling-suspended`, formatted cleanly for the storefront & Lolzteam feed.
+   #[must_use]
+   pub fn selling_age_summary(self, now_secs: i64) -> String {
+      if self.selling_min_imported_at <= 0 || self.selling_max_imported_at <= 0 {
+         return "Newly created (0-24h)".to_owned();
+      }
+      let newest_age = (now_secs - self.selling_max_imported_at).max(0);
+      let oldest_age = (now_secs - self.selling_min_imported_at).max(newest_age);
+      let fmt_dur = |secs: i64| -> String {
+         let mins = secs / 60;
+         let hours = secs / 3600;
+         let days = secs / 86_400;
+         if days >= 2 {
+            format!("{days}d")
+         } else if hours >= 1 {
+            format!("{hours}h")
+         } else if mins >= 1 {
+            format!("{mins}m")
+         } else {
+            "0m".to_owned()
+         }
+      };
+      let lo = fmt_dur(newest_age);
+      let hi = fmt_dur(oldest_age);
+      if lo == hi {
+         format!("Newly created ({hi})")
+      } else {
+         format!("Newly created ({lo}-{hi})")
+      }
    }
 }
 
@@ -1566,7 +1602,13 @@ impl AccountStore {
                       WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'
                          AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
                               OR COALESCE(v.phone, '') <> '')
-                   )
+                   ),
+                   COALESCE(min(s.imported_at) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) IN ('selling', 'selling-suspended')
+                   ), 0),
+                   COALESCE(max(s.imported_at) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) IN ('selling', 'selling-suspended')
+                   ), 0)
                 FROM account_sessions s
                 LEFT JOIN session_limits l ON l.id = s.id
                 LEFT JOIN account_vault v ON v.account_id = s.id",
@@ -1595,6 +1637,8 @@ impl AccountStore {
          let selling_phone: i64 = row.try_get(18).map_err(db_error)?;
          let selling_suspended_email: i64 = row.try_get(19).map_err(db_error)?;
          let selling_suspended_phone: i64 = row.try_get(20).map_err(db_error)?;
+         let selling_min_imported_at: i64 = row.try_get(21).map_err(db_error)?;
+         let selling_max_imported_at: i64 = row.try_get(22).map_err(db_error)?;
          let operational = total
             - reserve
             - selling
@@ -1624,6 +1668,8 @@ impl AccountStore {
             selling_claimed,
             selling_suspended_claimed,
             selling_dead,
+            selling_min_imported_at,
+            selling_max_imported_at,
             ct0_dead,
             rejected,
          }
@@ -1671,7 +1717,13 @@ impl AccountStore {
                       WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'
                          AND (lower(COALESCE(s.body->'signup'->'contact'->>'kind', '')) = 'phone'
                               OR COALESCE(v.phone, '') <> '')
-                   )
+                   ),
+                   COALESCE(min(s.imported_at) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) IN ('selling', 'selling-suspended')
+                   ), 0),
+                   COALESCE(max(s.imported_at) FILTER (
+                      WHERE lower(COALESCE(s.body->>'pool', '')) IN ('selling', 'selling-suspended')
+                   ), 0)
                 FROM account_sessions s
                 LEFT JOIN account_vault v ON v.account_id = s.id",
                &[],
@@ -1695,6 +1747,8 @@ impl AccountStore {
          let selling_phone: i64 = row.try_get(14).map_err(db_error)?;
          let selling_suspended_email: i64 = row.try_get(15).map_err(db_error)?;
          let selling_suspended_phone: i64 = row.try_get(16).map_err(db_error)?;
+         let selling_min_imported_at: i64 = row.try_get(17).map_err(db_error)?;
+         let selling_max_imported_at: i64 = row.try_get(18).map_err(db_error)?;
          let operational = total
             - reserve
             - selling
@@ -1724,6 +1778,8 @@ impl AccountStore {
             selling_claimed,
             selling_suspended_claimed,
             selling_dead,
+            selling_min_imported_at,
+            selling_max_imported_at,
             ct0_dead: 0,
             rejected: selling_dead,
          }

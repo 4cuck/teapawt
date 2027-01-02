@@ -37,6 +37,7 @@ pub struct ShopPage<'a> {
    pub reserve_count:                 i64,
    pub reserve_email_count:           i64,
    pub reserve_sms_count:             i64,
+   pub age_summary:                   &'a str,
    pub methods:                       &'a Methods,
    pub account:                 Option<&'a ShopAccountInfo>,
    pub new_account_number:      Option<&'a str>,
@@ -359,7 +360,7 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
             div {
                h2 id="shop-buy-title" { "Buy Android Accounts" }
                p class="pass-hint" {
-                  "Live credentials are verified right before delivery. Buy 1 or multiple accounts in one checkout."
+                  "Origin: Personal / Autoreg (self-registered) · Age / Rest: " (page.age_summary) " · Live credentials verified right before delivery."
                }
             }
             span class="pass-tag" { (active_price_str) " active · " (susp_price_str) " suspended" }
@@ -740,6 +741,11 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
                   dd class="pass-hint" { (page.reserve_email_count) " email · " (page.reserve_sms_count) " SMS" }
                }
                div {
+                  dt { "Origin & Rest (Отлега)" }
+                  dd { "Personal / Autoreg" }
+                  dd class="pass-hint" { (page.age_summary) " · 0 followers" }
+               }
+               div {
                   dt { "Support (Telegram only)" }
                   dd {
                      a href=(TELEGRAM_SUPPORT_URL) target="_blank" rel="noopener noreferrer" { "@let0w0" }
@@ -880,6 +886,7 @@ mod tests {
          reserve_count:                 17,
          reserve_email_count:           10,
          reserve_sms_count:             7,
+         age_summary:                   "Newly created (0h-12h)",
          methods:                       &methods,
          account:                 Some(&acct),
          new_account_number:      Some("1234567890123456"),
@@ -897,6 +904,8 @@ mod tests {
       assert!(html.contains("30 email · 12 SMS"));
       assert!(html.contains("19 ready"));
       assert!(html.contains("17 held"));
+      assert!(html.contains("Personal / Autoreg"));
+      assert!(html.contains("Newly created (0h-12h)"));
       assert!(html.contains("name=\"contact\" value=\"email\""));
       assert!(html.contains("name=\"contact\" value=\"sms\""));
       assert!(html.contains("1234 5678 9012 3456"));
