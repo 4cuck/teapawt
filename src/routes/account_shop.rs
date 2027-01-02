@@ -1128,7 +1128,7 @@ async fn api_stock(State(state): State<AppState>) -> Response {
    let age_summary = stats.selling_age_summary(OffsetDateTime::now_utc().unix_timestamp());
    private(Json(serde_json::json!({
       "ok": true,
-      "origin": "Personal / Autoreg (self-registered)",
+      "origin": "Autoreg (Авторег)",
       "age": age_summary,
       "selling": {
          "count": stats.selling,
@@ -1196,13 +1196,13 @@ fn build_lolz_feed_json(
    if lines.is_empty() {
       lines.push("• Currently out of stock (0 pcs.) / Нет в наличии (0 шт.) — https://nitter.cf/accounts | Telegram: @let0w0".to_owned());
    }
-   lines.push("• Origin / Происхождение: Personal / Autoreg (Личный / Авторег, self-registered / собственная регистрация)".to_owned());
+   lines.push("• Origin / Происхождение: Autoreg (Авторег)".to_owned());
    lines.push(format!("• Rest / Age / Отлега: {age_summary}"));
    lines.push("• Export / Формат: username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies + JSON".to_owned());
    lines.push(format!("Updated / Обновлено: {updated}"));
 
    let rules = format!(
-      "1. Origin / Происхождение: Personal / Autoreg (Личный / Авторег, self-registered via our open-source Android autoreg / собственная регистрация).\n\
+      "1. Origin / Происхождение: Autoreg / Авторег (registered via our open-source Android autoreg / авторегистрация через наш софт).\n\
        2. Rest / Age / Отлега: {age_summary} (0 followers, empty profiles / пустые профили, 0 подписчиков).\n\
        3. Pre-sale check / Проверка: Live credentials checked right before delivery / Валидность проверяется перед самой выдачей.\n\
        4. Policy / Гарантии: High-risk digital goods — zero guarantees and zero refunds after delivery / Гарантий и возвратов после выдачи нет.\n\
@@ -1984,10 +1984,9 @@ mod tests {
       let rules = payload["rules"].as_str().unwrap();
       assert!(assortment.contains("in stock / в наличии: 364 pcs. / шт."));
       assert!(!assortment.contains("Suspended Android Account"));
-      assert!(assortment.contains("Personal / Autoreg"));
-      assert!(assortment.contains("Личный / Авторег"));
+      assert!(assortment.contains("Autoreg (Авторег)"));
       assert!(assortment.contains("Updated / Обновлено: "));
-      assert!(rules.contains("Origin / Происхождение: Personal / Autoreg"));
+      assert!(rules.contains("Origin / Происхождение: Autoreg / Авторег"));
       assert!(rules.contains("https://t.me/let0w0"));
    }
 }
