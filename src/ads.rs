@@ -100,6 +100,7 @@ pub fn current_page_context() -> PageAdContext {
 pub fn is_exempt_path(path: &str) -> bool {
    const EXACT: &[&str] = &[
       "/search-pass",
+      "/accounts",
       "/donate",
       "/admin",
       "/import",
@@ -126,6 +127,7 @@ pub fn is_exempt_path(path: &str) -> bool {
    ];
    const PREFIXES: &[&str] = &[
       "/search-pass/",
+      "/accounts/",
       "/donate/",
       "/admin/",
       "/import/",
@@ -815,7 +817,7 @@ impl AdsStore {
 "use strict";
 if(window.__teapawtAdsLoaded)return;
 var p=location.pathname||"/";
-var exempt=["/search-pass","/donate","/admin","/import","/settings","/saveprefs","/resetprefs","/enablemp4","/contact","/support","/about","/help","/embed","/api","/.ads"];
+var exempt=["/search-pass","/accounts","/donate","/admin","/import","/settings","/saveprefs","/resetprefs","/enablemp4","/contact","/support","/about","/help","/embed","/api","/.ads"];
 for(var i=0;i<exempt.length;i++){{if(p===exempt[i]||p.indexOf(exempt[i]+"/")===0)return;}}
 var cfg={json};
 var isHome=(p==="/"||p==="");

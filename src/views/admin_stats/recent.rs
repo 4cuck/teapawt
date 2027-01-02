@@ -59,12 +59,16 @@ const SOURCES: [(&str, &str); 6] = [
    ("legacy", "Legacy / pre-tracking"),
 ];
 
-const POOLS: [(&str, &str); 8] = [
+const POOLS: [(&str, &str); 12] = [
    ("search", "Public search"),
    ("search-pass", "Search-pass"),
    ("view-clean", "Public view-clean"),
    ("view-pass", "View-pass (search-pass only)"),
    ("view", "View (all)"),
+   ("reserve", "Reserve (untouched)"),
+   ("selling", "For sale (selling)"),
+   ("selling-suspended", "For sale (suspended)"),
+   ("sold", "Sold"),
    ("demoted", "Demoted from search"),
    ("ct0_dead", "Stale ct0 pool"),
    ("rejected", "Rejected pool"),
@@ -620,6 +624,13 @@ fn accounts_panel(data: &RecentAccountsPageData, query: &RecentAccountsQuery) ->
 }
 
 fn health_standing_badge(row: &RecentAccountRow) -> (&'static str, &'static str) {
+   match row.pool {
+      "reserve" => return ("admin-badge admin-badge--neutral", "Reserve · untouched"),
+      "selling" => return ("admin-badge admin-badge--search", "For sale"),
+      "selling-suspended" => return ("admin-badge admin-badge--warn", "For sale · suspended"),
+      "sold" => return ("admin-badge admin-badge--ok", "Sold"),
+      _ => {},
+   }
    match row.health {
       AccountHealthBucket::Healthy => {
          if row.verified_search {
@@ -674,6 +685,9 @@ fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
    let in_search_pass = row.pool == "search-pass";
    let in_view_pass = row.pool == "view-pass";
    let in_clean_view = row.pool == "view" && !row.demoted_from_search;
+   let in_reserve = row.pool == "reserve";
+   let in_selling = row.pool == "selling";
+   let is_sold = row.pool == "sold";
 
    html! {
       tr data-account-row=(id) {
@@ -837,6 +851,14 @@ fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
                span class="admin-muted" {
                   @if let Some(last) = row.last_active {
                      "Last active " (minute_label(last))
+                  } @else if row.pool == "reserve" {
+                     "Held untouched in reserve pool"
+                  } @else if row.pool == "selling" {
+                     "In for-sale pool (checked at purchase)"
+                  } @else if row.pool == "selling-suspended" {
+                     "In suspended for-sale pool ($0.01)"
+                  } @else if row.pool == "sold" {
+                     "Sold and delivered to buyer"
                   } @else if !row.loaded {
                      "Queued for next runtime pool reconcile"
                   } @else {
@@ -1010,9 +1032,27 @@ fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
                         type="button"
                         data-session=(id)
                         data-pool="view"
-                        disabled[in_clean_view || quarantined]
+                        disabled[in_clean_view || quarantined || is_sold]
                      {
                         "→ View"
+                     }
+                     button
+                        class="admin-btn admin-btn--sm"
+                        type="button"
+                        data-session=(id)
+                        data-pool="reserve"
+                        disabled[in_reserve || quarantined || is_sold]
+                     {
+                        "→ Reserve"
+                     }
+                     button
+                        class="admin-btn admin-btn--sm"
+                        type="button"
+                        data-session=(id)
+                        data-pool="selling"
+                        disabled[in_selling || quarantined || is_sold]
+                     {
+                        "→ For sale"
                      }
                   }
                   p class="admin-notice admin-inline-ct0-status" role="status" hidden {}

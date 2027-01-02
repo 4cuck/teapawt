@@ -738,6 +738,7 @@ mod tests {
                   view_pass:   0,
                   ct0_dead:    0,
                   rejected:    0,
+                  ..Stats::default()
                },
                batches: Some(vec![view::Batch {
                   timestamp: 1_700_000_000,

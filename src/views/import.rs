@@ -107,6 +107,12 @@ pub(crate) fn figures(snapshot: Option<&Snapshot>) -> Markup {
             div class="import-stat-card" { dt { "View-clean" } dd { (snapshot.stats.view_clean) } }
             div class="import-stat-card" { dt { "View-pass" } dd { (snapshot.stats.view_pass) } }
             div class="import-stat-card" { dt { "View" } dd { (snapshot.stats.view) } }
+            div class="import-stat-card" { dt { "Reserve" } dd { (snapshot.stats.reserve) } }
+            div class="import-stat-card" { dt { "For sale" } dd { (snapshot.stats.selling) } }
+            div class="import-stat-card" { dt { "For sale (suspended)" } dd { (snapshot.stats.selling_suspended) } }
+            @if snapshot.stats.sold > 0 {
+               div class="import-stat-card" { dt { "Sold" } dd { (snapshot.stats.sold) } }
+            }
             @if snapshot.stats.ct0_dead > 0 {
                div class="import-stat-card" { dt { "Stale ct0" } dd { (snapshot.stats.ct0_dead) } }
             }
@@ -199,6 +205,9 @@ pub(crate) fn admin(
                   option value="view" selected[!is_grok && !is_view_clean && selected == AccountPool::View] { "View" }
                   option value="search" selected[!is_grok && !is_view_clean && selected == AccountPool::Search] { "Search" }
                   option value="search-pass" selected[!is_grok && !is_view_clean && selected == AccountPool::SearchPass] { "Search-pass" }
+                  option value="reserve" selected[!is_grok && !is_view_clean && selected == AccountPool::Reserve] { "Reserve (untouched)" }
+                  option value="selling" selected[!is_grok && !is_view_clean && selected == AccountPool::Selling] { "For sale (selling)" }
+                  option value="selling-suspended" selected[!is_grok && !is_view_clean && selected == AccountPool::SellingSuspended] { "For sale (suspended)" }
                   option value="grok" selected[is_grok] { "Grok (premium link)" }
                }
             }

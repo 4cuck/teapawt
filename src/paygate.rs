@@ -60,6 +60,7 @@ use serde_json::{
 use tower::Service;
 
 use crate::{
+   account_shop,
    config::{
       Config,
       PayGateDonationConfig,
@@ -517,7 +518,9 @@ async fn local_status_response(ledger: &PayGateLedger, raw_query: Option<&str>) 
             .map(|(_, value)| value.trim().to_owned())
       })
       .unwrap_or_default();
-   let valid = passes::valid_order_id(&id) || donations::valid_donation_id(&id);
+   let valid = passes::valid_order_id(&id)
+      || donations::valid_donation_id(&id)
+      || account_shop::valid_order_id(&id);
    let state = if valid {
       ledger
          .status_of(&id)
@@ -613,6 +616,7 @@ fn build_return_url(checkout_host: &str, return_path: &str) -> Option<String> {
       return None;
    }
    let allowed_prefix = return_path.starts_with("/search-pass/return?order=pas_")
+      || return_path.starts_with("/accounts/return?order=acc_")
       || return_path.starts_with("/donate/thanks?provider=");
    if !allowed_prefix
       || return_path.len() > 160
@@ -629,7 +633,7 @@ fn build_return_url(checkout_host: &str, return_path: &str) -> Option<String> {
 fn extract_invoice_id_from_return_path(return_path: &str) -> Option<String> {
    let (_, qs) = return_path.split_once('?')?;
    for (key, value) in form_urlencoded::parse(qs.as_bytes()) {
-      if (key == "order" && passes::valid_order_id(&value))
+      if (key == "order" && (passes::valid_order_id(&value) || account_shop::valid_order_id(&value)))
          || (key == "id" && donations::valid_donation_id(&value))
       {
          return Some(value.into_owned());
@@ -758,6 +762,8 @@ fn inject_return_script(
    let id_js = invoice_id.unwrap_or("");
    let label = if return_url.contains("/search-pass/") {
       "Continue to your Search Pass"
+   } else if return_url.contains("/accounts/") {
+      "Continue to your accounts"
    } else {
       "Return to site"
    };

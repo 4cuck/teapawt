@@ -76,7 +76,7 @@ fn is_control_or_static_path(path: &str) -> bool {
    if super::middleware::is_admin_path(path) {
       return true;
    }
-   for page in ["/admin", "/search-pass", "/donate", "/import", "/debug", "/ads"] {
+   for page in ["/admin", "/search-pass", "/accounts", "/donate", "/import", "/debug", "/ads"] {
       if path == page
          || path
             .strip_prefix(page)

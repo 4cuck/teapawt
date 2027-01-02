@@ -100,7 +100,7 @@ const MAX_RESUME: usize = 2048;
 /// Paths a challenged visitor still needs: how to pay, how to get in touch,
 /// the check itself, and the files pages are drawn with. The first list is
 /// a page and everything under it; the second is raw prefixes.
-const OPEN_PAGES: &[&str] = &["/contact", "/search-pass", "/donate", "/about"];
+const OPEN_PAGES: &[&str] = &["/contact", "/search-pass", "/accounts", "/donate", "/about"];
 const OPEN_PREFIXES: &[&str] = &[
    "/.",
    "/css/",

@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub const STYLE_CSS: &str = "/css/style.css?teapawt13";
-pub const CLEAN_CSS: &str = "/css/clean.css?teapawt64";
+pub const CLEAN_CSS: &str = "/css/clean.css?teapawt66";
 pub const FONTELLO_CSS: &str = "/css/fontello.css?teapawt1";
 pub const INFINITE_SCROLL_JS: &str = "/js/infiniteScroll.js?teapawt=13";
 
@@ -375,6 +375,9 @@ pub fn render_navbar_full(config: &Config, rss: &str, canonical: &str, referer: 
                    }
                    a class="nav-icon" title="Preferences" href=(&settings_href) {
                        span class="icon-cog" aria-hidden="true" {}
+                   }
+                   a class=(if referer == "/accounts" || referer.starts_with("/accounts/") { "nav-icon nav-shop active" } else { "nav-icon nav-shop" }) title="Android Account Shop" aria-label="Android Account Shop" href="/accounts" {
+                       (PreEscaped(r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>"#))
                    }
                    a class="nav-icon nav-pass" title="Search Pass: unlock search and JSON API" aria-label="Search Pass" href="/search-pass" {
                        "$"

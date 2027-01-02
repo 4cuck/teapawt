@@ -17,6 +17,7 @@ pub fn router(indexnow_key: &str) -> Router<AppState> {
       .merge(super::fingerprint::router())
       .merge(super::donate::router())
       .merge(super::pass::router())
+      .merge(super::account_shop::router())
       .merge(super::import::router())
       .merge(super::admin_stats::router())
       .merge(super::admin_recent::router())

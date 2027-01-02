@@ -551,7 +551,11 @@ fn classify_account(state: Option<&AccountState>) -> AccountHealthBucket {
 }
 
 fn stored_pool_label(raw: &str) -> &'static str {
-   AccountPool::from_stored(raw).as_str()
+   if raw.eq_ignore_ascii_case("selling_dead") {
+      "rejected"
+   } else {
+      AccountPool::from_stored(raw).as_str()
+   }
 }
 
 fn search_quota(acct: &AccountState, now: i64) -> (Option<i32>, Option<i32>) {

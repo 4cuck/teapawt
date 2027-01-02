@@ -29,6 +29,7 @@ mod paygate;
 mod proxies;
 mod recent;
 mod refused;
+pub(crate) mod shop;
 mod signups;
 mod version;
 pub(crate) use account::account;
@@ -426,6 +427,7 @@ pub(crate) fn frame(
    let mode = theme_mode(theme);
    let nav_overview = active == "dashboard" || active == "overview";
    let nav_autobuy = active == "autobuy";
+   let nav_shop = active == "shop";
    let nav_recent = active == "recent";
    let nav_signups = active == "signups";
    let nav_ads = active == "ads";
@@ -462,7 +464,7 @@ pub(crate) fn frame(
             }
             @if cfg!(local_ext) && (nav_workers || nav_workers_stats || nav_workers_requests) {
                link rel="stylesheet" href="/admin/stats/workers/app.css?v=9";
-               script src="/admin/stats/workers/app.js?v=11" defer="" {}
+               script src="/admin/stats/workers/app.js?v=12" defer="" {}
             }
          }
          body data-theme=(mode) {
@@ -475,6 +477,7 @@ pub(crate) fn frame(
                   }
                   a href="/admin/stats" aria-current=[nav_overview.then_some("page")] { "Overview & pools" }
                   a href="/admin/stats/autobuy" aria-current=[nav_autobuy.then_some("page")] { "Account auto-buy" }
+                  a href="/admin/stats/shop" aria-current=[nav_shop.then_some("page")] { "Account shop & reserve" }
                   @if cfg!(local_ext) {
                      a href="/admin/stats/workers" aria-current=[nav_workers.then_some("page")] { "Workers" }
                      a href="/admin/stats/workers/telemetry" aria-current=[nav_workers_stats.then_some("page")] { "Worker stats" }
@@ -1508,6 +1511,9 @@ fn search_gate_card(
                option value="view-pass" data-pool-count=(pass_view_accounts) selected[pass_search_accounts == 0 && public_search_accounts == 0 && public_view_clean_accounts == 0] {
                   "From: View-pass (" (pass_view_accounts) ")"
                }
+               option value="reserve" data-pool-count="50000" { "From: Reserve" }
+               option value="selling" data-pool-count="50000" { "From: For sale (selling)" }
+               option value="selling-suspended" data-pool-count="50000" { "From: For sale (suspended)" }
             }
             select id="pool-move-to" aria-label="Destination pool" {
                option value="view-pass" selected[pass_search_accounts > 0 || public_view_clean_accounts > 0] {
@@ -1522,6 +1528,9 @@ fn search_gate_card(
                option value="search" {
                   "→ To: Public search (" (public_search_accounts) ")"
                }
+               option value="reserve" { "→ To: Reserve (untouched)" }
+               option value="selling" { "→ To: For sale (selling)" }
+               option value="selling-suspended" { "→ To: For sale (suspended)" }
             }
             input
                id="pool-move-any-count"
@@ -1649,7 +1658,10 @@ fn clearance_card(status: &ClearanceStatus) -> Markup {
    pub(super) fn pool_badge_class(pool: &str) -> &'static str {
       match pool {
          "search" => "admin-badge admin-badge--search",
-         "search-pass" | "view-clean" | "view-pass" => "admin-badge admin-badge--ok",
+         "search-pass" | "view-clean" | "view-pass" | "sold" => "admin-badge admin-badge--ok",
+         "selling" => "admin-badge admin-badge--search",
+         "selling-suspended" => "admin-badge admin-badge--warn",
+         "reserve" => "admin-badge admin-badge--neutral",
          "ct0_dead" => "admin-badge admin-badge--warn",
          "rejected" => "admin-badge admin-badge--bad",
          _ => "admin-badge admin-badge--view",

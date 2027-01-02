@@ -76,4 +76,5 @@ pub use proxy_pool::{
    ProxyPool,
    load_fallback_proxies,
 };
+pub use probe::PreSaleCheckVerdict;
 pub use tid::*;

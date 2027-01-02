@@ -1,4 +1,5 @@
 mod account_repair;
+mod account_shop;
 mod accounts;
 mod ads;
 mod android_version;
@@ -144,6 +145,7 @@ pub struct Shared {
    pub paygate_ledger:      paygate_ledger::PayGateLedger,
    pub pass_reads:          pass_reads::PassReadTracker,
    pub passes:              Arc<passes::PassStore>,
+   pub account_shop:        Arc<account_shop::AccountShop>,
    pub cloudflare:          cloudflare::CloudflareEdge,
    /// Buys X accounts when the search pools run low. Inert without a
    /// configured seller.
@@ -497,6 +499,15 @@ async fn main() -> eyre::Result<()> {
    paygate_ledger.init().await;
    let paygate_ledger_proxy = paygate_ledger.clone();
 
+   let account_shop = account_shop::AccountShop::open(
+      Arc::clone(&config),
+      accounts.clone(),
+      api.clone(),
+      paygate_ledger.clone(),
+   )
+   .await;
+   account_shop.spawn_upkeep();
+
    // First pages of profiles, in a Postgres cluster of their own. It is not
    // waited for: no page depends on it, and it connects when that cluster
    // is there.
@@ -520,6 +531,7 @@ async fn main() -> eyre::Result<()> {
       paygate_ledger,
       pass_reads,
       passes,
+      account_shop,
       cloudflare,
       autobuy,
       gate,

@@ -65,6 +65,7 @@ pub const RULE_EXPRESSION: &str = concat!(
    r#"and not starts_with(http.request.uri.path, "/api/v1/") "#,
    r#"and not ends_with(http.request.uri.path, "/rss")) "#,
    r#"and not (http.request.uri.path eq "/search-pass" or starts_with(http.request.uri.path, "/search-pass/")) "#,
+   r#"and not (http.request.uri.path eq "/accounts" or starts_with(http.request.uri.path, "/accounts/")) "#,
    r#"and not (http.request.uri.path eq "/donate" or starts_with(http.request.uri.path, "/donate/")) "#,
    r#"and not (http.request.uri.path eq "/admin" or starts_with(http.request.uri.path, "/admin/")) "#,
    r#"and not (http.request.uri.path eq "/import" or starts_with(http.request.uri.path, "/import/")) "#,

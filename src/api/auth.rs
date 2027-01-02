@@ -1613,7 +1613,7 @@ impl Deref for SessionLease {
 impl SessionPool {
    /// The store refuses to load until the offline migration has completed.
    pub async fn from_store(store: AccountStore, max_concurrent_requests: u32) -> Result<Self> {
-      let sessions = store.load().await?;
+      let sessions = store.load_operational().await?;
       let mut pool = Self::empty(max_concurrent_requests);
       pool.append_sessions(sessions).await;
       // Keep the existing PostgreSQL limit history, but never bootstrap it
@@ -2046,12 +2046,19 @@ impl SessionPool {
             continue;
          }
          let pool = AccountPool::from_stored(&session.pool);
+         if !pool.is_operational() {
+            continue;
+         }
          let (creds, mut lims) = session.into_credentials_and_limits();
          match pool {
             AccountPool::Search => lims.reserve_for_search(),
             AccountPool::SearchPass => lims.reserve_for_search_pass(),
             AccountPool::ViewPass => lims.reserve_for_view_pass(),
             AccountPool::View => {},
+            AccountPool::Reserve
+            | AccountPool::Selling
+            | AccountPool::SellingSuspended
+            | AccountPool::Sold => unreachable!(),
          }
          // Autoreg accounts already execute a real `SearchTimelineQuery` during
          // onboarding (`first_search`). When that succeeded with results and no
@@ -4371,6 +4378,10 @@ impl SessionPool {
                AccountPool::ViewPass => 2,
                AccountPool::SearchPass => 3,
                AccountPool::Search => 4,
+               AccountPool::Reserve
+               | AccountPool::Selling
+               | AccountPool::SellingSuspended
+               | AccountPool::Sold => 0,
             };
             // What it is refused of the work it is kept for. An account
             // moved here still carries what the other kind of work
@@ -4775,21 +4786,83 @@ impl SessionPool {
       }
    }
 
+   /// Remove accounts from the live operational roster (used when an operator
+   /// moves accounts into `reserve` or `selling`).
+   pub fn remove_sessions(&self, ids: &[i64]) -> usize {
+      if ids.is_empty() {
+         return 0;
+      }
+      let drop_set: HashSet<i64> = ids.iter().copied().collect();
+      let mut roster_guard = self
+         .sessions
+         .write()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut kept = Vec::with_capacity(roster_guard.slots.len());
+      let mut by_id = HashMap::with_capacity(roster_guard.slots.len());
+      let mut removed = 0_usize;
+      for slot in roster_guard.slots.iter() {
+         let id = slot.credentials.id;
+         if drop_set.contains(&id) {
+            slot.unavailable.store(true, Ordering::Relaxed);
+            removed += 1;
+            continue;
+         }
+         by_id.insert(id, kept.len());
+         kept.push(Arc::clone(slot));
+      }
+      if removed > 0 {
+         *roster_guard = Arc::new(SessionRoster {
+            slots: kept.into(),
+            by_id,
+         });
+      }
+      removed
+   }
+
    /// Operator override moving a loaded account into `search`, `search-pass`,
-   /// or `view`.
+   /// `view`, `view-pass`, `reserve`, or `selling`.
    pub async fn set_account_pool(
       &self,
       session_id: i64,
       pool: AccountPool,
    ) -> crate::error::Result<bool> {
-      let Some(slot) = self.slot(session_id) else {
+      let slot = self.slot(session_id);
+      if slot.is_none() {
+         if let Some(store) = &self.account_store {
+            if !store.identities(&[session_id]).await?.contains_key(&session_id) {
+               return Err(crate::error::Error::NotFound(format!(
+                  "Account {session_id} is not loaded"
+               )));
+            }
+            store.set_pool(session_id, pool).await?;
+            return Ok(true);
+         }
          return Err(crate::error::Error::NotFound(format!(
             "Account {session_id} is not loaded"
          )));
-      };
+      }
+      let slot = slot.expect("checked");
       self.writes.cancel_demotion(session_id);
       if let Some(store) = &self.account_store {
          store.set_pool(session_id, pool).await?;
+      }
+      if !pool.is_operational() {
+         self.remove_sessions(&[session_id]);
+         self.record_restriction(
+            session_id,
+            crate::stats::Restriction::Moved,
+            "admin",
+            match pool {
+               AccountPool::Reserve => "Operator moved account to the reserve pool",
+               AccountPool::Selling => "Operator moved account to the for-sale pool",
+               AccountPool::SellingSuspended => {
+                  "Operator moved account to the suspended-for-sale pool"
+               },
+               AccountPool::Sold => "Account marked sold",
+               _ => "Operator moved account out of operational rotation",
+            },
+         );
+         return Ok(true);
       }
       let want_search = pool.is_search();
       let want_search_pass = pool == AccountPool::SearchPass;
@@ -4858,6 +4931,12 @@ impl SessionPool {
                AccountPool::Search => "Operator moved account to the search pool",
                AccountPool::ViewPass => "Operator moved account to the view-pass pool",
                AccountPool::View => "Operator moved account to the view pool",
+               AccountPool::Reserve => "Operator moved account to the reserve pool",
+               AccountPool::Selling => "Operator moved account to the for-sale pool",
+               AccountPool::SellingSuspended => {
+                  "Operator moved account to the suspended-for-sale pool"
+               },
+               AccountPool::Sold => "Account marked sold",
             },
          );
       }
@@ -4946,6 +5025,12 @@ impl SessionPool {
             AccountPool::SearchPass => "Operator moved account to the search-pass pool",
             AccountPool::ViewPass => "Operator moved account to the view-pass pool",
             AccountPool::View => "Operator moved account to the view pool",
+            AccountPool::Reserve => "Operator moved account to the reserve pool",
+            AccountPool::Selling => "Operator moved account to the for-sale pool",
+            AccountPool::SellingSuspended => {
+               "Operator moved account to the suspended-for-sale pool"
+            },
+            AccountPool::Sold => "Account marked sold",
          };
          for &id in &selected {
             if let Some(slot) = self.slot(id) {
@@ -5111,6 +5196,32 @@ impl SessionPool {
             "Source and destination pools must be different.".to_owned(),
          ));
       }
+      if !from.is_operational() || !to.is_operational() {
+         let Some(store) = &self.account_store else {
+            return Err(Error::Internal("Account store unavailable".to_owned()));
+         };
+         let moved_ids = store.move_pool_non_operational(from, to, count).await?;
+         if !to.is_operational() && !moved_ids.is_empty() {
+            self.remove_sessions(&moved_ids);
+         }
+         let (search_after, search_pass_after) = self.search_pool_counts();
+         let (view_clean_after, view_pass_after) = self.view_clean_pool_counts();
+         let label = |pool: AccountPool| match pool {
+            AccountPool::View => "view-clean",
+            other => other.as_str(),
+         };
+         return Ok(AnyPoolTransferSummary {
+            moved: moved_ids.len(),
+            requested: count,
+            available_before: moved_ids.len(),
+            from: label(from),
+            to: label(to),
+            search_after,
+            search_pass_after,
+            view_clean_after,
+            view_pass_after,
+         });
+      }
       let from_pool = from.as_str();
       let need_clean = from.is_view() || to.is_view();
       let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -5177,6 +5288,12 @@ impl SessionPool {
             AccountPool::SearchPass => "Operator moved account to the search-pass pool",
             AccountPool::ViewPass => "Operator moved clean account to the view-pass pool",
             AccountPool::View => "Operator moved clean account to the public view-clean pool",
+            AccountPool::Reserve => "Operator moved account to the reserve pool",
+            AccountPool::Selling => "Operator moved account to the for-sale pool",
+            AccountPool::SellingSuspended => {
+               "Operator moved account to the suspended-for-sale pool"
+            },
+            AccountPool::Sold => "Account marked sold",
          };
          for &id in &selected {
             if let Some(slot) = self.slot(id) {
@@ -12268,5 +12385,46 @@ mod tests {
       assert!(!audit.contains(&1), "account #1 should be auto-verified: {audit:?}");
       assert!(audit.contains(&2), "account #2 should wait for search_check: {audit:?}");
       assert!(audit.contains(&3), "account #3 should wait for search_check: {audit:?}");
+   }
+
+   #[tokio::test]
+   async fn reserve_selling_and_sold_accounts_never_enter_operational_session_pool() {
+      let pool = SessionPool::empty(4);
+      let mk = |id: i64, p: &str| Session {
+         id,
+         username: format!("u{id}"),
+         kind: SessionKind::OAuth,
+         oauth_token: format!("{id}-tok"),
+         oauth_secret: "sec".to_owned(),
+         pool: p.to_owned(),
+         ..Session::default()
+      };
+      let added = pool
+         .append_sessions(vec![
+            mk(1, "reserve"),
+            mk(2, "selling"),
+            mk(3, "selling_claimed"),
+            mk(4, "sold"),
+            mk(5, "search-pass"),
+         ])
+         .await;
+      assert_eq!(added, 1);
+      assert_eq!(pool.len(), 1);
+      assert!(pool.slot(1).is_none());
+      assert!(pool.slot(2).is_none());
+      assert!(pool.slot(3).is_none());
+      assert!(pool.slot(4).is_none());
+      assert!(pool.slot(5).is_some());
+      assert_eq!(
+         pool
+            .append_sessions(vec![
+               mk(6, "selling-suspended"),
+               mk(7, "selling_suspended_claimed"),
+            ])
+            .await,
+         0
+      );
+      assert!(pool.slot(6).is_none());
+      assert!(pool.slot(7).is_none());
    }
 }

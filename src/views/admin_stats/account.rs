@@ -119,6 +119,36 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
                {
                   "Move to View Pool"
                }
+               button
+                  id="move-pool-reserve"
+                  class="admin-btn"
+                  type="button"
+                  data-session=(id)
+                  data-pool="reserve"
+                  disabled[quarantined]
+               {
+                  "Move to Reserve"
+               }
+               button
+                  id="move-pool-selling"
+                  class="admin-btn"
+                  type="button"
+                  data-session=(id)
+                  data-pool="selling"
+                  disabled[quarantined]
+               {
+                  "Move to For Sale"
+               }
+               button
+                  id="move-pool-selling-suspended"
+                  class="admin-btn"
+                  type="button"
+                  data-session=(id)
+                  data-pool="selling-suspended"
+                  disabled[quarantined]
+               {
+                  "Move to For Sale (Suspended)"
+               }
             }
             p id="account-action-status" class="admin-notice" role="status" hidden {}
          }

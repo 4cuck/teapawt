@@ -1721,19 +1721,24 @@ async fn set_pool(
    let Ok(payload) = serde_json::from_slice::<PoolUpdateRequest>(&body) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Expected JSON {\"pool\": \"search\" | \"search-pass\" | \"view\" | \"view-pass\"}.",
+         "Expected JSON {\"pool\": \"search\" | \"search-pass\" | \"view\" | \"view-pass\" | \
+          \"reserve\" | \"selling\"}.",
       )
          .into_response();
    };
    let Some(target_pool) = AccountPool::parse(&payload.pool) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Pool must be \"search\", \"search-pass\", \"view\", \"view-clean\", or \"view-pass\".",
+         "Pool must be \"search\", \"search-pass\", \"view\", \"view-clean\", \"view-pass\", \
+          \"reserve\", or \"selling\".",
       )
          .into_response();
    };
    match state.api.sessions.set_account_pool(id, target_pool).await {
       Ok(changed) => {
+         if target_pool.is_operational() {
+            state.api.wake_account_reconcile();
+         }
          if target_pool.is_search() {
             state.api.wake_search_check();
          }
@@ -1938,7 +1943,8 @@ async fn move_search_pool(
    let Some(to) = AccountPool::parse(&payload.to) else {
       return (
          StatusCode::BAD_REQUEST,
-         "Destination pool must be \"search\", \"search-pass\", \"view-clean\", or \"view-pass\".",
+         "Destination pool must be \"search\", \"search-pass\", \"view-clean\", \"view-pass\", \
+          \"reserve\", or \"selling\".",
       )
          .into_response();
    };
@@ -1948,7 +1954,8 @@ async fn move_search_pool(
          None => {
             return (
                StatusCode::BAD_REQUEST,
-               "Source pool must be \"search\", \"search-pass\", \"view-clean\", or \"view-pass\".",
+               "Source pool must be \"search\", \"search-pass\", \"view-clean\", \"view-pass\", \
+                \"reserve\", or \"selling\".",
             )
                .into_response();
          },
@@ -1958,6 +1965,10 @@ async fn move_search_pool(
          AccountPool::SearchPass => AccountPool::Search,
          AccountPool::ViewPass => AccountPool::View,
          AccountPool::View => AccountPool::ViewPass,
+         AccountPool::Reserve => AccountPool::Selling,
+         AccountPool::Selling => AccountPool::Reserve,
+         AccountPool::SellingSuspended => AccountPool::View,
+         AccountPool::Sold => AccountPool::Selling,
       },
    };
    if from == to {
@@ -1974,6 +1985,9 @@ async fn move_search_pool(
       .await
    {
       Ok(summary) => {
+         if summary.moved > 0 && to.is_operational() {
+            state.api.wake_account_reconcile();
+         }
          if summary.moved > 0 && to.is_search() {
             state.api.wake_search_check();
          }
@@ -1982,6 +1996,10 @@ async fn move_search_pool(
             AccountPool::SearchPass => "search-pass",
             AccountPool::View => "public view-clean",
             AccountPool::ViewPass => "view-pass (search-pass only)",
+            AccountPool::Reserve => "reserve",
+            AccountPool::Selling => "for-sale (selling)",
+            AccountPool::SellingSuspended => "suspended-for-sale (selling-suspended)",
+            AccountPool::Sold => "sold",
          };
          let noun = if summary.moved == 1 {
             "account"

@@ -16,6 +16,7 @@ mod admin_recent;
 mod admin_signups;
 pub(crate) mod admin_stats;
 mod admin_version;
+pub(crate) mod account_shop;
 pub(crate) mod ads;
 pub(crate) mod agents;
 pub(crate) mod anti_ddos;

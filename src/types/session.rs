@@ -652,7 +652,11 @@ impl RefusedAccountsConfig {
                MoveTo::Off | MoveTo::SearchPass | MoveTo::Search => None,
             }
          },
-         AccountPool::ViewPass => None,
+         AccountPool::ViewPass
+         | AccountPool::Reserve
+         | AccountPool::Selling
+         | AccountPool::SellingSuspended
+         | AccountPool::Sold => None,
       }
    }
 
@@ -721,6 +725,14 @@ pub enum AccountPool {
    Search,
    /// Dedicated search pool for paid search-pass holders.
    SearchPass,
+   /// Untouched reserve pool — never used by any scraping, probe, or automated task.
+   Reserve,
+   /// Storefront inventory ("for sale") — checked right before sale, never used for scraping.
+   Selling,
+   /// Storefront inventory for suspended accounts ("selling-suspended") — never used for scraping.
+   SellingSuspended,
+   /// Delivered to a buyer from the selling pool — retired from inventory and rotation.
+   Sold,
 }
 
 impl AccountPool {
@@ -731,6 +743,10 @@ impl AccountPool {
          Self::ViewPass => "view-pass",
          Self::Search => "search",
          Self::SearchPass => "search-pass",
+         Self::Reserve => "reserve",
+         Self::Selling => "selling",
+         Self::SellingSuspended => "selling-suspended",
+         Self::Sold => "sold",
       }
    }
 
@@ -742,16 +758,25 @@ impl AccountPool {
          Self::ViewPass => "view-pass",
          Self::Search => "search",
          Self::SearchPass => "search-pass",
+         Self::Reserve => "reserve",
+         Self::Selling => "selling",
+         Self::SellingSuspended => "selling-suspended",
+         Self::Sold => "sold",
       }
    }
 
    #[must_use]
    pub fn parse(value: &str) -> Option<Self> {
-      match value.trim() {
+      match value.trim().to_ascii_lowercase().as_str() {
          "view" | "view-clean" => Some(Self::View),
          "view-pass" => Some(Self::ViewPass),
          "search" => Some(Self::Search),
          "search-pass" => Some(Self::SearchPass),
+         "reserve" => Some(Self::Reserve),
+         "selling" | "for-sale" | "for_sale" | "sale" => Some(Self::Selling),
+         "selling-suspended" | "selling_suspended" | "suspended-sale" | "suspended-for-sale" => {
+            Some(Self::SellingSuspended)
+         },
          _ => None,
       }
    }
@@ -764,9 +789,29 @@ impl AccountPool {
          Self::Search
       } else if value.eq_ignore_ascii_case("view-pass") {
          Self::ViewPass
+      } else if value.eq_ignore_ascii_case("reserve") {
+         Self::Reserve
+      } else if value.eq_ignore_ascii_case("selling")
+         || value.eq_ignore_ascii_case("selling_claimed")
+      {
+         Self::Selling
+      } else if value.eq_ignore_ascii_case("selling-suspended")
+         || value.eq_ignore_ascii_case("selling_suspended_claimed")
+      {
+         Self::SellingSuspended
+      } else if value.eq_ignore_ascii_case("sold") {
+         Self::Sold
       } else {
          Self::View
       }
+   }
+
+   #[must_use]
+   pub const fn is_operational(self) -> bool {
+      matches!(
+         self,
+         Self::View | Self::ViewPass | Self::Search | Self::SearchPass
+      )
    }
 
    #[must_use]
@@ -2784,6 +2829,9 @@ mod tests {
          AccountPool::ViewPass,
          AccountPool::Search,
          AccountPool::SearchPass,
+         AccountPool::Reserve,
+         AccountPool::Selling,
+         AccountPool::Sold,
       ] {
          assert_eq!(off.destination(pool), None, "{pool:?}");
       }
@@ -2798,8 +2846,26 @@ mod tests {
          Some(AccountPool::View)
       );
       assert_eq!(on.destination(AccountPool::Search), Some(AccountPool::View));
-      // The view-pass pool is filled by hand and left alone.
+      // The view-pass, reserve, selling, and sold pools are left alone.
       assert_eq!(on.destination(AccountPool::ViewPass), None);
+      assert_eq!(on.destination(AccountPool::Reserve), None);
+      assert_eq!(on.destination(AccountPool::Selling), None);
+      assert_eq!(on.destination(AccountPool::Sold), None);
+
+      assert!(AccountPool::SearchPass.is_operational());
+      assert!(!AccountPool::Reserve.is_operational());
+      assert!(!AccountPool::Selling.is_operational());
+      assert!(!AccountPool::SellingSuspended.is_operational());
+      assert!(!AccountPool::Sold.is_operational());
+      assert_eq!(AccountPool::parse("reserve"), Some(AccountPool::Reserve));
+      assert_eq!(AccountPool::parse("for-sale"), Some(AccountPool::Selling));
+      assert_eq!(AccountPool::parse("selling"), Some(AccountPool::Selling));
+      assert_eq!(
+         AccountPool::parse("selling-suspended"),
+         Some(AccountPool::SellingSuspended)
+      );
+      assert_eq!(AccountPool::parse("sold"), None);
+      assert_eq!(AccountPool::from_stored("sold"), AccountPool::Sold);
       assert!(!on.moves_at(5));
       assert!(on.moves_at(6));
 

@@ -903,7 +903,12 @@ impl Pools for FakePools {
          match pool {
             AccountPool::Search => held.joining.0 += done.imported as usize,
             AccountPool::SearchPass => held.joining.1 += done.imported as usize,
-            AccountPool::View | AccountPool::ViewPass => {},
+            AccountPool::View
+            | AccountPool::ViewPass
+            | AccountPool::Reserve
+            | AccountPool::Selling
+            | AccountPool::SellingSuspended
+            | AccountPool::Sold => {},
          }
          Ok(done)
       })

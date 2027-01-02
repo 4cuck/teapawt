@@ -187,6 +187,13 @@ fn range_breakdown(panel: &PayGatePanel) -> Markup {
                   }
                }
                div {
+                  dt { "Account Shop" }
+                  dd {
+                     (format_usd_exact(panel.account_shop.received_cents))
+                     " (" (count(panel.account_shop.paid)) " / " (count(panel.account_shop.created)) ")"
+                  }
+               }
+               div {
                   dt { "Donations" }
                   dd {
                      (format_usd_exact(panel.donations.received_cents))
@@ -384,6 +391,7 @@ fn filter_form(filter: &PayGateFilter) -> Markup {
             select name="kind" {
                option value="all" selected[filter.kind == "all"] { "All types" }
                option value="search_pass" selected[filter.kind == "search_pass"] { "Search Pass" }
+               option value="account_shop" selected[filter.kind == "account_shop"] { "Account Shop" }
                option value="donation" selected[filter.kind == "donation"] { "Donation" }
             }
          }
@@ -414,10 +422,10 @@ fn invoice_row(row: &PayGateInvoiceRow) -> Markup {
       "short" | "failed" => "admin-badge admin-badge--bad",
       _ => "admin-badge admin-badge--neutral",
    };
-   let kind_label = if row.kind == "search_pass" {
-      "Search Pass"
-   } else {
-      "Donation"
+   let kind_label = match row.kind.as_str() {
+      "search_pass" => "Search Pass",
+      "account_shop" => "Account Shop",
+      _ => "Donation",
    };
    let method_label = if row.provider == "paygate_card" {
       "Card"

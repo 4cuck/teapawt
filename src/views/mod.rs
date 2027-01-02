@@ -1,3 +1,4 @@
+pub mod account_shop;
 pub(crate) mod admin_stats;
 pub mod anti_ddos;
 pub mod contact;

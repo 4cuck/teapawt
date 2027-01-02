@@ -1514,7 +1514,7 @@ fn article_tweet_data<'a>(data: &'a ConversationData, tweet_id: &str) -> Option<
 
 /// Cloudflare's "you have been blocked" page. That is the exit IP, not the
 /// account.
-fn cloudflare_ip_ban(status: axum::http::StatusCode, body: &str) -> bool {
+pub(super) fn cloudflare_ip_ban(status: axum::http::StatusCode, body: &str) -> bool {
    if status.as_u16() != 403 {
       return false;
    }
@@ -1618,7 +1618,7 @@ fn made_with(
 ///
 /// An account imported with the phone it was created on presents that phone,
 /// whatever its keybox or credential would have made of it.
-fn app_headers(
+pub(super) fn app_headers(
    credentials: &crate::types::SessionCredentials,
    form: android::Form,
    polling: bool,
@@ -2242,7 +2242,7 @@ pub struct ApiClient {
    pub(crate) client:              HttpClient,
    /// The same exits as X's Android app reaches them, for the calls that go
    /// out as its.
-   app:                            HttpClient,
+   pub(super) app:                 HttpClient,
    /// Operator keyboxes, and the phone each account presents through them.
    keyboxes:                       Arc<crate::keyboxes::KeyboxPool>,
    /// Per-account `x-attest-token`, minted when a call first needs it and kept
@@ -2302,7 +2302,7 @@ pub struct ApiClient {
    /// Search-only residential proxy pool. Search accounts leave through
    /// their assigned provider's sticky session; everything else keeps the
    /// SOCKS5 exits.
-   residential:                    ResidentialProxies,
+   pub(super) residential:         ResidentialProxies,
    /// The time zone each account says its browser is in, in the `timezone`
    /// header X's web client sends on every call.
    timezones:                      Timezones,
@@ -2809,16 +2809,18 @@ impl ApiClient {
       proxies: Option<&ProxyPool>,
       android_version: Option<&Arc<crate::android_version::AppVersion>>,
    ) -> Result<usize> {
-      // Inventory is append-only. Avoid fetching credentials and cookies at
-      // steady state; a count increase is enough to trigger an append pass.
-      if store.stats().await?.total <= i64::try_from(pool.len()).unwrap_or(i64::MAX) {
+      // Inventory is append-only for operational pools. Avoid fetching
+      // credentials and cookies at steady state; compare operational_total()
+      // against pool.len() so untouched reserve/selling/sold accounts never
+      // enter SessionPool or trigger redundant loads.
+      if store.stats().await?.operational_total() <= i64::try_from(pool.len()).unwrap_or(i64::MAX) {
          return Ok(0);
       }
       let known = pool
          .session_ids()
          .into_iter()
          .collect::<std::collections::HashSet<_>>();
-      let mut new = store.load().await?;
+      let mut new = store.load_operational().await?;
       new.retain(|session| !known.contains(&session.id));
       if new.is_empty() {
          return Ok(0);
@@ -5441,7 +5443,7 @@ impl ApiClient {
 
    /// The phone an account's token is for. One created on a phone stays that
    /// phone whatever keyboxes there are, or whether there is any.
-   fn phone_of(
+   pub(super) fn phone_of(
       &self,
       credentials: &crate::types::SessionCredentials,
    ) -> Option<super::attestation::Device> {

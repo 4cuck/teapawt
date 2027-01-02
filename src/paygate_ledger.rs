@@ -125,6 +125,7 @@ impl PayGateFilter {
       };
       self.kind = match self.kind.trim().to_ascii_lowercase().as_str() {
          "search_pass" | "pass" => "search_pass".to_owned(),
+         "account_shop" | "accounts" | "shop" => "account_shop".to_owned(),
          "donation" | "donate" => "donation".to_owned(),
          _ => "all".to_owned(),
       };
@@ -240,6 +241,7 @@ pub struct PayGatePanel {
    pub last_30d:       BucketStats,
    pub window:         BucketStats,
    pub search_passes:  BucketStats,
+   pub account_shop:   BucketStats,
    pub donations:      BucketStats,
    pub crypto_flow:    BucketStats,
    pub card_flow:      BucketStats,
@@ -723,6 +725,8 @@ pub fn aggregate_panel(
          panel.window.add(row);
          if row.kind == "search_pass" {
             panel.search_passes.add(row);
+         } else if row.kind == "account_shop" {
+            panel.account_shop.add(row);
          } else {
             panel.donations.add(row);
          }

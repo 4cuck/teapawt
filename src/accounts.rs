@@ -70,6 +70,13 @@ const LOCK_KEY: i64 = 0x7465_6170_6163_6374;
 const MIGRATION: &str = "legacy-v1";
 const SEARCH: &str = "search";
 const SEARCH_PASS: &str = "search-pass";
+const RESERVE: &str = "reserve";
+const SELLING: &str = "selling";
+const SELLING_CLAIMED: &str = "selling_claimed";
+const SELLING_SUSPENDED: &str = "selling-suspended";
+const SELLING_SUSPENDED_CLAIMED: &str = "selling_suspended_claimed";
+const SELLING_DEAD: &str = "selling_dead";
+const SOLD: &str = "sold";
 const AUTH: &str = "auth_token";
 const CSRF: &str = "ct0";
 const STATS_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -115,7 +122,23 @@ const SCHEMA: &str = "\
       invalid bigint NOT NULL
    );
    ALTER TABLE account_import_batches ADD COLUMN IF NOT EXISTS pool text;
-   ALTER TABLE account_import_batches ADD COLUMN IF NOT EXISTS source text;";
+   ALTER TABLE account_import_batches ADD COLUMN IF NOT EXISTS source text;
+   CREATE TABLE IF NOT EXISTS account_vault (
+      account_id bigint PRIMARY KEY REFERENCES account_sessions(id) ON DELETE CASCADE,
+      username text NOT NULL DEFAULT '',
+      password text NOT NULL DEFAULT '',
+      email text NOT NULL DEFAULT '',
+      email_password text NOT NULL DEFAULT '',
+      phone text NOT NULL DEFAULT '',
+      user_id text NOT NULL DEFAULT '',
+      oauth_token text NOT NULL DEFAULT '',
+      oauth_secret text NOT NULL DEFAULT '',
+      auth_token text NOT NULL DEFAULT '',
+      ct0 text NOT NULL DEFAULT '',
+      cookies jsonb NOT NULL DEFAULT '{}'::jsonb,
+      extra jsonb NOT NULL DEFAULT '{}'::jsonb,
+      updated_at bigint NOT NULL DEFAULT 0
+   );";
 const INSERT_ACCOUNT: &str = "INSERT INTO account_sessions (id, body) VALUES ($1, $2)";
 const INSERT_IMPORTED_ACCOUNT: &str = "\
    INSERT INTO account_sessions (id, body, imported_at, import_source) VALUES ($1, $2, $3, $4)";
@@ -150,14 +173,122 @@ type CachedStats = Option<(Instant, Stats)>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
-   pub total:       i64,
-   pub search:      i64,
-   pub search_pass: i64,
-   pub view:        i64,
-   pub view_clean:  i64,
-   pub view_pass:   i64,
-   pub ct0_dead:    i64,
-   pub rejected:    i64,
+   pub total:                     i64,
+   pub search:                    i64,
+   pub search_pass:               i64,
+   pub view:                      i64,
+   pub view_clean:                i64,
+   pub view_pass:                 i64,
+   pub reserve:                   i64,
+   pub selling:                   i64,
+   pub selling_suspended:         i64,
+   pub sold:                      i64,
+   #[serde(skip)]
+   pub selling_claimed:           i64,
+   #[serde(skip)]
+   pub selling_suspended_claimed: i64,
+   #[serde(skip)]
+   pub selling_dead:              i64,
+   pub ct0_dead:                  i64,
+   pub rejected:                  i64,
+}
+
+impl Stats {
+   /// Total rows belonging to operational scraping pools (excluding `reserve`,
+   /// `selling`, `selling-suspended`, `selling_*claimed`, `selling_dead`, and `sold`).
+   #[must_use]
+   pub const fn operational_total(self) -> i64 {
+      self.total
+         - self.reserve
+         - self.selling
+         - self.selling_suspended
+         - self.selling_claimed
+         - self.selling_suspended_claimed
+         - self.selling_dead
+         - self.sold
+   }
+}
+
+/// Complete credential & signup bundle preserved for `reserve` and `selling`
+/// accounts (never loaded into operational `SessionPool` rotation).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct VaultRecord {
+   pub account_id:     i64,
+   pub username:       String,
+   pub password:       String,
+   pub email:          String,
+   pub email_password: String,
+   pub phone:          String,
+   pub user_id:        String,
+   pub oauth_token:    String,
+   pub oauth_secret:   String,
+   pub auth_token:     String,
+   pub ct0:            String,
+   pub cookies:        BTreeMap<String, String>,
+   pub extra:          Value,
+}
+
+impl VaultRecord {
+   /// All cookies held for this account, including `auth_token` and `ct0` when present.
+   #[must_use]
+   pub fn merged_cookies(&self) -> BTreeMap<String, String> {
+      let mut out = self.cookies.clone();
+      if !self.auth_token.is_empty() {
+         out.insert(AUTH.to_owned(), self.auth_token.clone());
+      }
+      if !self.ct0.is_empty() {
+         out.insert(CSRF.to_owned(), self.ct0.clone());
+      }
+      out
+   }
+
+   /// Standard semicolon-separated HTTP `Cookie` string of all captured cookies.
+   #[must_use]
+   pub fn cookies_header(&self) -> String {
+      self
+         .merged_cookies()
+         .into_iter()
+         .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+         .map(|(k, v)| {
+            let clean_k = k.replace([';', '\r', '\n'], "");
+            let clean_v = v.replace([';', '\r', '\n'], "");
+            format!("{clean_k}={clean_v}")
+         })
+         .collect::<Vec<_>>()
+         .join("; ")
+   }
+
+   /// Documented colon-delimited single-line export format shown on `/accounts`:
+   /// `username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:cookies`
+   #[must_use]
+   pub fn format_export_line(&self) -> String {
+      let clean = |s: &str| s.replace(['\r', '\n'], " ");
+      let cookies = self.cookies_header();
+      [
+         clean(&self.username),
+         clean(&self.password),
+         clean(&self.email),
+         clean(&self.email_password),
+         clean(&self.phone),
+         clean(&self.user_id),
+         clean(&self.oauth_token),
+         clean(&self.oauth_secret),
+         clean(&self.auth_token),
+         clean(&self.ct0),
+         clean(&cookies),
+      ]
+      .join(":")
+   }
+}
+
+/// One candidate claimed atomically from the `selling` pool for pre-sale
+/// verification and delivery.
+#[derive(Debug, Clone)]
+pub struct SellingCandidate {
+   pub session:     Session,
+   pub cookies:     BTreeMap<String, String>,
+   pub attestation: Option<Attestation>,
+   pub vault:       VaultRecord,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -423,6 +554,34 @@ impl AccountStore {
          .collect()
    }
 
+   /// Load only operational scraping sessions (`view`, `view-pass`, `search`,
+   /// `search-pass`), strictly excluding `reserve`, `selling`,
+   /// `selling_claimed`, `selling_dead`, and `sold` so untouched/storefront
+   /// accounts never enter `SessionPool` rotation.
+   pub async fn load_operational(&self) -> Result<Vec<Session>> {
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let rows = client
+         .query(
+            "SELECT id, body FROM account_sessions
+             WHERE lower(COALESCE(body->>'pool', '')) NOT IN ('reserve', 'selling', \
+             'selling_claimed', 'selling-suspended', 'selling_suspended_claimed', 'selling_dead', 'sold')
+             ORDER BY ordinal",
+            &[],
+         )
+         .await
+         .map_err(db_error)?;
+      rows
+         .into_iter()
+         .map(|row| {
+            let mut session = serde_json::from_value::<Session>(row.try_get(1).map_err(db_error)?)
+               .map_err(|_| store_error("account database contains an unreadable session"))?;
+            session.id = row.try_get(0).map_err(db_error)?;
+            Ok(session)
+         })
+         .collect()
+   }
+
    pub async fn load_cookies(&self) -> Result<HashMap<i64, BTreeMap<String, String>>> {
       let client = self.client.lock().await;
       require_migration(&*client).await?;
@@ -553,6 +712,16 @@ impl AccountStore {
          AccountPool::SearchPass
       } else if pool == SEARCH {
          AccountPool::Search
+      } else if pool == "view-pass" {
+         AccountPool::ViewPass
+      } else if pool == RESERVE {
+         AccountPool::Reserve
+      } else if pool == SELLING || pool == SELLING_CLAIMED {
+         AccountPool::Selling
+      } else if pool == SELLING_SUSPENDED || pool == SELLING_SUSPENDED_CLAIMED {
+         AccountPool::SellingSuspended
+      } else if pool == SOLD {
+         AccountPool::Sold
       } else if demoted_from == SEARCH_PASS {
          AccountPool::SearchPass
       } else if demoted_from == SEARCH {
@@ -632,7 +801,7 @@ impl AccountStore {
       pool: AccountPool,
       source: &str,
    ) -> Result<ImportSummary> {
-      let (accounts, mut summary) = parse_import(text);
+      let (accounts, mut summary) = parse_import_with_vault(text);
       let mut client = self.client.lock().await;
       let tx = client.transaction().await.map_err(db_error)?;
       lock(&tx).await?;
@@ -656,7 +825,7 @@ impl AccountStore {
          let mut max_id = max_existing_id(&tx).await?;
          let exists = tx
             .prepare(
-               "SELECT 1 FROM account_sessions WHERE body->>'auth_token' <> '' AND \
+               "SELECT id FROM account_sessions WHERE body->>'auth_token' <> '' AND \
                 body->>'auth_token' = $1 LIMIT 1",
             )
             .await
@@ -672,7 +841,7 @@ impl AccountStore {
          let insert_account = tx.prepare(INSERT_IMPORTED_ACCOUNT).await.map_err(db_error)?;
          let insert_cookie = tx.prepare(INSERT_COOKIE).await.map_err(db_error)?;
          let pool_name = pool.stored();
-         for (mut session, jar) in accounts {
+         for (mut session, jar, vault_opt) in accounts {
             let (known, credential) = if session.auth_token.is_empty() {
                (&exists_by_oauth, &session.oauth_token)
             } else {
@@ -683,6 +852,7 @@ impl AccountStore {
                .await
                .map_err(db_error)?
             {
+               let existing_id: i64 = stored.try_get(0).map_err(db_error)?;
                // What a record says of the signup that the stored one does
                // not, as when the account was imported before it was kept.
                if let Some(signup) = &session.signup {
@@ -695,9 +865,11 @@ impl AccountStore {
                   .await
                   .map_err(db_error)?;
                   if let Some(held) = &session.attestation {
-                     let id: i64 = stored.try_get(0).map_err(db_error)?;
-                     import_attestation(&tx, id, held).await?;
+                     import_attestation(&tx, existing_id, held).await?;
                   }
+               }
+               if let Some(vault) = vault_opt {
+                  upsert_vault(&tx, existing_id, &vault, imported_at).await?;
                }
                summary.duplicates += 1;
                continue;
@@ -721,10 +893,13 @@ impl AccountStore {
             if let Some(held) = &session.attestation {
                import_attestation(&tx, session.id, held).await?;
             }
-            for (name, value) in jar {
-               tx.execute(&insert_cookie, &[&session.id, &name, &Secret(value)])
+            for (name, value) in &jar {
+               tx.execute(&insert_cookie, &[&session.id, name, &Secret(value)])
                   .await
                   .map_err(db_error)?;
+            }
+            if let Some(vault) = vault_opt {
+               upsert_vault(&tx, session.id, &vault, imported_at).await?;
             }
             inserted_ids.push(session.id);
             summary.imported += 1;
@@ -1216,32 +1391,47 @@ impl AccountStore {
                "SELECT
                    count(*),
                    count(*) FILTER (
-                      WHERE COALESCE((l.body->>'rejected')::boolean, false)
-                         OR COALESCE((l.body->>'retired')::boolean, false)
+                      WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_dead'
+                         OR (
+                            lower(COALESCE(s.body->>'pool', '')) NOT IN ('reserve', 'selling', \
+                             'selling_claimed', 'selling-suspended', 'selling_suspended_claimed', 'sold')
+                            AND (
+                               COALESCE((l.body->>'rejected')::boolean, false)
+                               OR COALESCE((l.body->>'retired')::boolean, false)
+                            )
+                         )
                    ),
                    count(*) FILTER (
-                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                      WHERE lower(COALESCE(s.body->>'pool', '')) NOT IN ('reserve', 'selling', \
+                       'selling_claimed', 'selling-suspended', 'selling_suspended_claimed', 'selling_dead', 'sold')
+                         AND NOT COALESCE((l.body->>'rejected')::boolean, false)
                          AND NOT COALESCE((l.body->>'retired')::boolean, false)
                          AND COALESCE((l.body->>'ct0_dead')::boolean, false)
                    ),
                    count(*) FILTER (
-                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                      WHERE lower(COALESCE(s.body->>'pool', '')) NOT IN ('reserve', 'selling', \
+                       'selling_claimed', 'selling-suspended', 'selling_suspended_claimed', 'selling_dead', 'sold')
+                         AND NOT COALESCE((l.body->>'rejected')::boolean, false)
                          AND NOT COALESCE((l.body->>'retired')::boolean, false)
                          AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
                          AND lower(COALESCE(s.body->>'pool', '')) = 'search'
                    ),
                    count(*) FILTER (
-                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                      WHERE lower(COALESCE(s.body->>'pool', '')) NOT IN ('reserve', 'selling', \
+                       'selling_claimed', 'selling-suspended', 'selling_suspended_claimed', 'selling_dead', 'sold')
+                         AND NOT COALESCE((l.body->>'rejected')::boolean, false)
                          AND NOT COALESCE((l.body->>'retired')::boolean, false)
                          AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
                          AND lower(COALESCE(s.body->>'pool', '')) = 'search-pass'
                    ),
                    count(*) FILTER (
-                      WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
+                      WHERE lower(COALESCE(s.body->>'pool', '')) NOT IN ('search', 'search-pass', \
+                       'view-pass', 'reserve', 'selling', 'selling_claimed', 'selling-suspended', \
+                       'selling_suspended_claimed', 'selling_dead', 'sold')
+                         AND NOT COALESCE((l.body->>'rejected')::boolean, false)
                          AND NOT COALESCE((l.body->>'retired')::boolean, false)
                          AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
                          AND NOT COALESCE((l.body->>'suspended')::boolean, false)
-                         AND lower(COALESCE(s.body->>'pool', '')) NOT IN ('search', 'search-pass', 'view-pass')
                    ),
                    count(*) FILTER (
                       WHERE NOT COALESCE((l.body->>'rejected')::boolean, false)
@@ -1255,7 +1445,14 @@ impl AccountStore {
                          AND NOT COALESCE((l.body->>'retired')::boolean, false)
                          AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
                          AND lower(COALESCE(s.body->>'pool', '')) = 'view-pass'
-                   )
+                   ),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'reserve'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'sold'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_claimed'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_dead'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling-suspended'),
+                   count(*) FILTER (WHERE lower(COALESCE(s.body->>'pool', '')) = 'selling_suspended_claimed')
                 FROM account_sessions s
                 LEFT JOIN session_limits l ON l.id = s.id",
                &[],
@@ -1270,13 +1467,36 @@ impl AccountStore {
          let view_clean: i64 = row.try_get(5).map_err(db_error)?;
          let view_pass: i64 = row.try_get(6).map_err(db_error)?;
          let view_pass_all: i64 = row.try_get(7).map_err(db_error)?;
+         let reserve: i64 = row.try_get(8).map_err(db_error)?;
+         let selling: i64 = row.try_get(9).map_err(db_error)?;
+         let sold: i64 = row.try_get(10).map_err(db_error)?;
+         let selling_claimed: i64 = row.try_get(11).map_err(db_error)?;
+         let selling_dead: i64 = row.try_get(12).map_err(db_error)?;
+         let selling_suspended: i64 = row.try_get(13).map_err(db_error)?;
+         let selling_suspended_claimed: i64 = row.try_get(14).map_err(db_error)?;
+         let operational = total
+            - reserve
+            - selling
+            - selling_suspended
+            - selling_claimed
+            - selling_suspended_claimed
+            - selling_dead
+            - sold;
+         let rejected_operational = (rejected - selling_dead).max(0);
          Stats {
             total,
             search,
             search_pass,
-            view: total - rejected - ct0_dead - search - search_pass - view_pass_all,
+            view: (operational - rejected_operational - ct0_dead - search - search_pass - view_pass_all).max(0),
             view_clean,
             view_pass,
+            reserve,
+            selling,
+            selling_suspended,
+            sold,
+            selling_claimed,
+            selling_suspended_claimed,
+            selling_dead,
             ct0_dead,
             rejected,
          }
@@ -1285,9 +1505,16 @@ impl AccountStore {
             .query_one(
                "SELECT
                    count(*),
-                   count(*) FILTER (WHERE lower(body->>'pool') = 'search'),
-                   count(*) FILTER (WHERE lower(body->>'pool') = 'search-pass'),
-                   count(*) FILTER (WHERE lower(body->>'pool') = 'view-pass')
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'search'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'search-pass'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'view-pass'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'reserve'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'sold'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling_claimed'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling_dead'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling-suspended'),
+                   count(*) FILTER (WHERE lower(COALESCE(body->>'pool', '')) = 'selling_suspended_claimed')
                 FROM account_sessions",
                &[],
             )
@@ -1297,7 +1524,22 @@ impl AccountStore {
          let search: i64 = row.try_get(1).map_err(db_error)?;
          let search_pass: i64 = row.try_get(2).map_err(db_error)?;
          let view_pass: i64 = row.try_get(3).map_err(db_error)?;
-         let view = total - search - search_pass - view_pass;
+         let reserve: i64 = row.try_get(4).map_err(db_error)?;
+         let selling: i64 = row.try_get(5).map_err(db_error)?;
+         let sold: i64 = row.try_get(6).map_err(db_error)?;
+         let selling_claimed: i64 = row.try_get(7).map_err(db_error)?;
+         let selling_dead: i64 = row.try_get(8).map_err(db_error)?;
+         let selling_suspended: i64 = row.try_get(9).map_err(db_error)?;
+         let selling_suspended_claimed: i64 = row.try_get(10).map_err(db_error)?;
+         let operational = total
+            - reserve
+            - selling
+            - selling_suspended
+            - selling_claimed
+            - selling_suspended_claimed
+            - selling_dead
+            - sold;
+         let view = (operational - search - search_pass - view_pass).max(0);
          Stats {
             total,
             search,
@@ -1305,11 +1547,436 @@ impl AccountStore {
             view,
             view_clean: view,
             view_pass,
+            reserve,
+            selling,
+            selling_suspended,
+            sold,
+            selling_claimed,
+            selling_suspended_claimed,
+            selling_dead,
             ct0_dead: 0,
-            rejected: 0,
+            rejected: selling_dead,
          }
       };
       Ok(stats)
+   }
+
+   /// Release any orphaned `selling_claimed` / `selling_suspended_claimed` rows
+   /// left behind by an unclean shutdown back to their original sale pools.
+   pub async fn recover_stale_selling_claims(&self) -> Result<usize> {
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let updated_active = client
+         .execute(
+            "UPDATE account_sessions
+             SET body = body || '{\"pool\":\"selling\"}'::jsonb
+             WHERE lower(COALESCE(body->>'pool', '')) = 'selling_claimed'",
+            &[],
+         )
+         .await
+         .map_err(db_error)?;
+      let updated_susp = client
+         .execute(
+            "UPDATE account_sessions
+             SET body = body || '{\"pool\":\"selling-suspended\"}'::jsonb
+             WHERE lower(COALESCE(body->>'pool', '')) = 'selling_suspended_claimed'",
+            &[],
+         )
+         .await
+         .map_err(db_error)?;
+      let updated = updated_active + updated_susp;
+      if updated > 0 {
+         self.invalidate_stats_cache();
+      }
+      Ok(usize::try_from(updated).unwrap_or(0))
+   }
+
+   /// Atomically claim the oldest unsold `selling` or `selling-suspended`
+   /// account for pre-sale credential checking and delivery.
+   pub async fn claim_selling_candidate_for(
+      &self,
+      pool: AccountPool,
+   ) -> Result<Option<SellingCandidate>> {
+      let (source_pool, claim_pool) = match pool {
+         AccountPool::SellingSuspended => (SELLING_SUSPENDED, SELLING_SUSPENDED_CLAIMED),
+         _ => (SELLING, SELLING_CLAIMED),
+      };
+      let mut client = self.client.lock().await;
+      let tx = client.transaction().await.map_err(db_error)?;
+      lock(&tx).await?;
+      require_migration(&tx).await?;
+      let Some(row) = tx
+         .query_opt(
+            "SELECT id, body
+             FROM account_sessions
+             WHERE lower(COALESCE(body->>'pool', '')) = $1
+             ORDER BY ordinal ASC
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED",
+            &[&source_pool],
+         )
+         .await
+         .map_err(db_error)?
+      else {
+         return Ok(None);
+      };
+      let id: i64 = row.try_get(0).map_err(db_error)?;
+      let mut session = serde_json::from_value::<Session>(row.try_get(1).map_err(db_error)?)
+         .map_err(|_| store_error("account database contains an unreadable session"))?;
+      session.id = id;
+      tx.execute(
+         "UPDATE account_sessions
+          SET body = (body - 'demoted_from') || jsonb_build_object('pool', $2::text)
+          WHERE id = $1",
+         &[&id, &claim_pool],
+      )
+      .await
+      .map_err(db_error)?;
+      let candidate = load_selling_candidate_tx(&tx, session).await?;
+      tx.commit().await.map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(Some(candidate))
+   }
+
+   pub async fn claim_selling_candidate(&self) -> Result<Option<SellingCandidate>> {
+      self.claim_selling_candidate_for(AccountPool::Selling).await
+   }
+
+   /// Return a claimed candidate back to `selling` or `selling-suspended` after
+   /// a transient network/proxy error.
+   pub async fn release_selling_claim_for(&self, id: i64, pool: AccountPool) -> Result<()> {
+      let (target_pool, claim_pool) = match pool {
+         AccountPool::SellingSuspended => (SELLING_SUSPENDED, SELLING_SUSPENDED_CLAIMED),
+         _ => (SELLING, SELLING_CLAIMED),
+      };
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      client
+         .execute(
+            "UPDATE account_sessions
+             SET body = body || jsonb_build_object('pool', $2::text)
+             WHERE id = $1 AND lower(COALESCE(body->>'pool', '')) = $3",
+            &[&id, &target_pool, &claim_pool],
+         )
+         .await
+         .map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(())
+   }
+
+   pub async fn release_selling_claim(&self, id: i64) -> Result<()> {
+      self.release_selling_claim_for(id, AccountPool::Selling).await
+   }
+
+   /// Move a `selling_claimed` account whose pre-sale check found it suspended
+   /// into `selling-suspended` so it can be sold in the $0.01 suspended pool.
+   pub async fn move_selling_to_suspended(&self, id: i64) -> Result<()> {
+      let mut client = self.client.lock().await;
+      let tx = client.transaction().await.map_err(db_error)?;
+      lock(&tx).await?;
+      require_migration(&tx).await?;
+      tx.execute(
+         "UPDATE account_sessions
+          SET body = (body - 'demoted_from') || '{\"pool\":\"selling-suspended\"}'::jsonb
+          WHERE id = $1",
+         &[&id],
+      )
+      .await
+      .map_err(db_error)?;
+      let has_limits: bool = tx
+         .query_one("SELECT to_regclass('session_limits') IS NOT NULL", &[])
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      if has_limits {
+         tx.execute(
+            "INSERT INTO session_limits (id, body)
+             VALUES ($1, '{\"suspended\":true}'::jsonb)
+             ON CONFLICT (id) DO UPDATE
+             SET body = session_limits.body || '{\"suspended\":true}'::jsonb",
+            &[&id],
+         )
+         .await
+         .map_err(db_error)?;
+      }
+      tx.commit().await.map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(())
+   }
+
+   /// Harvest up to `count` suspended (non-rejected, non-retired, non-ct0-dead)
+   /// operational accounts into `selling-suspended`.
+   pub async fn harvest_operational_suspended_to_selling(&self, count: usize) -> Result<Vec<i64>> {
+      if count == 0 {
+         return Ok(Vec::new());
+      }
+      let mut client = self.client.lock().await;
+      let tx = client.transaction().await.map_err(db_error)?;
+      lock(&tx).await?;
+      require_migration(&tx).await?;
+      let has_limits: bool = tx
+         .query_one("SELECT to_regclass('session_limits') IS NOT NULL", &[])
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      if !has_limits {
+         return Ok(Vec::new());
+      }
+      let limit = i64::try_from(count).unwrap_or(i64::MAX);
+      let rows = tx
+         .query(
+            "SELECT s.id
+             FROM account_sessions s
+             JOIN session_limits l ON l.id = s.id
+             WHERE lower(COALESCE(s.body->>'pool', '')) NOT IN (
+                   'reserve', 'selling', 'selling_claimed', 'selling-suspended',
+                   'selling_suspended_claimed', 'selling_dead', 'sold'
+                )
+               AND COALESCE((l.body->>'suspended')::boolean, false)
+               AND NOT COALESCE((l.body->>'rejected')::boolean, false)
+               AND NOT COALESCE((l.body->>'retired')::boolean, false)
+               AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
+             ORDER BY s.ordinal DESC
+             LIMIT $1
+             FOR UPDATE OF s SKIP LOCKED",
+            &[&limit],
+         )
+         .await
+         .map_err(db_error)?;
+      let ids: Vec<i64> = rows.into_iter().map(|r| r.get(0)).collect();
+      if !ids.is_empty() {
+         tx.execute(
+            "UPDATE account_sessions
+             SET body = (body - 'demoted_from') || '{\"pool\":\"selling-suspended\"}'::jsonb
+             WHERE id = ANY($1)",
+            &[&ids],
+         )
+         .await
+         .map_err(db_error)?;
+      }
+      tx.commit().await.map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(ids)
+   }
+
+   /// Permanently retire a `selling_claimed` account whose credentials failed
+   /// the pre-sale check (`401`, locked `326`, suspended `64`, etc.).
+   pub async fn mark_selling_rejected(&self, id: i64) -> Result<()> {
+      let mut client = self.client.lock().await;
+      let tx = client.transaction().await.map_err(db_error)?;
+      lock(&tx).await?;
+      require_migration(&tx).await?;
+      tx.execute(
+         "UPDATE account_sessions
+          SET body = (body - 'demoted_from') || '{\"pool\":\"selling_dead\"}'::jsonb
+          WHERE id = $1",
+         &[&id],
+      )
+      .await
+      .map_err(db_error)?;
+      let has_limits: bool = tx
+         .query_one("SELECT to_regclass('session_limits') IS NOT NULL", &[])
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      if has_limits {
+         tx.execute(
+            "INSERT INTO session_limits (id, body)
+             VALUES ($1, '{\"rejected\":true}'::jsonb)
+             ON CONFLICT (id) DO UPDATE
+             SET body = session_limits.body || '{\"rejected\":true}'::jsonb",
+            &[&id],
+         )
+         .await
+         .map_err(db_error)?;
+      }
+      tx.commit().await.map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(())
+   }
+
+   /// Mark a verified `selling_claimed` account as `sold`, merge any fresh
+   /// cookies captured during the pre-sale check, and return its full vault record.
+   pub async fn finalize_selling_sold(
+      &self,
+      id: i64,
+      fresh_cookies: &BTreeMap<String, String>,
+   ) -> Result<VaultRecord> {
+      let mut client = self.client.lock().await;
+      let tx = client.transaction().await.map_err(db_error)?;
+      lock(&tx).await?;
+      require_migration(&tx).await?;
+      let row = tx
+         .query_one("SELECT body FROM account_sessions WHERE id = $1 FOR UPDATE", &[&id])
+         .await
+         .map_err(db_error)?;
+      let mut session = serde_json::from_value::<Session>(row.try_get(0).map_err(db_error)?)
+         .map_err(|_| store_error("account database contains an unreadable session"))?;
+      session.id = id;
+      let fresh_auth = fresh_cookies.get(AUTH).filter(|v| !v.is_empty()).cloned();
+      let fresh_ct0 = fresh_cookies.get(CSRF).filter(|v| !v.is_empty()).cloned();
+      if let Some(ref auth) = fresh_auth {
+         session.auth_token.clone_from(auth);
+      }
+      if let Some(ref ct0) = fresh_ct0 {
+         session.ct0.clone_from(ct0);
+      }
+      SOLD.clone_into(&mut session.pool);
+      session.demoted_from.clear();
+      let body = session_body(&session)?;
+      tx.execute(
+         "UPDATE account_sessions SET body = $2 WHERE id = $1",
+         &[&id, &Secret(body)],
+      )
+      .await
+      .map_err(db_error)?;
+
+      if !fresh_cookies.is_empty() {
+         let upsert_cookie = tx
+            .prepare(
+               "INSERT INTO account_cookies (account_id, name, value)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (account_id, name) DO UPDATE SET value = excluded.value",
+            )
+            .await
+            .map_err(db_error)?;
+         for (name, value) in fresh_cookies.iter().filter(|(n, v)| !session_cookie(n) && !v.is_empty()) {
+            tx.execute(&upsert_cookie, &[&id, name, &Secret(value)])
+               .await
+               .map_err(db_error)?;
+         }
+      }
+
+      let mut candidate = load_selling_candidate_tx(&tx, session).await?;
+      for (k, v) in fresh_cookies {
+         if !v.is_empty() {
+            candidate.vault.cookies.insert(k.clone(), v.clone());
+         }
+      }
+      if let Some(auth) = fresh_auth {
+         candidate.vault.auth_token = auth;
+      }
+      if let Some(ct0) = fresh_ct0 {
+         candidate.vault.ct0 = ct0;
+      }
+      let now: i64 = tx
+         .query_one("SELECT extract(epoch FROM now())::bigint", &[])
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      upsert_vault(&tx, id, &candidate.vault, now).await?;
+      tx.commit().await.map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(candidate.vault)
+   }
+
+   /// List full vault credentials for accounts currently stored in `pool`
+   /// (used for admin inspection & reserve/selling export).
+   pub async fn list_vault_by_pool(
+      &self,
+      pool: AccountPool,
+      limit: i64,
+   ) -> Result<Vec<VaultRecord>> {
+      let client = self.client.lock().await;
+      require_migration(&*client).await?;
+      let stored = pool.stored();
+      let clamped = limit.clamp(1, 5000);
+      let rows = client
+         .query(
+            "SELECT id, body
+             FROM account_sessions
+             WHERE lower(COALESCE(body->>'pool', '')) = lower($1)
+             ORDER BY ordinal DESC
+             LIMIT $2",
+            &[&stored, &clamped],
+         )
+         .await
+         .map_err(db_error)?;
+      let mut out = Vec::with_capacity(rows.len());
+      for row in rows {
+         let id: i64 = row.try_get(0).map_err(db_error)?;
+         let mut session = serde_json::from_value::<Session>(row.try_get(1).map_err(db_error)?)
+            .map_err(|_| store_error("account database contains an unreadable session"))?;
+         session.id = id;
+         let cookies = load_cookies_for_id(&*client, id).await?;
+         let stored_vault = load_vault_for_id(&*client, id).await?;
+         out.push(synthesize_vault(&session, &cookies, stored_vault));
+      }
+      Ok(out)
+   }
+
+   /// Move up to `count` accounts between pools directly in Postgres when
+   /// either source or destination is a non-operational pool (`reserve` / `selling`).
+   pub async fn move_pool_non_operational(
+      &self,
+      from: AccountPool,
+      to: AccountPool,
+      count: usize,
+   ) -> Result<Vec<i64>> {
+      if from == to || count == 0 {
+         return Ok(Vec::new());
+      }
+      let mut client = self.client.lock().await;
+      let tx = client.transaction().await.map_err(db_error)?;
+      lock(&tx).await?;
+      require_migration(&tx).await?;
+      let from_stored = from.stored();
+      let to_stored = to.stored();
+      let limit = i64::try_from(count).unwrap_or(i64::MAX);
+      let has_limits: bool = tx
+         .query_one("SELECT to_regclass('session_limits') IS NOT NULL", &[])
+         .await
+         .map_err(db_error)?
+         .try_get(0)
+         .map_err(db_error)?;
+      let rows = if has_limits && from.is_operational() {
+         tx.query(
+            "SELECT s.id
+             FROM account_sessions s
+             LEFT JOIN session_limits l ON l.id = s.id
+             WHERE lower(COALESCE(s.body->>'pool', '')) = lower($1)
+               AND NOT COALESCE((l.body->>'rejected')::boolean, false)
+               AND NOT COALESCE((l.body->>'retired')::boolean, false)
+               AND NOT COALESCE((l.body->>'ct0_dead')::boolean, false)
+               AND NOT COALESCE((l.body->>'suspended')::boolean, false)
+             ORDER BY s.ordinal DESC
+             LIMIT $2
+             FOR UPDATE OF s SKIP LOCKED",
+            &[&from_stored, &limit],
+         )
+         .await
+         .map_err(db_error)?
+      } else {
+         tx.query(
+            "SELECT id
+             FROM account_sessions
+             WHERE lower(COALESCE(body->>'pool', '')) = lower($1)
+             ORDER BY ordinal DESC
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED",
+            &[&from_stored, &limit],
+         )
+         .await
+         .map_err(db_error)?
+      };
+      let ids: Vec<i64> = rows.into_iter().map(|r| r.get(0)).collect();
+      if !ids.is_empty() {
+         tx.execute(
+            "UPDATE account_sessions
+             SET body = (body - 'demoted_from') || jsonb_build_object('pool', $2::text)
+             WHERE id = ANY($1)",
+            &[&ids, &to_stored],
+         )
+         .await
+         .map_err(db_error)?;
+      }
+      tx.commit().await.map_err(db_error)?;
+      self.invalidate_stats_cache();
+      Ok(ids)
    }
 
    /// First boot only: import sessions in JSONL order, then attach their jars.
@@ -1389,6 +2056,271 @@ async fn max_existing_id(tx: &Transaction<'_>) -> Result<i64> {
    Ok(id)
 }
 
+async fn load_cookies_for_id(
+   client: &impl tokio_postgres::GenericClient,
+   id: i64,
+) -> Result<BTreeMap<String, String>> {
+   let rows = client
+      .query(
+         "SELECT name, value FROM account_cookies WHERE account_id = $1",
+         &[&id],
+      )
+      .await
+      .map_err(db_error)?;
+   let mut out = BTreeMap::new();
+   for row in rows {
+      let name: String = row.try_get(0).map_err(db_error)?;
+      let value: String = row.try_get(1).map_err(db_error)?;
+      if !name.is_empty() && !value.is_empty() {
+         out.insert(name, value);
+      }
+   }
+   Ok(out)
+}
+
+async fn load_vault_for_id(
+   client: &impl tokio_postgres::GenericClient,
+   id: i64,
+) -> Result<Option<VaultRecord>> {
+   let row = client
+      .query_opt(
+         "SELECT username, password, email, email_password, phone, user_id,
+                 oauth_token, oauth_secret, auth_token, ct0, cookies, extra
+          FROM account_vault
+          WHERE account_id = $1",
+         &[&id],
+      )
+      .await
+      .map_err(db_error)?;
+   let Some(row) = row else {
+      return Ok(None);
+   };
+   let cookies_val: Value = row.try_get(10).map_err(db_error)?;
+   let cookies = cookies_val
+      .as_object()
+      .map(|obj| {
+         obj.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+            .collect()
+      })
+      .unwrap_or_default();
+   Ok(Some(VaultRecord {
+      account_id: id,
+      username: row.try_get(0).map_err(db_error)?,
+      password: row.try_get(1).map_err(db_error)?,
+      email: row.try_get(2).map_err(db_error)?,
+      email_password: row.try_get(3).map_err(db_error)?,
+      phone: row.try_get(4).map_err(db_error)?,
+      user_id: row.try_get(5).map_err(db_error)?,
+      oauth_token: row.try_get(6).map_err(db_error)?,
+      oauth_secret: row.try_get(7).map_err(db_error)?,
+      auth_token: row.try_get(8).map_err(db_error)?,
+      ct0: row.try_get(9).map_err(db_error)?,
+      cookies,
+      extra: row.try_get(11).map_err(db_error)?,
+   }))
+}
+
+fn synthesize_vault(
+   session: &Session,
+   cookies: &BTreeMap<String, String>,
+   stored: Option<VaultRecord>,
+) -> VaultRecord {
+   let mut v = stored.unwrap_or_default();
+   v.account_id = session.id;
+   if v.username.is_empty() {
+      v.username.clone_from(&session.username);
+   }
+   if v.oauth_token.is_empty() {
+      v.oauth_token.clone_from(&session.oauth_token);
+   }
+   if v.oauth_secret.is_empty() {
+      v.oauth_secret.clone_from(&session.oauth_secret);
+   }
+   if v.auth_token.is_empty() {
+      if !session.auth_token.is_empty() {
+         v.auth_token.clone_from(&session.auth_token);
+      } else if let Some(tok) = cookies.get(AUTH) {
+         v.auth_token.clone_from(tok);
+      }
+   }
+   if v.ct0.is_empty() {
+      if !session.ct0.is_empty() {
+         v.ct0.clone_from(&session.ct0);
+      } else if let Some(ct0) = cookies.get(CSRF) {
+         v.ct0.clone_from(ct0);
+      }
+   }
+   if v.user_id.is_empty() {
+      if let Some(uid) = session
+         .signup
+         .as_deref()
+         .and_then(|s| s.rest.get("user_id"))
+         .and_then(Value::as_str)
+      {
+         v.user_id = uid.to_owned();
+      } else if let Some((uid, _)) = v.oauth_token.split_once('-') {
+         if uid.bytes().all(|b| b.is_ascii_digit()) {
+            v.user_id = uid.to_owned();
+         }
+      }
+   }
+   if let Some(signup) = session.signup.as_deref() {
+      if let Some(contact) = signup.rest.get("contact").and_then(Value::as_object) {
+         let kind = contact.get("kind").and_then(Value::as_str).unwrap_or("");
+         let value = contact.get("value").and_then(Value::as_str).unwrap_or("");
+         if kind == "phone" && v.phone.is_empty() && !value.is_empty() {
+            v.phone = value.to_owned();
+         } else if kind != "phone" && v.email.is_empty() && value.contains('@') {
+            v.email = value.to_owned();
+         }
+      }
+      if v.extra.is_null() || v.extra.as_object().is_some_and(serde_json::Map::is_empty) {
+         let mut extra = serde_json::Map::new();
+         extra.insert("method".to_owned(), Value::String("android".to_owned()));
+         if !signup.device.model.is_empty() {
+            extra.insert(
+               "device_model".to_owned(),
+               Value::String(signup.device.model.clone()),
+            );
+         }
+         if !signup.device.user_agent.is_empty() {
+            extra.insert(
+               "user_agent".to_owned(),
+               Value::String(signup.device.user_agent.clone()),
+            );
+         }
+         if !signup.device.client_uuid.is_empty() {
+            extra.insert(
+               "client_uuid".to_owned(),
+               Value::String(signup.device.client_uuid.clone()),
+            );
+         }
+         if !signup.device.device_id.is_empty() {
+            extra.insert(
+               "device_id".to_owned(),
+               Value::String(signup.device.device_id.clone()),
+            );
+         }
+         if !signup.keybox_brand.is_empty() {
+            extra.insert(
+               "keybox_brand".to_owned(),
+               Value::String(signup.keybox_brand.clone()),
+            );
+         }
+         if let Some(contact) = signup.rest.get("contact") {
+            extra.insert("contact".to_owned(), contact.clone());
+         }
+         if let Some(created_at) = signup.rest.get("created_at") {
+            extra.insert("created_at".to_owned(), created_at.clone());
+         }
+         v.extra = Value::Object(extra);
+      }
+   }
+   for (name, value) in cookies {
+      if !value.is_empty() {
+         v.cookies.entry(name.clone()).or_insert_with(|| value.clone());
+      }
+   }
+   if !v.auth_token.is_empty() {
+      v.cookies
+         .entry(AUTH.to_owned())
+         .or_insert_with(|| v.auth_token.clone());
+   }
+   if !v.ct0.is_empty() {
+      v.cookies
+         .entry(CSRF.to_owned())
+         .or_insert_with(|| v.ct0.clone());
+   }
+   v
+}
+
+async fn load_selling_candidate_tx(
+   tx: &Transaction<'_>,
+   session: Session,
+) -> Result<SellingCandidate> {
+   let id = session.id;
+   let cookies = load_cookies_for_id(tx, id).await?;
+   let att_row = tx
+      .query_opt(
+         "SELECT private_key, token, expires_at FROM account_attestations WHERE account_id = $1",
+         &[&id],
+      )
+      .await
+      .map_err(db_error)?;
+   let attestation = match att_row {
+      Some(row) => Some(Attestation {
+         private_key: row.try_get(0).map_err(db_error)?,
+         token:       row.try_get(1).map_err(db_error)?,
+         expires_at:  row.try_get(2).map_err(db_error)?,
+      }),
+      None => None,
+   };
+   let stored_vault = load_vault_for_id(tx, id).await?;
+   let vault = synthesize_vault(&session, &cookies, stored_vault);
+   Ok(SellingCandidate {
+      session,
+      cookies,
+      attestation,
+      vault,
+   })
+}
+
+async fn upsert_vault(
+   tx: &Transaction<'_>,
+   id: i64,
+   vault: &VaultRecord,
+   now: i64,
+) -> Result<()> {
+   let cookies_json = serde_json::to_value(vault.merged_cookies())
+      .map_err(|_| store_error("could not encode vault cookies"))?;
+   let extra_json = if vault.extra.is_null() {
+      serde_json::json!({})
+   } else {
+      vault.extra.clone()
+   };
+   tx.execute(
+      "INSERT INTO account_vault (
+          account_id, username, password, email, email_password, phone, user_id,
+          oauth_token, oauth_secret, auth_token, ct0, cookies, extra, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       ON CONFLICT (account_id) DO UPDATE SET
+          username = COALESCE(NULLIF(excluded.username, ''), account_vault.username),
+          password = COALESCE(NULLIF(excluded.password, ''), account_vault.password),
+          email = COALESCE(NULLIF(excluded.email, ''), account_vault.email),
+          email_password = COALESCE(NULLIF(excluded.email_password, ''), account_vault.email_password),
+          phone = COALESCE(NULLIF(excluded.phone, ''), account_vault.phone),
+          user_id = COALESCE(NULLIF(excluded.user_id, ''), account_vault.user_id),
+          oauth_token = COALESCE(NULLIF(excluded.oauth_token, ''), account_vault.oauth_token),
+          oauth_secret = COALESCE(NULLIF(excluded.oauth_secret, ''), account_vault.oauth_secret),
+          auth_token = COALESCE(NULLIF(excluded.auth_token, ''), account_vault.auth_token),
+          ct0 = COALESCE(NULLIF(excluded.ct0, ''), account_vault.ct0),
+          cookies = account_vault.cookies || excluded.cookies,
+          extra = account_vault.extra || excluded.extra,
+          updated_at = excluded.updated_at",
+      &[
+         &id,
+         &Secret(&vault.username),
+         &Secret(&vault.password),
+         &Secret(&vault.email),
+         &Secret(&vault.email_password),
+         &Secret(&vault.phone),
+         &Secret(&vault.user_id),
+         &Secret(&vault.oauth_token),
+         &Secret(&vault.oauth_secret),
+         &Secret(&vault.auth_token),
+         &Secret(&vault.ct0),
+         &Secret(cookies_json),
+         &Secret(extra_json),
+         &now,
+      ],
+   )
+   .await
+   .map_err(db_error)?;
+   Ok(())
+}
+
 fn session_body(session: &Session) -> Result<Value> {
    serde_json::to_value(session).map_err(|_| store_error("could not encode an account session"))
 }
@@ -1455,7 +2387,20 @@ fn audit_legacy(text: &str) -> Result<(Vec<Session>, HashSet<i64>)> {
    Ok((sessions, ids))
 }
 
+#[allow(dead_code, reason = "restore_batch_to_search and tests call parse_import")]
 fn parse_import(text: &str) -> (Vec<(Session, CookieJar)>, ImportSummary) {
+   let (rows, summary) = parse_import_with_vault(text);
+   (
+      rows.into_iter()
+         .map(|(session, jar, _)| (session, jar))
+         .collect(),
+      summary,
+   )
+}
+
+fn parse_import_with_vault(
+   text: &str,
+) -> (Vec<(Session, CookieJar, Option<VaultRecord>)>, ImportSummary) {
    let text = text.trim_start_matches('\u{feff}');
    let lines = text.lines().map(str::trim);
    let mut summary = ImportSummary::default();
@@ -1472,20 +2417,26 @@ fn parse_import(text: &str) -> (Vec<(Session, CookieJar)>, ImportSummary) {
       }
    };
    if let Ok(value) = serde_json::from_str::<Value>(text) {
-      parse_json_import(&value, &mut record);
+      parse_json_import_with_vault(&value, &mut record);
    } else if netscape {
-      record(parse_netscape(text));
+      record(parse_netscape(text).map(|(s, j)| {
+         let v = synthesize_vault(&s, &j, None);
+         (s, j, Some(v))
+      }));
    } else {
       for line in lines.filter(|line| !line.is_empty() && !line.starts_with('#')) {
          if line.starts_with(['{', '[']) {
             match serde_json::from_str::<Value>(line) {
-               Ok(value) => parse_json_import(&value, &mut record),
+               Ok(value) => parse_json_import_with_vault(&value, &mut record),
                Err(_) => record(None),
             }
          } else if let Some(header) = cookie_header(line) {
-            record(parse_cookie_header(header));
+            record(parse_cookie_header(header).map(|(s, j)| {
+               let v = synthesize_vault(&s, &j, None);
+               (s, j, Some(v))
+            }));
          } else {
-            record(parse_export(line).map(|session| (session, CookieJar::new())));
+            record(parse_export_with_vault(line).map(|(s, v)| (s, CookieJar::new(), Some(v))));
          }
       }
    }
@@ -1506,10 +2457,10 @@ pub(crate) fn parse_import_for_tests(line: &str) -> Session {
    reason = "the standalone import CLI does not maintain the live app version"
 )]
 pub(crate) fn imported_signups(text: &str) -> Vec<Signup> {
-   let (accounts, _) = parse_import(text);
+   let (accounts, _) = parse_import_with_vault(text);
    accounts
       .into_iter()
-      .filter_map(|(session, _)| session.signup.map(|signup| *signup))
+      .filter_map(|(session, _, _)| session.signup.map(|signup| *signup))
       .collect()
 }
 
@@ -1554,19 +2505,27 @@ fn parse_cookie_header(header: &str) -> Option<(Session, CookieJar)> {
    finish_import_jar(jar)
 }
 
-fn parse_json_import(value: &Value, record: &mut impl FnMut(Option<(Session, CookieJar)>)) {
+fn parse_json_import_with_vault(
+   value: &Value,
+   record: &mut impl FnMut(Option<(Session, CookieJar, Option<VaultRecord>)>),
+) {
    match value {
       Value::Array(items) if !items.iter().any(|item| item.get("name").is_some()) => {
          for item in items {
-            parse_json_import(item, record);
+            parse_json_import_with_vault(item, record);
          }
       },
       _ if value.get("oauth_token").is_some()
          && value.get("device").is_some_and(Value::is_object) =>
       {
-         record(parse_signup(value));
+         record(parse_signup_with_vault(value));
       },
-      _ => record(parse_json_jar(value)),
+      _ => {
+         record(parse_json_jar(value).map(|(s, j)| {
+            let v = synthesize_vault(&s, &j, None);
+            (s, j, Some(v))
+         }));
+      },
    }
 }
 
@@ -1576,7 +2535,7 @@ fn parse_json_import(value: &Value, record: &mut impl FnMut(Option<(Session, Coo
 /// Every field its calls present has to be there. A record without its
 /// `oauth_secret` cannot sign a call, and one without its phone would go out as
 /// another, so neither is taken.
-fn parse_signup(value: &Value) -> Option<(Session, CookieJar)> {
+fn parse_signup_with_vault(value: &Value) -> Option<(Session, CookieJar, Option<VaultRecord>)> {
    let text = |name: &str| value.get(name).and_then(Value::as_str);
    let username = text("username")?;
    let (token, secret) = (text("oauth_token")?, text("oauth_secret")?);
@@ -1587,10 +2546,71 @@ fn parse_signup(value: &Value) -> Option<(Session, CookieJar)> {
    {
       return None;
    }
-   // All of the record is kept but the credentials, which are the session's.
+   let password = text("password").unwrap_or_default().to_owned();
+   let email_password = text("email_password")
+      .or_else(|| {
+         value
+            .get("contact")
+            .and_then(|c| c.get("email_password"))
+            .and_then(Value::as_str)
+      })
+      .unwrap_or_default()
+      .to_owned();
+
+   let mut all_cookies = BTreeMap::new();
+   let mut jar = CookieJar::new();
+   if let Some(cookie_map) = value.get("cookies").and_then(Value::as_object) {
+      for (name, val) in cookie_map {
+         if let Some(s) = val.as_str()
+            && !s.is_empty()
+            && valid_cookie(name, s)
+         {
+            all_cookies.insert(name.clone(), s.to_owned());
+            if !session_cookie(name) {
+               jar.insert(name.clone(), s.to_owned());
+            }
+         }
+      }
+   }
+   let auth_token = text(AUTH)
+      .filter(|s| !s.is_empty())
+      .map(str::to_owned)
+      .or_else(|| all_cookies.get(AUTH).cloned())
+      .unwrap_or_default();
+   let ct0 = text(CSRF)
+      .filter(|s| !s.is_empty())
+      .map(str::to_owned)
+      .or_else(|| all_cookies.get(CSRF).cloned())
+      .unwrap_or_default();
+   if !auth_token.is_empty() {
+      all_cookies.insert(AUTH.to_owned(), auth_token.clone());
+   }
+   if !ct0.is_empty() {
+      all_cookies.insert(CSRF.to_owned(), ct0.clone());
+   }
+
+   // All of the record is kept in `signup` except credentials and cookie jars.
    let mut record = value.clone();
-   for name in ["username", "password", "kind", "oauth_token", "oauth_secret", "attestation"] {
+   for name in [
+      "username",
+      "password",
+      "kind",
+      "oauth_token",
+      "oauth_secret",
+      "attestation",
+      "cookies",
+      AUTH,
+      CSRF,
+      "email_password",
+      "email_refresh_token",
+      "email_client_id",
+   ] {
       record.as_object_mut()?.remove(name);
+   }
+   if let Some(contact_obj) = record.get_mut("contact").and_then(Value::as_object_mut) {
+      contact_obj.remove("email_password");
+      contact_obj.remove("email_refresh_token");
+      contact_obj.remove("email_client_id");
    }
    let signup = serde_json::from_value::<Signup>(record).ok()?;
    let device = &signup.device;
@@ -1626,13 +2646,39 @@ fn parse_signup(value: &Value) -> Option<(Session, CookieJar)> {
    let session = Session {
       username: username.to_owned(),
       kind: SessionKind::OAuth,
+      auth_token: auth_token.clone(),
+      ct0: ct0.clone(),
       oauth_token: token.to_owned(),
       oauth_secret: secret.to_owned(),
       signup: Some(Box::new(signup)),
       attestation,
       ..Session::default()
    };
-   Some((session, CookieJar::new()))
+   let mut vault = synthesize_vault(&session, &all_cookies, None);
+   vault.password = password;
+   vault.email_password = email_password;
+   if let Some(raw_email) = text("email").filter(|s| !s.is_empty())
+      && vault.email.is_empty()
+   {
+      vault.email = raw_email.to_owned();
+   }
+   if let Some(raw_phone) = text("phone").filter(|s| !s.is_empty())
+      && vault.phone.is_empty()
+   {
+      vault.phone = raw_phone.to_owned();
+   }
+   if let Some(extra) = vault.extra.as_object_mut() {
+      if let Some(rt) = text("email_refresh_token").filter(|s| !s.is_empty()) {
+         extra.insert(
+            "email_refresh_token".to_owned(),
+            Value::String(rt.to_owned()),
+         );
+      }
+      if let Some(cid) = text("email_client_id").filter(|s| !s.is_empty()) {
+         extra.insert("email_client_id".to_owned(), Value::String(cid.to_owned()));
+      }
+   }
+   Some((session, jar, Some(vault)))
 }
 
 /// The key a phone enrolled at signup and the `x-attest-token` it was given.
@@ -1725,6 +2771,44 @@ fn insert_import_cookie(jar: &mut CookieJar, name: &str, value: &str) -> Option<
 
 fn is_hex(field: &str, length: usize) -> bool {
    field.len() == length && field.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_export_with_vault(line: &str) -> Option<(Session, VaultRecord)> {
+   for separator in ["----", "|", ":"] {
+      if line.contains(separator)
+         && let Some(session) = parse_export_with(line, separator)
+      {
+         let fields: Vec<_> = line.split(separator).map(str::trim).collect();
+         let mut vault = synthesize_vault(&session, &BTreeMap::new(), None);
+         if let Some(pw) = fields.get(1)
+            && !pw.is_empty()
+            && !is_hex(pw, 40)
+            && !is_hex(pw, 160)
+         {
+            vault.password = (*pw).to_owned();
+         }
+         if let Some(email_idx) = fields.iter().position(|f| f.contains('@') && f.contains('.')) {
+            vault.email = fields[email_idx].to_owned();
+            if let Some(epw) = fields.get(email_idx + 1)
+               && !epw.is_empty()
+               && !is_hex(epw, 40)
+               && !is_hex(epw, 160)
+               && !is_oauth_token(epw)
+            {
+               vault.email_password = (*epw).to_owned();
+            }
+         }
+         if let Some(phone) = fields.iter().find(|f| {
+            f.starts_with('+')
+               && f.len() >= 8
+               && f[1..].bytes().all(|b| b.is_ascii_digit())
+         }) {
+            vault.phone = (*phone).to_owned();
+         }
+         return Some((session, vault));
+      }
+   }
+   None
 }
 
 fn parse_export(line: &str) -> Option<Session> {
@@ -2328,5 +3412,39 @@ mod tests {
       .await
       .unwrap();
       store.recent_import_batches().await.unwrap();
+   }
+
+   #[test]
+   fn parse_signup_with_vault_captures_password_cookies_and_contact() {
+      let mut record = signup_record();
+      record["email_password"] = serde_json::json!("mailpw123");
+      record["auth_token"] = serde_json::json!("a".repeat(40));
+      record["ct0"] = serde_json::json!("b".repeat(160));
+      record["cookies"] = serde_json::json!({
+         "personalization_id": "v1_xyz",
+         "guest_id": "v1%3A999"
+      });
+      let (rows, summary) = parse_import_with_vault(&record.to_string());
+      assert_eq!((rows.len(), summary.invalid), (1, 0));
+      let (session, jar, vault_opt) = &rows[0];
+      assert_eq!(jar.get("personalization_id").map(String::as_str), Some("v1_xyz"));
+      let vault = vault_opt.as_ref().expect("vault extracted");
+      assert_eq!(vault.username, "briskmeadow1");
+      assert_eq!(vault.password, "not-kept");
+      assert_eq!(vault.email, "someone@example.com");
+      assert_eq!(vault.email_password, "mailpw123");
+      assert_eq!(vault.auth_token, "a".repeat(40));
+      assert_eq!(vault.ct0, "b".repeat(160));
+      assert_eq!(vault.cookies.get("personalization_id").map(String::as_str), Some("v1_xyz"));
+
+      let line = vault.format_export_line();
+      assert!(line.starts_with("briskmeadow1:not-kept:someone@example.com:mailpw123::1234567890123456789:"));
+      assert!(line.contains("personalization_id=v1_xyz"));
+
+      // Stored account_sessions.body keeps operational signup metadata without password/cookies.
+      let stored = session_body(session).unwrap();
+      assert!(stored["signup"].get("password").is_none());
+      assert!(stored["signup"].get("cookies").is_none());
+      assert!(stored["signup"].get("email_password").is_none());
    }
 }
