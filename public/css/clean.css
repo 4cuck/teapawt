@@ -3572,3 +3572,48 @@ html:has(body > .embed-video) body {
   flex-direction: column;
   gap: 2px;
 }
+.shop-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg_color);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+  cursor: pointer;
+}
+.shop-check-row input {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+.shop-check-row strong {
+  color: var(--text);
+}
+.shop-keys-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.shop-key-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.shop-key-list li {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg_color);
+}
+.shop-api-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 1.45;
+  color: var(--text);
+}

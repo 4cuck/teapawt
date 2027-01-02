@@ -1,4 +1,4 @@
-//! Anonymized Mullvad-style numeric account numbers, order IDs, and session tokens.
+//! Anonymized numeric account numbers, order IDs, session tokens, and API keys.
 
 use data_encoding::HEXLOWER;
 use ring::{
@@ -39,13 +39,48 @@ pub fn valid_token(token: &str) -> bool {
    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Shop API key (`sak_` + 64 hex digits). Stored hashed in PostgreSQL.
+pub fn api_key() -> String {
+   format!("sak_{}", HEXLOWER.encode(&random::<32>()))
+}
+
+#[must_use]
+pub fn valid_api_key(key: &str) -> bool {
+   let key = key.trim();
+   let Some((prefix, rest)) = key.split_at_checked(4) else {
+      return false;
+   };
+   prefix.eq_ignore_ascii_case("sak_")
+      && rest.len() == 64
+      && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[must_use]
+pub fn canonical_api_key(key: &str) -> Option<String> {
+   valid_api_key(key).then(|| key.trim().to_ascii_lowercase())
+}
+
+#[must_use]
+pub fn api_key_label(key: &str) -> Option<String> {
+   let key = canonical_api_key(key)?;
+   Some(key.chars().take(12).collect())
+}
+
+#[must_use]
+pub fn valid_key_label(label: &str) -> bool {
+   let Some(rest) = label.strip_prefix("sak_") else {
+      return false;
+   };
+   rest.len() == 8 && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// SHA-256 hex digest stored in PostgreSQL instead of raw account numbers or tokens.
 #[must_use]
 pub fn digest(raw: &str) -> String {
    HEXLOWER.encode(digest::digest(&digest::SHA256, raw.as_bytes()).as_ref())
 }
 
-/// Generate a random 16-digit Mullvad-style account number (`[1-9][0-9]{15}`).
+/// Generate a random 16-digit anonymized account number (`[1-9][0-9]{15}`).
 pub fn account_number() -> String {
    let mut out = String::with_capacity(ACCOUNT_NUMBER_DIGITS);
    while out.len() < ACCOUNT_NUMBER_DIGITS {
@@ -116,7 +151,7 @@ mod tests {
    }
 
    #[test]
-   fn order_ids_and_tokens_validate() {
+   fn order_ids_tokens_and_api_keys_validate() {
       let id = order_id();
       assert!(valid_order_id(&id));
       assert!(!valid_order_id("pas_0123456789abcdef"));
@@ -124,5 +159,10 @@ mod tests {
       let tok = token();
       assert!(valid_token(&tok));
       assert!(!valid_token("short"));
+
+      let key = api_key();
+      assert!(valid_api_key(&key));
+      let lbl = api_key_label(&key).unwrap();
+      assert!(valid_key_label(&lbl));
    }
 }

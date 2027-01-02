@@ -1,14 +1,14 @@
-//! Storefront & Mullvad-style anonymized buyer account system for the
-//! `selling` ("for sale") Android account pool.
+//! Storefront & anonymized numeric buyer account system for the `selling`
+//! ("for sale") and `selling-suspended` Android account pools.
 //!
 //! Intentionally separate from Search Pass (`pass_accounts` / `pass_orders`):
 //! - Buyers authenticate solely with a generated 16-digit numeric account number
-//!   (no email addresses, usernames, or PII are collected or stored).
-//! - Unit price defaults to `$0.20` (`20` cents) and is live-editable by the
-//!   admin.
-//! - Multi-account purchases claim candidates from `account_sessions` (`pool =
-//!   'selling'`) and run live pre-sale credential verification before marking
-//!   them `'sold'` and storing the delivered snapshot in `shop_deliveries`.
+//!   (or optional `sak_` API key derived from it) — zero emails or PII tracked.
+//! - Buyers can top up a USD account balance or pay per checkout, and can
+//!   auto-buy via the `/accounts/api/*` JSON API.
+//! - Multi-account purchases claim candidates from `account_sessions` and run
+//!   live pre-sale credential verification before marking `'sold'` and storing
+//!   the delivered snapshot in `shop_deliveries`.
 
 pub mod secret;
 
@@ -73,7 +73,10 @@ pub const DEFAULT_PRICE_CENTS: i64 = 20;
 pub const DEFAULT_SUSPENDED_PRICE_CENTS: i64 = 1;
 pub const MIN_PRICE_CENTS: i64 = 1;
 pub const MAX_PRICE_CENTS: i64 = 100_000;
+pub const MIN_TOPUP_CENTS: i64 = 50;
+pub const MAX_TOPUP_CENTS: i64 = 1_000_000;
 pub const MAX_ORDER_QUANTITY: i32 = 500;
+pub const MAX_KEYS: usize = 5;
 pub const SESSION_COOKIE: &str = "shop_session";
 pub const ORDER_COOKIE: &str = "shop_order";
 pub const CHECK_COOKIE: &str = "shop_check";
@@ -82,7 +85,7 @@ const DAY: i64 = 86_400;
 const PENDING_WINDOW: i64 = 2 * DAY;
 const UPKEEP_EVERY: Duration = Duration::from_secs(60);
 const RATE_WINDOW: i64 = 600;
-const CHECKOUTS_PER_WINDOW: usize = 12;
+const CHECKOUTS_PER_WINDOW: usize = 30;
 const LOGINS_PER_WINDOW: usize = 25;
 const DEFAULT_URL: &str = "host=/var/run/postgresql user=teapot dbname=teapot";
 
@@ -101,8 +104,10 @@ ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS shop_accounts (
    id bigserial PRIMARY KEY,
    account_hash text NOT NULL UNIQUE,
+   balance_cents bigint NOT NULL DEFAULT 0,
    created_at bigint NOT NULL
 );
+ALTER TABLE shop_accounts ADD COLUMN IF NOT EXISTS balance_cents bigint NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS shop_sessions (
    token_hash text PRIMARY KEY,
@@ -111,14 +116,24 @@ CREATE TABLE IF NOT EXISTS shop_sessions (
 );
 CREATE INDEX IF NOT EXISTS shop_sessions_expires ON shop_sessions (expires_at);
 
+CREATE TABLE IF NOT EXISTS shop_keys (
+   key_hash text PRIMARY KEY,
+   account_id bigint NOT NULL REFERENCES shop_accounts (id) ON DELETE CASCADE,
+   label text NOT NULL,
+   created_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shop_keys_account ON shop_keys (account_id, created_at);
+
 CREATE TABLE IF NOT EXISTS shop_orders (
    id text PRIMARY KEY,
    account_id bigint NOT NULL REFERENCES shop_accounts (id) ON DELETE CASCADE,
    provider text NOT NULL,
+   order_kind text NOT NULL DEFAULT 'purchase',
    pool_kind text NOT NULL DEFAULT 'selling',
    quantity integer NOT NULL CHECK (quantity > 0),
    unit_cents bigint NOT NULL CHECK (unit_cents > 0),
    cents bigint NOT NULL CHECK (cents > 0),
+   include_details boolean NOT NULL DEFAULT false,
    origin text NOT NULL DEFAULT '',
    claim_hash text NOT NULL,
    checkout_ref text NOT NULL DEFAULT '',
@@ -131,6 +146,8 @@ CREATE TABLE IF NOT EXISTS shop_orders (
    note text NOT NULL DEFAULT ''
 );
 ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS pool_kind text NOT NULL DEFAULT 'selling';
+ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS order_kind text NOT NULL DEFAULT 'purchase';
+ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS include_details boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS shop_orders_payment
    ON shop_orders (provider, provider_ref) WHERE provider_ref <> '';
 CREATE INDEX IF NOT EXISTS shop_orders_account
@@ -163,10 +180,13 @@ CREATE INDEX IF NOT EXISTS shop_deliveries_order
 #[derive(Debug)]
 pub enum ShopError {
    InvalidQuantity,
+   InvalidTopupAmount,
    InsufficientStock { available: i64 },
+   InsufficientBalance { balance_cents: i64, required_cents: i64 },
    CardMinimum { min_cents: i64 },
    RateLimited,
    ProviderUnavailable,
+   TooManyKeys,
    Message(String),
 }
 
@@ -174,18 +194,40 @@ impl std::fmt::Display for ShopError {
    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
       match self {
          Self::InvalidQuantity => write!(f, "Quantity must be between 1 and {MAX_ORDER_QUANTITY}."),
+         Self::InvalidTopupAmount => {
+            write!(
+               f,
+               "Top-up amount must be between {} and {}.",
+               format_usd_cents(MIN_TOPUP_CENTS),
+               format_usd_cents(MAX_TOPUP_CENTS)
+            )
+         },
          Self::InsufficientStock { available } => {
-            write!(f, "Only {available} account(s) currently available in the for-sale pool.")
+            write!(f, "Only {available} account(s) currently available in the selected pool.")
+         },
+         Self::InsufficientBalance {
+            balance_cents,
+            required_cents,
+         } => {
+            write!(
+               f,
+               "Insufficient account balance ({} available, {} required). Top up your balance first.",
+               format_usd_cents(*balance_cents),
+               format_usd_cents(*required_cents)
+            )
          },
          Self::CardMinimum { min_cents } => {
             write!(
                f,
-               "Card payments through PayGate require at least {} total. Increase quantity or use Crypto.",
+               "Card payments through PayGate require at least {} total. Increase amount/quantity or use Crypto.",
                format_usd_cents(*min_cents)
             )
          },
-         Self::RateLimited => write!(f, "Too many requests from this address. Try again in a few minutes."),
+         Self::RateLimited => {
+            write!(f, "Too many requests from this address. Try again in a few minutes.")
+         },
          Self::ProviderUnavailable => write!(f, "That payment method is not available."),
+         Self::TooManyKeys => write!(f, "This account already holds {MAX_KEYS} API keys."),
          Self::Message(msg) => f.write_str(msg),
       }
    }
@@ -244,14 +286,29 @@ impl SalePoolKind {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ShopApiKeyInfo {
+   pub label:      String,
+   pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShopAccountInfo {
+   pub id:            i64,
+   pub balance_cents: i64,
+   pub keys:          Vec<ShopApiKeyInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ShopOrder {
    pub id:              String,
    pub account_id:      i64,
    pub provider:        String,
+   pub order_kind:      String,
    pub pool_kind:       String,
    pub quantity:        i32,
    pub unit_cents:      i64,
    pub cents:           i64,
+   pub include_details: bool,
    pub checkout_ref:    String,
    pub status:          String,
    pub paid:            bool,
@@ -260,6 +317,13 @@ pub struct ShopOrder {
    pub paid_at:         i64,
    pub fulfilled_at:    i64,
    pub note:            String,
+}
+
+impl ShopOrder {
+   #[must_use]
+   pub fn is_topup(&self) -> bool {
+      self.order_kind == "topup"
+   }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -302,7 +366,7 @@ fn now() -> i64 {
    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// Format USD cents cleanly with 2 decimal places when fractional, e.g. `$0.20`, `$2.00`.
+/// Format USD cents cleanly with 2 decimal places, e.g. `$0.20`, `$2.00`.
 #[must_use]
 pub fn format_usd_cents(cents: i64) -> String {
    let abs = cents.unsigned_abs();
@@ -312,6 +376,19 @@ pub fn format_usd_cents(cents: i64) -> String {
       format!("-${dollars}.{rem:02}")
    } else {
       format!("${dollars}.{rem:02}")
+   }
+}
+
+/// Format USD cents as plain decimal string without `$`, e.g. `"0.20"`, `"1000.00"`.
+#[must_use]
+pub fn usd_decimal(cents: i64) -> String {
+   let abs = cents.unsigned_abs();
+   let dollars = abs / 100;
+   let rem = abs % 100;
+   if cents < 0 {
+      format!("-{dollars}.{rem:02}")
+   } else {
+      format!("{dollars}.{rem:02}")
    }
 }
 
@@ -462,7 +539,7 @@ impl AccountShop {
       true
    }
 
-   /// Create a fresh Mullvad-style 16-digit buyer account and open a browser session.
+   /// Create a fresh 16-digit anonymized buyer account and open a browser session.
    /// Returns `(account_id, raw_16_digit_account_number, session_token)`.
    pub async fn create_account(&self, client_ip: &str) -> Result<(i64, String, String), ShopError> {
       if !Self::rate_limit_ok(&self.login_attempts, client_ip, LOGINS_PER_WINDOW) {
@@ -479,8 +556,8 @@ impl AccountShop {
             let account_hash = secret::digest(&number);
             let row = db
                .query_opt(
-                  "INSERT INTO shop_accounts (account_hash, created_at)
-                   VALUES ($1, $2)
+                  "INSERT INTO shop_accounts (account_hash, balance_cents, created_at)
+                   VALUES ($1, 0, $2)
                    ON CONFLICT (account_hash) DO NOTHING
                    RETURNING id",
                   &[&account_hash, &created_at],
@@ -502,7 +579,7 @@ impl AccountShop {
       .await
    }
 
-   /// Log in using a Mullvad-style 16-digit account number (spaces/dashes allowed).
+   /// Log in using a 16-digit anonymized account number (spaces/dashes allowed).
    pub async fn login(
       &self,
       raw_number: &str,
@@ -564,6 +641,164 @@ impl AccountShop {
       .flatten()
    }
 
+   /// Authenticate an API request carrying either a 16-digit account number or
+   /// a `sak_...` shop API key.
+   pub async fn authenticate_api(&self, raw_credential: &str) -> Result<Option<i64>, ShopError> {
+      let trimmed = raw_credential.trim();
+      if let Some(canonical_key) = secret::canonical_api_key(trimmed) {
+         let key_hash = secret::digest(&canonical_key);
+         return self
+            .with(async |db| {
+               let row = db
+                  .query_opt(
+                     "SELECT account_id FROM shop_keys WHERE key_hash = $1",
+                     &[&key_hash],
+                  )
+                  .await?;
+               Ok(row.map(|r| r.get(0)))
+            })
+            .await;
+      }
+      if let Some(normalized) = secret::normalize_account_number(trimmed) {
+         let account_hash = secret::digest(&normalized);
+         return self
+            .with(async |db| {
+               let row = db
+                  .query_opt(
+                     "SELECT id FROM shop_accounts WHERE account_hash = $1",
+                     &[&account_hash],
+                  )
+                  .await?;
+               Ok(row.map(|r| r.get(0)))
+            })
+            .await;
+      }
+      Ok(None)
+   }
+
+   pub async fn account_info(&self, account_id: i64) -> Result<Option<ShopAccountInfo>, ShopError> {
+      self.with(async |db| {
+         let Some(row) = db
+            .query_opt(
+               "SELECT balance_cents FROM shop_accounts WHERE id = $1",
+               &[&account_id],
+            )
+            .await?
+         else {
+            return Ok(None);
+         };
+         let balance_cents: i64 = row.get(0);
+         let key_rows = db
+            .query(
+               "SELECT label, created_at FROM shop_keys WHERE account_id = $1 ORDER BY created_at ASC",
+               &[&account_id],
+            )
+            .await?;
+         let keys = key_rows
+            .into_iter()
+            .map(|r| ShopApiKeyInfo {
+               label:      r.get(0),
+               created_at: r.get(1),
+            })
+            .collect();
+         Ok(Some(ShopAccountInfo {
+            id: account_id,
+            balance_cents,
+            keys,
+         }))
+      })
+      .await
+   }
+
+   pub async fn create_api_key(&self, account_id: i64) -> Result<(String, String), ShopError> {
+      let key = secret::api_key();
+      let label = secret::api_key_label(&key).expect("valid api key");
+      let key_hash = secret::digest(&key);
+      let created_at = now();
+      self.with(async |db| {
+         let tx = db.transaction().await?;
+         let cnt: i64 = tx
+            .query_one(
+               "SELECT count(*) FROM shop_keys WHERE account_id = $1",
+               &[&account_id],
+            )
+            .await?
+            .get(0);
+         if cnt >= i64::try_from(MAX_KEYS).unwrap_or(5) {
+            return Err(ShopError::TooManyKeys);
+         }
+         tx.execute(
+            "INSERT INTO shop_keys (key_hash, account_id, label, created_at) VALUES ($1, $2, $3, $4)",
+            &[&key_hash, &account_id, &label, &created_at],
+         )
+         .await?;
+         tx.commit().await?;
+         Ok((key, label))
+      })
+      .await
+   }
+
+   pub async fn revoke_api_key(&self, account_id: i64, label: &str) -> Result<bool, ShopError> {
+      if !secret::valid_key_label(label) {
+         return Ok(false);
+      }
+      self.with(async |db| {
+         let n = db
+            .execute(
+               "DELETE FROM shop_keys WHERE account_id = $1 AND label = $2",
+               &[&account_id, &label],
+            )
+            .await?;
+         Ok(n > 0)
+      })
+      .await
+   }
+
+   /// Admin helper: credit `add_cents` to an account identified either by its
+   /// 16-digit account number (spaces/dashes ok) or internal `#<id>` / `<id>`.
+   /// Returns `(account_id, new_balance_cents)`.
+   pub async fn admin_credit_balance(
+      &self,
+      target: &str,
+      add_cents: i64,
+   ) -> Result<(i64, i64), ShopError> {
+      if add_cents == 0 || add_cents.abs() > MAX_TOPUP_CENTS * 10 {
+         return Err(ShopError::Message("Enter a non-zero USD adjustment within bounds.".into()));
+      }
+      let trimmed = target.trim();
+      self.with(async |db| {
+         let row = if let Some(normalized) = secret::normalize_account_number(trimmed) {
+            let hash = secret::digest(&normalized);
+            db.query_opt(
+               "UPDATE shop_accounts
+                SET balance_cents = GREATEST(0, balance_cents + $2)
+                WHERE account_hash = $1
+                RETURNING id, balance_cents",
+               &[&hash, &add_cents],
+            )
+            .await?
+         } else if let Ok(id) = trimmed.trim_start_matches('#').parse::<i64>() {
+            db.query_opt(
+               "UPDATE shop_accounts
+                SET balance_cents = GREATEST(0, balance_cents + $2)
+                WHERE id = $1
+                RETURNING id, balance_cents",
+               &[&id, &add_cents],
+            )
+            .await?
+         } else {
+            return Err(ShopError::Message(
+               "Enter a 16-digit account number or #account_id.".into(),
+            ));
+         };
+         let Some(r) = row else {
+            return Err(ShopError::Message("Buyer account not found.".into()));
+         };
+         Ok((r.get(0), r.get(1)))
+      })
+      .await
+   }
+
    pub async fn logout(&self, jar: &CookieJar) {
       let Some(token) = jar
          .get(SESSION_COOKIE)
@@ -587,14 +822,55 @@ impl AccountShop {
       donations::provider_ready(&self.config.donations, provider)
    }
 
-   /// Create a pending order for `quantity` Android accounts from `pool`
-   /// (`selling` or `selling-suspended`) at the current unit price.
+   /// Create a pending balance top-up order for `cents`.
+   pub async fn create_topup_order(
+      &self,
+      account_id: i64,
+      provider: &str,
+      cents: i64,
+      origin: &str,
+      client_ip: &str,
+   ) -> Result<(String, String), ShopError> {
+      if !(MIN_TOPUP_CENTS..=MAX_TOPUP_CENTS).contains(&cents) {
+         return Err(ShopError::InvalidTopupAmount);
+      }
+      if !self.provider_ready(provider) {
+         return Err(ShopError::ProviderUnavailable);
+      }
+      if provider == "paygate_card" && cents < paygate::MIN_CARD_CENTS {
+         return Err(ShopError::CardMinimum {
+            min_cents: paygate::MIN_CARD_CENTS,
+         });
+      }
+      if !Self::rate_limit_ok(&self.checkout_attempts, client_ip, CHECKOUTS_PER_WINDOW) {
+         return Err(ShopError::RateLimited);
+      }
+      let id = secret::order_id();
+      let claim = secret::token();
+      let claim_hash = secret::digest(&claim);
+      let created_at = now();
+      self.with(async |db| {
+         db.execute(
+            "INSERT INTO shop_orders (
+                id, account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
+                include_details, origin, claim_hash, created_at
+             ) VALUES ($1, $2, $3, 'topup', 'selling', 1, $4, $4, false, $5, $6, $7)",
+            &[&id, &account_id, &provider, &cents, &origin, &claim_hash, &created_at],
+         )
+         .await?;
+         Ok((id, claim))
+      })
+      .await
+   }
+
+   /// Create a pending checkout order for `quantity` Android accounts.
    pub async fn create_order(
       &self,
       account_id: i64,
       provider: &str,
       pool: SalePoolKind,
       quantity: i32,
+      include_details: bool,
       origin: &str,
       client_ip: &str,
    ) -> Result<(String, String), ShopError> {
@@ -635,8 +911,9 @@ impl AccountShop {
       self.with(async |db| {
          db.execute(
             "INSERT INTO shop_orders (
-                id, account_id, provider, pool_kind, quantity, unit_cents, cents, origin, claim_hash, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                id, account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
+                include_details, origin, claim_hash, created_at
+             ) VALUES ($1, $2, $3, 'purchase', $4, $5, $6, $7, $8, $9, $10, $11)",
             &[
                &id,
                &account_id,
@@ -645,6 +922,7 @@ impl AccountShop {
                &quantity,
                &unit_cents,
                &cents,
+               &include_details,
                &origin,
                &claim_hash,
                &created_at,
@@ -656,7 +934,100 @@ impl AccountShop {
       .await
    }
 
-   /// Start provider checkout for a pending `shop_orders` row.
+   /// Purchase `quantity` accounts immediately from `account_id`'s USD balance,
+   /// run live pre-sale credential checks, and deliver the verified accounts.
+   /// Automatically refunds any undelivered portion back to `balance_cents` if
+   /// the pool empties after pre-sale filtering.
+   pub async fn buy_with_balance(
+      &self,
+      account_id: i64,
+      pool: SalePoolKind,
+      quantity: i32,
+      include_details: bool,
+      origin: &str,
+      client_ip: &str,
+   ) -> Result<ShopOrderView, ShopError> {
+      if !(1..=MAX_ORDER_QUANTITY).contains(&quantity) {
+         return Err(ShopError::InvalidQuantity);
+      }
+      if !Self::rate_limit_ok(&self.checkout_attempts, client_ip, CHECKOUTS_PER_WINDOW) {
+         return Err(ShopError::RateLimited);
+      }
+      let stats = self
+         .accounts
+         .stats()
+         .await
+         .map_err(|e| ShopError::Message(e.to_string()))?;
+      let available = match pool {
+         SalePoolKind::Active => stats.selling,
+         SalePoolKind::Suspended => stats.selling_suspended,
+      };
+      if available < i64::from(quantity) {
+         return Err(ShopError::InsufficientStock { available });
+      }
+      let unit_cents = self.price_for(pool);
+      let cents = unit_cents.saturating_mul(i64::from(quantity));
+
+      let id = secret::order_id();
+      let claim = secret::token();
+      let claim_hash = secret::digest(&claim);
+      let created_at = now();
+      let pool_kind = pool.as_str();
+
+      self.with(async |db| {
+         let tx = db.transaction().await?;
+         let Some(acct) = tx
+            .query_opt(
+               "SELECT balance_cents FROM shop_accounts WHERE id = $1 FOR UPDATE",
+               &[&account_id],
+            )
+            .await?
+         else {
+            return Err(ShopError::Message("Buyer account not found.".into()));
+         };
+         let bal: i64 = acct.get(0);
+         if bal < cents {
+            return Err(ShopError::InsufficientBalance {
+               balance_cents:  bal,
+               required_cents: cents,
+            });
+         }
+         tx.execute(
+            "UPDATE shop_accounts SET balance_cents = balance_cents - $2 WHERE id = $1",
+            &[&account_id, &cents],
+         )
+         .await?;
+         tx.execute(
+            "INSERT INTO shop_orders (
+                id, account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
+                include_details, origin, claim_hash, status, provider_ref, created_at, paid_at
+             ) VALUES ($1, $2, 'balance', 'purchase', $3, $4, $5, $6, $7, $8, $9, 'paid', $1, $10, $10)",
+            &[
+               &id,
+               &account_id,
+               &pool_kind,
+               &quantity,
+               &unit_cents,
+               &cents,
+               &include_details,
+               &origin,
+               &claim_hash,
+               &created_at,
+            ],
+         )
+         .await?;
+         tx.commit().await?;
+         Ok(())
+      })
+      .await?;
+
+      let _ = self.settle_and_fulfill(&id, "balance", &id, cents).await?;
+      self.order_with_deliveries(&id)
+         .await?
+         .ok_or_else(|| ShopError::Message("order disappeared".into()))
+   }
+
+   /// Start provider checkout for a pending `shop_orders` row (purchase or topup).
    pub async fn checkout(&self, order_id: &str, origin: &str) -> Result<String, ShopError> {
       let order = self
          .order(order_id)
@@ -668,11 +1039,15 @@ impl AccountShop {
       let back = format!("{origin}/accounts/return?order={order_id}");
       let cancel = format!("{origin}/accounts?note=canceled");
       let callback_origin = self.config.url_prefix().trim_end_matches('/');
-      let product_desc = format!(
-         "{} × {}",
-         SalePoolKind::parse(&order.pool_kind).label(),
-         order.quantity
-      );
+      let product_desc = if order.is_topup() {
+         format!("Account Balance Top-Up ({})", format_usd_cents(cents))
+      } else {
+         format!(
+            "{} × {}",
+            SalePoolKind::parse(&order.pool_kind).label(),
+            order.quantity
+         )
+      };
 
       match order.provider.as_str() {
          "stripe" => {
@@ -844,9 +1219,9 @@ impl AccountShop {
          .with(async |db| {
             Ok(db
                .query_opt(
-                  "SELECT account_id, provider, pool_kind, quantity, unit_cents, cents,
-                          checkout_ref, status, delivered_count, created_at, paid_at,
-                          fulfilled_at, note
+                  "SELECT account_id, provider, order_kind, pool_kind, quantity, unit_cents, cents,
+                          include_details, checkout_ref, status, delivered_count, created_at,
+                          paid_at, fulfilled_at, note
                    FROM shop_orders WHERE id = $1",
                   &[&id],
                )
@@ -871,7 +1246,7 @@ impl AccountShop {
       .unwrap_or(false)
    }
 
-   /// Check with Stripe / LZT whether a pending order has been paid and fulfill it.
+   /// Check with Stripe / LZT whether a pending order has been paid and settle it.
    pub async fn check_order(&self, order: &ShopOrder, session_id: Option<&str>) -> bool {
       let keys = &self.config.donations;
       match order.provider.as_str() {
@@ -920,8 +1295,9 @@ impl AccountShop {
       )
    }
 
-   /// Record confirmed payment and verify/deliver `quantity` accounts from the
-   /// `selling` pool. Idempotent across concurrent callbacks & browser reloads.
+   /// Record confirmed payment and either credit `balance_cents` (for `topup`)
+   /// or verify/deliver `quantity` accounts (for `purchase`). Idempotent across
+   /// concurrent callbacks & browser reloads.
    pub async fn settle_and_fulfill(
       &self,
       order_id: &str,
@@ -933,12 +1309,13 @@ impl AccountShop {
       let _guard = lock.lock().await;
       let now_ts = now();
 
-      let (pool_kind_str, quantity, already_delivered, already_fulfilled) = self
-         .with(async |db| {
+      let (account_id, order_kind, pool_kind_str, quantity, unit_cents, already_delivered, already_fulfilled) =
+         self.with(async |db| {
             let tx = db.transaction().await?;
             let Some(row) = tx
                .query_opt(
-                  "SELECT provider, pool_kind, cents, quantity, status, delivered_count, fulfilled_at
+                  "SELECT account_id, provider, order_kind, pool_kind, cents, quantity, unit_cents,
+                          status, delivered_count, fulfilled_at
                    FROM shop_orders WHERE id = $1 FOR UPDATE",
                   &[&order_id],
                )
@@ -946,19 +1323,39 @@ impl AccountShop {
             else {
                return Err(ShopError::Message("order not found".into()));
             };
-            let db_provider: String = row.get(0);
-            let pool_kind: String = row.get(1);
-            let owed: i64 = row.get(2);
-            let qty: i32 = row.get(3);
-            let status: String = row.get(4);
-            let delivered: i32 = row.get(5);
-            let fulfilled_at: i64 = row.get(6);
+            let acct_id: i64 = row.get(0);
+            let db_provider: String = row.get(1);
+            let order_kind: String = row.get(2);
+            let pool_kind: String = row.get(3);
+            let owed: i64 = row.get(4);
+            let qty: i32 = row.get(5);
+            let unit_c: i64 = row.get(6);
+            let status: String = row.get(7);
+            let delivered: i32 = row.get(8);
+            let fulfilled_at: i64 = row.get(9);
             if db_provider != provider {
                return Err(ShopError::Message("provider mismatch".into()));
             }
             if status == "pending" {
                if paid_cents < owed {
                   return Err(ShopError::Message("paid short".into()));
+               }
+               if order_kind == "topup" {
+                  tx.execute(
+                     "UPDATE shop_accounts SET balance_cents = balance_cents + $2 WHERE id = $1",
+                     &[&acct_id, &owed],
+                  )
+                  .await?;
+                  tx.execute(
+                     "UPDATE shop_orders
+                      SET status = 'paid', provider_ref = $2, paid_at = $3, fulfilled_at = $3,
+                          delivered_count = 1
+                      WHERE id = $1",
+                     &[&order_id, &reference, &now_ts],
+                  )
+                  .await?;
+                  tx.commit().await?;
+                  return Ok((acct_id, order_kind, pool_kind, qty, unit_c, 1, true));
                }
                tx.execute(
                   "UPDATE shop_orders
@@ -969,11 +1366,20 @@ impl AccountShop {
                .await?;
             }
             tx.commit().await?;
-            Ok((pool_kind, qty, delivered, fulfilled_at > 0 || delivered >= qty))
+            let done_flag = fulfilled_at > 0 || (order_kind != "topup" && delivered >= qty);
+            Ok((
+               acct_id,
+               order_kind,
+               pool_kind,
+               qty,
+               unit_c,
+               delivered,
+               done_flag,
+            ))
          })
          .await?;
 
-      if already_fulfilled {
+      if already_fulfilled || order_kind == "topup" {
          return self
             .order(order_id)
             .await?
@@ -1094,8 +1500,19 @@ impl AccountShop {
       }
 
       let final_status = if delivered >= quantity { "paid" } else { "partial" };
+      let undelivered_refund = if provider == "balance" && stock_exhausted && delivered < quantity {
+         i64::from(quantity - delivered).saturating_mul(unit_cents)
+      } else {
+         0
+      };
       let note = if delivered >= quantity {
          String::new()
+      } else if stock_exhausted && undelivered_refund > 0 {
+         format!(
+            "Delivered {delivered} of {quantity} valid accounts (pool ran out after pre-sale filtering); refunded {} for {rem} undelivered to balance.",
+            format_usd_cents(undelivered_refund),
+            rem = quantity - delivered
+         )
       } else if stock_exhausted {
          format!(
             "Delivered {delivered} of {quantity} valid accounts (for-sale pool ran out after pre-sale filtering). Contact https://t.me/let0w0 with order {order_id}."
@@ -1112,13 +1529,22 @@ impl AccountShop {
       };
 
       self.with(async |db| {
-         db.execute(
+         let tx = db.transaction().await?;
+         if undelivered_refund > 0 {
+            tx.execute(
+               "UPDATE shop_accounts SET balance_cents = balance_cents + $2 WHERE id = $1",
+               &[&account_id, &undelivered_refund],
+            )
+            .await?;
+         }
+         tx.execute(
             "UPDATE shop_orders
              SET delivered_count = $2, status = $3, fulfilled_at = $4, note = $5
              WHERE id = $1",
             &[&order_id, &delivered, &final_status, &fulfilled_ts, &note],
          )
          .await?;
+         tx.commit().await?;
          Ok(())
       })
       .await?;
@@ -1137,11 +1563,8 @@ impl AccountShop {
       let delivered_at = now();
       let cookies_json = serde_json::to_value(vault.merged_cookies())
          .map_err(|_| ShopError::Message("invalid cookies json".into()))?;
-      let extra_json = if vault.extra.is_null() {
-         serde_json::json!({})
-      } else {
-         vault.extra.clone()
-      };
+      // Store only buyer-safe sanitized details in shop_deliveries.extra (never Castle/keybox/attestation).
+      let safe_extra = vault.buyer_details();
       self.with(async |db| {
          db.execute(
             "INSERT INTO shop_deliveries (
@@ -1162,7 +1585,7 @@ impl AccountShop {
                &vault.auth_token,
                &vault.ct0,
                &cookies_json,
-               &extra_json,
+               &safe_extra,
                &delivered_at,
             ],
          )
@@ -1179,7 +1602,11 @@ impl AccountShop {
       let Some(order) = self.order(order_id).await? else {
          return Ok(None);
       };
-      let deliveries = self.deliveries_for_order(order_id).await?;
+      let deliveries = if order.is_topup() {
+         Vec::new()
+      } else {
+         self.deliveries_for_order(order_id).await?
+      };
       Ok(Some(ShopOrderView { order, deliveries }))
    }
 
@@ -1188,9 +1615,9 @@ impl AccountShop {
          .with(async |db| {
             let rows = db
                .query(
-                  "SELECT id, account_id, provider, pool_kind, quantity, unit_cents, cents,
-                          checkout_ref, status, delivered_count, created_at, paid_at,
-                          fulfilled_at, note
+                  "SELECT id, account_id, provider, order_kind, pool_kind, quantity, unit_cents,
+                          cents, include_details, checkout_ref, status, delivered_count,
+                          created_at, paid_at, fulfilled_at, note
                    FROM shop_orders
                    WHERE account_id = $1
                    ORDER BY created_at DESC
@@ -1198,16 +1625,13 @@ impl AccountShop {
                   &[&account_id],
                )
                .await?;
-            Ok(rows
-               .into_iter()
-               .map(|r| parse_full_order_row(&r))
-               .collect::<Vec<_>>())
+            Ok(rows.iter().map(parse_full_order_row).collect::<Vec<_>>())
          })
          .await?;
 
       let mut out = Vec::with_capacity(orders.len());
       for order in orders {
-         let deliveries = if order.paid {
+         let deliveries = if order.paid && !order.is_topup() {
             self.deliveries_for_order(&order.id).await?
          } else {
             Vec::new()
@@ -1274,9 +1698,9 @@ impl AccountShop {
       self.with(async |db| {
          let rows = db
             .query(
-               "SELECT id, account_id, provider, pool_kind, quantity, unit_cents, cents,
-                       checkout_ref, status, delivered_count, created_at, paid_at,
-                       fulfilled_at, note
+               "SELECT id, account_id, provider, order_kind, pool_kind, quantity, unit_cents,
+                       cents, include_details, checkout_ref, status, delivered_count,
+                       created_at, paid_at, fulfilled_at, note
                 FROM shop_orders
                 ORDER BY created_at DESC
                 LIMIT $1",
@@ -1364,9 +1788,9 @@ impl AccountShop {
          .with(async |db| {
             let rows = db
                .query(
-                  "SELECT id, account_id, provider, pool_kind, quantity, unit_cents, cents,
-                          checkout_ref, status, delivered_count, created_at, paid_at,
-                          fulfilled_at, note
+                  "SELECT id, account_id, provider, order_kind, pool_kind, quantity, unit_cents,
+                          cents, include_details, checkout_ref, status, delivered_count,
+                          created_at, paid_at, fulfilled_at, note
                    FROM shop_orders
                    WHERE status = 'pending' AND provider IN ('stripe', 'lzt') AND created_at > $1
                    ORDER BY created_at DESC
@@ -1395,45 +1819,49 @@ impl AccountShop {
 }
 
 fn parse_order_row(id: String, row: &tokio_postgres::Row) -> ShopOrder {
-   let status: &str = row.get(7);
+   let status: &str = row.get(9);
    ShopOrder {
       id,
       account_id: row.get(0),
       provider: row.get(1),
-      pool_kind: row.get(2),
-      quantity: row.get(3),
-      unit_cents: row.get(4),
-      cents: row.get(5),
-      checkout_ref: row.get(6),
+      order_kind: row.get(2),
+      pool_kind: row.get(3),
+      quantity: row.get(4),
+      unit_cents: row.get(5),
+      cents: row.get(6),
+      include_details: row.get(7),
+      checkout_ref: row.get(8),
       status: status.to_owned(),
       paid: status != "pending",
-      delivered_count: row.get(8),
-      created_at: row.get(9),
-      paid_at: row.get(10),
-      fulfilled_at: row.get(11),
-      note: row.get(12),
+      delivered_count: row.get(10),
+      created_at: row.get(11),
+      paid_at: row.get(12),
+      fulfilled_at: row.get(13),
+      note: row.get(14),
    }
 }
 
 fn parse_full_order_row(row: &tokio_postgres::Row) -> ShopOrder {
    let id: String = row.get(0);
-   let status: &str = row.get(8);
+   let status: &str = row.get(10);
    ShopOrder {
       id,
       account_id: row.get(1),
       provider: row.get(2),
-      pool_kind: row.get(3),
-      quantity: row.get(4),
-      unit_cents: row.get(5),
-      cents: row.get(6),
-      checkout_ref: row.get(7),
+      order_kind: row.get(3),
+      pool_kind: row.get(4),
+      quantity: row.get(5),
+      unit_cents: row.get(6),
+      cents: row.get(7),
+      include_details: row.get(8),
+      checkout_ref: row.get(9),
       status: status.to_owned(),
       paid: status != "pending",
-      delivered_count: row.get(9),
-      created_at: row.get(10),
-      paid_at: row.get(11),
-      fulfilled_at: row.get(12),
-      note: row.get(13),
+      delivered_count: row.get(11),
+      created_at: row.get(12),
+      paid_at: row.get(13),
+      fulfilled_at: row.get(14),
+      note: row.get(15),
    }
 }
 

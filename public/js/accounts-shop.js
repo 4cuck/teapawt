@@ -10,6 +10,8 @@
   var totalEl = document.getElementById('shop-total');
   var cardHint = document.getElementById('shop-card-min-hint');
   var maxLabel = document.getElementById('shop-qty-max-label');
+  var balBtn = document.getElementById('shop-balance-btn');
+  var balTerms = document.getElementById('shop-balance-terms');
   var poolRadios = document.querySelectorAll('input[name="pool"]');
 
   function selectedPoolConfig() {
@@ -47,6 +49,16 @@
     if (cardHint) {
       cardHint.hidden = cents >= 200;
     }
+    if (balBtn) {
+      var bal = Number(balBtn.dataset.balanceCents || 0);
+      balBtn.disabled = bal < cents;
+      if (balTerms) {
+        balTerms.textContent =
+          bal >= cents
+            ? 'Instant delivery from your balance (' + fmtUsd(cents) + ')'
+            : 'Insufficient balance — need ' + fmtUsd(cents);
+      }
+    }
     document.querySelectorAll('.shop-preset-btn').forEach(function (btn) {
       var val = Number(btn.dataset.qty || 0);
       btn.classList.toggle('is-active', val === q);
@@ -68,6 +80,15 @@
       });
     });
     updateTotal();
+  }
+
+  var topupInput = document.getElementById('shop-topup-usd');
+  if (topupInput) {
+    document.querySelectorAll('.shop-topup-preset').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        topupInput.value = btn.dataset.usd || '5.00';
+      });
+    });
   }
 
   document.querySelectorAll('[data-copy-target]').forEach(function (btn) {

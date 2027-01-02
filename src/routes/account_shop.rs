@@ -1,4 +1,5 @@
-//! Storefront HTTP routes (`/accounts*`) and Admin shop routes (`/admin/stats/shop*`).
+//! Storefront HTTP routes (`/accounts*`), Auto-Buy JSON API (`/accounts/api/*`),
+//! and Admin shop routes (`/admin/stats/shop*`).
 
 use std::net::SocketAddr;
 
@@ -58,12 +59,16 @@ use crate::{
    account_shop::{
       self,
       CHECK_COOKIE,
+      DeliveredAccount,
+      MAX_TOPUP_CENTS,
+      MIN_TOPUP_CENTS,
       ORDER_COOKIE,
       SESSION_COOKIE,
       SESSION_DAYS,
       SalePoolKind,
       ShopError,
       format_usd_cents,
+      usd_decimal,
    },
    donations,
    paygate,
@@ -86,6 +91,7 @@ use crate::{
 };
 
 const NEW_NUM_COOKIE: &str = "shop_new_num";
+const NEW_KEY_COOKIE: &str = "shop_new_key";
 
 pub fn router() -> Router<AppState> {
    Router::new()
@@ -93,13 +99,21 @@ pub fn router() -> Router<AppState> {
       .route("/accounts/new", guarded(new_account))
       .route("/accounts/login", guarded(login))
       .route("/accounts/logout", guarded(logout))
+      .route("/accounts/topup", guarded(topup))
+      .route("/accounts/keys", guarded(manage_keys))
       .route("/accounts/buy", guarded(buy))
       .route("/accounts/return", get(back_from_checkout))
       .route("/accounts/order/{id}/download", get(download_order))
       .route("/accounts/paygate/callback", get(paygate_callback))
       .route("/accounts/lzt/callback", post(lzt_callback))
+      .route("/accounts/api/stock", get(api_stock))
+      .route("/accounts/api/account", get(api_account))
+      .route("/accounts/api/buy", post(api_buy))
+      .route("/accounts/api/topup", post(api_topup))
+      .route("/accounts/api/orders/{id}", get(api_order))
       .route(admin_view::SHOP_ADMIN_PATH, get(admin_page))
       .route("/admin/stats/shop/price", guarded(admin_set_price))
+      .route("/admin/stats/shop/balance", guarded(admin_credit_balance))
       .route("/admin/stats/shop/audit", guarded(admin_audit_selling))
       .route("/admin/stats/shop/harvest-suspended", guarded(admin_harvest_suspended))
       .route("/admin/stats/shop/move", guarded(admin_move_pool))
@@ -192,13 +206,18 @@ fn note_for(key: &str) -> Option<Notice> {
          "That 16-digit account number was not found. Double-check all 16 digits.",
       ),
       "logged-out" => (Info, "Signed out."),
+      "key-created" => (Good, "API key created. Copy it now — it is shown only once."),
+      "key-revoked" => (Good, "API key revoked."),
+      "key-full" => (Bad, "This account already has the maximum number of API keys."),
       "canceled" => (Info, "The payment was canceled. Nothing was charged."),
       "method" => (Bad, "That payment method is not available."),
       "qty" => (Bad, "Invalid quantity requested."),
-      "stock" => (Bad, "Not enough accounts available in the for-sale pool right now."),
+      "topup-bad" => (Bad, "Top-up amount must be between $0.50 and $10,000.00."),
+      "stock" => (Bad, "Not enough accounts available in the selected pool right now."),
+      "balance" => (Bad, "Insufficient account balance. Top up your balance first."),
       "card-min" => (
          Bad,
-         "PayGate Card / PayPal requires at least $2.00 total. Increase quantity or use Crypto.",
+         "PayGate Card / PayPal requires at least $2.00 total. Increase amount/quantity or use Crypto.",
       ),
       "busy" => (Bad, "Too many requests from this address. Try again in a few minutes."),
       "checkout" => (Bad, "Payment service could not start checkout. Try another method."),
@@ -221,8 +240,12 @@ async fn shop_page(
 ) -> Response {
    let prefs = Prefs::from_cookies(&jar, &state.config);
    let stats = state.accounts.stats().await.unwrap_or_default();
-   let signed_in_account = state.account_shop.signed_in(&jar).await;
-   let orders = match signed_in_account {
+   let signed_in_id = state.account_shop.signed_in(&jar).await;
+   let account = match signed_in_id {
+      Some(acct_id) => state.account_shop.account_info(acct_id).await.ok().flatten(),
+      None => None,
+   };
+   let orders = match signed_in_id {
       Some(acct_id) => state.account_shop.orders_for_account(acct_id).await.unwrap_or_default(),
       None => Vec::new(),
    };
@@ -230,6 +253,11 @@ async fn shop_page(
       .get(NEW_NUM_COOKIE)
       .map(Cookie::value)
       .and_then(account_shop::normalize_account_number);
+   let new_key = jar
+      .get(NEW_KEY_COOKIE)
+      .map(Cookie::value)
+      .filter(|k| account_shop::secret::valid_api_key(k))
+      .map(str::to_owned);
    let methods = methods_for(&state);
    let page = view::ShopPage {
       unit_cents: state.account_shop.price_cents(),
@@ -238,14 +266,18 @@ async fn shop_page(
       selling_suspended_count: stats.selling_suspended,
       reserve_count: stats.reserve,
       methods: &methods,
-      signed_in_account,
+      account: account.as_ref(),
       new_account_number: new_num.as_deref(),
+      new_api_key: new_key.as_deref(),
       orders: &orders,
       notice: query.note.as_deref().and_then(note_for),
    };
-   let jar = jar.add(cookie(&state, CHECK_COOKIE, "1".to_owned(), Duration::days(1)));
+   let mut jar = jar.add(cookie(&state, CHECK_COOKIE, "1".to_owned(), Duration::days(1)));
+   if new_key.is_some() {
+      jar = jar.remove(Cookie::build((NEW_KEY_COOKIE, "")).path("/accounts"));
+   }
    let markup = PageLayout::new(&state.config, "Buy Android X Accounts", view::render_shop(&page))
-      .description("Android X accounts with OAuth, cookies, and anonymized Mullvad-style order tracking.")
+      .description("Android X accounts with OAuth, user-agent, cookies, balance top-up, and anonymized numeric order tracking.")
       .prefs(&prefs)
       .referer("/accounts")
       .no_ads()
@@ -303,7 +335,8 @@ async fn login(
                session_tok,
                Duration::days(SESSION_DAYS),
             ))
-            .remove(Cookie::build((NEW_NUM_COOKIE, "")).path("/accounts"));
+            .remove(Cookie::build((NEW_NUM_COOKIE, "")).path("/accounts"))
+            .remove(Cookie::build((NEW_KEY_COOKIE, "")).path("/accounts"));
          private((jar, Redirect::to("/accounts?note=logged-in")).into_response())
       },
       Ok(None) => see_note("bad-number"),
@@ -319,17 +352,94 @@ async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
    state.account_shop.logout(&jar).await;
    let jar = jar
       .remove(Cookie::build((SESSION_COOKIE, "")).path("/accounts"))
-      .remove(Cookie::build((NEW_NUM_COOKIE, "")).path("/accounts"));
+      .remove(Cookie::build((NEW_NUM_COOKIE, "")).path("/accounts"))
+      .remove(Cookie::build((NEW_KEY_COOKIE, "")).path("/accounts"));
    private((jar, Redirect::to("/accounts?note=logged-out")).into_response())
 }
 
 #[derive(Deserialize)]
+struct KeyForm {
+   action: String,
+   #[serde(default)]
+   label:  String,
+}
+
+async fn manage_keys(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   Form(form): Form<KeyForm>,
+) -> Response {
+   let Some(acct_id) = state.account_shop.signed_in(&jar).await else {
+      return see("/accounts");
+   };
+   match form.action.as_str() {
+      "create" => match state.account_shop.create_api_key(acct_id).await {
+         Ok((raw_key, _)) => {
+            let jar = jar.add(cookie(&state, NEW_KEY_COOKIE, raw_key, Duration::minutes(5)));
+            private((jar, Redirect::to("/accounts?note=key-created")).into_response())
+         },
+         Err(ShopError::TooManyKeys) => see_note("key-full"),
+         Err(_) => see_note("unavailable"),
+      },
+      "revoke" => {
+         let _ = state.account_shop.revoke_api_key(acct_id, &form.label).await;
+         see_note("key-revoked")
+      },
+      _ => see("/accounts"),
+   }
+}
+
+#[derive(Deserialize)]
+struct TopupForm {
+   provider:   String,
+   amount_usd: String,
+}
+
+async fn topup(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   headers: HeaderMap,
+   ConnectInfo(addr): ConnectInfo<SocketAddr>,
+   Form(form): Form<TopupForm>,
+) -> Response {
+   if jar.get(CHECK_COOKIE).is_none() {
+      return see_note("cookies");
+   }
+   let Some(acct_id) = state.account_shop.signed_in(&jar).await else {
+      return see("/accounts");
+   };
+   let Some(cents) = parse_usd_cents_bounds(&form.amount_usd, MIN_TOPUP_CENTS, MAX_TOPUP_CENTS) else {
+      return see_note("topup-bad");
+   };
+   let ip = client_ip(&state, &headers, Some(addr));
+   let origin = current_origin(state.config.url_prefix());
+   let (order_id, claim) = match state
+      .account_shop
+      .create_topup_order(acct_id, form.provider.trim(), cents, &origin, &ip)
+      .await
+   {
+      Ok(created) => created,
+      Err(ShopError::InvalidTopupAmount) => return see_note("topup-bad"),
+      Err(ShopError::CardMinimum { .. }) => return see_note("card-min"),
+      Err(ShopError::RateLimited) => return see_note("busy"),
+      Err(ShopError::ProviderUnavailable) => return see_note("method"),
+      Err(err) => {
+         tracing::warn!("account shop topup failed: {err}");
+         return see_note("unavailable");
+      },
+   };
+   start_checkout_handoff(&state, jar, &order_id, &claim, &origin).await
+}
+
+#[derive(Deserialize)]
 struct BuyForm {
-   provider: String,
+   provider:        String,
    #[serde(default = "default_pool_kind")]
-   pool:     String,
+   pool:            String,
    #[serde(default = "default_qty")]
-   quantity: i32,
+   quantity:        i32,
+   #[serde(default)]
+   include_details: Option<String>,
 }
 
 fn default_pool_kind() -> String {
@@ -338,6 +448,13 @@ fn default_pool_kind() -> String {
 
 const fn default_qty() -> i32 {
    1
+}
+
+fn truthy_flag(v: Option<&str>) -> bool {
+   v.is_some_and(|raw| {
+      let t = raw.trim().to_ascii_lowercase();
+      matches!(t.as_str(), "1" | "true" | "yes" | "on")
+   })
 }
 
 async fn buy(
@@ -352,6 +469,31 @@ async fn buy(
    }
    let ip = client_ip(&state, &headers, Some(addr));
    let provider = form.provider.trim();
+   let sale_pool = SalePoolKind::parse(&form.pool);
+   let include_details = truthy_flag(form.include_details.as_deref());
+   let origin = current_origin(state.config.url_prefix());
+
+   if provider == "balance" {
+      let Some(acct_id) = state.account_shop.signed_in(&jar).await else {
+         return see_note("balance");
+      };
+      return match state
+         .account_shop
+         .buy_with_balance(acct_id, sale_pool, form.quantity, include_details, &origin, &ip)
+         .await
+      {
+         Ok(view_data) => see(&format!("/accounts/return?order={}", view_data.order.id)),
+         Err(ShopError::InvalidQuantity) => see_note("qty"),
+         Err(ShopError::InsufficientStock { .. }) => see_note("stock"),
+         Err(ShopError::InsufficientBalance { .. }) => see_note("balance"),
+         Err(ShopError::RateLimited) => see_note("busy"),
+         Err(err) => {
+            tracing::warn!("account shop balance purchase failed: {err}");
+            see_note("unavailable")
+         },
+      };
+   }
+
    if !state.account_shop.provider_ready(provider) {
       return see_note("method");
    }
@@ -378,22 +520,32 @@ async fn buy(
       },
    };
 
-   let origin = current_origin(state.config.url_prefix());
-   let sale_pool = SalePoolKind::parse(&form.pool);
    let (order_id, claim) = match state
       .account_shop
-      .create_order(account_id, provider, sale_pool, form.quantity, &origin, &ip)
+      .create_order(
+         account_id,
+         provider,
+         sale_pool,
+         form.quantity,
+         include_details,
+         &origin,
+         &ip,
+      )
       .await
    {
       Ok(created) => created,
-      Err(ShopError::InvalidQuantity) => return private((jar, Redirect::to("/accounts?note=qty")).into_response()),
+      Err(ShopError::InvalidQuantity) => {
+         return private((jar, Redirect::to("/accounts?note=qty")).into_response());
+      },
       Err(ShopError::InsufficientStock { .. }) => {
          return private((jar, Redirect::to("/accounts?note=stock")).into_response());
       },
       Err(ShopError::CardMinimum { .. }) => {
          return private((jar, Redirect::to("/accounts?note=card-min")).into_response());
       },
-      Err(ShopError::RateLimited) => return private((jar, Redirect::to("/accounts?note=busy")).into_response()),
+      Err(ShopError::RateLimited) => {
+         return private((jar, Redirect::to("/accounts?note=busy")).into_response());
+      },
       Err(ShopError::ProviderUnavailable) => {
          return private((jar, Redirect::to("/accounts?note=method")).into_response());
       },
@@ -403,10 +555,20 @@ async fn buy(
       },
    };
 
-   match state.account_shop.checkout(&order_id, &origin).await {
+   start_checkout_handoff(&state, jar, &order_id, &claim, &origin).await
+}
+
+async fn start_checkout_handoff(
+   state: &AppState,
+   jar: CookieJar,
+   order_id: &str,
+   claim: &str,
+   origin: &str,
+) -> Response {
+   match state.account_shop.checkout(order_id, origin).await {
       Ok(url) => {
          let jar = jar.add(cookie(
-            &state,
+            state,
             ORDER_COOKIE,
             format!("{order_id}.{claim}"),
             Duration::days(7),
@@ -428,7 +590,7 @@ async fn buy(
          private((jar, resp).into_response())
       },
       Err(err) => {
-         tracing::warn!(provider, order = order_id, "account shop checkout failed: {err}");
+         tracing::warn!(order = order_id, "account shop checkout failed: {err}");
          private((jar, Redirect::to("/accounts?note=checkout")).into_response())
       },
    }
@@ -513,7 +675,6 @@ async fn back_from_checkout(
       return private((jar, Html(markup.into_string())).into_response());
    }
 
-   // Ensure caller owns either the signed-in account OR the matching order claim cookie.
    let signed_in = state.account_shop.signed_in(&jar).await;
    let has_claim = order_cookie(&jar)
       .filter(|(id, _)| *id == order.id)
@@ -536,8 +697,7 @@ async fn back_from_checkout(
       return private(Html(markup.into_string()).into_response());
    }
 
-   // Retry fulfillment idempotently if paid but interrupted before delivery finished.
-   if order.fulfilled_at == 0 && order.delivered_count < order.quantity {
+   if !order.is_topup() && order.fulfilled_at == 0 && order.delivered_count < order.quantity {
       let _ = state
          .account_shop
          .settle_and_fulfill(&order.id, &order.provider, "return-retry", order.cents)
@@ -554,11 +714,20 @@ async fn back_from_checkout(
       return see_note("unavailable");
    };
 
+   let balance_cents = state
+      .account_shop
+      .account_info(order.account_id)
+      .await
+      .ok()
+      .flatten()
+      .map(|a| a.balance_cents);
+
    let markup = PageLayout::new(
       &state.config,
-      "Accounts Ready",
+      if order.is_topup() { "Balance Credited" } else { "Accounts Ready" },
       view::render_return(&view::ReturnPage::Delivered {
          view:               &view_data,
+         balance_cents,
          new_account_number: new_num.as_deref(),
       }),
    )
@@ -571,11 +740,59 @@ async fn back_from_checkout(
 #[derive(Deserialize)]
 struct DownloadQuery {
    #[serde(default = "default_txt")]
-   format: String,
+   format:  String,
+   #[serde(default)]
+   details: Option<String>,
 }
 
 fn default_txt() -> String {
    "txt".to_owned()
+}
+
+fn serialize_delivered_account(d: &DeliveredAccount, include_details: bool) -> Value {
+   let mut obj = serde_json::Map::new();
+   obj.insert("username".to_owned(), Value::String(d.vault.username.clone()));
+   obj.insert("password".to_owned(), Value::String(d.vault.password.clone()));
+   obj.insert("email".to_owned(), Value::String(d.vault.email.clone()));
+   obj.insert(
+      "email_password".to_owned(),
+      Value::String(d.vault.email_password.clone()),
+   );
+   obj.insert("phone".to_owned(), Value::String(d.vault.phone.clone()));
+   obj.insert("user_id".to_owned(), Value::String(d.vault.user_id.clone()));
+   obj.insert(
+      "oauth_token".to_owned(),
+      Value::String(d.vault.oauth_token.clone()),
+   );
+   obj.insert(
+      "oauth_secret".to_owned(),
+      Value::String(d.vault.oauth_secret.clone()),
+   );
+   obj.insert(
+      "auth_token".to_owned(),
+      Value::String(d.vault.auth_token.clone()),
+   );
+   obj.insert("ct0".to_owned(), Value::String(d.vault.ct0.clone()));
+   obj.insert(
+      "user_agent".to_owned(),
+      Value::String(d.vault.user_agent().to_owned()),
+   );
+   obj.insert(
+      "cookies".to_owned(),
+      serde_json::to_value(d.vault.merged_cookies()).unwrap_or(Value::Null),
+   );
+   obj.insert(
+      "cookie_header".to_owned(),
+      Value::String(d.vault.cookies_header()),
+   );
+   obj.insert(
+      "line".to_owned(),
+      Value::String(d.vault.format_export_line()),
+   );
+   if include_details {
+      obj.insert("details".to_owned(), d.vault.buyer_details());
+   }
+   Value::Object(obj)
 }
 
 async fn download_order(
@@ -605,29 +822,20 @@ async fn download_order(
       return StatusCode::FORBIDDEN.into_response();
    }
 
+   let with_details = truthy_flag(q.details.as_deref()) || view_data.order.include_details;
+
    if q.format.eq_ignore_ascii_case("json") {
       let payload = serde_json::json!({
          "order_id": view_data.order.id,
+         "pool": view_data.order.pool_kind,
          "quantity": view_data.order.quantity,
          "delivered_count": view_data.order.delivered_count,
-         "accounts": view_data.deliveries.iter().map(|d| {
-            serde_json::json!({
-               "username": d.vault.username,
-               "password": d.vault.password,
-               "email": d.vault.email,
-               "email_password": d.vault.email_password,
-               "phone": d.vault.phone,
-               "user_id": d.vault.user_id,
-               "oauth_token": d.vault.oauth_token,
-               "oauth_secret": d.vault.oauth_secret,
-               "auth_token": d.vault.auth_token,
-               "ct0": d.vault.ct0,
-               "cookies": d.vault.merged_cookies(),
-               "cookie_header": d.vault.cookies_header(),
-               "line": d.vault.format_export_line(),
-               "extra": d.vault.extra,
-            })
-         }).collect::<Vec<_>>()
+         "include_details": with_details,
+         "accounts": view_data
+            .deliveries
+            .iter()
+            .map(|d| serialize_delivered_account(d, with_details))
+            .collect::<Vec<_>>()
       });
       let mut resp = Json(payload).into_response();
       if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{order_id}-accounts.json\"")) {
@@ -636,12 +844,25 @@ async fn download_order(
       return private(resp);
    }
 
-   let text = view_data
-      .deliveries
-      .iter()
-      .map(|d| d.vault.format_export_line())
-      .collect::<Vec<_>>()
-      .join("\n");
+   let text = if with_details {
+      view_data
+         .deliveries
+         .iter()
+         .map(|d| {
+            let line = d.vault.format_export_line();
+            let details = d.vault.buyer_details();
+            format!("{line}\n# details={details}")
+         })
+         .collect::<Vec<_>>()
+         .join("\n")
+   } else {
+      view_data
+         .deliveries
+         .iter()
+         .map(|d| d.vault.format_export_line())
+         .collect::<Vec<_>>()
+         .join("\n")
+   };
    let mut resp = (
       StatusCode::OK,
       [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -813,6 +1034,371 @@ async fn lzt_callback(
    StatusCode::OK.into_response()
 }
 
+// ── Auto-Buy JSON API (/accounts/api/*) ─────────────────────────────────────
+
+fn api_error(status: StatusCode, code: &str, message: &str) -> Response {
+   private((
+      status,
+      Json(serde_json::json!({
+         "ok": false,
+         "error": code,
+         "message": message,
+      })),
+   )
+      .into_response())
+}
+
+fn extract_api_credential(headers: &HeaderMap) -> Option<&str> {
+   if let Some(auth) = headers
+      .get(header::AUTHORIZATION)
+      .and_then(|v| v.to_str().ok())
+      .map(str::trim)
+      && auth.len() > 7
+      && auth[..7].eq_ignore_ascii_case("bearer ")
+   {
+      return Some(auth[7..].trim());
+   }
+   if let Some(k) = headers.get("x-shop-key").and_then(|v| v.to_str().ok()) {
+      let t = k.trim();
+      if !t.is_empty() {
+         return Some(t);
+      }
+   }
+   if let Some(n) = headers.get("x-account-number").and_then(|v| v.to_str().ok()) {
+      let t = n.trim();
+      if !t.is_empty() {
+         return Some(t);
+      }
+   }
+   None
+}
+
+async fn authenticate_api_caller(state: &AppState, headers: &HeaderMap) -> Result<i64, Response> {
+   let Some(cred) = extract_api_credential(headers) else {
+      return Err(api_error(
+         StatusCode::UNAUTHORIZED,
+         "unauthorized",
+         "Send Authorization: Bearer <16-digit-account-number-or-sak_key>, X-Account-Number, or X-Shop-Key.",
+      ));
+   };
+   match state.account_shop.authenticate_api(cred).await {
+      Ok(Some(id)) => Ok(id),
+      Ok(None) => Err(api_error(
+         StatusCode::UNAUTHORIZED,
+         "invalid_credentials",
+         "Account number or API key was not recognized.",
+      )),
+      Err(err) => {
+         tracing::warn!("api auth error: {err}");
+         Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Could not verify credentials.",
+         ))
+      },
+   }
+}
+
+async fn api_stock(State(state): State<AppState>) -> Response {
+   let stats = state.accounts.stats().await.unwrap_or_default();
+   let active_cents = state.account_shop.price_cents();
+   let susp_cents = state.account_shop.suspended_price_cents();
+   private(Json(serde_json::json!({
+      "ok": true,
+      "selling": {
+         "count": stats.selling,
+         "price_cents": active_cents,
+         "price_usd": usd_decimal(active_cents),
+      },
+      "selling_suspended": {
+         "count": stats.selling_suspended,
+         "price_cents": susp_cents,
+         "price_usd": usd_decimal(susp_cents),
+      },
+      "reserve": {
+         "count": stats.reserve,
+      },
+      "format": "username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies",
+      "policy": {
+         "checked_before_delivery": true,
+         "guarantees": false,
+         "refunds": false,
+         "telegram_support": view::TELEGRAM_SUPPORT_URL,
+      }
+   })).into_response())
+}
+
+async fn api_account(State(state): State<AppState>, headers: HeaderMap) -> Response {
+   let acct_id = match authenticate_api_caller(&state, &headers).await {
+      Ok(id) => id,
+      Err(resp) => return resp,
+   };
+   let Some(info) = state.account_shop.account_info(acct_id).await.ok().flatten() else {
+      return api_error(StatusCode::NOT_FOUND, "not_found", "Account not found.");
+   };
+   let orders = state
+      .account_shop
+      .orders_for_account(acct_id)
+      .await
+      .unwrap_or_default();
+   private(Json(serde_json::json!({
+      "ok": true,
+      "account_id": info.id,
+      "balance_cents": info.balance_cents,
+      "balance_usd": usd_decimal(info.balance_cents),
+      "recent_orders": orders.into_iter().take(20).map(|v| {
+         serde_json::json!({
+            "order_id": v.order.id,
+            "kind": v.order.order_kind,
+            "pool": v.order.pool_kind,
+            "provider": v.order.provider,
+            "quantity": v.order.quantity,
+            "delivered_count": v.order.delivered_count,
+            "cents": v.order.cents,
+            "status": v.order.status,
+            "created_at": v.order.created_at,
+         })
+      }).collect::<Vec<_>>(),
+   })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ApiBuyRequest {
+   #[serde(default = "default_pool_kind")]
+   pool:            String,
+   #[serde(default = "default_qty")]
+   quantity:        i32,
+   #[serde(default)]
+   include_details: bool,
+}
+
+async fn api_buy(
+   State(state): State<AppState>,
+   headers: HeaderMap,
+   ConnectInfo(addr): ConnectInfo<SocketAddr>,
+   body: Bytes,
+) -> Response {
+   let acct_id = match authenticate_api_caller(&state, &headers).await {
+      Ok(id) => id,
+      Err(resp) => return resp,
+   };
+   let Ok(req) = serde_json::from_slice::<ApiBuyRequest>(&body) else {
+      return api_error(
+         StatusCode::BAD_REQUEST,
+         "invalid_json",
+         "Expected JSON {\"pool\":\"selling\"|\"selling-suspended\",\"quantity\":1..500,\"include_details\":false}.",
+      );
+   };
+   let ip = client_ip(&state, &headers, Some(addr));
+   let origin = current_origin(state.config.url_prefix());
+   let sale_pool = SalePoolKind::parse(&req.pool);
+
+   let view_data = match state
+      .account_shop
+      .buy_with_balance(acct_id, sale_pool, req.quantity, req.include_details, &origin, &ip)
+      .await
+   {
+      Ok(v) => v,
+      Err(ShopError::InvalidQuantity) => {
+         return api_error(StatusCode::BAD_REQUEST, "invalid_quantity", "Quantity must be between 1 and 500.");
+      },
+      Err(ShopError::InsufficientStock { available }) => {
+         return private((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+               "ok": false,
+               "error": "insufficient_stock",
+               "available": available,
+               "message": format!("Only {available} account(s) available in selected pool."),
+            })),
+         )
+            .into_response());
+      },
+      Err(ShopError::InsufficientBalance {
+         balance_cents,
+         required_cents,
+      }) => {
+         return private((
+            StatusCode::PAYMENT_REQUIRED,
+            Json(serde_json::json!({
+               "ok": false,
+               "error": "insufficient_balance",
+               "balance_cents": balance_cents,
+               "required_cents": required_cents,
+               "message": format!(
+                  "Insufficient balance ({} available, {} required).",
+                  format_usd_cents(balance_cents),
+                  format_usd_cents(required_cents)
+               ),
+            })),
+         )
+            .into_response());
+      },
+      Err(ShopError::RateLimited) => {
+         return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests; retry shortly.");
+      },
+      Err(err) => {
+         tracing::warn!("api_buy failed: {err}");
+         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &err.to_string());
+      },
+   };
+
+   let balance_cents = state
+      .account_shop
+      .account_info(acct_id)
+      .await
+      .ok()
+      .flatten()
+      .map_or(0, |a| a.balance_cents);
+   let charged_cents = i64::from(view_data.order.delivered_count).saturating_mul(view_data.order.unit_cents);
+
+   private(Json(serde_json::json!({
+      "ok": true,
+      "order_id": view_data.order.id,
+      "pool": view_data.order.pool_kind,
+      "status": view_data.order.status,
+      "requested": view_data.order.quantity,
+      "delivered_count": view_data.order.delivered_count,
+      "unit_cents": view_data.order.unit_cents,
+      "charged_cents": charged_cents,
+      "balance_cents": balance_cents,
+      "balance_usd": usd_decimal(balance_cents),
+      "note": view_data.order.note,
+      "accounts": view_data
+         .deliveries
+         .iter()
+         .map(|d| serialize_delivered_account(d, req.include_details))
+         .collect::<Vec<_>>()
+   })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ApiOrderQuery {
+   #[serde(default)]
+   include_details: Option<String>,
+   #[serde(default)]
+   details:         Option<String>,
+}
+
+async fn api_order(
+   State(state): State<AppState>,
+   headers: HeaderMap,
+   Path(order_id): Path<String>,
+   Query(q): Query<ApiOrderQuery>,
+) -> Response {
+   let acct_id = match authenticate_api_caller(&state, &headers).await {
+      Ok(id) => id,
+      Err(resp) => return resp,
+   };
+   if !account_shop::valid_order_id(&order_id) {
+      return api_error(StatusCode::NOT_FOUND, "not_found", "Invalid order id.");
+   }
+   let Some(view_data) = state
+      .account_shop
+      .order_with_deliveries(&order_id)
+      .await
+      .ok()
+      .flatten()
+   else {
+      return api_error(StatusCode::NOT_FOUND, "not_found", "Order not found.");
+   };
+   if view_data.order.account_id != acct_id {
+      return api_error(StatusCode::FORBIDDEN, "forbidden", "Order belongs to another account.");
+   }
+   let with_details = truthy_flag(q.include_details.as_deref())
+      || truthy_flag(q.details.as_deref())
+      || view_data.order.include_details;
+   private(Json(serde_json::json!({
+      "ok": true,
+      "order_id": view_data.order.id,
+      "kind": view_data.order.order_kind,
+      "pool": view_data.order.pool_kind,
+      "status": view_data.order.status,
+      "quantity": view_data.order.quantity,
+      "delivered_count": view_data.order.delivered_count,
+      "unit_cents": view_data.order.unit_cents,
+      "cents": view_data.order.cents,
+      "note": view_data.order.note,
+      "accounts": view_data
+         .deliveries
+         .iter()
+         .map(|d| serialize_delivered_account(d, with_details))
+         .collect::<Vec<_>>()
+   })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ApiTopupRequest {
+   #[serde(default = "default_crypto")]
+   provider:   String,
+   amount_usd: String,
+}
+
+fn default_crypto() -> String {
+   "paygate_crypto".to_owned()
+}
+
+async fn api_topup(
+   State(state): State<AppState>,
+   headers: HeaderMap,
+   ConnectInfo(addr): ConnectInfo<SocketAddr>,
+   body: Bytes,
+) -> Response {
+   let acct_id = match authenticate_api_caller(&state, &headers).await {
+      Ok(id) => id,
+      Err(resp) => return resp,
+   };
+   let Ok(req) = serde_json::from_slice::<ApiTopupRequest>(&body) else {
+      return api_error(
+         StatusCode::BAD_REQUEST,
+         "invalid_json",
+         "Expected JSON {\"provider\":\"paygate_crypto\"|\"paygate_card\"|\"stripe\"|\"lzt\",\"amount_usd\":\"10.00\"}.",
+      );
+   };
+   let Some(cents) = parse_usd_cents_bounds(&req.amount_usd, MIN_TOPUP_CENTS, MAX_TOPUP_CENTS) else {
+      return api_error(
+         StatusCode::BAD_REQUEST,
+         "invalid_amount",
+         "amount_usd must be between 0.50 and 10000.00.",
+      );
+   };
+   let ip = client_ip(&state, &headers, Some(addr));
+   let origin = current_origin(state.config.url_prefix());
+   let (order_id, _) = match state
+      .account_shop
+      .create_topup_order(acct_id, req.provider.trim(), cents, &origin, &ip)
+      .await
+   {
+      Ok(created) => created,
+      Err(ShopError::CardMinimum { min_cents }) => {
+         return api_error(
+            StatusCode::BAD_REQUEST,
+            "card_minimum",
+            &format!("PayGate Card requires at least {}.", format_usd_cents(min_cents)),
+         );
+      },
+      Err(ShopError::ProviderUnavailable) => {
+         return api_error(StatusCode::BAD_REQUEST, "provider_unavailable", "Payment provider not enabled.");
+      },
+      Err(ShopError::RateLimited) => {
+         return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests; retry shortly.");
+      },
+      Err(err) => {
+         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &err.to_string());
+      },
+   };
+   match state.account_shop.checkout(&order_id, &origin).await {
+      Ok(checkout_url) => private(Json(serde_json::json!({
+         "ok": true,
+         "order_id": order_id,
+         "cents": cents,
+         "amount_usd": usd_decimal(cents),
+         "checkout_url": checkout_url,
+      })).into_response()),
+      Err(err) => api_error(StatusCode::BAD_GATEWAY, "checkout_failed", &err.to_string()),
+   }
+}
+
 // ── Admin Routes (/admin/stats/shop*) ───────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -883,6 +1469,51 @@ async fn admin_set_price(
                "Updated prices: {} active / {} suspended.",
                format_usd_cents(cents),
                format_usd_cents(susp_cents)
+            )
+            .as_bytes(),
+         )
+         .collect();
+         see(&format!("/admin/stats/shop?ok={msg}"))
+      },
+      Err(err) => {
+         let msg: String = form_urlencoded::byte_serialize(err.to_string().as_bytes()).collect();
+         see(&format!("/admin/stats/shop?err={msg}"))
+      },
+   }
+}
+
+#[derive(Deserialize)]
+struct BalanceForm {
+   target:     String,
+   amount_usd: String,
+}
+
+async fn admin_credit_balance(
+   State(state): State<AppState>,
+   jar: CookieJar,
+   headers: HeaderMap,
+   Form(form): Form<BalanceForm>,
+) -> Response {
+   if cross_origin(&headers, &current_origin(state.config.url_prefix()))
+      || !administrator(&state, &jar).await
+   {
+      return StatusCode::FORBIDDEN.into_response();
+   }
+   let Some(add_cents) = parse_signed_usd_cents(&form.amount_usd) else {
+      return see("/admin/stats/shop?err=Enter+a+valid+non-zero+USD+amount+such+as+1000.00");
+   };
+   match state
+      .account_shop
+      .admin_credit_balance(&form.target, add_cents)
+      .await
+   {
+      Ok((acct_id, new_bal)) => {
+         let msg: String = form_urlencoded::byte_serialize(
+            format!(
+               "Updated account #{} by {} (new balance: {}).",
+               acct_id,
+               format_usd_cents(add_cents),
+               format_usd_cents(new_bal)
             )
             .as_bytes(),
          )
@@ -1088,6 +1719,7 @@ async fn admin_export_pool(
                "oauth_secret": v.oauth_secret,
                "auth_token": v.auth_token,
                "ct0": v.ct0,
+               "user_agent": v.user_agent(),
                "cookies": v.merged_cookies(),
                "cookie_header": v.cookies_header(),
                "line": v.format_export_line(),
@@ -1120,17 +1752,35 @@ async fn admin_export_pool(
 }
 
 fn parse_usd_cents(raw: &str) -> Option<i64> {
+   parse_usd_cents_bounds(raw, account_shop::MIN_PRICE_CENTS, account_shop::MAX_PRICE_CENTS)
+}
+
+fn parse_usd_cents_bounds(raw: &str, min_cents: i64, max_cents: i64) -> Option<i64> {
    let clean = raw.trim().trim_start_matches('$');
    if clean.is_empty() {
       return None;
    }
    let val: f64 = clean.parse().ok()?;
-   if !val.is_finite() || val <= 0.0 || val > 1000.0 {
+   if !val.is_finite() || val <= 0.0 || val > 100_000.0 {
       return None;
    }
    #[expect(clippy::cast_possible_truncation, reason = "bounded positive cents")]
    let cents = (val * 100.0).round() as i64;
-   (cents >= account_shop::MIN_PRICE_CENTS && cents <= account_shop::MAX_PRICE_CENTS).then_some(cents)
+   (cents >= min_cents && cents <= max_cents).then_some(cents)
+}
+
+fn parse_signed_usd_cents(raw: &str) -> Option<i64> {
+   let clean = raw.trim().replace('$', "");
+   if clean.is_empty() {
+      return None;
+   }
+   let val: f64 = clean.parse().ok()?;
+   if !val.is_finite() || val.abs() > 100_000.0 {
+      return None;
+   }
+   #[expect(clippy::cast_possible_truncation, reason = "bounded cents")]
+   let cents = (val * 100.0).round() as i64;
+   (cents != 0).then_some(cents)
 }
 
 #[cfg(test)]
@@ -1145,5 +1795,48 @@ mod tests {
       assert_eq!(parse_usd_cents("0.01"), Some(1));
       assert_eq!(parse_usd_cents("0"), None);
       assert_eq!(parse_usd_cents("-1"), None);
+      assert_eq!(parse_signed_usd_cents("1000.00"), Some(100_000));
+      assert_eq!(parse_signed_usd_cents("-5.50"), Some(-550));
+   }
+
+   #[test]
+   fn api_delivery_includes_user_agent_always_and_details_only_when_opted_in() {
+      use crate::accounts::VaultRecord;
+      let mut cookies = std::collections::BTreeMap::new();
+      cookies.insert("personalization_id".to_owned(), "v1_abc".to_owned());
+      let d = DeliveredAccount {
+         id: 1,
+         source_account_id: Some(9),
+         delivered_at: 1_798_000_000,
+         vault: VaultRecord {
+            account_id: 9,
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+            email: "e@x.com".to_owned(),
+            email_password: "ep".to_owned(),
+            phone: String::new(),
+            user_id: "123".to_owned(),
+            oauth_token: "123-tok".to_owned(),
+            oauth_secret: "sec".to_owned(),
+            auth_token: String::new(),
+            ct0: String::new(),
+            cookies,
+            extra: serde_json::json!({
+               "user_agent": "TwitterAndroid/12.54.4-prod.01",
+               "request_details": {
+                  "user_agent": "TwitterAndroid/12.54.4-prod.01",
+                  "request_headers": { "user-agent": "TwitterAndroid/12.54.4-prod.01" }
+               }
+            }),
+         },
+      };
+      let minimal = serialize_delivered_account(&d, false);
+      assert_eq!(minimal["user_agent"], "TwitterAndroid/12.54.4-prod.01");
+      assert!(minimal.get("details").is_none());
+
+      let full = serialize_delivered_account(&d, true);
+      assert_eq!(full["user_agent"], "TwitterAndroid/12.54.4-prod.01");
+      assert!(full.get("details").is_some());
+      assert_eq!(full["details"]["request_headers"]["user-agent"], "TwitterAndroid/12.54.4-prod.01");
    }
 }

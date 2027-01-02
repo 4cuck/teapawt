@@ -258,11 +258,54 @@ impl VaultRecord {
          .join("; ")
    }
 
+   /// Android User-Agent captured for this account, if present.
+   #[must_use]
+   pub fn user_agent(&self) -> &str {
+      self
+         .extra
+         .get("user_agent")
+         .and_then(Value::as_str)
+         .or_else(|| {
+            self.extra
+               .pointer("/request_details/user_agent")
+               .and_then(Value::as_str)
+         })
+         .unwrap_or("")
+   }
+
+   /// Optional request/device metadata safe to hand to buyers (explicitly
+   /// excluding any Castle, keybox, attestation, prelude, seed, or proxy info).
+   #[must_use]
+   pub fn buyer_details(&self) -> Value {
+      if let Some(rd) = self.extra.get("request_details")
+         && rd.is_object()
+      {
+         return rd.clone();
+      }
+      let mut safe = serde_json::Map::new();
+      if let Some(obj) = self.extra.as_object() {
+         for key in [
+            "method",
+            "user_agent",
+            "device_model",
+            "client_uuid",
+            "device_id",
+            "created_at",
+         ] {
+            if let Some(val) = obj.get(key) {
+               safe.insert(key.to_owned(), val.clone());
+            }
+         }
+      }
+      Value::Object(safe)
+   }
+
    /// Documented colon-delimited single-line export format shown on `/accounts`:
-   /// `username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:cookies`
+   /// `username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies`
    #[must_use]
    pub fn format_export_line(&self) -> String {
       let clean = |s: &str| s.replace(['\r', '\n'], " ");
+      let clean_ua = self.user_agent().replace([':', '\r', '\n'], " ");
       let cookies = self.cookies_header();
       [
          clean(&self.username),
@@ -275,6 +318,7 @@ impl VaultRecord {
          clean(&self.oauth_secret),
          clean(&self.auth_token),
          clean(&self.ct0),
+         clean_ua,
          clean(&cookies),
       ]
       .join(":")
@@ -2175,8 +2219,8 @@ fn synthesize_vault(
             v.email = value.to_owned();
          }
       }
-      if v.extra.is_null() || v.extra.as_object().is_some_and(serde_json::Map::is_empty) {
-         let mut extra = serde_json::Map::new();
+      if v.extra.get("request_details").is_none() {
+         let mut extra = v.extra.as_object().cloned().unwrap_or_default();
          extra.insert("method".to_owned(), Value::String("android".to_owned()));
          if !signup.device.model.is_empty() {
             extra.insert(
@@ -2202,18 +2246,15 @@ fn synthesize_vault(
                Value::String(signup.device.device_id.clone()),
             );
          }
-         if !signup.keybox_brand.is_empty() {
-            extra.insert(
-               "keybox_brand".to_owned(),
-               Value::String(signup.keybox_brand.clone()),
-            );
-         }
          if let Some(contact) = signup.rest.get("contact") {
             extra.insert("contact".to_owned(), contact.clone());
          }
          if let Some(created_at) = signup.rest.get("created_at") {
             extra.insert("created_at".to_owned(), created_at.clone());
          }
+
+         let req_details = build_buyer_request_details(signup);
+         extra.insert("request_details".to_owned(), req_details);
          v.extra = Value::Object(extra);
       }
    }
@@ -2233,6 +2274,166 @@ fn synthesize_vault(
          .or_insert_with(|| v.ct0.clone());
    }
    v
+}
+
+/// Build sanitized request & device metadata for optional buyer export.
+/// Explicitly excludes Castle, keybox, attestation, prelude, seed, and proxy info.
+fn build_buyer_request_details(signup: &Signup) -> Value {
+   let d = &signup.device;
+   let app = &d.app;
+   let rest_str = |k: &str| d.rest.get(k).and_then(Value::as_str).unwrap_or("");
+   let locale = rest_str("locale");
+   let lang = locale
+      .split(['-', '_'])
+      .next()
+      .filter(|s| !s.is_empty())
+      .unwrap_or("en");
+   let accept_lang = if locale.is_empty() {
+      "en-US,en;q=0.9".to_owned()
+   } else {
+      format!("{locale},{lang};q=0.9")
+   };
+   let timezone = rest_str("timezone");
+
+   let mut device_obj = serde_json::Map::new();
+   for (k, v) in [
+      ("model", d.model.as_str()),
+      ("os_version_number", d.os_version_number.as_str()),
+      ("client_uuid", d.client_uuid.as_str()),
+      ("trusted_device_id", d.trusted_device_id.as_str()),
+      ("device_id", d.device_id.as_str()),
+   ] {
+      if !v.is_empty() {
+         device_obj.insert(k.to_owned(), Value::String(v.to_owned()));
+      }
+   }
+   for (k, v) in &d.rest {
+      if matches!(
+         k.as_str(),
+         "brand"
+            | "manufacturer"
+            | "brandTag"
+            | "product"
+            | "device"
+            | "board"
+            | "hardware"
+            | "fp"
+            | "release"
+            | "sdkInt"
+            | "securityPatch"
+            | "socModel"
+            | "deviceName"
+            | "timezone"
+            | "countryCode"
+            | "locale"
+            | "memorySize"
+            | "storageTotalBytes"
+            | "storageFreeBytes"
+            | "batteryLevel"
+            | "screenBrightness"
+            | "width"
+            | "height"
+            | "density"
+            | "cellularData"
+      ) {
+         device_obj.insert(k.clone(), v.clone());
+      }
+   }
+
+   let mut app_obj = serde_json::Map::new();
+   for (k, v) in [
+      ("version", app.version.as_str()),
+      ("version_code", app.version_code.as_str()),
+      ("flavor", app.flavor.as_str()),
+      ("api_version", app.api_version.as_str()),
+   ] {
+      if !v.is_empty() {
+         app_obj.insert(k.to_owned(), Value::String(v.to_owned()));
+      }
+   }
+   for (k, v) in &app.rest {
+      if matches!(k.as_str(), "build" | "androidRelease") {
+         app_obj.insert(k.clone(), v.clone());
+      }
+   }
+
+   let mut req_headers = serde_json::Map::new();
+   if !d.user_agent.is_empty() {
+      req_headers.insert("user-agent".to_owned(), Value::String(d.user_agent.clone()));
+   }
+   if !d.device_id.is_empty() {
+      req_headers.insert(
+         "x-twitter-client-deviceid".to_owned(),
+         Value::String(d.device_id.clone()),
+      );
+   }
+   if !d.client_uuid.is_empty() {
+      req_headers.insert(
+         "x-twitter-client-uuid".to_owned(),
+         Value::String(d.client_uuid.clone()),
+      );
+   }
+   if !app.version.is_empty() {
+      req_headers.insert(
+         "x-twitter-client-version".to_owned(),
+         Value::String(app.version.clone()),
+      );
+   }
+   if !app.flavor.is_empty() {
+      req_headers.insert(
+         "x-twitter-client-flavor".to_owned(),
+         Value::String(app.flavor.clone()),
+      );
+   }
+   if !app.api_version.is_empty() {
+      req_headers.insert(
+         "x-twitter-api-version".to_owned(),
+         Value::String(app.api_version.clone()),
+      );
+   }
+   if !d.os_version_number.is_empty() {
+      req_headers.insert(
+         "os-version".to_owned(),
+         Value::String(d.os_version_number.clone()),
+      );
+   }
+   req_headers.insert(
+      "x-twitter-client-language".to_owned(),
+      Value::String(lang.to_owned()),
+   );
+   req_headers.insert("accept-language".to_owned(), Value::String(accept_lang));
+   if !timezone.is_empty() {
+      req_headers.insert("timezone".to_owned(), Value::String(timezone.to_owned()));
+   }
+   if !signup.guest_token.is_empty() {
+      req_headers.insert(
+         "x-guest-token".to_owned(),
+         Value::String(signup.guest_token.clone()),
+      );
+   }
+   req_headers.insert(
+      "x-twitter-active-user".to_owned(),
+      Value::String("yes".to_owned()),
+   );
+
+   let mut out = serde_json::Map::new();
+   out.insert("method".to_owned(), Value::String("android".to_owned()));
+   if !d.user_agent.is_empty() {
+      out.insert("user_agent".to_owned(), Value::String(d.user_agent.clone()));
+   }
+   if !signup.guest_token.is_empty() {
+      out.insert(
+         "guest_token".to_owned(),
+         Value::String(signup.guest_token.clone()),
+      );
+   }
+   out.insert("device".to_owned(), Value::Object(device_obj));
+   out.insert("app".to_owned(), Value::Object(app_obj));
+   out.insert("request_headers".to_owned(), Value::Object(req_headers));
+   if let Some(created_at) = signup.rest.get("created_at") {
+      out.insert("created_at".to_owned(), created_at.clone());
+   }
+   Value::Object(out)
 }
 
 async fn load_selling_candidate_tx(
@@ -3436,9 +3637,19 @@ mod tests {
       assert_eq!(vault.auth_token, "a".repeat(40));
       assert_eq!(vault.ct0, "b".repeat(160));
       assert_eq!(vault.cookies.get("personalization_id").map(String::as_str), Some("v1_xyz"));
+      assert!(vault.user_agent().starts_with("TwitterAndroid/"));
+
+      let details = vault.buyer_details();
+      let details_s = details.to_string();
+      assert!(details_s.contains("TwitterAndroid/"));
+      assert!(details_s.contains("request_headers"));
+      assert!(!details_s.contains("keybox"));
+      assert!(!details_s.contains("castle"));
+      assert!(!details_s.contains("attest"));
 
       let line = vault.format_export_line();
       assert!(line.starts_with("briskmeadow1:not-kept:someone@example.com:mailpw123::1234567890123456789:"));
+      assert!(line.contains("TwitterAndroid/"));
       assert!(line.contains("personalization_id=v1_xyz"));
 
       // Stored account_sessions.body keeps operational signup metadata without password/cookies.

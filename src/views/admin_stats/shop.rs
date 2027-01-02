@@ -39,7 +39,7 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
                p class="admin-eyebrow" { "Operations / account shop" }
                h1 { "Android account shop & reserve pools" }
                p class="admin-muted" {
-                  "Adjust active & suspended storefront pricing, audit stock before delivery, harvest suspended accounts, move pools, and export reserve inventory."
+                  "Adjust active & suspended storefront pricing, credit buyer balances, audit stock before delivery, harvest suspended accounts, move pools, and export reserve inventory."
                }
             }
             div class="admin-action-buttons" {
@@ -117,35 +117,62 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
          }
 
          section class="admin-stats-panel" {
-            h2 { "Stock audit, harvest & export" }
-            p class="admin-hint" {
-               "Never touches reserve accounts. Auditing active selling stock re-homes any suspended accounts into selling-suspended and retires dead tokens."
+            h2 { "Credit buyer account balance" }
+            p class="admin-hint" { "Add (or subtract with negative value) USD balance on any 16-digit account number or #account_id." }
+            form method="post" action="/admin/stats/shop/balance" class="admin-filters" autocomplete="off" {
+               label class="admin-filter-field" {
+                  span { "Account number or #id" }
+                  input
+                     type="text"
+                     name="target"
+                     placeholder="7982 3307 9384 1901 or #3"
+                     required;
+               }
+               label class="admin-filter-field" {
+                  span { "Amount USD (e.g. 1000.00)" }
+                  input
+                     type="number"
+                     name="amount_usd"
+                     step="0.01"
+                     value="10.00"
+                     required;
+               }
+               div class="admin-filters-actions" {
+                  button type="submit" class="admin-btn admin-btn--primary" { "Apply balance" }
+               }
             }
-            div class="admin-action-buttons" {
-               form method="post" action="/admin/stats/shop/audit" {
-                  input type="hidden" name="pool" value="selling";
-                  button type="submit" class="admin-btn admin-btn--primary" { "Check up to 25 active selling" }
-               }
-               form method="post" action="/admin/stats/shop/audit" {
-                  input type="hidden" name="pool" value="selling-suspended";
-                  button type="submit" class="admin-btn" { "Check up to 25 suspended selling" }
-               }
-               form method="post" action="/admin/stats/shop/harvest-suspended" {
-                  input type="hidden" name="count" value="200";
-                  button type="submit" class="admin-btn" { "Harvest 200 operational suspended → selling-suspended" }
-               }
-               a class="admin-btn" href="/admin/stats/shop/export?pool=reserve&format=txt" download="reserve-accounts.txt" {
-                  "Export reserve (.txt)"
-               }
-               a class="admin-btn" href="/admin/stats/shop/export?pool=reserve&format=json" download="reserve-accounts.json" {
-                  "Export reserve (.json)"
-               }
-               a class="admin-btn" href="/admin/stats/shop/export?pool=selling&format=txt" download="selling-accounts.txt" {
-                  "Export active selling (.txt)"
-               }
-               a class="admin-btn" href="/admin/stats/shop/export?pool=selling-suspended&format=txt" download="selling-suspended-accounts.txt" {
-                  "Export suspended selling (.txt)"
-               }
+         }
+      }
+
+      section class="admin-stats-panel" {
+         h2 { "Stock audit, harvest & export" }
+         p class="admin-hint" {
+            "Never touches reserve accounts. Auditing active selling stock re-homes any suspended accounts into selling-suspended and retires dead tokens."
+         }
+         div class="admin-action-buttons" {
+            form method="post" action="/admin/stats/shop/audit" {
+               input type="hidden" name="pool" value="selling";
+               button type="submit" class="admin-btn admin-btn--primary" { "Check up to 25 active selling" }
+            }
+            form method="post" action="/admin/stats/shop/audit" {
+               input type="hidden" name="pool" value="selling-suspended";
+               button type="submit" class="admin-btn" { "Check up to 25 suspended selling" }
+            }
+            form method="post" action="/admin/stats/shop/harvest-suspended" {
+               input type="hidden" name="count" value="200";
+               button type="submit" class="admin-btn" { "Harvest 200 operational suspended → selling-suspended" }
+            }
+            a class="admin-btn" href="/admin/stats/shop/export?pool=reserve&format=txt" download="reserve-accounts.txt" {
+               "Export reserve (.txt)"
+            }
+            a class="admin-btn" href="/admin/stats/shop/export?pool=reserve&format=json" download="reserve-accounts.json" {
+               "Export reserve (.json)"
+            }
+            a class="admin-btn" href="/admin/stats/shop/export?pool=selling&format=txt" download="selling-accounts.txt" {
+               "Export active selling (.txt)"
+            }
+            a class="admin-btn" href="/admin/stats/shop/export?pool=selling-suspended&format=txt" download="selling-suspended-accounts.txt" {
+               "Export suspended selling (.txt)"
             }
          }
       }
@@ -186,7 +213,7 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
       }
 
       section class="admin-stats-panel" {
-         h2 { "Recent shop orders" }
+         h2 { "Recent shop orders & top-ups" }
          @if page.orders.is_empty() {
             p class="admin-empty" { "No Android account shop orders recorded yet." }
          } @else {
@@ -195,7 +222,7 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
                   thead {
                      tr {
                         th { "Order" }
-                        th { "Pool" }
+                        th { "Kind / Pool" }
                         th { "Buyer acct #" }
                         th { "Provider" }
                         th { "Delivered / Qty" }
@@ -208,7 +235,9 @@ pub(crate) fn shop_admin(theme: &str, page: &AdminShopPage<'_>) -> Markup {
                      @for o in page.orders {
                         tr {
                            td { code { (o.id) } }
-                           td { (o.pool_kind) }
+                           td {
+                              @if o.is_topup() { "topup" } @else { (o.pool_kind) }
+                           }
                            td { "#" (o.account_id) }
                            td { (o.provider) }
                            td { (o.delivered_count) " / " (o.quantity) }

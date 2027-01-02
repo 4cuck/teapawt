@@ -7,8 +7,10 @@ use maud::{
 
 use crate::{
    account_shop::{
+      MAX_KEYS,
       MAX_ORDER_QUANTITY,
       SalePoolKind,
+      ShopAccountInfo,
       ShopOrder,
       ShopOrderView,
       format_account_number,
@@ -30,8 +32,9 @@ pub struct ShopPage<'a> {
    pub selling_suspended_count: i64,
    pub reserve_count:           i64,
    pub methods:                 &'a Methods,
-   pub signed_in_account:       Option<i64>,
+   pub account:                 Option<&'a ShopAccountInfo>,
    pub new_account_number:      Option<&'a str>,
+   pub new_api_key:             Option<&'a str>,
    pub orders:                  &'a [ShopOrderView],
    pub notice:                  Option<Notice>,
 }
@@ -43,6 +46,7 @@ pub enum ReturnPage<'a> {
    },
    Delivered {
       view:               &'a ShopOrderView,
+      balance_cents:      Option<i64>,
       new_account_number: Option<&'a str>,
    },
    Unknown,
@@ -79,8 +83,8 @@ fn risk_and_support_warnings() -> Markup {
                strong { "It's HIGH risk. LITTLE GAIN." }
             }
             p class="pass-notice is-info" {
-               strong { "ANONYMIZED ACCOUNT NUMBER (MULLVAD-STYLE): " }
-               "We do NOT track emails or personal info. To keep track of your orders and re-download accounts later, you MUST save and keep track of your numeric account number."
+               strong { "ANONYMIZED ACCOUNT NUMBER: " }
+               "We do NOT track emails or personal info. To keep track of your balance and orders, you MUST save and keep track of your 16-digit numeric account number."
             }
             p class="pass-notice is-bad" {
                strong { "TELEGRAM-ONLY SUPPORT: " }
@@ -110,7 +114,7 @@ fn new_account_banner(raw_digits: &str) -> Markup {
             }
          }
          p class="pass-hint" {
-            "Write this 16-digit account number down somewhere safe. We do NOT collect emails — if you lose this number, nobody can look up your orders."
+            "Write this 16-digit account number down somewhere safe. We do NOT collect emails — if you lose this number, nobody can recover your balance or orders."
          }
       }
    }
@@ -123,21 +127,21 @@ fn format_preview_card() -> Markup {
             div {
                h2 id="shop-format-title" { "Android Account Format & Included Data" }
                p class="pass-hint" {
-                  "Colon-delimited export (one account per line) plus full JSON download after checkout."
+                  "Colon-delimited export (one account per line) plus JSON download after checkout."
                }
             }
-            span class="pass-count" { "Android OAuth + Cookies" }
+            span class="pass-count" { "Android OAuth + UA + Cookies" }
          }
          div class="shop-format-box" {
             code class="pass-mono" {
-               "username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:cookies"
+               "username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies"
             }
          }
          ul class="shop-format-bullets" {
             li { strong { "Credentials: " } "X username, password, signup email (+ email password if used) or phone number, and numeric user_id." }
-            li { strong { "OAuth tokens: " } "Android OAuth 1.0a " code { "oauth_token" } " and " code { "oauth_secret" } "." }
+            li { strong { "OAuth & User-Agent: " } "Android OAuth 1.0a " code { "oauth_token" } ", " code { "oauth_secret" } ", and the account's exact Android " code { "user_agent" } "." }
             li { strong { "Cookies: " } "All HTTP cookies captured during creation/check (" code { "personalization_id" } ", " code { "guest_id" } ", etc.), plus " code { "auth_token" } " and " code { "ct0" } " whenever grabbed." }
-            li { strong { "Unused fields: " } "Fields not used on an account (e.g. phone on an email signup, or web cookies if none issued) stay blank between colons so column positions never shift." }
+            li { strong { "Optional request info: " } "Tick \"Include full request & device info\" at checkout (or pass " code { "include_details=true" } " on the API) to also receive device IDs (" code { "client_uuid" } ", " code { "device_id" } ", " code { "trusted_device_id" } "), app metadata, timezone/locale, " code { "guest_token" } ", and request headers. Internal anti-bot tokens are never sent." }
          }
       }
    }
@@ -148,22 +152,36 @@ fn account_access_card(page: &ShopPage<'_>) -> Markup {
       section class="pass-card" aria-labelledby="shop-acct-title" {
          header class="pass-card-head" {
             div {
-               h2 id="shop-acct-title" { "Anonymized Order Account" }
+               h2 id="shop-acct-title" { "Anonymized Account & Balance" }
                p class="pass-hint" {
                   "Separate from Search Pass. Identified solely by a 16-digit random account number — zero emails tracked."
                }
             }
-            @if page.signed_in_account.is_some() {
-               span class="pass-badge is-good" { "Signed in" }
+            @if let Some(acct) = page.account {
+               span class="pass-badge is-good" { "Balance: " (format_usd_cents(acct.balance_cents)) }
             }
          }
          @if let Some(num) = page.new_account_number {
             (new_account_banner(num))
          }
-         @if page.signed_in_account.is_some() {
+         @if let Some(acct) = page.account {
+            dl class="pass-facts" {
+               div {
+                  dt { "Available balance" }
+                  dd { (format_usd_cents(acct.balance_cents)) }
+               }
+               div {
+                  dt { "Internal account ID" }
+                  dd { "#" (acct.id) }
+               }
+               div {
+                  dt { "API keys" }
+                  dd { (acct.keys.len()) " / " (MAX_KEYS) }
+               }
+            }
             div class="pass-row" {
                p class="pass-hint" {
-                  "All orders placed from this session are saved to your anonymized account number. Remember to keep your account number saved to log back in from any browser."
+                  "Use your balance for instant purchases on this page or via the Auto-Buy JSON API. Keep your 16-digit account number saved."
                }
                form method="post" action="/accounts/logout" {
                   button type="submit" class="pass-btn is-ghost is-small" { "Log out" }
@@ -173,7 +191,7 @@ fn account_access_card(page: &ShopPage<'_>) -> Markup {
             div class="shop-auth-grid" {
                form method="post" action="/accounts/new" class="shop-auth-pane" {
                   strong { "New buyer? Get an account number" }
-                  p class="pass-hint" { "Generates a 16-digit Mullvad-style account number instantly. No email required." }
+                  p class="pass-hint" { "Generates a 16-digit anonymized account number instantly. No email required." }
                   button type="submit" class="pass-btn is-primary" { "Generate Account Number" }
                }
                form method="post" action="/accounts/login" class="shop-auth-pane" autocomplete="off" {
@@ -189,7 +207,91 @@ fn account_access_card(page: &ShopPage<'_>) -> Markup {
                         placeholder="1234 5678 9012 3456";
                      button type="submit" class="pass-btn" { "Log in" }
                   }
-                  p class="pass-hint" { "Enter your 16-digit account number (spaces optional) to view past orders." }
+                  p class="pass-hint" { "Enter your 16-digit account number (spaces optional) to check balance & orders." }
+               }
+            }
+         }
+      }
+   }
+}
+
+fn topup_card(page: &ShopPage<'_>) -> Markup {
+   let Some(acct) = page.account else {
+      return html! {};
+   };
+   let both_cards = page.methods.card && page.methods.paygate_card;
+   let tiles = [
+      (
+         page.methods.crypto,
+         "paygate_crypto",
+         "Crypto",
+         "BTC, SOL, XMR, LTC, USDC… ($0.50 min)",
+      ),
+      (
+         page.methods.paygate_card,
+         "paygate_card",
+         if both_cards { "PayPal / Card (PayGate)" } else { "PayPal / Card" },
+         "PayPal, Apple/Google Pay, Card ($2.00 min)",
+      ),
+      (
+         page.methods.card,
+         "stripe",
+         if both_cards { "Card (Stripe)" } else { "Card" },
+         "One-time card top-up",
+      ),
+      (
+         page.methods.lzt,
+         "lzt",
+         "LZT Market",
+         "One-time invoice",
+      ),
+   ];
+
+   html! {
+      section class="pass-card" aria-labelledby="shop-topup-title" {
+         header class="pass-card-head" {
+            div {
+               h2 id="shop-topup-title" { "Top Up Balance" }
+               p class="pass-hint" {
+                  "Add USD funds to your anonymized account for instant storefront & API auto-buys."
+               }
+            }
+            span class="pass-tag" { "Current: " (format_usd_cents(acct.balance_cents)) }
+         }
+         @if !page.methods.any() {
+            p class="pass-notice is-info" { "Payments are not configured on this instance." }
+         } @else {
+            form class="pass-stack" method="post" action="/accounts/topup" {
+               div class="shop-qty-bar" {
+                  div class="pass-field" {
+                     label for="shop-topup-usd" { "Top-up amount (USD)" }
+                     div class="shop-qty-controls" {
+                        input
+                           id="shop-topup-usd"
+                           name="amount_usd"
+                           type="number"
+                           min="0.50"
+                           max="10000"
+                           step="0.01"
+                           value="5.00"
+                           required;
+                        div class="shop-presets" {
+                           @for amt in ["1.00", "5.00", "10.00", "25.00", "50.00", "100.00"] {
+                              button type="button" class="pass-btn is-ghost is-small shop-topup-preset" data-usd=(amt) {
+                                 "$" (amt)
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+               div class="pass-methods" {
+                  @for (_, provider, name, terms) in tiles.iter().filter(|t| t.0) {
+                     button type="submit" class="pass-method" name="provider" value=(provider) {
+                        strong { (name) }
+                        span { (terms) }
+                     }
+                  }
                }
             }
          }
@@ -256,9 +358,7 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
             }
             span class="pass-tag" { (active_price_str) " active · " (susp_price_str) " suspended" }
          }
-         @if !page.methods.any() {
-            p class="pass-notice is-info" { "Payments are not configured on this instance." }
-         } @else if !any_available {
+         @if !any_available {
             p class="pass-notice is-info" {
                "Both for-sale pools are currently out of stock (0 accounts available). Check back soon or contact "
                a href=(TELEGRAM_SUPPORT_URL) target="_blank" rel="noopener noreferrer" { (TELEGRAM_SUPPORT_URL) }
@@ -327,12 +427,39 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
                      }
                   }
                }
+               label class="shop-check-row" {
+                  input type="checkbox" name="include_details" value="1";
+                  span {
+                     strong { "Include additional request & device info" }
+                     " (optional: device IDs, app version, timezone/locale, guest token, and HTTP request headers — no internal anti-bot/castle tokens)."
+                  }
+               }
                @if page.methods.paygate_card {
                   p id="shop-card-min-hint" class="pass-hint" hidden[initial_unit >= 200] {
-                     "Note: PayGate Card / PayPal requires a $2.00 minimum total. Use Crypto for smaller totals."
+                     "Note: PayGate Card / PayPal requires a $2.00 minimum total. Use Account Balance or Crypto for smaller totals."
                   }
                }
                div class="pass-methods" {
+                  @if let Some(acct) = page.account {
+                     button
+                        id="shop-balance-btn"
+                        type="submit"
+                        class="pass-method"
+                        name="provider"
+                        value="balance"
+                        data-balance-cents=(acct.balance_cents)
+                        disabled[acct.balance_cents < initial_unit]
+                     {
+                        strong { "Account Balance (" (format_usd_cents(acct.balance_cents)) ")" }
+                        span id="shop-balance-terms" {
+                           @if acct.balance_cents >= initial_unit {
+                              "Instant delivery from your balance"
+                           } @else {
+                              "Insufficient balance — top up above"
+                           }
+                        }
+                     }
+                  }
                   @for (_, provider, name, terms) in tiles.iter().filter(|t| t.0) {
                      button type="submit" class="pass-method" name="provider" value=(provider) {
                         strong { (name) }
@@ -340,12 +467,89 @@ fn buy_card(page: &ShopPage<'_>) -> Markup {
                      }
                   }
                }
-               @if page.signed_in_account.is_none() {
+               @if page.account.is_none() {
                   p class="pass-hint" {
                      "Not signed in yet? Clicking a payment method automatically creates a new anonymized 16-digit account number for this order and shows it to you after checkout."
                   }
                }
             }
+         }
+      }
+   }
+}
+
+fn api_keys_and_docs_card(page: &ShopPage<'_>) -> Markup {
+   html! {
+      section id="shop-api" class="pass-card" aria-labelledby="shop-api-title" {
+         header class="pass-card-head" {
+            div {
+               h2 id="shop-api-title" { "Auto-Buy JSON API" }
+               p class="pass-hint" {
+                  "Automate stock checks and instant balance purchases over HTTP. Authenticate using your 16-digit account number OR a revocable "
+                  code { "sak_..." }
+                  " API key."
+               }
+            }
+            span class="pass-tag" { "JSON API" }
+         }
+         @if let Some(raw_key) = page.new_api_key {
+            div class="shop-acct-highlight" role="status" {
+               div class="shop-acct-highlight-head" {
+                  strong { "New Shop API Key (Shown Once — Copy Now)" }
+                  span class="pass-tag" { "Keep secret" }
+               }
+               div class="shop-acct-number-row" {
+                  code id="shop-new-api-key" class="pass-mono" { (raw_key) }
+                  button type="button" class="pass-btn is-small" data-copy-target="shop-new-api-key" {
+                     "Copy key"
+                  }
+               }
+            }
+         }
+         @if let Some(acct) = page.account {
+            div class="shop-keys-box" {
+               div class="pass-row" {
+                  strong { "Your Shop API Keys (" (acct.keys.len()) " / " (MAX_KEYS) ")" }
+                  @if acct.keys.len() < MAX_KEYS {
+                     form method="post" action="/accounts/keys" {
+                        input type="hidden" name="action" value="create";
+                        button type="submit" class="pass-btn is-small is-primary" { "Create API Key" }
+                     }
+                  }
+               }
+               @if acct.keys.is_empty() {
+                  p class="pass-hint" { "No separate API keys created yet. You can either create one above or pass your 16-digit account number directly in Authorization / X-Account-Number." }
+               } @else {
+                  ul class="shop-key-list" {
+                     @for k in &acct.keys {
+                        li class="pass-row" {
+                           code { (k.label) "…" }
+                           form method="post" action="/accounts/keys" {
+                              input type="hidden" name="action" value="revoke";
+                              input type="hidden" name="label" value=(k.label);
+                              button type="submit" class="pass-btn is-small is-ghost" { "Revoke" }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+         div class="shop-format-box" {
+            pre class="pass-mono shop-api-pre" {
+               "# Public live stock & pricing\n"
+               "GET  /accounts/api/stock\n\n"
+               "# Authenticated (Authorization: Bearer <16-digit-account-or-sak_key>  OR  X-Account-Number: ...)\n"
+               "GET  /accounts/api/account\n"
+               "POST /accounts/api/buy       {\"pool\":\"selling\",\"quantity\":5,\"include_details\":false}\n"
+               "GET  /accounts/api/orders/{order_id}?include_details=1\n"
+               "POST /accounts/api/topup     {\"provider\":\"paygate_crypto\",\"amount_usd\":\"10.00\"}"
+            }
+         }
+         p class="pass-hint" {
+            "Every delivered account in JSON always includes " code { "user_agent" } ", " code { "cookies" } ", "
+            code { "auth_token" } "/" code { "ct0" } " (when grabbed), OAuth tokens, credentials, and " code { "line" } ". "
+            "Pass " code { "\"include_details\": true" } " to also include " code { "details" } " (device profile & HTTP request headers, with all Castle/anti-bot tokens stripped)."
          }
       }
    }
@@ -358,10 +562,7 @@ fn delivery_block(order: &ShopOrder, deliveries: &[crate::account_shop::Delivere
       .collect::<Vec<_>>()
       .join("\n");
    let textarea_id = format!("order-lines-{}", order.id);
-   let pool_label = match SalePoolKind::parse(&order.pool_kind) {
-      SalePoolKind::Active => "active",
-      SalePoolKind::Suspended => "suspended",
-   };
+   let details_qs = if order.include_details { "&details=1" } else { "" };
 
    html! {
       div class="shop-order-card" {
@@ -369,11 +570,21 @@ fn delivery_block(order: &ShopOrder, deliveries: &[crate::account_shop::Delivere
             div {
                code { (order.id) }
                " · "
-               span class="pass-tag" { (pool_label) }
-               " · "
-               strong { (order.delivered_count) " / " (order.quantity) " delivered" }
-               " · "
-               (format_usd_cents(order.cents))
+               @if order.is_topup() {
+                  span class="pass-tag" { "balance top-up" }
+                  " · "
+                  strong { "+" (format_usd_cents(order.cents)) }
+               } @else {
+                  @let pool_label = match SalePoolKind::parse(&order.pool_kind) {
+                     SalePoolKind::Active => "active",
+                     SalePoolKind::Suspended => "suspended",
+                  };
+                  span class="pass-tag" { (pool_label) }
+                  " · "
+                  strong { (order.delivered_count) " / " (order.quantity) " delivered" }
+                  " · "
+                  (format_usd_cents(order.cents))
+               }
                " (" (order.provider) ")"
             }
             span class=(if order.status == "paid" { "pass-badge is-good" } else if order.status == "partial" { "pass-badge is-bad" } else { "pass-tag" }) {
@@ -383,7 +594,7 @@ fn delivery_block(order: &ShopOrder, deliveries: &[crate::account_shop::Delivere
          @if !order.note.is_empty() {
             p class="pass-notice is-bad" { (order.note) }
          }
-         @if !deliveries.is_empty() {
+         @if !order.is_topup() && !deliveries.is_empty() {
             div class="shop-deliveries-wrap" {
                textarea
                   id=(textarea_id)
@@ -399,7 +610,7 @@ fn delivery_block(order: &ShopOrder, deliveries: &[crate::account_shop::Delivere
                   }
                   a
                      class="pass-btn is-small is-ghost"
-                     href=(format!("/accounts/order/{}/download?format=txt", order.id))
+                     href=(format!("/accounts/order/{}/download?format=txt{}", order.id, details_qs))
                      download=(format!("{}-accounts.txt", order.id))
                   {
                      "Download .txt"
@@ -409,7 +620,14 @@ fn delivery_block(order: &ShopOrder, deliveries: &[crate::account_shop::Delivere
                      href=(format!("/accounts/order/{}/download?format=json", order.id))
                      download=(format!("{}-accounts.json", order.id))
                   {
-                     "Download .json (full info + cookies)"
+                     "Download .json"
+                  }
+                  a
+                     class="pass-btn is-small is-ghost"
+                     href=(format!("/accounts/order/{}/download?format=json&details=1", order.id))
+                     download=(format!("{}-accounts-details.json", order.id))
+                  {
+                     "Download .json (+ request info)"
                   }
                }
             }
@@ -428,13 +646,13 @@ fn orders_history_card(orders: &[ShopOrderView]) -> Markup {
       section class="pass-card" aria-labelledby="shop-orders-title" {
          header class="pass-card-head" {
             div {
-               h2 id="shop-orders-title" { "Your Orders" }
-               p class="pass-hint" { "Orders stored under your anonymized account number." }
+               h2 id="shop-orders-title" { "Your Orders & Top-Ups" }
+               p class="pass-hint" { "History stored under your anonymized account number." }
             }
-            span class="pass-count" { (orders.len()) " order(s)" }
+            span class="pass-count" { (orders.len()) " record(s)" }
          }
          @if orders.is_empty() {
-            p class="pass-empty" { "No orders placed under this account number yet." }
+            p class="pass-empty" { "No orders or top-ups placed under this account number yet." }
          } @else {
             div class="shop-orders-list" {
                @for item in orders {
@@ -455,7 +673,7 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
             span class="pass-eyebrow" { "Android X Accounts" }
             h1 { "Android Account Storefront" }
             p class="pass-lede" {
-               "Fresh Android-created X accounts with OAuth credentials, signup contact info, and captured cookies. "
+               "Fresh Android-created X accounts with OAuth credentials, user-agent, signup contact info, and captured cookies. "
                "Live-checked before delivery. No guarantees, no refunds."
             }
             p class="pass-price" {
@@ -486,9 +704,11 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
          (render_notice(page.notice))
          (risk_and_support_warnings())
          (account_access_card(page))
+         (topup_card(page))
          (buy_card(page))
          (format_preview_card())
-         @if page.signed_in_account.is_some() {
+         (api_keys_and_docs_card(page))
+         @if page.account.is_some() {
             (orders_history_card(page.orders))
          }
          p class="pass-foot" {
@@ -497,7 +717,7 @@ pub fn render_shop(page: &ShopPage<'_>) -> Markup {
             " — do NOT email."
          }
       }
-      script src="/js/accounts-shop.js?v=2" defer="" {}
+      script src="/js/accounts-shop.js?v=3" defer="" {}
    }
 }
 
@@ -510,8 +730,7 @@ pub fn render_return(page: &ReturnPage<'_>) -> Markup {
                   span class="pass-tag" { "Checking payment" }
                   h1 { "Waiting for payment confirmation" }
                   p class="pass-hint" {
-                     "Order " code { (order.id) } " (" (order.quantity) " × " (format_usd_cents(order.unit_cents))
-                     " = " (format_usd_cents(order.cents)) "). This page refreshes automatically."
+                     "Order " code { (order.id) } " (" (format_usd_cents(order.cents)) "). This page refreshes automatically."
                   }
                   @if let Some(num) = new_account_number {
                      (new_account_banner(num))
@@ -519,16 +738,30 @@ pub fn render_return(page: &ReturnPage<'_>) -> Markup {
                   a class="pass-link" href="/accounts" { "Back to account shop →" }
                }
             },
-            ReturnPage::Delivered { view, new_account_number } => {
+            ReturnPage::Delivered { view, balance_cents, new_account_number } => {
                section class="pass-card" {
-                  header class="pass-card-head" {
-                     div {
-                        h1 { "Accounts Ready" }
-                        p class="pass-hint" {
-                           "Pre-sale checked before delivery. ZERO guarantees & ZERO refunds — HIGH RISK. LITTLE GAIN."
+                  @if view.order.is_topup() {
+                     header class="pass-card-head" {
+                        div {
+                           h1 { "Balance Credited" }
+                           p class="pass-hint" {
+                              "Added " (format_usd_cents(view.order.cents)) " to your anonymized account balance."
+                           }
+                        }
+                        @if let Some(bal) = balance_cents {
+                           span class="pass-badge is-good" { "Balance: " (format_usd_cents(*bal)) }
                         }
                      }
-                     span class="pass-badge is-good" { (view.order.delivered_count) " / " (view.order.quantity) }
+                  } @else {
+                     header class="pass-card-head" {
+                        div {
+                           h1 { "Accounts Ready" }
+                           p class="pass-hint" {
+                              "Pre-sale checked before delivery. ZERO guarantees & ZERO refunds — HIGH RISK. LITTLE GAIN."
+                           }
+                        }
+                        span class="pass-badge is-good" { (view.order.delivered_count) " / " (view.order.quantity) }
+                     }
                   }
                   @if let Some(num) = new_account_number {
                      (new_account_banner(num))
@@ -551,7 +784,7 @@ pub fn render_return(page: &ReturnPage<'_>) -> Markup {
             },
          }
       }
-      script src="/js/accounts-shop.js?v=2" defer="" {}
+      script src="/js/accounts-shop.js?v=3" defer="" {}
    }
 }
 
@@ -584,6 +817,11 @@ mod tests {
          crypto:       true,
          lzt:          false,
       };
+      let acct = ShopAccountInfo {
+         id:            7,
+         balance_cents: 100_000,
+         keys:          Vec::new(),
+      };
       let html = render_shop(&ShopPage {
          unit_cents:              20,
          suspended_unit_cents:    1,
@@ -591,23 +829,27 @@ mod tests {
          selling_suspended_count: 19,
          reserve_count:           17,
          methods:                 &methods,
-         signed_in_account:       None,
+         account:                 Some(&acct),
          new_account_number:      Some("1234567890123456"),
+         new_api_key:             None,
          orders:                  &[],
          notice:                  None,
       })
       .into_string();
 
+      assert!(!html.to_ascii_lowercase().contains("mullvad"));
       assert!(html.contains("$0.20"));
       assert!(html.contains("$0.01"));
+      assert!(html.contains("$1000.00"));
       assert!(html.contains("42 ready"));
       assert!(html.contains("19 ready"));
       assert!(html.contains("17 held"));
       assert!(html.contains("1234 5678 9012 3456"));
-      assert!(html.contains("username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:cookies"));
+      assert!(html.contains("username:password:email:email_password:phone:user_id:oauth_token:oauth_secret:auth_token:ct0:user_agent:cookies"));
       assert!(html.contains("ZERO guarantees and ZERO refunds no matter WHAT"));
       assert!(html.contains("HIGH risk. LITTLE GAIN."));
       assert!(html.contains("https://t.me/let0w0"));
       assert!(html.contains("Do NOT contact me by email"));
+      assert!(html.contains("/accounts/api/buy"));
    }
 }
