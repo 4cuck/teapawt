@@ -835,6 +835,11 @@ fn pool_label(pool: &str) -> &str {
       "search" => "public search",
       "search-pass" => "search-pass",
       "view" | "" => "view",
+      "reserve" => "reserve",
+      "selling" | "selling_claimed" => "for sale",
+      "selling-suspended" | "selling_suspended_claimed" => "for sale (suspended)",
+      "selling_dead" => "rejected",
+      "sold" => "sold",
       other => other,
    }
 }

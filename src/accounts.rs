@@ -1273,6 +1273,28 @@ impl AccountStore {
       reason = "the standalone import CLI does not serve the stats dashboard"
    )]
    pub async fn batch_account_ids(&self, batch_ids: &[i64]) -> Result<HashMap<i64, Vec<i64>>> {
+      let by_batch = self.batch_account_pools(batch_ids).await?;
+      Ok(by_batch
+         .into_iter()
+         .map(|(batch_id, rows)| {
+            (
+               batch_id,
+               rows.into_iter().map(|(account_id, _)| account_id).collect(),
+            )
+         })
+         .collect())
+   }
+
+   /// Account IDs and stored `body->>'pool'` values belonging to each supplied
+   /// batch ID.
+   #[allow(
+      dead_code,
+      reason = "the standalone import CLI does not serve the stats dashboard"
+   )]
+   pub async fn batch_account_pools(
+      &self,
+      batch_ids: &[i64],
+   ) -> Result<HashMap<i64, Vec<(i64, String)>>> {
       if batch_ids.is_empty() {
          return Ok(HashMap::new());
       }
@@ -1280,7 +1302,7 @@ impl AccountStore {
       require_migration(&*client).await?;
       let rows = client
          .query(
-            "SELECT import_batch_id, id
+            "SELECT import_batch_id, id, coalesce(body->>'pool', '')
              FROM account_sessions
              WHERE import_batch_id = ANY($1)
              ORDER BY ordinal DESC",
@@ -1288,11 +1310,15 @@ impl AccountStore {
          )
          .await
          .map_err(db_error)?;
-      let mut by_batch: HashMap<i64, Vec<i64>> = HashMap::new();
+      let mut by_batch: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
       for row in rows {
          let batch_id: i64 = row.try_get(0).map_err(db_error)?;
          let account_id: i64 = row.try_get(1).map_err(db_error)?;
-         by_batch.entry(batch_id).or_default().push(account_id);
+         let stored_pool: String = row.try_get(2).map_err(db_error)?;
+         by_batch
+            .entry(batch_id)
+            .or_default()
+            .push((account_id, stored_pool));
       }
       Ok(by_batch)
    }

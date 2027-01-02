@@ -38,8 +38,11 @@ const SCOPES: [(RecentScope, &str); 6] = [
    (RecentScope::All, "All"),
 ];
 
-const STATUS_CHIPS: [(&str, &str); 9] = [
+const STATUS_CHIPS: [(&str, &str); 12] = [
    ("healthy", "Healthy"),
+   ("selling", "For sale"),
+   ("reserve", "Reserve"),
+   ("sold", "Sold"),
    ("awaiting", "Awaiting verify"),
    ("degraded", "Degraded"),
    ("demoted", "Demoted"),
@@ -50,7 +53,8 @@ const STATUS_CHIPS: [(&str, &str); 9] = [
    ("not_loaded", "Not loaded"),
 ];
 
-const SOURCES: [(&str, &str); 6] = [
+const SOURCES: [(&str, &str); 7] = [
+   ("autoreg", "Autoreg"),
    ("manual", "Manual (/admin/import)"),
    ("autobuy", "Auto-buy"),
    ("x-login", "X Login"),
@@ -84,6 +88,7 @@ fn fmt_i64(value: i64) -> String {
 
 fn source_label(source: &str) -> &str {
    match source {
+      "autoreg" => "autoreg",
       "manual" => "manual",
       "autobuy" => "auto-buy",
       "x-login" => "x-login",
@@ -95,7 +100,7 @@ fn source_label(source: &str) -> &str {
 
 fn source_badge_class(source: &str) -> &'static str {
    match source {
-      "autobuy" => "admin-badge admin-badge--search",
+      "autoreg" | "autobuy" => "admin-badge admin-badge--search",
       "x-login" => "admin-badge admin-badge--view",
       "manual" => "admin-badge admin-badge--ok",
       _ => "admin-badge admin-badge--neutral",
@@ -105,6 +110,10 @@ fn source_badge_class(source: &str) -> &'static str {
 fn status_chip_count(summary: &CohortSummary, key: &str) -> usize {
    match key {
       "healthy" => summary.healthy,
+      "selling" => summary.selling,
+      "reserve" => summary.reserve,
+      "sold" => summary.sold,
+      "non_operational" => summary.non_operational(),
       "awaiting" => summary.awaiting_verify,
       "degraded" => summary.degraded,
       "demoted" => summary.flag_demoted,
@@ -282,9 +291,12 @@ fn active_batch_banner(
 fn cohort_kpis(data: &RecentAccountsPageData, query: &RecentAccountsQuery) -> Markup {
    let summary = &data.summary;
    let velocity = &data.velocity;
+   let non_op = summary.non_operational();
+   let op_total = summary.operational_cohort_total();
    let survival = summary.survival_percent();
    let survival_value = match survival {
-      Some(pct) => format!("{pct:.1}% ({}/{})", fmt_usize(summary.healthy), fmt_usize(summary.cohort_total)),
+      Some(pct) => format!("{pct:.1}% ({}/{})", fmt_usize(summary.healthy), fmt_usize(op_total)),
+      None if non_op > 0 => "— (0 operational)".to_owned(),
       None => "—".to_owned(),
    };
    let survival_mod = match survival {
@@ -294,7 +306,7 @@ fn cohort_kpis(data: &RecentAccountsPageData, query: &RecentAccountsQuery) -> Ma
    };
    let waiting_total = summary.awaiting_verify + summary.not_loaded;
    let bad_total = summary.suspended_bucket + summary.dead + summary.stale_ct0;
-   let bad_mod = if summary.cohort_total > 0 && (summary.suspended_bucket + summary.dead) * 3 >= summary.cohort_total {
+   let bad_mod = if op_total > 0 && (summary.suspended_bucket + summary.dead) * 3 >= op_total {
       "bad"
    } else if bad_total > 0 {
       "warn"
@@ -306,9 +318,14 @@ fn cohort_kpis(data: &RecentAccountsPageData, query: &RecentAccountsQuery) -> Ma
    } else {
       "Cohort size & volume"
    };
+   let grid_class = if non_op > 0 {
+      "admin-kpi-grid admin-kpi-grid--5 admin-stats-metrics"
+   } else {
+      "admin-kpi-grid admin-stats-metrics"
+   };
 
    html! {
-      dl class="admin-kpi-grid admin-stats-metrics" {
+      dl class=(grid_class) {
          (kpi(
             cohort_title,
             fmt_usize(summary.cohort_total),
@@ -329,6 +346,18 @@ fn cohort_kpis(data: &RecentAccountsPageData, query: &RecentAccountsQuery) -> Ma
             },
             survival_mod,
          ))
+         @if non_op > 0 {
+            (kpi(
+               "Reserve & for-sale",
+               fmt_usize(non_op),
+               html! {
+                  (fmt_usize(summary.reserve)) " reserve · "
+                  (fmt_usize(summary.selling)) " for sale · "
+                  (fmt_usize(summary.sold)) " sold"
+               },
+               "",
+            ))
+         }
          (kpi(
             "Awaiting verification",
             fmt_usize(waiting_total),
@@ -344,7 +373,11 @@ fn cohort_kpis(data: &RecentAccountsPageData, query: &RecentAccountsQuery) -> Ma
             "Suspended, stale & dead",
             fmt_usize(bad_total),
             html! {
-               (fmt_usize(summary.suspended_bucket)) " suspended/banned · "
+               (fmt_usize(summary.suspended_bucket)) " suspended"
+               @if summary.selling_suspended > 0 {
+                  " (" (fmt_usize(summary.selling_suspended)) " for sale)"
+               }
+               " · "
                (fmt_usize(summary.stale_ct0)) " stale ct0 · "
                (fmt_usize(summary.dead)) " rejected/retired"
             },
@@ -363,6 +396,9 @@ fn cohort_bar(summary: &CohortSummary, query: &RecentAccountsQuery) -> Markup {
    let bad = summary.suspended_bucket + summary.dead;
    let segments = [
       (summary.healthy, "admin-bar-fill--free", "Healthy"),
+      (summary.reserve, "admin-bar-fill--held", "Reserve (untouched)"),
+      (summary.selling, "admin-bar-fill--pacing", "For sale"),
+      (summary.sold, "admin-bar-fill--sold", "Sold"),
       (waiting, "admin-bar-fill--busy", "Awaiting verification / loading"),
       (summary.degraded, "admin-bar-fill--resting", "Degraded / demoted"),
       (summary.stale_ct0, "admin-bar-fill--spent", "Stale ct0"),
@@ -405,6 +441,24 @@ fn cohort_bar(summary: &CohortSummary, query: &RecentAccountsQuery) -> Markup {
             a class="admin-recent-legend-link" href=(query.with_status(Some("healthy"))) {
                i class="admin-legend-swatch admin-legend-swatch--free" {}
                "Healthy " (fmt_usize(summary.healthy)) " (" (format!("{:.1}%", pct(summary.healthy))) ")"
+            }
+            @if summary.reserve > 0 {
+               a class="admin-recent-legend-link" href=(query.with_status(Some("reserve"))) {
+                  i class="admin-legend-swatch admin-legend-swatch--held" {}
+                  "Reserve " (fmt_usize(summary.reserve)) " (" (format!("{:.1}%", pct(summary.reserve))) ")"
+               }
+            }
+            @if summary.selling > 0 {
+               a class="admin-recent-legend-link" href=(query.with_status(Some("selling"))) {
+                  i class="admin-legend-swatch admin-legend-swatch--pacing" {}
+                  "For sale " (fmt_usize(summary.selling)) " (" (format!("{:.1}%", pct(summary.selling))) ")"
+               }
+            }
+            @if summary.sold > 0 {
+               a class="admin-recent-legend-link" href=(query.with_status(Some("sold"))) {
+                  i class="admin-legend-swatch admin-legend-swatch--sold" {}
+                  "Sold " (fmt_usize(summary.sold)) " (" (format!("{:.1}%", pct(summary.sold))) ")"
+               }
             }
             a class="admin-recent-legend-link" href=(query.with_status(Some("awaiting"))) {
                i class="admin-legend-swatch admin-legend-swatch--busy" {}
@@ -639,6 +693,9 @@ fn health_standing_badge(row: &RecentAccountRow) -> (&'static str, &'static str)
             ("admin-badge admin-badge--ok", "Healthy")
          }
       },
+      AccountHealthBucket::Reserve => ("admin-badge admin-badge--neutral", "Reserve · untouched"),
+      AccountHealthBucket::Selling => ("admin-badge admin-badge--search", "For sale"),
+      AccountHealthBucket::Sold => ("admin-badge admin-badge--ok", "Sold"),
       AccountHealthBucket::AwaitingVerify => ("admin-badge admin-badge--search", "Awaiting verify"),
       AccountHealthBucket::NotLoaded => ("admin-badge admin-badge--neutral", "Loading…"),
       AccountHealthBucket::Degraded => ("admin-badge admin-badge--warn", "Degraded"),
@@ -665,7 +722,7 @@ fn health_standing_badge(row: &RecentAccountRow) -> (&'static str, &'static str)
 fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
    let id = row.id;
    let is_cookie = row.kind == SessionKind::Cookie;
-   let can_export = is_cookie && row.has_auth_token;
+   let can_export = is_cookie && row.loaded && row.has_auth_token;
    let quarantined = matches!(row.pool, "ct0_dead" | "rejected");
    let quick_probe_mode = if matches!(row.pool, "search" | "search-pass")
       || matches!(row.home_pool, "search" | "search-pass")
@@ -859,6 +916,10 @@ fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
                      "In suspended for-sale pool ($0.01)"
                   } @else if row.pool == "sold" {
                      "Sold and delivered to buyer"
+                  } @else if row.pool == "rejected" {
+                     "Retired / credentials rejected"
+                  } @else if row.pool == "ct0_dead" {
+                     "In stale ct0 quarantine pool"
                   } @else if !row.loaded {
                      "Queued for next runtime pool reconcile"
                   } @else {
@@ -1064,6 +1125,7 @@ fn account_row(row: &RecentAccountRow, query: &RecentAccountsQuery) -> Markup {
 }
 
 fn proxy_breakdown_section(rows: &[ProxyBreakdownRow], query: &RecentAccountsQuery) -> Markup {
+   let has_non_op = rows.iter().any(|row| row.non_operational > 0);
    html! {
       details id="recent-proxies" class="admin-details" open {
          summary {
@@ -1079,6 +1141,9 @@ fn proxy_breakdown_section(rows: &[ProxyBreakdownRow], query: &RecentAccountsQue
                      th scope="col" { "Proxy provider" }
                      th scope="col" { "Accounts" }
                      th scope="col" { "Healthy" }
+                     @if has_non_op {
+                        th scope="col" { "Reserve / sale" }
+                     }
                      th scope="col" { "Awaiting" }
                      th scope="col" { "Degraded / ct0" }
                      th scope="col" { "Suspended / dead" }
@@ -1087,19 +1152,27 @@ fn proxy_breakdown_section(rows: &[ProxyBreakdownRow], query: &RecentAccountsQue
                }
                tbody {
                   @for row in rows {
-                     @let pct = if row.total > 0 { 100.0 * row.healthy as f64 / row.total as f64 } else { 0.0 };
+                     @let op_total = row.total.saturating_sub(row.non_operational);
+                     @let pct = if op_total > 0 { Some(100.0 * row.healthy as f64 / op_total as f64) } else { None };
                      tr {
                         th scope="row" {
                            a href=(query.with_proxy(Some(&row.key))) { (row.label) }
                         }
                         td { (fmt_usize(row.total)) }
                         td { (fmt_usize(row.healthy)) }
+                        @if has_non_op {
+                           td { (fmt_usize(row.non_operational)) }
+                        }
                         td { (fmt_usize(row.awaiting)) }
                         td { (fmt_usize(row.degraded_ct0)) }
                         td { (fmt_usize(row.suspended_dead)) }
                         td class="admin-nowrap" {
-                           span class=(survival_badge_class(pct)) {
-                              (format!("{pct:.1}%"))
+                           @if let Some(pct) = pct {
+                              span class=(survival_badge_class(pct)) {
+                                 (format!("{pct:.1}%"))
+                              }
+                           } @else {
+                              span class="admin-badge admin-badge--neutral" { "Held" }
                            }
                         }
                      }
@@ -1142,6 +1215,7 @@ fn batches_section(rows: &[BatchSummaryRow], query: &RecentAccountsQuery) -> Mar
                      @for item in rows {
                         @let batch = &item.batch;
                         @let active = query.batch == Some(batch.id);
+                        @let op_tracked = item.tracked_accounts.saturating_sub(item.non_operational);
                         tr class=[active.then_some("is-highlighted")] {
                            th scope="row" class="admin-col-time" {
                               (minute_label(batch.imported_at))
@@ -1174,10 +1248,17 @@ fn batches_section(rows: &[BatchSummaryRow], query: &RecentAccountsQuery) -> Mar
                            td { (fmt_usize(batch.invalid)) }
                            td class="admin-nowrap" {
                               @if item.tracked_accounts > 0 {
-                                 @let pct = 100.0 * item.healthy as f64 / item.tracked_accounts as f64;
                                  div class="admin-badge-row" {
-                                    span class=(survival_badge_class(pct)) {
-                                       (format!("{pct:.0}%")) " (" (item.healthy) "/" (item.tracked_accounts) ")"
+                                    @if op_tracked > 0 {
+                                       @let pct = 100.0 * item.healthy as f64 / op_tracked as f64;
+                                       span class=(survival_badge_class(pct)) {
+                                          (format!("{pct:.0}%")) " (" (item.healthy) "/" (op_tracked) ")"
+                                       }
+                                    }
+                                    @if item.non_operational > 0 {
+                                       span class="admin-badge admin-badge--neutral" {
+                                          (item.non_operational) " reserve/sale"
+                                       }
                                     }
                                     @if item.awaiting > 0 {
                                        span class="admin-badge admin-badge--search" {
@@ -1279,13 +1360,14 @@ mod tests {
          },
          proxy_options:   vec!["brightdata".to_owned()],
          proxy_breakdown: vec![ProxyBreakdownRow {
-            key:            "brightdata".to_owned(),
-            label:          "brightdata".to_owned(),
-            total:          1,
-            healthy:        1,
-            awaiting:       0,
-            degraded_ct0:   0,
-            suspended_dead: 0,
+            key:             "brightdata".to_owned(),
+            label:           "brightdata".to_owned(),
+            total:           1,
+            healthy:         1,
+            non_operational: 0,
+            awaiting:        0,
+            degraded_ct0:    0,
+            suspended_dead:  0,
          }],
          batches:         vec![BatchSummaryRow {
             batch:            ImportBatchRecord {
@@ -1299,6 +1381,7 @@ mod tests {
             },
             tracked_accounts: 1,
             healthy:          1,
+            non_operational:  0,
             awaiting:         0,
             degraded_ct0:     0,
             suspended_dead:   0,
@@ -1326,5 +1409,106 @@ mod tests {
       assert!(markup.contains("Copy cookies"));
       assert!(markup.contains("Search Probe"));
       assert!(markup.contains("→ Public search"));
+   }
+
+   #[test]
+   fn recent_page_renders_reserve_and_selling_kpis_without_awaiting() {
+      let selling_row = RecentAccountRow {
+         id:                        9300,
+         ordinal:                   9000,
+         username:                  "shop_acct".to_owned(),
+         kind:                      SessionKind::OAuth,
+         pool:                      "selling",
+         home_pool:                 "selling",
+         loaded:                    false,
+         imported_at:               Some(1_796_637_800),
+         import_source:             Some("autoreg".to_owned()),
+         import_batch_id:           Some(219),
+         proxy_provider:            Some("evomi".to_owned()),
+         health:                    AccountHealthBucket::Selling,
+         demoted_from_search:       false,
+         available:                 false,
+         has_auth_token:            false,
+         ct0_present:               false,
+         ct0_len:                   None,
+         credentials_rejected:      false,
+         ct0_dead:                  false,
+         suspended:                 false,
+         retired:                   false,
+         search_banned:             false,
+         profile_banned:            false,
+         filters_cleared:           false,
+         filters_failed:            false,
+         globally_limited:          false,
+         verified_search:           false,
+         refused_operations:        Vec::new(),
+         last_active:               None,
+         search_empty_streak:       0,
+         search_empty_total:        0,
+         search_non_empty_total:    0,
+         search_rate_limited_total: 0,
+         search_remaining:          None,
+         search_limit:              None,
+         latest_event:              None,
+         made_with:                 Some("evomi · Pixel 10 Pro".to_owned()),
+      };
+      let data = RecentAccountsPageData {
+         total_stored:    9000,
+         velocity:        ImportVelocity::default(),
+         active_batch:    None,
+         summary:         CohortSummary {
+            cohort_total:      3,
+            reserve:           1,
+            selling:           1,
+            selling_suspended: 1,
+            suspended_bucket:  1,
+            flag_suspended:    1,
+            ..CohortSummary::default()
+         },
+         proxy_options:   vec!["evomi".to_owned()],
+         proxy_breakdown: vec![ProxyBreakdownRow {
+            key:             "evomi".to_owned(),
+            label:           "evomi".to_owned(),
+            total:           3,
+            healthy:         0,
+            non_operational: 2,
+            awaiting:        0,
+            degraded_ct0:    0,
+            suspended_dead:  1,
+         }],
+         batches:         vec![BatchSummaryRow {
+            batch:            ImportBatchRecord {
+               id:          219,
+               imported_at: 1_796_637_800,
+               imported:    3,
+               duplicates:  0,
+               invalid:     0,
+               pool:        Some("selling".to_owned()),
+               source:      Some("autoreg".to_owned()),
+            },
+            tracked_accounts: 3,
+            healthy:          0,
+            non_operational:  2,
+            awaiting:         0,
+            degraded_ct0:     0,
+            suspended_dead:   1,
+         }],
+         total_filtered:  1,
+         page:            1,
+         total_pages:     1,
+         page_size:       50,
+         accounts:        vec![selling_row],
+         now:             1_796_637_900,
+         store_error:     None,
+      };
+      let query = RecentAccountsQuery::default();
+      let markup = recent_accounts("dark", &data, &query, RECENT_PATH).into_string();
+      assert!(!markup.contains("style=\""));
+      assert!(!markup.contains("<script>"));
+      assert!(markup.contains("Reserve &amp; for-sale"));
+      assert!(markup.contains("1 reserve · 1 for sale · 0 sold"));
+      assert!(markup.contains("1 suspended (1 for sale)"));
+      assert!(markup.contains("2 reserve/sale"));
+      assert!(!markup.contains("Not loaded"));
    }
 }

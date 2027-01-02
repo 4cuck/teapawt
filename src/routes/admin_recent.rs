@@ -67,6 +67,9 @@ const DEFAULT_COHORT_LIMIT: i64 = 250;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AccountHealthBucket {
    NotLoaded,
+   Reserve,
+   Selling,
+   Sold,
    Dead,
    Suspended,
    StaleCt0,
@@ -79,6 +82,11 @@ impl AccountHealthBucket {
    #[must_use]
    pub(crate) const fn is_healthy(self) -> bool {
       matches!(self, Self::Healthy)
+   }
+
+   #[must_use]
+   pub(crate) const fn is_non_operational(self) -> bool {
+      matches!(self, Self::Reserve | Self::Selling | Self::Sold)
    }
 
    #[must_use]
@@ -196,7 +204,8 @@ impl RecentAccountsQuery {
             "status" => {
                parsed.status = match trimmed {
                   "healthy" | "awaiting" | "degraded" | "demoted" | "suspended" | "ct0_dead"
-                  | "dead" | "no_ct0" | "not_loaded" => Some(trimmed.to_owned()),
+                  | "dead" | "no_ct0" | "not_loaded" | "reserve" | "selling" | "sold"
+                  | "non_operational" => Some(trimmed.to_owned()),
                   _ => None,
                };
             },
@@ -207,6 +216,10 @@ impl RecentAccountsQuery {
                   | "view"
                   | "view-clean"
                   | "view-pass"
+                  | "reserve"
+                  | "selling"
+                  | "selling-suspended"
+                  | "sold"
                   | "demoted"
                   | "ct0_dead"
                   | "rejected" => Some(trimmed.to_owned()),
@@ -215,7 +228,7 @@ impl RecentAccountsQuery {
             },
             "source" => {
                parsed.source = match trimmed {
-                  "manual" | "autobuy" | "x-login" | "cli" | "import" | "legacy" => {
+                  "manual" | "autobuy" | "autoreg" | "x-login" | "cli" | "import" | "legacy" => {
                      Some(trimmed.to_owned())
                   },
                   _ => None,
@@ -367,6 +380,10 @@ pub(crate) struct CohortSummary {
    pub healthy:              usize,
    pub verified_search:      usize,
    pub healthy_view:         usize,
+   pub reserve:              usize,
+   pub selling:              usize,
+   pub sold:                 usize,
+   pub selling_suspended:    usize,
    pub awaiting_verify:      usize,
    pub not_loaded:           usize,
    pub degraded:             usize,
@@ -384,21 +401,33 @@ pub(crate) struct CohortSummary {
 
 impl CohortSummary {
    #[must_use]
+   pub(crate) const fn non_operational(&self) -> usize {
+      self.reserve + self.selling + self.sold
+   }
+
+   #[must_use]
+   pub(crate) const fn operational_cohort_total(&self) -> usize {
+      self.cohort_total.saturating_sub(self.non_operational())
+   }
+
+   #[must_use]
    pub(crate) fn survival_percent(&self) -> Option<f64> {
-      (self.cohort_total > 0).then(|| 100.0 * self.healthy as f64 / self.cohort_total as f64)
+      let op = self.operational_cohort_total();
+      (op > 0).then(|| 100.0 * self.healthy as f64 / op as f64)
    }
 }
 
 /// Survival breakdown by pinned residential proxy provider within the cohort.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ProxyBreakdownRow {
-   pub key:            String,
-   pub label:          String,
-   pub total:          usize,
-   pub healthy:        usize,
-   pub awaiting:       usize,
-   pub degraded_ct0:   usize,
-   pub suspended_dead: usize,
+   pub key:             String,
+   pub label:           String,
+   pub total:           usize,
+   pub healthy:         usize,
+   pub non_operational: usize,
+   pub awaiting:        usize,
+   pub degraded_ct0:    usize,
+   pub suspended_dead:  usize,
 }
 
 /// One recent import batch enriched with live health of its tagged accounts.
@@ -407,6 +436,7 @@ pub(crate) struct BatchSummaryRow {
    pub batch:            ImportBatchRecord,
    pub tracked_accounts: usize,
    pub healthy:          usize,
+   pub non_operational:  usize,
    pub awaiting:         usize,
    pub degraded_ct0:     usize,
    pub suspended_dead:   usize,
@@ -527,32 +557,43 @@ async fn data<B: Backend>(State(state): State<B>, jar: CookieJar, request: Reque
    Json(state.snapshot(&query).await).into_response()
 }
 
-fn classify_account(state: Option<&AccountState>) -> AccountHealthBucket {
-   let Some(acct) = state else {
-      return AccountHealthBucket::NotLoaded;
-   };
-   if acct.credentials_rejected || acct.retired {
-      return AccountHealthBucket::Dead;
+fn classify_account(stored_pool: &str, state: Option<&AccountState>) -> AccountHealthBucket {
+   if let Some(acct) = state {
+      if acct.credentials_rejected || acct.retired || acct.pool == "rejected" {
+         return AccountHealthBucket::Dead;
+      }
+      if acct.ct0_dead || acct.pool == "ct0_dead" {
+         return AccountHealthBucket::StaleCt0;
+      }
+      if acct.suspended || acct.search_banned || acct.profile_banned {
+         return AccountHealthBucket::Suspended;
+      }
+      if acct.demoted_from_search || acct.globally_limited || !acct.refused_operations.is_empty() {
+         return AccountHealthBucket::Degraded;
+      }
+      let verified_search = acct.verified_operations.contains_key("SearchTimeline");
+      if matches!(acct.pool, "search" | "search-pass") && !verified_search {
+         return AccountHealthBucket::AwaitingVerify;
+      }
+      return AccountHealthBucket::Healthy;
    }
-   if acct.ct0_dead {
-      return AccountHealthBucket::StaleCt0;
+
+   match stored_pool.trim().to_ascii_lowercase().as_str() {
+      "reserve" => AccountHealthBucket::Reserve,
+      "selling" | "selling_claimed" => AccountHealthBucket::Selling,
+      "selling-suspended" | "selling_suspended_claimed" => AccountHealthBucket::Suspended,
+      "sold" => AccountHealthBucket::Sold,
+      "selling_dead" | "rejected" => AccountHealthBucket::Dead,
+      "ct0_dead" => AccountHealthBucket::StaleCt0,
+      _ => AccountHealthBucket::NotLoaded,
    }
-   if acct.suspended || acct.search_banned || acct.profile_banned {
-      return AccountHealthBucket::Suspended;
-   }
-   if acct.demoted_from_search || acct.globally_limited || !acct.refused_operations.is_empty() {
-      return AccountHealthBucket::Degraded;
-   }
-   let verified_search = acct.verified_operations.contains_key("SearchTimeline");
-   if matches!(acct.pool, "search" | "search-pass") && !verified_search {
-      return AccountHealthBucket::AwaitingVerify;
-   }
-   AccountHealthBucket::Healthy
 }
 
 fn stored_pool_label(raw: &str) -> &'static str {
-   if raw.eq_ignore_ascii_case("selling_dead") {
+   if raw.eq_ignore_ascii_case("selling_dead") || raw.eq_ignore_ascii_case("rejected") {
       "rejected"
+   } else if raw.eq_ignore_ascii_case("ct0_dead") {
+      "ct0_dead"
    } else {
       AccountPool::from_stored(raw).as_str()
    }
@@ -580,7 +621,7 @@ fn build_row(
    proxy_provider: Option<String>,
    now: i64,
 ) -> RecentAccountRow {
-   let health = classify_account(live);
+   let health = classify_account(&record.stored_pool, live);
    if let Some(acct) = live {
       let (search_remaining, search_limit) = search_quota(acct, now);
       let verified_search = acct.verified_operations.contains_key("SearchTimeline");
@@ -632,8 +673,11 @@ fn build_row(
       }
    } else {
       let pool = stored_pool_label(&record.stored_pool);
-      let demoted = AccountPool::from_stored(&record.demoted_from).is_search()
-         && !AccountPool::from_stored(&record.stored_pool).is_search();
+      let is_selling_suspended = pool == "selling-suspended";
+      let is_rejected = pool == "rejected";
+      let is_ct0_dead = pool == "ct0_dead";
+      let demoted = matches!(pool, "view" | "view-pass" | "ct0_dead" | "rejected")
+         && AccountPool::from_stored(&record.demoted_from).is_search();
       RecentAccountRow {
          id: record.id,
          ordinal: record.ordinal,
@@ -652,10 +696,10 @@ fn build_row(
          has_auth_token: record.has_auth_token,
          ct0_present: record.has_ct0,
          ct0_len: None,
-         credentials_rejected: false,
-         ct0_dead: false,
-         suspended: false,
-         retired: false,
+         credentials_rejected: is_rejected,
+         ct0_dead: is_ct0_dead,
+         suspended: is_selling_suspended,
+         retired: is_rejected,
          search_banned: false,
          profile_banned: false,
          filters_cleared: false,
@@ -680,14 +724,18 @@ fn matches_filters(row: &RecentAccountRow, query: &RecentAccountsQuery) -> bool 
    if let Some(status) = query.status.as_deref() {
       let ok = match status {
          "healthy" => row.health == AccountHealthBucket::Healthy,
-         "awaiting" => row.health == AccountHealthBucket::AwaitingVerify,
+         "awaiting" => row.health.is_awaiting(),
+         "reserve" => row.health == AccountHealthBucket::Reserve,
+         "selling" => row.health == AccountHealthBucket::Selling,
+         "sold" => row.health == AccountHealthBucket::Sold,
+         "non_operational" => row.health.is_non_operational(),
          "degraded" => row.health == AccountHealthBucket::Degraded,
          "demoted" => row.demoted_from_search,
-         "suspended" => row.suspended,
+         "suspended" => row.suspended || row.health == AccountHealthBucket::Suspended,
          "ct0_dead" => row.ct0_dead,
          "dead" => row.credentials_rejected || row.retired,
          "no_ct0" => row.kind == SessionKind::Cookie && !row.ct0_present,
-         "not_loaded" => !row.loaded,
+         "not_loaded" => row.health == AccountHealthBucket::NotLoaded,
          _ => true,
       };
       if !ok {
@@ -761,11 +809,19 @@ fn summarize_cohort(rows: &[RecentAccountRow]) -> (CohortSummary, Vec<String>, V
                summary.healthy_view += 1;
             }
          },
+         AccountHealthBucket::Reserve => summary.reserve += 1,
+         AccountHealthBucket::Selling => summary.selling += 1,
+         AccountHealthBucket::Sold => summary.sold += 1,
          AccountHealthBucket::AwaitingVerify => summary.awaiting_verify += 1,
          AccountHealthBucket::NotLoaded => summary.not_loaded += 1,
          AccountHealthBucket::Degraded => summary.degraded += 1,
          AccountHealthBucket::StaleCt0 => summary.stale_ct0 += 1,
-         AccountHealthBucket::Suspended => summary.suspended_bucket += 1,
+         AccountHealthBucket::Suspended => {
+            summary.suspended_bucket += 1;
+            if row.pool == "selling-suspended" {
+               summary.selling_suspended += 1;
+            }
+         },
          AccountHealthBucket::Dead => summary.dead += 1,
       }
       if row.demoted_from_search {
@@ -799,18 +855,21 @@ fn summarize_cohort(rows: &[RecentAccountRow]) -> (CohortSummary, Vec<String>, V
       };
       let entry = by_proxy.entry(proxy_key.clone()).or_insert_with(|| {
          ProxyBreakdownRow {
-            key:            proxy_key,
-            label:          proxy_label,
-            total:          0,
-            healthy:        0,
-            awaiting:       0,
-            degraded_ct0:   0,
-            suspended_dead: 0,
+            key:             proxy_key,
+            label:           proxy_label,
+            total:           0,
+            healthy:         0,
+            non_operational: 0,
+            awaiting:        0,
+            degraded_ct0:    0,
+            suspended_dead:  0,
          }
       });
       entry.total += 1;
       if row.health.is_healthy() {
          entry.healthy += 1;
+      } else if row.health.is_non_operational() {
+         entry.non_operational += 1;
       } else if row.health.is_awaiting() {
          entry.awaiting += 1;
       } else if row.health.is_degraded_or_ct0() {
@@ -840,24 +899,27 @@ fn summarize_cohort(rows: &[RecentAccountRow]) -> (CohortSummary, Vec<String>, V
 
 fn summarize_batches(
    records: Vec<ImportBatchRecord>,
-   batch_accounts: &HashMap<i64, Vec<i64>>,
+   batch_accounts: &HashMap<i64, Vec<(i64, String)>>,
    states: &HashMap<i64, AccountState>,
 ) -> Vec<BatchSummaryRow> {
    records
       .into_iter()
       .map(|batch| {
-         let ids = batch_accounts
+         let entries = batch_accounts
             .get(&batch.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
          let mut healthy = 0;
+         let mut non_operational = 0;
          let mut awaiting = 0;
          let mut degraded_ct0 = 0;
          let mut suspended_dead = 0;
-         for id in ids {
-            let bucket = classify_account(states.get(id));
+         for (id, stored_pool) in entries {
+            let bucket = classify_account(stored_pool, states.get(id));
             if bucket.is_healthy() {
                healthy += 1;
+            } else if bucket.is_non_operational() {
+               non_operational += 1;
             } else if bucket.is_awaiting() {
                awaiting += 1;
             } else if bucket.is_degraded_or_ct0() {
@@ -867,8 +929,9 @@ fn summarize_batches(
             }
          }
          BatchSummaryRow {
-            tracked_accounts: ids.len(),
+            tracked_accounts: entries.len(),
             healthy,
+            non_operational,
             awaiting,
             degraded_ct0,
             suspended_dead,
@@ -913,13 +976,13 @@ async fn build_snapshot(state: &AppState, query: &RecentAccountsQuery) -> Recent
    let batch_ids: Vec<i64> = batch_records.iter().map(|batch| batch.id).collect();
    let batch_accounts = state
       .accounts
-      .batch_account_ids(&batch_ids)
+      .batch_account_pools(&batch_ids)
       .await
       .unwrap_or_default();
 
    let mut all_ids: Vec<i64> = records.iter().map(|row| row.id).collect();
-   for ids in batch_accounts.values() {
-      all_ids.extend_from_slice(ids);
+   for entries in batch_accounts.values() {
+      all_ids.extend(entries.iter().map(|(id, _)| *id));
    }
    all_ids.sort_unstable();
    all_ids.dedup();
@@ -1149,6 +1212,7 @@ mod tests {
             },
             tracked_accounts: 2,
             healthy:          1,
+            non_operational:  0,
             awaiting:         0,
             degraded_ct0:     0,
             suspended_dead:   1,
@@ -1186,45 +1250,192 @@ mod tests {
       assert_eq!(batch_query.batch, Some(218));
       let back_to_100 = batch_query.with_scope(RecentScope::Count(100));
       assert_eq!(back_to_100, "/admin/stats/recent?limit=100");
+
+      let shop_uri: Uri =
+         "/admin/stats/recent?status=selling&pool=selling-suspended&source=autoreg"
+            .parse()
+            .unwrap();
+      let shop_query = RecentAccountsQuery::from_uri(&shop_uri);
+      assert_eq!(shop_query.status.as_deref(), Some("selling"));
+      assert_eq!(shop_query.pool.as_deref(), Some("selling-suspended"));
+      assert_eq!(shop_query.source.as_deref(), Some("autoreg"));
    }
 
    #[test]
    fn classify_account_separates_buckets_cleanly() {
-      assert_eq!(classify_account(None), AccountHealthBucket::NotLoaded);
+      assert_eq!(classify_account("", None), AccountHealthBucket::NotLoaded);
+      assert_eq!(
+         classify_account("search-pass", None),
+         AccountHealthBucket::NotLoaded
+      );
+      assert_eq!(
+         classify_account("reserve", None),
+         AccountHealthBucket::Reserve
+      );
+      assert_eq!(
+         classify_account("selling", None),
+         AccountHealthBucket::Selling
+      );
+      assert_eq!(
+         classify_account("selling_claimed", None),
+         AccountHealthBucket::Selling
+      );
+      assert_eq!(classify_account("sold", None), AccountHealthBucket::Sold);
+      assert_eq!(
+         classify_account("selling-suspended", None),
+         AccountHealthBucket::Suspended
+      );
+      assert_eq!(
+         classify_account("selling_suspended_claimed", None),
+         AccountHealthBucket::Suspended
+      );
+      assert_eq!(
+         classify_account("selling_dead", None),
+         AccountHealthBucket::Dead
+      );
+      assert_eq!(
+         classify_account("rejected", None),
+         AccountHealthBucket::Dead
+      );
+      assert_eq!(
+         classify_account("ct0_dead", None),
+         AccountHealthBucket::StaleCt0
+      );
 
       let healthy = sample_state(1, "search-pass", true);
-      assert_eq!(classify_account(Some(&healthy)), AccountHealthBucket::Healthy);
+      assert_eq!(
+         classify_account("search-pass", Some(&healthy)),
+         AccountHealthBucket::Healthy
+      );
 
       let awaiting = sample_state(2, "search-pass", false);
       assert_eq!(
-         classify_account(Some(&awaiting)),
+         classify_account("search-pass", Some(&awaiting)),
          AccountHealthBucket::AwaitingVerify
       );
 
       let mut ct0_dead = sample_state(3, "ct0_dead", false);
       ct0_dead.ct0_dead = true;
       assert_eq!(
-         classify_account(Some(&ct0_dead)),
+         classify_account("ct0_dead", Some(&ct0_dead)),
          AccountHealthBucket::StaleCt0
       );
 
       let mut rejected = sample_state(4, "rejected", false);
       rejected.credentials_rejected = true;
-      assert_eq!(classify_account(Some(&rejected)), AccountHealthBucket::Dead);
+      assert_eq!(
+         classify_account("rejected", Some(&rejected)),
+         AccountHealthBucket::Dead
+      );
 
       let mut suspended = sample_state(5, "view", false);
       suspended.suspended = true;
       assert_eq!(
-         classify_account(Some(&suspended)),
+         classify_account("view", Some(&suspended)),
          AccountHealthBucket::Suspended
       );
 
       let mut demoted = sample_state(6, "view", false);
       demoted.demoted_from_search = true;
       assert_eq!(
-         classify_account(Some(&demoted)),
+         classify_account("view", Some(&demoted)),
          AccountHealthBucket::Degraded
       );
+   }
+
+   #[test]
+   fn non_operational_pools_are_never_counted_as_awaiting() {
+      let mk = |id: i64, stored_pool: &str, live: Option<&AccountState>| {
+         build_row(
+            ImportedAccountRecord {
+               id,
+               ordinal: id,
+               username: format!("u_{id}"),
+               kind: SessionKind::OAuth,
+               stored_pool: stored_pool.to_owned(),
+               demoted_from: String::new(),
+               has_auth_token: false,
+               has_ct0: false,
+               imported_at: Some(1_796_637_800),
+               import_source: Some("autoreg".to_owned()),
+               import_batch_id: Some(300),
+            },
+            live,
+            Some("evomi".to_owned()),
+            1_796_637_900,
+         )
+      };
+
+      let healthy_state = sample_state(10, "search-pass", true);
+      let rows = vec![
+         mk(10, "search-pass", Some(&healthy_state)),
+         mk(11, "selling", None),
+         mk(12, "reserve", None),
+         mk(13, "selling-suspended", None),
+         mk(14, "sold", None),
+         mk(15, "selling_dead", None),
+      ];
+      let (summary, _, proxies) = summarize_cohort(&rows);
+      assert_eq!(summary.cohort_total, 6);
+      assert_eq!(summary.healthy, 1);
+      assert_eq!(summary.selling, 1);
+      assert_eq!(summary.reserve, 1);
+      assert_eq!(summary.sold, 1);
+      assert_eq!(summary.non_operational(), 3);
+      assert_eq!(summary.operational_cohort_total(), 3);
+      assert_eq!(summary.awaiting_verify, 0);
+      assert_eq!(summary.not_loaded, 0);
+      assert_eq!(summary.suspended_bucket, 1);
+      assert_eq!(summary.selling_suspended, 1);
+      assert_eq!(summary.dead, 1);
+      assert!(rows[3].suspended);
+      assert!(rows[5].credentials_rejected && rows[5].retired);
+
+      assert_eq!(proxies[0].awaiting, 0);
+      assert_eq!(proxies[0].non_operational, 3);
+      assert_eq!(proxies[0].suspended_dead, 2);
+
+      let not_loaded_q = RecentAccountsQuery {
+         status: Some("not_loaded".to_owned()),
+         ..RecentAccountsQuery::default()
+      };
+      assert!(rows.iter().all(|row| !matches_filters(row, &not_loaded_q)));
+
+      let selling_q = RecentAccountsQuery {
+         status: Some("selling".to_owned()),
+         ..RecentAccountsQuery::default()
+      };
+      assert_eq!(
+         rows.iter().filter(|row| matches_filters(row, &selling_q)).count(),
+         1
+      );
+
+      let mut states = HashMap::new();
+      states.insert(10, healthy_state);
+      let mut batch_map = HashMap::new();
+      batch_map.insert(300, vec![
+         (10, "search-pass".to_owned()),
+         (11, "selling".to_owned()),
+         (12, "reserve".to_owned()),
+         (13, "selling-suspended".to_owned()),
+      ]);
+      let batches = summarize_batches(
+         vec![ImportBatchRecord {
+            id:          300,
+            imported_at: 1_796_637_800,
+            imported:    4,
+            duplicates:  0,
+            invalid:     0,
+            pool:        Some("selling".to_owned()),
+            source:      Some("autoreg".to_owned()),
+         }],
+         &batch_map,
+         &states,
+      );
+      assert_eq!(batches[0].healthy, 1);
+      assert_eq!(batches[0].non_operational, 2);
+      assert_eq!(batches[0].awaiting, 0);
+      assert_eq!(batches[0].suspended_dead, 1);
    }
 
    #[tokio::test]

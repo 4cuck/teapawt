@@ -63,6 +63,7 @@
   --bar-busy: #3b82f6;
   --bar-held: #06b6d4;
   --bar-pacing: #8b5cf6;
+  --bar-sold: #14b8a6;
   --bar-resting: #f59e0b;
   --bar-spent: #f97316;
   --bar-out: #c24b5d;
@@ -144,6 +145,7 @@ html:has([data-theme="light"]),
   --bar-busy: #2563eb;
   --bar-held: #0891b2;
   --bar-pacing: #7c3aed;
+  --bar-sold: #0d9488;
   --bar-resting: #d97706;
   --bar-spent: #ea580c;
   --bar-out: #c54456;
@@ -1213,6 +1215,12 @@ button:disabled,
   margin: 0;
 }
 
+@media (min-width: 1360px) {
+  .admin-kpi-grid--5 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
 .admin-kpi,
 .admin-stats-metric {
   display: flex;
@@ -1312,6 +1320,10 @@ button:disabled,
   fill: var(--bar-pacing);
 }
 
+.admin-bar-fill--sold {
+  fill: var(--bar-sold);
+}
+
 .admin-bar-fill--resting {
   fill: var(--bar-resting);
 }
@@ -1393,6 +1405,7 @@ button:disabled,
 .admin-legend-swatch--busy { background: var(--bar-busy); }
 .admin-legend-swatch--held { background: var(--bar-held); }
 .admin-legend-swatch--pacing { background: var(--bar-pacing); }
+.admin-legend-swatch--sold { background: var(--bar-sold); }
 .admin-legend-swatch--resting { background: var(--bar-resting); }
 .admin-legend-swatch--spent { background: var(--bar-spent); }
 .admin-legend-swatch--out { background: var(--bar-out); }

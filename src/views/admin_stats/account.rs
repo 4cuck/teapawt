@@ -357,6 +357,110 @@ pub(crate) fn account(theme: &str, id: i64, data: Option<&AccountData>) -> Marku
                }
             }
          }
+      } @else if let Some(ident) = identity {
+         @let stored_pool = match ident.pool.as_str() {
+            "" => "view",
+            "selling_claimed" => "selling",
+            "selling_suspended_claimed" => "selling-suspended",
+            "selling_dead" => "rejected",
+            other => other,
+         };
+         @let is_sold = stored_pool == "sold";
+         @let is_rejected = stored_pool == "rejected";
+         @let is_non_op = matches!(stored_pool, "reserve" | "selling" | "selling-suspended" | "sold" | "rejected");
+         section class="admin-stats-panel admin-actions-card" data-session=(id) {
+            div class="admin-section-heading" {
+               div {
+                  h2 { "Stored pool state (non-operational)" }
+                  p class="admin-hint" {
+                     @if stored_pool == "reserve" {
+                        "Held untouched in the reserve pool and intentionally excluded from runtime scraping rotation."
+                     } @else if stored_pool == "selling" {
+                        "Listed in the active for-sale storefront pool (checked right before delivery; excluded from runtime scraping rotation)."
+                     } @else if stored_pool == "selling-suspended" {
+                        "Listed in the suspended for-sale storefront pool ($0.01; excluded from runtime scraping rotation)."
+                     } @else if stored_pool == "sold" {
+                        "Sold and delivered to a buyer (retired from storefront inventory and runtime rotation)."
+                     } @else if stored_pool == "rejected" {
+                        "Retired from the for-sale pool after failing pre-sale credential checks."
+                     } @else {
+                        "Queued for the next runtime session-pool reconciliation."
+                     }
+                  }
+               }
+               span class=(pool_badge_class(stored_pool)) { (stored_pool) }
+            }
+            @if !is_sold {
+               div class="admin-action-buttons admin-probe-actions" {
+                  button
+                     id="move-pool-search"
+                     class="admin-btn"
+                     type="button"
+                     data-session=(id)
+                     data-pool="search"
+                     disabled[is_rejected]
+                  {
+                     "Move to Search Pool"
+                  }
+                  button
+                     id="move-pool-search-pass"
+                     class="admin-btn"
+                     type="button"
+                     data-session=(id)
+                     data-pool="search-pass"
+                     disabled[is_rejected]
+                  {
+                     "Move to Search-Pass Pool"
+                  }
+                  button
+                     id="move-pool-view"
+                     class="admin-btn"
+                     type="button"
+                     data-session=(id)
+                     data-pool="view"
+                     disabled[is_rejected]
+                  {
+                     "Move to View Pool"
+                  }
+                  button
+                     id="move-pool-reserve"
+                     class="admin-btn"
+                     type="button"
+                     data-session=(id)
+                     data-pool="reserve"
+                     disabled[stored_pool == "reserve" || is_rejected]
+                  {
+                     "Move to Reserve"
+                  }
+                  button
+                     id="move-pool-selling"
+                     class="admin-btn"
+                     type="button"
+                     data-session=(id)
+                     data-pool="selling"
+                     disabled[stored_pool == "selling" || is_rejected]
+                  {
+                     "Move to For Sale"
+                  }
+                  button
+                     id="move-pool-selling-suspended"
+                     class="admin-btn"
+                     type="button"
+                     data-session=(id)
+                     data-pool="selling-suspended"
+                     disabled[stored_pool == "selling-suspended" || is_rejected]
+                  {
+                     "Move to For Sale (Suspended)"
+                  }
+               }
+            }
+            p id="account-action-status" class="admin-notice" role="status" hidden {}
+         }
+         @if !is_non_op {
+            p class="admin-notice admin-notice--warn" {
+               "This account is not currently loaded in the runtime session pool. Stored restriction history is shown below."
+            }
+         }
       } @else {
          p class="admin-notice admin-notice--warn" {
             "This account is not currently loaded in the runtime session pool. Stored restriction history is shown below."
@@ -618,5 +722,27 @@ mod tests {
       assert!(shared.contains(">Shared</span> window"), "{shared}");
       assert!(shared.contains("post translation"), "{shared}");
       assert!(!shared.contains(SHARED_WINDOW_KEY), "{shared}");
+   }
+
+   #[test]
+   fn account_page_explains_non_operational_selling_pool_without_loading_warning() {
+      let data = AccountData {
+         account:    None,
+         identity:   Some(crate::accounts::AccountIdentity {
+            id:       88,
+            username: "shop_88".to_owned(),
+            kind:     SessionKind::OAuth,
+            pool:     "selling".to_owned(),
+         }),
+         events:     Vec::new(),
+         search_24h: None,
+         search_7d:  None,
+         signup:     None,
+      };
+      let markup = account("dark", 88, Some(&data)).into_string();
+      assert!(!markup.contains("style=\""));
+      assert!(markup.contains("Stored pool state (non-operational)"));
+      assert!(markup.contains("active for-sale storefront pool"));
+      assert!(!markup.contains("This account is not currently loaded in the runtime session pool."));
    }
 }
