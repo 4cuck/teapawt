@@ -103,14 +103,14 @@ pub fn router() -> Router<AppState> {
       .route("/accounts/keys", guarded(manage_keys))
       .route("/accounts/buy", guarded(buy))
       .route("/accounts/return", get(back_from_checkout))
-      .route("/accounts/order/{id}/download", get(download_order))
+      .route("/accounts/order/{order_id}/download", get(download_order))
       .route("/accounts/paygate/callback", get(paygate_callback))
       .route("/accounts/lzt/callback", post(lzt_callback))
       .route("/accounts/api/stock", get(api_stock))
       .route("/accounts/api/account", get(api_account))
       .route("/accounts/api/buy", post(api_buy))
       .route("/accounts/api/topup", post(api_topup))
-      .route("/accounts/api/orders/{id}", get(api_order))
+      .route("/accounts/api/orders/{order_id}", get(api_order))
       .route(admin_view::SHOP_ADMIN_PATH, get(admin_page))
       .route("/admin/stats/shop/price", guarded(admin_set_price))
       .route("/admin/stats/shop/balance", guarded(admin_credit_balance))
@@ -1838,5 +1838,33 @@ mod tests {
       assert_eq!(full["user_agent"], "TwitterAndroid/12.54.4-prod.01");
       assert!(full.get("details").is_some());
       assert_eq!(full["details"]["request_headers"]["user-agent"], "TwitterAndroid/12.54.4-prod.01");
+   }
+
+   #[tokio::test]
+   async fn order_download_and_api_order_routes_bypass_snowflake_guard() {
+      use axum::{
+         body::Body,
+         http::Request,
+         middleware,
+      };
+      use tower::ServiceExt as _;
+
+      let app = Router::new()
+         .route("/accounts/order/{order_id}/download", get(|| async { StatusCode::OK }))
+         .route("/accounts/api/orders/{order_id}", get(|| async { StatusCode::OK }))
+         .layer(middleware::from_fn(crate::routes::middleware::snowflake_guard));
+
+      for uri in [
+         "/accounts/order/acc_771732e10482725e/download?format=json&details=1",
+         "/accounts/order/acc_771732e10482725e/download?format=txt",
+         "/accounts/api/orders/acc_771732e10482725e?include_details=1",
+      ] {
+         let resp = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+         assert_eq!(resp.status(), StatusCode::OK, "blocked by snowflake_guard: {uri}");
+      }
    }
 }
